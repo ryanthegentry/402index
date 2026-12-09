@@ -912,6 +912,52 @@ export function migrateTokenHashes() {
 // Run migration on boot
 migrateTokenHashes()
 
+// Migration: add rotation columns to domain_claims for self-serve token rotation
+for (const col of ['rotation_token TEXT', 'rotation_expires_at TEXT']) {
+  try {
+    db.exec(`ALTER TABLE domain_claims ADD COLUMN ${col}`)
+    console.log(`[db] Added column: domain_claims.${col.split(' ')[0]}`)
+  } catch {
+    // Column already exists
+  }
+}
+
+/**
+ * Sync domain_verified=1 onto active services whose hostname has a verified claim,
+ * and restore healthy verified rows that Bazaar presence churn auto-retired.
+ * Indexed via idx_services_hostname and idx_domain_claims_status.
+ */
+export function syncVerifiedDomainFlags(database = db) {
+  const flagged = database.prepare(`
+    UPDATE services
+    SET domain_verified = 1, updated_at = datetime('now')
+    WHERE (domain_verified = 0 OR domain_verified IS NULL)
+      AND (status = 'active' OR status IS NULL)
+      AND (provider_deleted = 0 OR provider_deleted IS NULL)
+      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
+  `).run().changes
+
+  const restored = database.prepare(`
+    UPDATE services
+    SET status = 'active',
+        domain_verified = 1,
+        retired_batch = NULL,
+        retired_at = NULL,
+        upstream_missing_since = NULL,
+        updated_at = datetime('now')
+    WHERE status = 'retired'
+      AND retired_batch LIKE 'auto-pass-%'
+      AND health_status = 'healthy'
+      AND (provider_deleted = 0 OR provider_deleted IS NULL)
+      AND (domain_verified = 1 OR hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified'))
+  `).run().changes
+
+  if (flagged > 0 || restored > 0) {
+    console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
+  }
+  return { flagged, restored }
+}
+
 // ─── Protocol Changes (detected during health checks) ───────────────────────
 
 db.exec(`
@@ -974,6 +1020,7 @@ db.exec(`
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
+syncVerifiedDomainFlags(db)
 ensureSchedulerEvents(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
