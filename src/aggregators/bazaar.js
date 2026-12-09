@@ -1,4 +1,4 @@
-import db from '../db.js'
+import db, { isBazaarUrlSuppressed } from '../db.js'
 import { normalizeItem } from './bazaar-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
@@ -107,6 +107,7 @@ export async function pollBazaar() {
   const passId = currentPassId(db)
   let newCount = 0
   let updatedCount = 0
+  let suppressedCount = 0
   let errorCount = 0
   let normalizedCount = 0
 
@@ -167,6 +168,12 @@ export async function pollBazaar() {
         if (seen.has(normalized.url)) return
         seen.add(normalized.url)
 
+        // Skip URLs suppressed by admin delete or verified-provider delete
+        if (isBazaarUrlSuppressed(normalized.url)) {
+          suppressedCount++
+          return
+        }
+
         normalized.hostname = extractHostname(normalized.url)
         normalized.bazaar_seen_pass = passId
 
@@ -225,6 +232,6 @@ export async function pollBazaar() {
     console.error(`[bazaar] ALERT: >50% of Bazaar items failed to normalize (${errorCount}/${totalProcessed}). API format may have changed!`)
   }
 
-  console.log(`[bazaar] Synced ${newCount + updatedCount} services from Bazaar (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''}) upstream_total=${total ?? 'unknown'}`)
+  console.log(`[bazaar] Synced ${newCount + updatedCount} services from Bazaar (${newCount} new, ${updatedCount} updated${suppressedCount > 0 ? `, ${suppressedCount} suppressed` : ''}${errorCount > 0 ? `, ${errorCount} errors` : ''}) upstream_total=${total ?? 'unknown'}`)
   return { new: newCount, updated: updatedCount, errors: errorCount }
 }
