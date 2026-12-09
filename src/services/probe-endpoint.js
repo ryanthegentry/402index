@@ -176,9 +176,9 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
     const wwwAuthenticate = result.headers.get('www-authenticate')
     const paymentRequired = result.headers.get('payment-required')
 
-    // Capture response body for x402 V1 parsing (only on GET with 402 and no payment-required header)
+    // Capture response body on HTTP 402 (for x402 V1 fallback when PAYMENT-REQUIRED is absent or non-standard, and for diagnostics)
     let responseBody = null
-    if (result.httpStatus === 402 && !paymentRequired && result.hasBody) {
+    if (result.httpStatus === 402 && result.hasBody) {
       try {
         responseBody = await result.text()
         if (responseBody.length > MAX_BODY_SIZE) responseBody = null

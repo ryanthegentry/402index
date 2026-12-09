@@ -25,14 +25,32 @@ function stmt(key, sql) {
 // Bug A fix: removed WHERE guard so re-listed soft-deleted services are reactivated.
 // Added provider_deleted = 0 and conditional approval_reason to SET clause.
 const upsert = () => stmt('upsert', `
-  INSERT INTO services (id, name, description, url, protocol, price_usd, payment_asset, payment_network, category, input_schema, output_schema, provider, source, source_id, http_method, hostname, bazaar_seen_pass)
-  VALUES (@id, @name, @description, @url, 'x402', @price_usd, @payment_asset, @payment_network, @category, @input_schema, @output_schema, @provider, 'bazaar', @source_id, COALESCE(@http_method, 'GET'), @hostname, @bazaar_seen_pass)
+  INSERT INTO services (id, name, description, url, protocol, price_usd, payment_asset, payment_network, category, input_schema, output_schema, provider, source, source_id, http_method, hostname, bazaar_seen_pass, domain_verified)
+  VALUES (
+    @id, @name, @description, @url, 'x402', @price_usd, @payment_asset, @payment_network, @category, @input_schema, @output_schema, @provider, 'bazaar', @source_id, COALESCE(@http_method, 'GET'), @hostname, @bazaar_seen_pass,
+    CASE WHEN EXISTS (SELECT 1 FROM domain_claims WHERE domain = @hostname AND status = 'verified') THEN 1 ELSE 0 END
+  )
   ON CONFLICT(url, protocol) DO UPDATE SET
+    domain_verified = CASE
+      WHEN services.domain_verified = 1
+        OR EXISTS (SELECT 1 FROM domain_claims WHERE domain = COALESCE(excluded.hostname, services.hostname) AND status = 'verified')
+      THEN 1
+      ELSE 0
+    END,
     name = CASE WHEN services.domain_verified = 1 THEN services.name ELSE excluded.name END,
     description = CASE WHEN services.domain_verified = 1 THEN services.description ELSE excluded.description END,
-    price_usd = excluded.price_usd,
-    payment_asset = excluded.payment_asset,
-    payment_network = excluded.payment_network,
+    price_usd = CASE
+      WHEN services.domain_verified = 1 AND services.price_usd IS NOT NULL THEN services.price_usd
+      ELSE COALESCE(excluded.price_usd, services.price_usd)
+    END,
+    payment_asset = CASE
+      WHEN services.domain_verified = 1 AND services.payment_asset IS NOT NULL THEN services.payment_asset
+      ELSE COALESCE(excluded.payment_asset, services.payment_asset)
+    END,
+    payment_network = CASE
+      WHEN services.domain_verified = 1 AND services.payment_network IS NOT NULL THEN services.payment_network
+      ELSE COALESCE(excluded.payment_network, services.payment_network)
+    END,
     category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE excluded.category END,
     input_schema = excluded.input_schema,
     output_schema = excluded.output_schema,

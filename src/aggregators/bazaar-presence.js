@@ -66,7 +66,8 @@ export function completePass(database, upstreamTotal) {
   let markedMissing = 0, retired = 0
 
   if (complete) {
-    const absent = `source = 'bazaar' AND (status = 'active' OR status IS NULL) AND (bazaar_seen_pass IS NULL OR bazaar_seen_pass < @pass)`
+    const unverifiedBazaar = `source = 'bazaar' AND (status = 'active' OR status IS NULL) AND (domain_verified = 0 OR domain_verified IS NULL)`
+    const absent = `${unverifiedBazaar} AND (bazaar_seen_pass IS NULL OR bazaar_seen_pass < @pass)`
     markedMissing = chunkedUpdate(database, "UPDATE services SET upstream_missing_since = datetime('now')",
       { where: `${absent} AND upstream_missing_since IS NULL`, args: { pass: passId } })
 
@@ -76,7 +77,7 @@ export function completePass(database, upstreamTotal) {
       .get(RETIRE_AFTER - 2)?.pass_id
     if (horizon) {
       retired = chunkedUpdate(database, "UPDATE services SET status = 'retired', retired_batch = @batch, retired_at = datetime('now')",
-        { where: `source = 'bazaar' AND (status = 'active' OR status IS NULL) AND (bazaar_seen_pass IS NULL OR bazaar_seen_pass < @horizon)`,
+        { where: `${unverifiedBazaar} AND (bazaar_seen_pass IS NULL OR bazaar_seen_pass < @horizon)`,
           args: { horizon, batch: `auto-pass-${passId}` } })
     }
   }

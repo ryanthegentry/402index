@@ -108,8 +108,49 @@ function stmt(key, sql) {
 }
 
 // Quarantined hosts are excluded (LISTED): evaluateQuarantine() probes them once per run instead.
-export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, source, domain_verified, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
+export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, input_schema, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, source, domain_verified, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
 const getServices = () => stmt('getServices', SWEEP_SQL)
+
+/**
+ * Substitute :param or {param} path template segments using example values from
+ * input_schema.pathParams (e.g. Bazaar template rows like /cpi/:id with pathParams.id="US").
+ * Returns the original URL unchanged if not a template or no matching examples exist.
+ */
+export function resolveProbeUrl(url, inputSchema) {
+  if (!url || !inputSchema) return url
+  if (!url.includes(':') && !url.includes('{')) return url
+
+  let parsedSchema
+  try {
+    parsedSchema = typeof inputSchema === 'string' ? JSON.parse(inputSchema) : inputSchema
+  } catch {
+    return url
+  }
+  const pathParams = parsedSchema?.pathParams
+  if (!pathParams || typeof pathParams !== 'object') return url
+
+  try {
+    const parsedUrl = new URL(url)
+    const replacedPath = parsedUrl.pathname
+      .replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (match, name) => {
+        const val = pathParams[name]
+        if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
+        if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
+        return match
+      })
+      .replace(/(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_]*)(?:\}|%7[Dd])/g, (match, name) => {
+        const val = pathParams[name]
+        if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
+        if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
+        return match
+      })
+    if (replacedPath === parsedUrl.pathname) return url
+    parsedUrl.pathname = replacedPath
+    return parsedUrl.toString()
+  } catch {
+    return url
+  }
+}
 
 const insertHealthCheck = () => stmt('insertHealthCheck', `
   INSERT INTO health_checks (service_id, status, response_time_ms, http_status, error_message)
@@ -732,7 +773,8 @@ export async function checkService(service) {
   // Per-host rate limiting: wait if we probed this host recently
   await waitForHost(getHostname(url))
 
-  const result = await probeEndpoint(url, {
+  const probeUrl = resolveProbeUrl(url, service.input_schema)
+  const result = await probeEndpoint(probeUrl, {
     protocol,
     method: http_method || 'GET',
     body: probe_body || '{}',
@@ -777,7 +819,7 @@ export async function checkService(service) {
   }
 
   // Build protocol-specific fields via extracted helper
-  const protoFields = await buildProtocolFields(protocol, getPrimaryDetection(result.detection, protocol), result, service)
+  const protoFields = await buildProtocolFields(protocol, getPrimaryDetection(result.detection, protocol), result, { ...service, url: probeUrl })
 
   persistHealthResult(id, {
     ...classification,
