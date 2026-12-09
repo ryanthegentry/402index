@@ -9,6 +9,7 @@ import { ensureQuarantineSchema } from './services/visibility.js'
 import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
 import { instrumentDatabase, runJob } from './util/diag.js'
+import { normalizeUrl } from './services/url-normalize.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 export const DB_PATH = process.env.DB_PATH || join(__dirname, '..', 'data', '402index.db')
@@ -956,6 +957,60 @@ export function syncVerifiedDomainFlags(database = db) {
     console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
   }
   return { flagged, restored }
+}
+
+// ─── Bazaar Suppressed URLs ─────────────────────────────────────────────────
+// Prevents the Bazaar poller from re-importing URLs that an admin deleted
+// (dead/broken upstream rows) or a verified provider deleted. Cleared when a
+// provider explicitly self-registers the URL via POST /api/v1/register.
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS bazaar_suppressed_urls (
+    url TEXT PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT 'admin-deleted',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`)
+
+const suppressUrlStmt = db.prepare(`
+  INSERT INTO bazaar_suppressed_urls (url, reason, created_at)
+  VALUES (?, ?, datetime('now'))
+  ON CONFLICT(url) DO UPDATE SET reason = excluded.reason, created_at = datetime('now')
+`)
+const unsuppressUrlStmt = db.prepare('DELETE FROM bazaar_suppressed_urls WHERE url = ?')
+const isSuppressedUrlStmt = db.prepare('SELECT 1 FROM bazaar_suppressed_urls WHERE url = ?')
+
+export function suppressBazaarUrl(rawUrl, reason = 'admin-deleted', database = db) {
+  const normalized = normalizeUrl(rawUrl)
+  if (!normalized) return false
+  if (database === db) {
+    suppressUrlStmt.run(normalized, reason)
+  } else {
+    database.prepare(`
+      INSERT INTO bazaar_suppressed_urls (url, reason, created_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(url) DO UPDATE SET reason = excluded.reason, created_at = datetime('now')
+    `).run(normalized, reason)
+  }
+  return true
+}
+
+export function unsuppressBazaarUrl(rawUrl, database = db) {
+  const normalized = normalizeUrl(rawUrl)
+  if (!normalized) return false
+  const res = database === db
+    ? unsuppressUrlStmt.run(normalized)
+    : database.prepare('DELETE FROM bazaar_suppressed_urls WHERE url = ?').run(normalized)
+  return res.changes > 0
+}
+
+export function isBazaarUrlSuppressed(rawUrl, database = db) {
+  const normalized = normalizeUrl(rawUrl)
+  if (!normalized) return false
+  const row = database === db
+    ? isSuppressedUrlStmt.get(normalized)
+    : database.prepare('SELECT 1 FROM bazaar_suppressed_urls WHERE url = ?').get(normalized)
+  return Boolean(row)
 }
 
 // ─── Protocol Changes (detected during health checks) ───────────────────────

@@ -640,6 +640,81 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/claim/rotate': {
+      post: {
+        summary: 'Start zero-downtime token rotation for a verified domain',
+        operationId: 'rotateDomainClaimToken',
+        tags: ['Domain Verification'],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['domain'],
+            properties: {
+              domain: { type: 'string', description: 'Verified hostname to rotate (e.g. "api.example.com").' },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Pending rotation created. Existing token stays active until confirmed via /claim/rotate/verify.',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                domain: { type: 'string' },
+                verification_token: { type: 'string', description: 'New 64-char hex token (256 bits)' },
+                verification_hash: { type: 'string', description: 'SHA-256 of the new token to place at /.well-known/402index-verify.txt' },
+                verification_url: { type: 'string' },
+                expires_at: { type: 'string', description: '72-hour expiry (SQLite datetime format)' },
+                instructions: { type: 'string' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid domain format' },
+          '404': { description: 'No claim found for this domain' },
+          '409': { description: 'Domain is not verified' },
+          '429': { description: 'Rate limited (10 requests per hour per IP)' },
+        },
+      },
+    },
+
+    '/api/v1/claim/rotate/verify': {
+      post: {
+        summary: 'Confirm a pending domain token rotation via .well-known',
+        operationId: 'verifyDomainClaimRotation',
+        tags: ['Domain Verification'],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['domain'],
+            properties: {
+              domain: { type: 'string', description: 'Domain with a pending token rotation' },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Token rotated; old token invalidated and new token active',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                domain: { type: 'string' },
+                status: { type: 'string', enum: ['verified'] },
+                rotated: { type: 'boolean' },
+                services_count: { type: 'integer', description: 'Number of active services under this domain' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid domain format' },
+          '404': { description: 'No verified claim or no pending rotation for this domain' },
+          '410': { description: 'Rotation request expired (72-hour window). Call POST /api/v1/claim/rotate again.' },
+          '422': { description: 'Verification failed (hash mismatch, redirect, unreachable, SSRF blocked, or response too large)' },
+          '429': { description: 'Rate limited (10 requests per hour per IP)' },
+        },
+      },
+    },
+
   },
 
   components: {

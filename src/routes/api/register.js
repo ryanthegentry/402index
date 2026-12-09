@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { randomUUID } from 'crypto'
 import { decode as decodeBolt11 } from 'light-bolt11-decoder'
 import { constantTimeEqual } from '../../util/constant-time.js'
-import db from '../../db.js'
+import db, { unsuppressBazaarUrl } from '../../db.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { normalizeUrl, extractHostname } from '../../services/url-normalize.js'
 import { probeEndpoint } from '../../services/probe-endpoint.js'
@@ -474,6 +474,8 @@ router.post('/register', async (req, res) => {
     }
 
     let service = registerUpsert().get(params)
+    // Explicit self-registration clears any prior Bazaar suppression for this URL
+    unsuppressBazaarUrl(url)
 
     // Auto-approve trusted providers — probe already validated compliance above
     // Requires PARTNER_GATEWAY_SECRET env var + matching X-Partner-Gateway-Secret header

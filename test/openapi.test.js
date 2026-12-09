@@ -136,6 +136,15 @@ describe('OpenAPI spec — other endpoints', async () => {
     assert.ok(path?.get)
     assert.ok(path?.delete)
   })
+
+  it('has /api/v1/claim/rotate and /api/v1/claim/rotate/verify with POST', () => {
+    const rotate = openapiSpec.paths['/api/v1/claim/rotate']
+    const verify = openapiSpec.paths['/api/v1/claim/rotate/verify']
+    assert.ok(rotate?.post)
+    assert.ok(rotate.post.responses['200'])
+    assert.ok(verify?.post)
+    assert.ok(verify.post.responses['200'])
+  })
 })
 
 describe('OpenAPI spec — schemas', async () => {
