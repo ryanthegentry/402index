@@ -54,8 +54,11 @@ const upsert = () => stmt('upsert', `
     category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE excluded.category END,
     input_schema = excluded.input_schema,
     output_schema = excluded.output_schema,
-    -- A declared method wins; an undeclared one leaves the stored method alone (#353).
-    http_method = COALESCE(@http_method, services.http_method),
+    -- Verified owners control http_method; otherwise a declared method wins (#353).
+    http_method = CASE
+      WHEN services.domain_verified = 1 AND services.http_method IS NOT NULL THEN services.http_method
+      ELSE COALESCE(@http_method, services.http_method)
+    END,
     provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE excluded.provider END,
     source_id = excluded.source_id,
     hostname = COALESCE(excluded.hostname, services.hostname),

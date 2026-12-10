@@ -112,6 +112,7 @@ export function verifyPage() {
             <tr><td><code>price_sats</code></td><td>integer</td><td>Non-negative integer</td></tr>
             <tr><td><code>payment_asset</code></td><td>string</td><td>Max 50 characters (e.g. BTC, USDC)</td></tr>
             <tr><td><code>payment_network</code></td><td>string</td><td>Max 50 characters (e.g. Lightning, Base)</td></tr>
+            <tr><td><code>http_method</code></td><td>string</td><td><code>GET</code>, <code>POST</code>, <code>PUT</code>, or <code>DELETE</code></td></tr>
           </tbody>
         </table>
 

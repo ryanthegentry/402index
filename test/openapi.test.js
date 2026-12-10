@@ -101,6 +101,12 @@ describe('OpenAPI spec — other endpoints', async () => {
     assert.ok(path?.get)
   })
 
+  it('documents http_method on PATCH /api/v1/services/{id}', () => {
+    const props = openapiSpec.paths['/api/v1/services/{id}']?.patch?.requestBody?.content?.['application/json']?.schema?.properties
+    assert.ok(props?.http_method, 'PATCH /api/v1/services/{id} should document http_method')
+    assert.deepEqual(props.http_method.enum, ['GET', 'POST', 'PUT', 'DELETE'])
+  })
+
   it('has /api/v1/health with GET', () => {
     assert.ok(openapiSpec.paths['/api/v1/health']?.get)
   })

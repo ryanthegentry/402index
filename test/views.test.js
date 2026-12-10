@@ -376,4 +376,13 @@ describe('verifyPage', () => {
     assert.ok(html.includes('/api/v1/claim/rotate/verify'), 'should document POST /api/v1/claim/rotate/verify')
     assert.ok(html.includes('/.well-known/402index-verify.txt'), 'should mention .well-known file path')
   })
+
+  it('documents http_method as an editable PATCH field on /verify and /api-docs', () => {
+    const verifyHtml = verifyPage()
+    assert.ok(verifyHtml.includes('<code>http_method</code>'), '/verify should list http_method in editable fields')
+
+    const docsHtml = apiDocsPage()
+    const patchSection = docsHtml.slice(docsHtml.indexOf('>PATCH<'))
+    assert.ok(patchSection.includes('<td>http_method</td>'), '/api-docs PATCH section should list http_method')
+  })
 })

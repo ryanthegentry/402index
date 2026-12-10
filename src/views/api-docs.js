@@ -527,6 +527,7 @@ export function apiDocsPage() {
               <tr><td>price_sats</td><td>integer</td><td>Price in satoshis (non-negative integer)</td></tr>
               <tr><td>payment_asset</td><td>string</td><td>Payment asset (e.g. BTC, USDC)</td></tr>
               <tr><td>payment_network</td><td>string</td><td>Payment network (e.g. Lightning, Base)</td></tr>
+              <tr><td>http_method</td><td>string</td><td>HTTP method (<code>GET</code>, <code>POST</code>, <code>PUT</code>, or <code>DELETE</code>)</td></tr>
             </tbody>
           </table>
           <div class="example-block"><button class="copy-btn" onclick="copyExample(this)">Copy</button>curl -X PATCH https://402index.io/api/v1/services/SERVICE_ID \\
@@ -544,7 +545,7 @@ export function apiDocsPage() {
             </thead>
             <tbody>
               <tr><td><code>200</code></td><td>Service updated. Returns the full updated service record.</td></tr>
-              <tr><td><code>400</code></td><td>Missing domain/token, no valid fields, field exceeds max length, or invalid price value.</td></tr>
+              <tr><td><code>400</code></td><td>Missing domain/token, no valid fields, field exceeds max length, or invalid price/http_method value.</td></tr>
               <tr><td><code>403</code></td><td>Invalid token, unverified domain, or service URL doesn't match claimed domain.</td></tr>
               <tr><td><code>404</code></td><td>Service not found.</td></tr>
             </tbody>
