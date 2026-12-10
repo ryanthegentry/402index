@@ -88,6 +88,47 @@ describe('Bazaar sync + domain_verified + price protection + presence exemption'
     assert.equal(row.payment_network, 'Solana')
   })
 
+  it('preserves verified owner http_method across Bazaar polls declaring another method', async () => {
+    const host = `${TEST_PREFIX}-method.example.com`
+    const url = `https://${host}/route/paid`
+    const { rawToken } = seedVerifiedClaim(host)
+
+    const id = randomUUID()
+    db.prepare(`
+      INSERT INTO services (id, name, url, protocol, source, status, http_method, hostname, domain_verified)
+      VALUES (?, 'Router Route', ?, 'x402', 'bazaar', 'active', 'GET', ?, 1)
+    `).run(id, url, host)
+
+    const patched = editService(id, { domain: host, verification_token: rawToken, http_method: 'POST' })
+    assert.equal(patched.status, 200)
+    assert.equal(patched.data.http_method, 'POST')
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        pagination: { total: 1 },
+        items: [{
+          resource: url,
+          accepts: [{
+            resource: url,
+            maxAmountRequired: '10000',
+            network: 'base',
+            description: 'Router Route',
+            outputSchema: { input: { type: 'http', method: 'GET' } },
+          }],
+        }],
+      }),
+    })
+
+    const { pollBazaar } = await import('../src/aggregators/bazaar.js')
+    await pollBazaar()
+
+    const row = db.prepare('SELECT http_method, domain_verified FROM services WHERE id = ?').get(id)
+    assert.equal(row.domain_verified, 1)
+    assert.equal(row.http_method, 'POST', 'Bazaar poll must not overwrite verified owner http_method')
+  })
+
   it('exempts domain_verified=1 rows from Bazaar presence retirement', async () => {
     const hostA = `${TEST_PREFIX}-keep.example.com`
     const hostB = `${TEST_PREFIX}-verified.example.com`
