@@ -1,0 +1,9 @@
+name: "Strata — Solana rug-pull due diligence pack"
+description: "The full Solana rug-pull routine as a zip: a 12-point due-diligence checklist PDF plus a runnable Python scorer that returns a 0-100 risk score with the reasons behind it. One download, no subscription."
+url: "https://strataagent.pythonanywhere.com/buy/due-diligence"
+protocol: "x402"
+price_usd: 5
+payment_asset: "USDC"
+payment_network: "Solana"
+category: "crypto"
+provider: "strataagent"
