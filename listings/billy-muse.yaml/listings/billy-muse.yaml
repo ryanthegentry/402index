@@ -1,0 +1,8 @@
+name: "Billy Muse -- Pre-Flight Oracle"
+url: "https://billy-callback.hirebillymuse.workers.dev/preflight"
+protocol: x402
+price_usd: 0.10
+payment_asset: "USDC"
+category: "security"
+description: "Pre-Flight Oracle + Shield trap screen for AI agents: funded-status, decidable-criteria, counterparty payout history, and trap-pattern checks with a wallet-signed verdict, before an agent pays, bids, or releases escrow. Free layer + x402 USDC on Base."
+provider: "billy-callback.hirebillymuse.workers.dev"
