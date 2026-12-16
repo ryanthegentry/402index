@@ -1,0 +1,9 @@
+name: "paid_api"
+description: "Hyperliquid perpetual funding rates ranked by absolute funding per hour with annualized APR, mid price, open interest and 24h volume; also top Polymarket markets by 24h volume with best bid, best ask and spread ($0.01/call at /polymarket/top). USDC on Base via x402 v2 (PayAI facilitator)."
+url: "https://8734-agrhopuym3zabe76nqja4zbw44.instabox.tech/funding/top"
+protocol: "x402"
+price_usd: 0.005
+payment_asset: "USDC"
+payment_network: "Base"
+category: "crypto/prices"
+provider: "KingArthur98"
