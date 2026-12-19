@@ -1,0 +1,19 @@
+name: "TurboSwan EVM Contract Risk Scanner"
+description: "Disassemble EVM contract bytecode, inspect EIP-1967/1167 proxy slots, and flag privileged opcodes or selectors across Base, Ethereum, Arbitrum, Optimism, and Polygon. Pay 0.03 USDC on Base via x402."
+url: "https://turboswan-x402.hoaicoder0503.workers.dev/evm/scan"
+protocol: "x402"
+price_usd: 0.03
+payment_asset: "USDC"
+payment_network: "Base"
+category: "tools"
+provider: "TurboSwan Intel"
+input:
+  type: "object"
+  required: ["address"]
+  properties:
+    address:
+      type: "string"
+      description: "0x-prefixed 40-hex EVM smart contract address to audit."
+    chain:
+      type: "string"
+      description: "Target EVM chain: base, ethereum, arbitrum, optimism, or polygon (default: base)."
