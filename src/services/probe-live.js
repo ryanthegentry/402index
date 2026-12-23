@@ -1,4 +1,4 @@
-import { isPrivateIp, classifyHealthStatus } from '../health/checker.js'
+import { isPrivateIp, classifyHealthStatus, resolveProbeBody } from '../health/checker.js'
 import { decodeMppRequest, getPrimaryDetection } from './detect-protocol.js'
 import { probeEndpoint } from './probe-endpoint.js'
 import { liveProbeWithThrottle } from './live-probe-cache.js'
@@ -41,7 +41,7 @@ export function validateProbeUrl(url) {
  */
 export function buildProbeConfig(db, url) {
   const row = db.prepare(
-    "SELECT protocol, http_method, probe_body, consecutive_failures, latency_p50_ms FROM services WHERE url = ? LIMIT 1"
+    "SELECT protocol, http_method, probe_body, input_schema, consecutive_failures, latency_p50_ms FROM services WHERE url = ? LIMIT 1"
   ).get(url)
 
   if (!row) {
@@ -51,7 +51,7 @@ export function buildProbeConfig(db, url) {
   return {
     protocol: row.protocol,
     httpMethod: row.http_method || 'GET',
-    probeBody: row.probe_body || '{}',
+    probeBody: resolveProbeBody(row.probe_body, row.input_schema),
     consecutiveFailures: row.consecutive_failures || 0,
     historicalP50: row.latency_p50_ms,
   }
