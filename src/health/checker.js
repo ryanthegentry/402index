@@ -152,6 +152,64 @@ export function resolveProbeUrl(url, inputSchema) {
   }
 }
 
+/**
+ * Resolve the JSON request body for a POST health-check probe.
+ * Priority:
+ *   1. Explicit `probe_body` stored on the service row (e.g. from self-registration).
+ *   2. Example JSON payload from `input_schema.body` (e.g. Bazaar v2 `extensions.bazaar.info.input`),
+ *      when `bodyType` is absent or JSON and `body` is a non-empty example (not a JSON Schema).
+ *   3. Default `'{}'`.
+ *
+ * @param {string|null|undefined} probeBody
+ * @param {string|object|null|undefined} inputSchema
+ * @returns {string}
+ */
+export function resolveProbeBody(probeBody, inputSchema) {
+  if (typeof probeBody === 'string' && probeBody.trim() !== '') {
+    return probeBody
+  }
+
+  if (inputSchema) {
+    let parsed
+    try {
+      parsed = typeof inputSchema === 'string' ? JSON.parse(inputSchema) : inputSchema
+    } catch {
+      parsed = null
+    }
+    if (parsed && typeof parsed === 'object') {
+      const bodyType = typeof parsed.bodyType === 'string' ? parsed.bodyType.toLowerCase() : null
+      const isJsonBodyType = !bodyType || bodyType === 'json' || bodyType === 'application/json'
+      const exampleBody = parsed.body
+      if (isJsonBodyType && exampleBody != null) {
+        if (typeof exampleBody === 'string') {
+          const trimmed = exampleBody.trim()
+          if (trimmed !== '') {
+            try {
+              JSON.parse(trimmed)
+              return trimmed
+            } catch {
+              // Not valid JSON string — fall through to default
+            }
+          }
+        } else if (typeof exampleBody === 'object') {
+          const isJsonSchema = !Array.isArray(exampleBody) && (
+            '$schema' in exampleBody ||
+            (typeof exampleBody.type === 'string' && exampleBody.properties && typeof exampleBody.properties === 'object')
+          )
+          const isNonEmpty = Array.isArray(exampleBody)
+            ? exampleBody.length > 0
+            : Object.keys(exampleBody).length > 0
+          if (!isJsonSchema && isNonEmpty) {
+            return JSON.stringify(exampleBody)
+          }
+        }
+      }
+    }
+  }
+
+  return '{}'
+}
+
 const insertHealthCheck = () => stmt('insertHealthCheck', `
   INSERT INTO health_checks (service_id, status, response_time_ms, http_status, error_message)
   VALUES (@service_id, @status, @response_time_ms, @http_status, @error_message)
@@ -726,6 +784,10 @@ export function detectProtocolChanges(url, serviceId, protocol, allDetections, h
 
 const getSiblings = () => stmt('getSiblings', "SELECT id, url, protocol, http_method, probe_body, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, probe_status FROM services WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
 
+const getFreshProbeConfig = () => stmt('getFreshProbeConfig',
+  'SELECT http_method, probe_body, input_schema FROM services WHERE id = ?'
+)
+
 /**
  * Sweep order: self-registered and domain-verified rows first (providers who came to us), then
  * the longest-unchecked (never-checked first). Within that order, rows are dealt round-robin by
@@ -774,10 +836,11 @@ export async function checkService(service) {
   await waitForHost(getHostname(url))
 
   const probeUrl = resolveProbeUrl(url, service.input_schema)
+  const probeBody = resolveProbeBody(probe_body, service.input_schema)
   const result = await probeEndpoint(probeUrl, {
     protocol,
     method: http_method || 'GET',
-    body: probe_body || '{}',
+    body: probeBody,
     followRedirects: true,
     postFallback: (!http_method || http_method === 'GET'),
   })
@@ -1079,10 +1142,14 @@ export async function runHealthChecks({ checkDisk = checkDiskSpace, evaluate = e
   await Promise.all(Array.from({ length: Math.min(concurrency, services.length) }, async () => {
     while (next < services.length && Date.now() - startTime < budgetMs) {
       const service = services[next++]
+      // Re-read mutable probe config right before probing so a re-registration or PATCH
+      // that landed while this sweep was in-flight is not probed with a stale snapshot.
+      const fresh = getFreshProbeConfig().get(service.id)
+      const target = fresh ? { ...service, ...fresh } : service
       try {
-        tally(service, { status: 'fulfilled', value: await check(service) })
+        tally(target, { status: 'fulfilled', value: await check(target) })
       } catch (reason) {
-        tally(service, { status: 'rejected', reason })
+        tally(target, { status: 'rejected', reason })
       }
     }
   }))
