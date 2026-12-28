@@ -8,6 +8,8 @@ import { ensureQueryLogDaily, rollupQueryLog, QUERY_LOG_RETENTION_DAYS } from '.
 import { ensureQuarantineSchema } from './services/visibility.js'
 import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
+import { instrumentDatabase, runJob } from './util/diag.js'
+import { normalizeUrl } from './services/url-normalize.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 export const DB_PATH = process.env.DB_PATH || join(__dirname, '..', 'data', '402index.db')
@@ -34,7 +36,8 @@ function openDatabase() {
   }
 }
 
-const db = openDatabase()
+// instrumentDatabase is a no-op unless DIAG_ENABLED=1 (src/util/diag.js).
+const db = instrumentDatabase(openDatabase())
 
 db.pragma('journal_mode = DELETE')
 db.pragma('foreign_keys = ON')
@@ -70,6 +73,12 @@ if (process.env.DISABLE_SQLITE_VEC === '1') {
 }
 console.log(`[db] SQLITE_VEC_AVAILABLE=${SQLITE_VEC_AVAILABLE}`)
 export { SQLITE_VEC_AVAILABLE }
+
+// Allowed values for health_checks.status (must cover every checkStatus emitted by classifyHealthStatus).
+export const HEALTH_CHECK_STATUSES = [
+  'healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed', 'not_acceptable',
+]
+const HEALTH_CHECK_STATUSES_SQL = HEALTH_CHECK_STATUSES.map(s => `'${s}'`).join(', ')
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS services (
@@ -109,13 +118,14 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     service_id TEXT NOT NULL REFERENCES services(id),
     checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-    status TEXT NOT NULL CHECK(status IN ('healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed')),
+    status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES_SQL})),
     response_time_ms INTEGER,
     http_status INTEGER,
     error_message TEXT
   );
 
   CREATE INDEX IF NOT EXISTS idx_health_checks_service ON health_checks(service_id, checked_at);
+  CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at);
 
   CREATE TABLE IF NOT EXISTS sync_state (
     key TEXT PRIMARY KEY,
@@ -220,39 +230,81 @@ try {
   console.warn(`[db] Category migration note: ${err.message}`)
 }
 
-// Migration: backfill payment_asset and payment_network based on source/protocol
-try {
-  const backfills = [
-    // Bazaar/x402 → USDC on Base
-    ["UPDATE services SET payment_asset = 'USDC' WHERE source = 'bazaar' AND payment_asset IS NULL"],
-    ["UPDATE services SET payment_network = 'Base' WHERE source = 'bazaar' AND payment_network IS NULL"],
-    // Satring/L402 → BTC on Lightning
-    ["UPDATE services SET payment_asset = 'BTC' WHERE source = 'satring' AND payment_asset IS NULL"],
-    ["UPDATE services SET payment_network = 'Lightning' WHERE source = 'satring' AND payment_network IS NULL"],
-    // L402Apps → BTC on Lightning
-    ["UPDATE services SET payment_asset = 'BTC' WHERE source LIKE '%l402apps%' AND payment_asset IS NULL"],
-    ["UPDATE services SET payment_network = 'Lightning' WHERE source LIKE '%l402apps%' AND payment_network IS NULL"],
-    // Normalize old 'BTC/Lightning' → 'BTC' and 'lightning' → 'Lightning'
-    ["UPDATE services SET payment_asset = 'BTC' WHERE payment_asset = 'BTC/Lightning'"],
-    ["UPDATE services SET payment_network = 'Lightning' WHERE payment_network = 'lightning'"],
-    // Bazaar → normalize CAIP-2 network IDs to friendly names for display
-    ["UPDATE services SET payment_network = 'Base' WHERE payment_network = 'eip155:8453'"],
-    ["UPDATE services SET payment_network = 'Ethereum' WHERE payment_network = 'eip155:1'"],
-    ["UPDATE services SET payment_network = 'Arbitrum' WHERE payment_network = 'eip155:42161'"],
-    ["UPDATE services SET payment_network = 'Optimism' WHERE payment_network = 'eip155:10'"],
-    ["UPDATE services SET payment_network = 'Polygon' WHERE payment_network = 'eip155:137'"],
-    ["UPDATE services SET payment_network = 'Base Sepolia' WHERE payment_network = 'eip155:84532'"],
-  ]
-  let totalChanges = 0
-  for (const [sql] of backfills) {
-    const result = db.prepare(sql).run()
-    totalChanges += result.changes
+// Migration: backfill payment_asset and payment_network based on source/protocol.
+//
+// This used to run as 14 whole-table UPDATEs on every boot, before listen: 350s on the
+// production volume on 2026-12-01, and it reported "Backfilled ... for 195680 services" every
+// time. The rows were not new: Bazaar's x402 v2 items name the network in CAIP-2 form
+// ('eip155:8453'), mapNetworkToPaymentNetwork passed that through, every Bazaar poll wrote it
+// back, and every boot normalized it to 'Base' again. The mapping now handles CAIP-2 ids
+// (src/aggregators/bazaar-utils.js), so the backfill runs once per PAYMENT_BACKFILL_VERSION,
+// after listen, in rowid chunks (scheduler.js), and records completion in sync_state.
+export const PAYMENT_BACKFILL_VERSION = '2'
+const PAYMENT_BACKFILL_KEY = 'payment_backfill_version'
+
+const LIGHTNING_SOURCE = "(source = 'satring' OR source LIKE '%l402apps%')"
+const CAIP2_NETWORKS = {
+  'eip155:8453': 'Base',
+  'eip155:1': 'Ethereum',
+  'eip155:42161': 'Arbitrum',
+  'eip155:10': 'Optimism',
+  'eip155:137': 'Polygon',
+  'eip155:84532': 'Base Sepolia',
+}
+const caip2Cases = Object.entries(CAIP2_NETWORKS)
+  .map(([id, name]) => `WHEN payment_network = '${id}' THEN '${name}'`).join('\n      ')
+const caip2List = Object.keys(CAIP2_NETWORKS).map(id => `'${id}'`).join(', ')
+
+// Same effect as the old statement list, applied to one rowid range per statement:
+//   bazaar: NULL asset -> USDC, NULL network -> Base
+//   satring / l402apps: NULL asset -> BTC, NULL network -> Lightning
+//   'BTC/Lightning' -> BTC, 'lightning' -> Lightning, CAIP-2 network ids -> friendly names
+const PAYMENT_BACKFILL_SQL = `
+  UPDATE services NOT INDEXED SET
+    payment_asset = CASE
+      WHEN payment_asset IS NULL AND source = 'bazaar' THEN 'USDC'
+      WHEN payment_asset IS NULL AND ${LIGHTNING_SOURCE} THEN 'BTC'
+      WHEN payment_asset = 'BTC/Lightning' THEN 'BTC'
+      ELSE payment_asset END,
+    payment_network = CASE
+      WHEN payment_network IS NULL AND source = 'bazaar' THEN 'Base'
+      WHEN payment_network IS NULL AND ${LIGHTNING_SOURCE} THEN 'Lightning'
+      WHEN payment_network = 'lightning' THEN 'Lightning'
+      ${caip2Cases}
+      ELSE payment_network END
+  WHERE rowid > @from AND rowid <= @to AND (
+    ((payment_asset IS NULL OR payment_network IS NULL) AND (source = 'bazaar' OR ${LIGHTNING_SOURCE}))
+    OR payment_asset = 'BTC/Lightning'
+    OR payment_network = 'lightning'
+    OR payment_network IN (${caip2List})
+  )`
+
+/** True when this database has not yet completed the current payment backfill (a PK lookup). */
+export function paymentBackfillNeeded(database = db) {
+  const row = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(PAYMENT_BACKFILL_KEY)
+  return row?.value !== PAYMENT_BACKFILL_VERSION
+}
+
+/**
+ * Run the payment backfill in rowid ranges of chunkRows, giving the event loop a turn between
+ * ranges, then record completion. Skips immediately when already done for this version.
+ * @returns {Promise<{ skipped: boolean, changed: number }>}
+ */
+export async function runPaymentBackfill(database = db, { chunkRows = 5000, pause = () => new Promise(r => setImmediate(r)) } = {}) {
+  if (!paymentBackfillNeeded(database)) return { skipped: true, changed: 0 }
+  const update = database.prepare(PAYMENT_BACKFILL_SQL)
+  const { lo, hi } = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
+  let changed = 0
+  for (let from = (lo ?? 1) - 1; hi != null && from < hi; from += chunkRows) {
+    changed += update.run({ from, to: from + chunkRows }).changes
+    await pause()
   }
-  if (totalChanges > 0) {
-    console.log(`[db] Backfilled payment_asset/payment_network for ${totalChanges} services`)
-  }
-} catch (err) {
-  console.warn(`[db] Payment backfill note: ${err.message}`)
+  database.prepare(`
+    INSERT INTO sync_state (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+  `).run(PAYMENT_BACKFILL_KEY, PAYMENT_BACKFILL_VERSION)
+  console.log(`[db] Payment backfill v${PAYMENT_BACKFILL_VERSION} complete: normalized payment_asset/payment_network on ${changed} services`)
+  return { skipped: false, changed }
 }
 
 // Migration: add http_method for POST-gated L402 endpoints
@@ -329,10 +381,7 @@ try {
   console.warn(`[db] Homepage cleanup note: ${err.message}`)
 }
 
-// Migration: expand health_checks status CHECK constraint to include rate_limited, method_not_allowed
-export const HEALTH_CHECK_STATUSES = [
-  'healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed',
-]
+// Migration: expand health_checks status CHECK constraint to cover all HEALTH_CHECK_STATUSES
 
 /**
  * Rebuild health_checks if its status CHECK constraint is missing any allowed value.
@@ -363,7 +412,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         service_id TEXT NOT NULL REFERENCES services(id),
         checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-        status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES.map(s => `'${s}'`).join(', ')})),
+        status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES_SQL})),
         response_time_ms INTEGER,
         http_status INTEGER,
         error_message TEXT
@@ -372,6 +421,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
       DROP TABLE health_checks;
       ALTER TABLE health_checks_new RENAME TO health_checks;
       CREATE INDEX IF NOT EXISTS idx_health_checks_service ON health_checks(service_id, checked_at);
+      CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at);
     `)
   })
   rebuild()
@@ -381,6 +431,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
 
 try {
   migrateHealthChecksStatusConstraint(db)
+  db.exec('CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at)')
 } catch (err) {
   console.warn(`[db] health_checks migration note: ${err.message}`)
 }
@@ -581,6 +632,22 @@ try {
   // Column already exists
 }
 
+// Index for purgeSoftDeleted(): its "provider_deleted = 1 AND deleted_at < ?" lookup was a full
+// scan of services (287s before listen on the 2026-12-01 boot). Partial, so it holds only the
+// soft-deleted rows and costs nothing on writes to live rows. Building it reads the table once,
+// on the first boot after deploy. Created after the table-rebuild migrations above, which
+// would drop it.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_soft_deleted'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec('CREATE INDEX IF NOT EXISTS idx_services_soft_deleted ON services(deleted_at) WHERE provider_deleted = 1')
+    console.log(`[db] Created index idx_services_soft_deleted in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Soft-delete index note: ${err.message}`)
+}
+
 // Reclaim space after bulk deletions
 try {
   db.pragma('incremental_vacuum')
@@ -713,8 +780,17 @@ export function getVecIndexStats(database = db) {
   try {
     // One store since 2026-10-27: service_embeddings is no longer written, so both counters
     // come from the vec index. embeddings is kept for /health readers that compare the two.
+    // Count via sqlite-vec's compact rowids shadow table (covering PK index) instead of scanning
+    // the full vec0 virtual table, which reads gigabytes of float32 chunks (~5s synchronous block).
     if (hasVecIndex(database)) {
-      stats.indexed = database.prepare('SELECT COUNT(*) AS c FROM vec_service_embeddings').get().c
+      const hasRowids = database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_service_embeddings_rowids'"
+      ).get()
+      stats.indexed = database.prepare(
+        hasRowids
+          ? 'SELECT COUNT(*) AS c FROM vec_service_embeddings_rowids'
+          : 'SELECT COUNT(*) AS c FROM vec_service_embeddings'
+      ).get().c
       stats.embeddings = stats.indexed
     }
   } catch (err) {
@@ -852,6 +928,106 @@ export function migrateTokenHashes() {
 // Run migration on boot
 migrateTokenHashes()
 
+// Migration: add rotation columns to domain_claims for self-serve token rotation
+for (const col of ['rotation_token TEXT', 'rotation_expires_at TEXT']) {
+  try {
+    db.exec(`ALTER TABLE domain_claims ADD COLUMN ${col}`)
+    console.log(`[db] Added column: domain_claims.${col.split(' ')[0]}`)
+  } catch {
+    // Column already exists
+  }
+}
+
+/**
+ * Sync domain_verified=1 onto active services whose hostname has a verified claim,
+ * and restore healthy verified rows that Bazaar presence churn auto-retired.
+ * Indexed via idx_services_hostname and idx_domain_claims_status.
+ */
+export function syncVerifiedDomainFlags(database = db) {
+  const flagged = database.prepare(`
+    UPDATE services
+    SET domain_verified = 1, updated_at = datetime('now')
+    WHERE (domain_verified = 0 OR domain_verified IS NULL)
+      AND (status = 'active' OR status IS NULL)
+      AND (provider_deleted = 0 OR provider_deleted IS NULL)
+      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
+  `).run().changes
+
+  const restored = database.prepare(`
+    UPDATE services
+    SET status = 'active',
+        domain_verified = 1,
+        retired_batch = NULL,
+        retired_at = NULL,
+        upstream_missing_since = NULL,
+        updated_at = datetime('now')
+    WHERE status = 'retired'
+      AND retired_batch LIKE 'auto-pass-%'
+      AND health_status = 'healthy'
+      AND (provider_deleted = 0 OR provider_deleted IS NULL)
+      AND (domain_verified = 1 OR hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified'))
+  `).run().changes
+
+  if (flagged > 0 || restored > 0) {
+    console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
+  }
+  return { flagged, restored }
+}
+
+// ─── Bazaar Suppressed URLs ─────────────────────────────────────────────────
+// Prevents the Bazaar poller from re-importing URLs that an admin deleted
+// (dead/broken upstream rows) or a verified provider deleted. Cleared when a
+// provider explicitly self-registers the URL via POST /api/v1/register.
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS bazaar_suppressed_urls (
+    url TEXT PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT 'admin-deleted',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`)
+
+const suppressUrlStmt = db.prepare(`
+  INSERT INTO bazaar_suppressed_urls (url, reason, created_at)
+  VALUES (?, ?, datetime('now'))
+  ON CONFLICT(url) DO UPDATE SET reason = excluded.reason, created_at = datetime('now')
+`)
+const unsuppressUrlStmt = db.prepare('DELETE FROM bazaar_suppressed_urls WHERE url = ?')
+const isSuppressedUrlStmt = db.prepare('SELECT 1 FROM bazaar_suppressed_urls WHERE url = ?')
+
+export function suppressBazaarUrl(rawUrl, reason = 'admin-deleted', database = db) {
+  const normalized = normalizeUrl(rawUrl)
+  if (!normalized) return false
+  if (database === db) {
+    suppressUrlStmt.run(normalized, reason)
+  } else {
+    database.prepare(`
+      INSERT INTO bazaar_suppressed_urls (url, reason, created_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(url) DO UPDATE SET reason = excluded.reason, created_at = datetime('now')
+    `).run(normalized, reason)
+  }
+  return true
+}
+
+export function unsuppressBazaarUrl(rawUrl, database = db) {
+  const normalized = normalizeUrl(rawUrl)
+  if (!normalized) return false
+  const res = database === db
+    ? unsuppressUrlStmt.run(normalized)
+    : database.prepare('DELETE FROM bazaar_suppressed_urls WHERE url = ?').run(normalized)
+  return res.changes > 0
+}
+
+export function isBazaarUrlSuppressed(rawUrl, database = db) {
+  const normalized = normalizeUrl(rawUrl)
+  if (!normalized) return false
+  const row = database === db
+    ? isSuppressedUrlStmt.get(normalized)
+    : database.prepare('SELECT 1 FROM bazaar_suppressed_urls WHERE url = ?').get(normalized)
+  return Boolean(row)
+}
+
 // ─── Protocol Changes (detected during health checks) ───────────────────────
 
 db.exec(`
@@ -914,6 +1090,7 @@ db.exec(`
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
+syncVerifiedDomainFlags(db)
 ensureSchedulerEvents(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
@@ -1036,7 +1213,8 @@ function pruneRegistrationAttempts() {
   }
 }
 
-function pruneAll({ boot = false } = {}) {
+/** Hourly from this module; once after listen from the scheduler (boot: true). */
+export function pruneAll({ boot = false } = {}) {
   pruneHealthChecks()
   // Not at boot: a deploy must never start deleting query_log rows before an operator has
   // taken a snapshot, and boot work delays the listener (the site 502s until it is up).
@@ -1046,8 +1224,8 @@ function pruneAll({ boot = false } = {}) {
   try { pruneSchedulerEvents(db) } catch (err) { console.warn(`[db] Scheduler events prune failed: ${err.message}`) }
 }
 
-pruneAll({ boot: true })
-setInterval(pruneAll, 60 * 60 * 1000).unref()
+// The boot prune runs from startScheduler() after listen (src/scheduler.js), not at import.
+setInterval(() => runJob('db.prune', () => pruneAll()), 60 * 60 * 1000).unref()
 
 // Disk usage diagnostics
 try {
