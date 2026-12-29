@@ -103,6 +103,7 @@ export function openRouterDb(dataDir: string): Database.Database {
   mkdirSync(dataDir, { recursive: true });
   const db = new Database(join(dataDir, 'router.db'));
   db.pragma('journal_mode = DELETE');
+  db.pragma('busy_timeout = 5000');
   db.exec(`
     CREATE TABLE IF NOT EXISTS state_nonces (
       nonce TEXT PRIMARY KEY,
@@ -170,6 +171,20 @@ export function openRouterDb(dataDir: string): Database.Database {
       expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+    CREATE TABLE IF NOT EXISTS backup_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL CHECK (kind IN ('backup', 'verify')),
+      ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+      started_at TEXT NOT NULL,
+      finished_at TEXT NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      bytes INTEGER,
+      lock_ms INTEGER,
+      snapshot_id TEXT,
+      snapshot_count INTEGER,
+      error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_backup_runs_kind_id ON backup_runs (kind, id DESC);
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);
