@@ -6,7 +6,7 @@ import { dirname } from 'path'
 import db, { DB_PATH } from '../db.js'
 import { parseWwwAuthenticate, isValidMacaroon, isValidInvoice } from '../services/l402-utils.js'
 import { parsePaymentRequired, parsePaymentRequiredBody, validatePaymentRequirements } from '../services/x402-utils.js'
-import { detectProtocol, getPrimaryDetection } from '../services/detect-protocol.js'
+import { detectProtocol, extractMppPaymentDetails, getPrimaryDetection } from '../services/detect-protocol.js'
 import { probeEndpoint } from '../services/probe-endpoint.js'
 import { LISTED } from '../services/visibility.js'
 import { evaluateQuarantine } from './quarantine.js'
@@ -232,6 +232,8 @@ const updateService = () => stmt('updateService', `
     l402_degrade_reason = @l402_degrade_reason,
     l402_format = @l402_format,
     lnget_compatible = @lnget_compatible,
+    payment_asset = COALESCE(payment_asset, @mpp_payment_asset),
+    payment_network = COALESCE(payment_network, @mpp_payment_network),
     updated_at = datetime('now')
   WHERE id = @id
 `)
@@ -597,7 +599,7 @@ let writeHealthResultTxFn = null
 const writeHealthResultTx = () => (writeHealthResultTxFn ??= db.transaction(writeHealthResult))
 
 /** The synchronous DB half of persistHealthResult. Returns the health_status before the update. */
-function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, responseTimeMs, errorMessage, consecutiveFailures, consecutiveLatencySpikes, historicalP50, registeredAt, x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Compliant, l402DegradeReason, l402Format, lngetCompatible }) {
+function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, responseTimeMs, errorMessage, consecutiveFailures, consecutiveLatencySpikes, historicalP50, registeredAt, x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Compliant, l402DegradeReason, l402Format, lngetCompatible, mppPaymentAsset, mppPaymentNetwork }) {
   // Read current status before update (for event emission)
   const oldStatus = db.prepare('SELECT health_status FROM services WHERE id = ?').get(serviceId)?.health_status
 
@@ -634,6 +636,8 @@ function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, r
     l402_degrade_reason: l402DegradeReason ?? null,
     l402_format: l402Format ?? null,
     lnget_compatible: lngetCompatible ?? null,
+    mpp_payment_asset: mppPaymentAsset ?? null,
+    mpp_payment_network: mppPaymentNetwork ?? null,
   })
 
   return oldStatus
@@ -737,6 +741,19 @@ async function buildProtocolFields(protocol, detection, result, service) {
     }
   }
 
+  // Extract MPP payment asset/network for NULL backfill (never overwrites non-null values)
+  let mppPaymentAsset = null
+  let mppPaymentNetwork = null
+  if (protocol === 'MPP' && result.httpStatus === 402 && !result.errorMessage) {
+    const postMpp = getPrimaryDetection(result.postFallback?.detection || [], protocol)
+    const det = postMpp.valid ? postMpp : detection
+    if (det?.valid && det.details?.request) {
+      const parsed = extractMppPaymentDetails(det.details)
+      mppPaymentAsset = parsed.payment_asset
+      mppPaymentNetwork = parsed.payment_network
+    }
+  }
+
   return {
     x402PaymentValid,
     x402FacilitatorReachable,
@@ -744,6 +761,8 @@ async function buildProtocolFields(protocol, detection, result, service) {
     l402Format,
     lngetCompatible: protocol === 'L402' ? (l402Format === 'v2_tlv' ? 1 : (l402Format ? 0 : null)) : null,
     l402Compliant: null,
+    mppPaymentAsset,
+    mppPaymentNetwork,
   }
 }
 
