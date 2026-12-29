@@ -178,14 +178,17 @@ async function prepareJob(
   let t = Date.now();
   const btcUsd = await deps.btcUsd();
   const realFloors = deps.registry.all().filter((a) => a.movesRealFunds).map((a) => a.minSats);
+  const directOnly = deps.routes.length > 0 && deps.routes.every((r) => r.name === 'direct-l402');
   const candidates = await fetchCandidates(deps.routerDb, {
     capability: args.capability,
     maxPriceUsd: args.max_price_usd,
     minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
     btcUsd,
     fetchImpl: deps.fetchImpl,
+    apiBase: deps.config.indexApiBase,
     provenFallbacks: deps.config.provenFallbacks,
-    routeNames: deps.routes.map((r) => r.name)
+    routeNames: deps.routes.map((r) => r.name),
+    ...(directOnly ? { protocols: ['L402'] } : {})
   });
   stages.candidates_ms = Date.now() - t;
   if (candidates.length === 0) {

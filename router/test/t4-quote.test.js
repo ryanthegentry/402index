@@ -47,8 +47,15 @@ test('T4a: fetchCandidates filters floor, budget, lnget, degraded; ranks by scor
   assert.ok(batch !== -1 && batch < plain, 'catalog-clearing peer tried first');
   assert.ok(!urls.some((u) => u.includes('veo-2.0')), '6696 sats ≈ $3.35 is over the $1 budget');
   assert.ok(!urls.some((u) => u.includes('lightningenable')), 'lnget_compatible=0 excluded');
-  assert.ok(calls[0].includes('protocol=L402') && calls[0].includes('health=healthy') && calls[0].includes('offset=0'),
-    `live API called with the verified filters: ${calls[0]}`);
+  assert.ok(
+    calls[0].includes('/api/v1/capabilities/llm-completion/routes'),
+    `v2 capability route attempted first: ${calls[0]}`
+  );
+  const servicesCall = calls.find((u) => u.includes('/services?'));
+  assert.ok(
+    servicesCall && servicesCall.includes('protocol=L402') && servicesCall.includes('health=healthy') && servicesCall.includes('offset=0'),
+    `fallback live API called with the verified filters: ${servicesCall}`
+  );
   // equal capability score → lower latency first
   assert.equal(picks[0].url, 'https://llm402.ai/v1/chat/completions/gpt-5.2-pro');
 });
