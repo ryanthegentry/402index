@@ -1,0 +1,49 @@
+name: index402/market/discover
+description: Search 402index.io for paid APIs matching a capability query and return payment-fit matches beside live L402, x402, and MPP directory totals.
+input:
+  q:
+    type: string
+    description: Capability, data feed, or API keyword to search on 402index.io
+  protocol:
+    type: string
+    required: false
+    description: Optional protocol filter (L402, x402, or MPP)
+  max_price_usd:
+    type: number
+    required: false
+    description: Optional maximum price per call in USD
+  limit:
+    type: number
+    default: 10
+    description: Maximum number of matching services to return (1-50)
+steps:
+  - id: matches
+    type: search
+    depends: []
+    config:
+      q: "{{ input.q }}"
+      protocol: "{{ input.protocol }}"
+      max_price_usd: "{{ input.max_price_usd }}"
+      limit: "{{ input.limit }}"
+  - id: market
+    type: stats
+    depends: []
+    config: {}
+  - id: result
+    type: pack
+    depends: [matches, market]
+    config:
+      query: "{{ input.q }}"
+      total_matches: "{{ matches.total }}"
+      returned: "{{ matches.returned }}"
+      result_protocols: "{{ matches.protocol_counts }}"
+      payment_fit: "{{ matches.payment_fit_counts }}"
+      services: "{{ matches.services }}"
+      directory:
+        total_endpoints: "{{ market.total_endpoints }}"
+        total_services: "{{ market.total_services }}"
+        total_providers: "{{ market.total_providers }}"
+        by_protocol: "{{ market.by_protocol }}"
+        by_health: "{{ market.by_health }}"
+        lightning_share_pct: "{{ market.lightning_share_pct }}"
+        cross_rail_share_pct: "{{ market.cross_rail_share_pct }}"
