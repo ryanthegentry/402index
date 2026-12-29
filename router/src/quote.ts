@@ -223,7 +223,10 @@ function filterAndRankV2Rows(
     const lngetCompatible = normalizeLngetCompatible(row.lnget_compatible);
     const lowerRails = rails.map((r) => r.toLowerCase());
     const isL402Only = lowerRails.length > 0 && lowerRails.every((r) => r === 'l402');
-    if (isL402Only && !isFallback && !deliveryVerified && lngetCompatible !== true) {
+    const requiresDirectL402Only =
+      wantedProtocols !== null && wantedProtocols.size === 1 && wantedProtocols.has('l402');
+    const needsLngetCheck = isL402Only || (requiresDirectL402Only && lowerRails.includes('l402'));
+    if (needsLngetCheck && !isFallback && !deliveryVerified && lngetCompatible !== true) {
       continue;
     }
 
@@ -287,11 +290,13 @@ function filterAndRankV2Rows(
   }
 
   // Preserve server outcome-ranked order: provenFallbacks last, primaries ahead of hop-only fallbacks,
-  // then original server order index ASC. Never re-sort by raw authorityScore DESC.
+  // above-floor candidates ahead of belowCatalogFloor (< minSats) rows so sub-cent/unpriced entries
+  // cannot exhaust MAX_DEAD_CANDIDATES, then original server order index ASC. Never re-sort by raw authorityScore DESC.
   ranked.sort(
     (a, b) =>
       Number(a.candidate.fallback) - Number(b.candidate.fallback) ||
       Number(a.isHopFallback) - Number(b.isHopFallback) ||
+      Number(a.candidate.belowCatalogFloor) - Number(b.candidate.belowCatalogFloor) ||
       a.orderIndex - b.orderIndex
   );
 
@@ -345,13 +350,27 @@ async function fetchV2Json(
   url: string,
   timeoutMs: number
 ): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {
+  let pathLabel = url;
+  try {
+    pathLabel = new URL(url).pathname;
+  } catch {
+    // keep raw label if unparseable
+  }
   try {
     const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) return { ok: false };
+    if (!res.ok) {
+      console.warn(`[quote] v2 discovery ${pathLabel} returned HTTP ${res.status}; falling back`);
+      return { ok: false };
+    }
     const body: unknown = await res.json();
-    if (!body || typeof body !== 'object') return { ok: false };
+    if (!body || typeof body !== 'object') {
+      console.warn(`[quote] v2 discovery ${pathLabel} returned non-object JSON; falling back`);
+      return { ok: false };
+    }
     return { ok: true, body: body as Record<string, unknown> };
-  } catch {
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.warn(`[quote] v2 discovery ${pathLabel} failed (${reason}); falling back`);
     return { ok: false };
   }
 }

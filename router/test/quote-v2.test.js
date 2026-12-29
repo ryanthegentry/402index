@@ -294,15 +294,16 @@ test('v2 /capabilities/:slug/routes primary flow: query params, price/health/lng
   assert.equal(reqUrl.searchParams.get('protocol'), null);
   assert.equal(reqUrl.searchParams.get('max_price_usd'), null);
 
-  // Exact server-preserved order with provenFallback last
+  // Exact server-preserved order within floor tier: above-floor primaries first,
+  // then belowCatalogFloor (< 333 sats) primaries, then provenFallback last.
   assert.deepEqual(
     picks.map((p) => p.id),
     [
       'svc-verified-low-auth',
       'svc-featured-high-auth',
       'svc-x402-usd',
-      'svc-both-under-floor',
       'svc-degraded-one',
+      'svc-both-under-floor',
       'svc-proven-fallback'
     ]
   );
@@ -321,13 +322,13 @@ test('v2 /capabilities/:slug/routes primary flow: query params, price/health/lng
   assert.equal(x402.belowCatalogFloor, false);
   assert.deepEqual(x402.rails, ['x402']);
 
-  const both = picks[3];
+  const degOne = picks[3];
+  assert.deepEqual(degOne.degradedRoutes, ['direct-l402']);
+
+  const both = picks[4];
   assert.equal(both.priceSats, 100);
   assert.equal(both.belowCatalogFloor, true);
   assert.deepEqual(both.rails, ['L402', 'x402']);
-
-  const degOne = picks[4];
-  assert.deepEqual(degOne.degradedRoutes, ['direct-l402']);
 
   const proven = picks[5];
   assert.equal(proven.fallback, true);
@@ -343,7 +344,7 @@ test('v2 /capabilities/:slug/routes primary flow: query params, price/health/lng
     fetchImpl: async () => jsonRes(routesPayload)
   });
   assert.ok(l402Only.some((p) => p.id === 'svc-verified-low-auth'));
-  assert.ok(l402Only.some((p) => p.id === 'svc-both-under-floor'));
+  assert.ok(!l402Only.some((p) => p.id === 'svc-both-under-floor'), 'protocol=both with lnget_compatible=false excluded when protocols=[L402]');
   assert.ok(!l402Only.some((p) => p.id === 'svc-x402-usd'), 'x402 excluded when protocols=[L402]');
   assert.ok(!l402Only.some((p) => p.id === 'svc-degraded-one'), 'degraded on direct-l402 excluded when routeNames=[direct-l402]');
 
@@ -720,4 +721,81 @@ test('invoke passes config.indexApiBase and derives protocols from configured ro
   assert.equal(resMixed.result.resultType, 'input_required', JSON.stringify(resMixed).slice(0, 300));
   assert.ok(!seenUrlsMixed.includes('https://x402-only.example.com/chat'), 'direct-l402.supports() skipped direct quote on x402 candidate');
   assert.ok(seenUrlsMixed.some((u) => u.startsWith('https://l402.space/l402/')), 'l402space quoted the x402 candidate');
+});
+
+test('v2 enforces lnget_compatible on protocol=both when protocols restricts to L402-only and logs v2 fallback warnings', async () => {
+  const routerDb = freshRouterDb();
+
+  // 1. protocol='both' with lnget_compatible: false dropped when protocols:['L402'] (unless delivery_verified)
+  const bothPayload = {
+    capability: 'ai-llm',
+    total: 2,
+    source: 'graph',
+    degraded_reason: null,
+    routes: [
+      makeRoute({
+        id: 'both-not-lnget',
+        url: 'https://both-bad.example.com/llm',
+        protocol: 'both',
+        rails: ['L402', 'x402'],
+        price_usd: null,
+        price_sats: 500,
+        lnget_compatible: false,
+        delivery_verified: false
+      }),
+      makeRoute({
+        id: 'both-ok-lnget',
+        url: 'https://both-ok.example.com/llm',
+        protocol: 'both',
+        rails: ['L402', 'x402'],
+        price_usd: null,
+        price_sats: 500,
+        lnget_compatible: true,
+        delivery_verified: false
+      })
+    ]
+  };
+
+  const directOnlyPicks = await fetchCandidates(routerDb, {
+    capability: 'ai/llm',
+    maxPriceUsd: 1.0,
+    minSats: 333,
+    btcUsd: 50000,
+    protocols: ['L402'],
+    fetchImpl: async () => jsonRes(bothPayload)
+  });
+  assert.deepEqual(directOnlyPicks.map((p) => p.id), ['both-ok-lnget']);
+
+  const mixedPicks = await fetchCandidates(routerDb, {
+    capability: 'ai/llm',
+    maxPriceUsd: 1.0,
+    minSats: 333,
+    btcUsd: 50000,
+    fetchImpl: async () => jsonRes(bothPayload)
+  });
+  assert.deepEqual(mixedPicks.map((p) => p.id), ['both-not-lnget', 'both-ok-lnget']);
+
+  // 2. fetchV2Json emits sanitized warning log on HTTP error before falling back to /services
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    await fetchCandidates(routerDb, {
+      capability: 'ai/llm',
+      maxPriceUsd: 1.0,
+      minSats: 333,
+      btcUsd: 50000,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('/capabilities/')) return new Response('rate limited', { status: 429 });
+        return jsonRes({ services: [] });
+      }
+    });
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.ok(
+    warnings.some((w) => w.includes('[quote] v2 discovery /api/v1/capabilities/ai-llm/routes returned HTTP 429')),
+    `expected sanitized HTTP 429 warning, got: ${JSON.stringify(warnings)}`
+  );
 });
