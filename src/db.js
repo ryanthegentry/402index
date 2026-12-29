@@ -1142,7 +1142,7 @@ export function ensureGraphTablesSchema(database = db) {
       is_template_cluster INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
-    CREATE INDEX IF NOT EXISTS idx_graph_scores_cluster_auth ON graph_endpoint_scores(is_template_cluster, authority_score DESC);
+    DROP INDEX IF EXISTS idx_graph_scores_cluster_auth;
   `)
 }
 

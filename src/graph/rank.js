@@ -10,6 +10,33 @@ const NON_TEMPLATE_FLOOR = 0.14
 const TEMPLATE_AUTHORITY_CEILING = 0.12
 const QUARANTINED_AUTHORITY_CEILING = 0.05
 
+const YIELD_ITEM_STRIDE = 1500
+const YIELD_HOST_STRIDE = 1000
+const YIELD_PRIMARY_STRIDE = 250
+const YIELD_PAGERANK_STRIDE = 2000
+
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve))
+
+function runGeneratorSync(gen) {
+  let step = gen.next()
+  while (!step.done) {
+    step = gen.next()
+  }
+  return step.value
+}
+
+async function runGeneratorAsync(gen, { onYield } = {}) {
+  let step = gen.next()
+  while (!step.done) {
+    await yieldEventLoop()
+    if (typeof onYield === 'function') {
+      onYield()
+    }
+    step = gen.next()
+  }
+  return step.value
+}
+
 function clamp01(value) {
   if (!Number.isFinite(value)) return 0
   if (value <= 0) return 0
@@ -89,51 +116,54 @@ export function normalizeCapabilitySlug(category) {
   return slug || null
 }
 
-/**
- * Compute per-host fan-out and template-cluster metrics.
- * Never buckets null/empty hostnames into a shared entry.
- * Protects legitimate domain_verified multi-endpoint gateways from false template flags.
- */
-export function computeHostFanout(endpoints, quarantinedSet = new Set()) {
+function* computeHostFanoutSteps(endpoints, quarantinedSet = new Set()) {
   const quarantined = normalizeQuarantinedSet(quarantinedSet)
   const hostStats = new Map()
   const pathHosts = new Map()
 
+  let scanned = 0
   for (const ep of endpoints || []) {
     const hostname = getEndpointHostname(ep)
-    if (!hostname) continue
-
-    let entry = hostStats.get(hostname)
-    if (!entry) {
-      entry = {
-        hostname,
-        endpoint_count: 0,
-        template_count: 0,
-        verified_count: 0,
-        nonRootPaths: [],
+    if (hostname) {
+      let entry = hostStats.get(hostname)
+      if (!entry) {
+        entry = {
+          hostname,
+          endpoint_count: 0,
+          template_count: 0,
+          verified_count: 0,
+          nonRootPaths: [],
+        }
+        hostStats.set(hostname, entry)
       }
-      hostStats.set(hostname, entry)
+
+      entry.endpoint_count += 1
+      if (isTemplateOrDemo(ep)) entry.template_count += 1
+      if (isDomainVerified(ep)) entry.verified_count += 1
+
+      const pathname = getNonRootPathname(ep.url)
+      if (pathname) {
+        entry.nonRootPaths.push(pathname)
+        let hosts = pathHosts.get(pathname)
+        if (!hosts) {
+          hosts = new Set()
+          pathHosts.set(pathname, hosts)
+        }
+        hosts.add(hostname)
+      }
     }
 
-    entry.endpoint_count += 1
-    if (isTemplateOrDemo(ep)) entry.template_count += 1
-    if (isDomainVerified(ep)) entry.verified_count += 1
-
-    const pathname = getNonRootPathname(ep.url)
-    if (pathname) {
-      entry.nonRootPaths.push(pathname)
-      let hosts = pathHosts.get(pathname)
-      if (!hosts) {
-        hosts = new Set()
-        pathHosts.set(pathname, hosts)
-      }
-      hosts.add(hostname)
+    scanned += 1
+    if (scanned % YIELD_ITEM_STRIDE === 0) {
+      yield
     }
   }
 
   const result = new Map()
   const sortedHostnames = [...hostStats.keys()].sort()
+  yield
 
+  let hostIdx = 0
   for (const hostname of sortedHostnames) {
     const entry = hostStats.get(hostname)
     const templateRatio = entry.endpoint_count > 0
@@ -178,9 +208,30 @@ export function computeHostFanout(endpoints, quarantinedSet = new Set()) {
       quarantined: isQuarantined,
       is_template_cluster: score >= TEMPLATE_CLUSTER_THRESHOLD,
     })
+
+    hostIdx += 1
+    if (hostIdx % YIELD_HOST_STRIDE === 0) {
+      yield
+    }
   }
 
   return result
+}
+
+/**
+ * Compute per-host fan-out and template-cluster metrics (synchronous).
+ * Never buckets null/empty hostnames into a shared entry.
+ * Protects legitimate domain_verified multi-endpoint gateways from false template flags.
+ */
+export function computeHostFanout(endpoints, quarantinedSet = new Set()) {
+  return runGeneratorSync(computeHostFanoutSteps(endpoints, quarantinedSet))
+}
+
+/**
+ * Event-loop-yielding async variant of computeHostFanout().
+ */
+export async function computeHostFanoutAsync(endpoints, quarantinedSet = new Set(), opts = {}) {
+  return runGeneratorAsync(computeHostFanoutSteps(endpoints, quarantinedSet), opts)
 }
 
 function getCapsForService(capabilitiesByServiceId, serviceId) {
@@ -213,12 +264,7 @@ function getBaseScoreEntry(baseScoresByServiceId, serviceId) {
   }
 }
 
-/**
- * Derive bounded, deterministic fallback edges for LadybugDB projection ONLY.
- * 1) Exact-URL cross-protocol siblings (priority 10, source 'exact_url').
- * 2) Bounded same-capability distinct-host healthy siblings (<= maxPerEndpoint, priority 100+rank, source 'derived').
- */
-export function deriveFallbackEdges(
+function* deriveFallbackEdgesSteps(
   endpoints,
   capabilitiesByServiceId,
   baseScoresByServiceId,
@@ -231,6 +277,7 @@ export function deriveFallbackEdges(
   const sortedEndpoints = [...(endpoints || [])]
     .filter((ep) => ep && typeof ep.id === 'string' && ep.id.length > 0)
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  yield
 
   const hostById = new Map()
   const quarantinedById = new Map()
@@ -238,7 +285,8 @@ export function deriveFallbackEdges(
   const scoreById = new Map()
   const capsById = new Map()
 
-  for (const ep of sortedEndpoints) {
+  for (let i = 0; i < sortedEndpoints.length; i++) {
+    const ep = sortedEndpoints[i]
     const host = getEndpointHostname(ep)
     hostById.set(ep.id, host)
     quarantinedById.set(ep.id, Boolean(host && quarantined.has(host)))
@@ -246,16 +294,19 @@ export function deriveFallbackEdges(
     scoreById.set(ep.id, scoreInfo.authority_score)
     templateById.set(ep.id, isTemplateOrDemo(ep) || scoreInfo.is_template_cluster)
     capsById.set(ep.id, getCapsForService(capabilitiesByServiceId, ep.id))
+    if ((i + 1) % YIELD_ITEM_STRIDE === 0) {
+      yield
+    }
   }
 
-  const emitted = new Set()
+  const exactEmitted = new Set()
   const edges = []
 
-  const addEdge = (fromId, toId, capSlug, priority, source) => {
+  const addExactEdge = (fromId, toId, capSlug, priority, source) => {
     if (!fromId || !toId || fromId === toId || !capSlug) return
     const key = `${fromId}\0${toId}\0${capSlug}`
-    if (emitted.has(key)) return
-    emitted.add(key)
+    if (exactEmitted.has(key)) return
+    exactEmitted.add(key)
     edges.push({
       from_service_id: fromId,
       to_service_id: toId,
@@ -265,37 +316,66 @@ export function deriveFallbackEdges(
     })
   }
 
-  // 1. Exact-URL cross-protocol siblings (both non-quarantined)
+  // 1. Exact-URL cross-protocol siblings (both non-quarantined, bounded per primary to prevent O(N^2) cliques)
+  const exactMaxPerPrimary = Math.max(capLimit, 5)
   const byNormalizedUrl = new Map()
-  for (const ep of sortedEndpoints) {
-    if (quarantinedById.get(ep.id)) continue
-    const normUrl = normalizeUrl(ep.url)
-    if (!normUrl || typeof normUrl !== 'string') continue
-    let group = byNormalizedUrl.get(normUrl)
-    if (!group) {
-      group = []
-      byNormalizedUrl.set(normUrl, group)
-    }
-    group.push(ep)
-  }
-
-  for (const group of byNormalizedUrl.values()) {
-    if (group.length < 2) continue
-    for (const primary of group) {
-      const primaryCaps = capsById.get(primary.id)
-      const capSlug = primaryCaps[0] || normalizeCapabilitySlug(primary.category) || 'same-url'
-      for (const fallback of group) {
-        if (primary.id === fallback.id) continue
-        addEdge(primary.id, fallback.id, capSlug, 10, 'exact_url')
+  for (let i = 0; i < sortedEndpoints.length; i++) {
+    const ep = sortedEndpoints[i]
+    if (!quarantinedById.get(ep.id)) {
+      const normUrl = normalizeUrl(ep.url)
+      if (normUrl && typeof normUrl === 'string') {
+        let group = byNormalizedUrl.get(normUrl)
+        if (!group) {
+          group = []
+          byNormalizedUrl.set(normUrl, group)
+        }
+        group.push(ep)
       }
     }
+    if ((i + 1) % YIELD_ITEM_STRIDE === 0) {
+      yield
+    }
   }
+
+  let urlGroupCount = 0
+  for (const group of byNormalizedUrl.values()) {
+    if (group.length >= 2) {
+      const sortedGroup = group.length > exactMaxPerPrimary + 1
+        ? [...group].sort((a, b) => {
+          const diff = (scoreById.get(b.id) ?? 0) - (scoreById.get(a.id) ?? 0)
+          if (diff !== 0) return diff
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+        })
+        : group
+      const topFallbacks = sortedGroup.length > exactMaxPerPrimary + 1
+        ? sortedGroup.slice(0, exactMaxPerPrimary + 1)
+        : sortedGroup
+
+      for (const primary of group) {
+        const primaryCaps = capsById.get(primary.id)
+        const capSlug = primaryCaps[0] || normalizeCapabilitySlug(primary.category) || 'same-url'
+        let added = 0
+        for (const fallback of topFallbacks) {
+          if (added >= exactMaxPerPrimary) break
+          if (primary.id === fallback.id) continue
+          addExactEdge(primary.id, fallback.id, capSlug, 10, 'exact_url')
+          added += 1
+        }
+      }
+    }
+    urlGroupCount += 1
+    if (urlGroupCount % YIELD_HOST_STRIDE === 0) {
+      yield
+    }
+  }
+  byNormalizedUrl.clear()
 
   if (capLimit === 0) return edges
 
   // 2. Bounded same-capability siblings for non-template, non-quarantined endpoints
   const endpointsByCap = new Map()
-  for (const ep of sortedEndpoints) {
+  for (let i = 0; i < sortedEndpoints.length; i++) {
+    const ep = sortedEndpoints[i]
     const caps = capsById.get(ep.id)
     for (const slug of caps) {
       let list = endpointsByCap.get(slug)
@@ -305,9 +385,14 @@ export function deriveFallbackEdges(
       }
       list.push(ep)
     }
+    if ((i + 1) % YIELD_ITEM_STRIDE === 0) {
+      yield
+    }
   }
 
   const sortedCaps = [...endpointsByCap.keys()].sort()
+  let primariesProcessed = 0
+
   for (const slug of sortedCaps) {
     const members = endpointsByCap.get(slug)
     if (members.length < 2) continue
@@ -331,6 +416,11 @@ export function deriveFallbackEdges(
     const scanWindow = candidates.length > 200 ? candidates.slice(0, 200) : candidates
 
     for (const primary of members) {
+      primariesProcessed += 1
+      if (primariesProcessed % YIELD_PRIMARY_STRIDE === 0) {
+        yield
+      }
+
       if (templateById.get(primary.id) || quarantinedById.get(primary.id)) continue
 
       const primaryHost = hostById.get(primary.id)
@@ -373,12 +463,53 @@ export function deriveFallbackEdges(
       }
 
       for (let rank = 0; rank < selected.length; rank++) {
-        addEdge(primary.id, selected[rank].id, slug, 100 + rank, 'derived')
+        const toId = selected[rank].id
+        if (exactEmitted.size > 0 && exactEmitted.has(`${primary.id}\0${toId}\0${slug}`)) continue
+        edges.push({
+          from_service_id: primary.id,
+          to_service_id: toId,
+          capability_slug: slug,
+          priority: 100 + rank,
+          source: 'derived',
+        })
       }
     }
   }
 
   return edges
+}
+
+/**
+ * Derive bounded, deterministic fallback edges for LadybugDB projection ONLY (synchronous).
+ * 1) Exact-URL cross-protocol siblings (priority 10, source 'exact_url').
+ * 2) Bounded same-capability distinct-host healthy siblings (<= maxPerEndpoint, priority 100+rank, source 'derived').
+ */
+export function deriveFallbackEdges(
+  endpoints,
+  capabilitiesByServiceId,
+  baseScoresByServiceId,
+  quarantinedSet = new Set(),
+  opts = {}
+) {
+  return runGeneratorSync(
+    deriveFallbackEdgesSteps(endpoints, capabilitiesByServiceId, baseScoresByServiceId, quarantinedSet, opts)
+  )
+}
+
+/**
+ * Event-loop-yielding async variant of deriveFallbackEdges().
+ */
+export async function deriveFallbackEdgesAsync(
+  endpoints,
+  capabilitiesByServiceId,
+  baseScoresByServiceId,
+  quarantinedSet = new Set(),
+  opts = {}
+) {
+  return runGeneratorAsync(
+    deriveFallbackEdgesSteps(endpoints, capabilitiesByServiceId, baseScoresByServiceId, quarantinedSet, opts),
+    opts
+  )
 }
 
 function getOutcomeAgg(outcomesByServiceId, serviceId) {
@@ -418,13 +549,7 @@ function healthPrior(healthStatus) {
   }
 }
 
-/**
- * Compute deterministic authority scores, host fan-out scores, and template-cluster flags.
- * Enforces strict ordering:
- *   PROVEN_BY delivered > unverified non-template > failing (no loss) > failing (loss_sats > 0)
- *   > template cluster (<= 0.12) > quarantined (<= 0.05)
- */
-export function computeAuthorityScores(
+function* computeAuthorityScoresSteps(
   endpoints,
   outcomesByServiceId = new Map(),
   hostFanoutMap = new Map(),
@@ -433,11 +558,13 @@ export function computeAuthorityScores(
   const sortedEndpoints = [...(endpoints || [])]
     .filter((ep) => ep && typeof ep.id === 'string' && ep.id.length > 0)
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  yield
 
   const metaById = new Map()
   const baseScoreById = new Map()
 
-  for (const ep of sortedEndpoints) {
+  for (let i = 0; i < sortedEndpoints.length; i++) {
+    const ep = sortedEndpoints[i]
     const hostname = getEndpointHostname(ep)
     const hostInfo = hostname && hostFanoutMap instanceof Map ? hostFanoutMap.get(hostname) : null
     const hostFanoutScore = clamp01(hostInfo?.host_fanout_score ?? 0)
@@ -482,93 +609,117 @@ export function computeAuthorityScores(
       isTemplateCluster,
     })
     baseScoreById.set(ep.id, clamp01(score))
+
+    if ((i + 1) % YIELD_ITEM_STRIDE === 0) {
+      yield
+    }
   }
 
-  // Damped iterative endorsement (PageRank) over valid fallbackEdges
+  // Damped iterative endorsement (PageRank) over valid fallbackEdges using compact integer indices + Float64Array
   const eligibleIds = []
-  for (const ep of sortedEndpoints) {
+  const idToIdx = new Map()
+  for (let i = 0; i < sortedEndpoints.length; i++) {
+    const ep = sortedEndpoints[i]
     const meta = metaById.get(ep.id)
     if (!meta.isTemplateCluster && !meta.quarantined) {
+      idToIdx.set(ep.id, eligibleIds.length)
       eligibleIds.push(ep.id)
+    }
+    if ((i + 1) % YIELD_PAGERANK_STRIDE === 0) {
+      yield
     }
   }
 
-  const endorsementBonus = new Map()
-  if (eligibleIds.length > 0 && Array.isArray(fallbackEdges) && fallbackEdges.length > 0) {
-    const outbound = new Map()
-    const inbound = new Map()
-    const seenPairs = new Set()
+  const n = eligibleIds.length
+  let bonusByIdx = null
 
-    for (const edge of fallbackEdges) {
+  if (n > 0 && Array.isArray(fallbackEdges) && fallbackEdges.length > 0) {
+    const outDeg = new Int32Array(n)
+    const inbound = new Array(n)
+    const seenPairs = new Set()
+    const useNumericKey = n <= 90_000_000
+
+    for (let i = 0; i < fallbackEdges.length; i++) {
+      const edge = fallbackEdges[i]
       const fromId = edge?.from_service_id
       const toId = edge?.to_service_id
-      if (!fromId || !toId || fromId === toId) continue
-
-      const fromMeta = metaById.get(fromId)
-      const toMeta = metaById.get(toId)
-      if (!fromMeta || !toMeta) continue
-      if (fromMeta.isTemplateCluster || fromMeta.quarantined) continue
-      if (toMeta.isTemplateCluster || toMeta.quarantined) continue
-      // Anti-self-endorsement: ignore same-hostname and same non-empty provider edges
-      if (fromMeta.hostname && toMeta.hostname && fromMeta.hostname === toMeta.hostname) continue
-      if (fromMeta.provider && toMeta.provider && fromMeta.provider === toMeta.provider) continue
-
-      const pairKey = `${fromId}\0${toId}`
-      if (seenPairs.has(pairKey)) continue
-      seenPairs.add(pairKey)
-
-      let outList = outbound.get(fromId)
-      if (!outList) {
-        outList = []
-        outbound.set(fromId, outList)
-      }
-      outList.push(toId)
-
-      let inList = inbound.get(toId)
-      if (!inList) {
-        inList = []
-        inbound.set(toId, inList)
-      }
-      inList.push(fromId)
-    }
-
-    if (seenPairs.size > 0) {
-      const n = eligibleIds.length
-      const baseRank = (1 - PAGERANK_DAMPING) / n
-      let rank = new Map()
-      for (const id of eligibleIds) {
-        rank.set(id, 1 / n)
-      }
-
-      for (let iter = 0; iter < PAGERANK_ITERATIONS; iter++) {
-        const next = new Map()
-        for (const id of eligibleIds) {
-          let sum = 0
-          const inList = inbound.get(id)
-          if (inList) {
-            for (const srcId of inList) {
-              const deg = outbound.get(srcId)?.length || 1
-              sum += (rank.get(srcId) || 0) / deg
+      if (fromId && toId && fromId !== toId) {
+        const fromIdx = idToIdx.get(fromId)
+        const toIdx = idToIdx.get(toId)
+        if (fromIdx !== undefined && toIdx !== undefined) {
+          const fromMeta = metaById.get(fromId)
+          const toMeta = metaById.get(toId)
+          // Anti-self-endorsement: ignore same-hostname and same non-empty provider edges
+          const sameHost = Boolean(fromMeta.hostname && toMeta.hostname && fromMeta.hostname === toMeta.hostname)
+          const sameProvider = Boolean(fromMeta.provider && toMeta.provider && fromMeta.provider === toMeta.provider)
+          if (!sameHost && !sameProvider) {
+            const pairKey = useNumericKey ? (fromIdx * n + toIdx) : `${fromIdx}\0${toIdx}`
+            if (!seenPairs.has(pairKey)) {
+              seenPairs.add(pairKey)
+              outDeg[fromIdx] += 1
+              let inList = inbound[toIdx]
+              if (!inList) {
+                inList = []
+                inbound[toIdx] = inList
+              }
+              inList.push(fromIdx)
             }
           }
-          next.set(id, baseRank + PAGERANK_DAMPING * sum)
         }
+      }
+      if ((i + 1) % YIELD_PAGERANK_STRIDE === 0) {
+        yield
+      }
+    }
+
+    const edgeCount = seenPairs.size
+    seenPairs.clear()
+
+    if (edgeCount > 0) {
+      const baseRank = (1 - PAGERANK_DAMPING) / n
+      let rank = new Float64Array(n)
+      let next = new Float64Array(n)
+      rank.fill(1 / n)
+
+      for (let iter = 0; iter < PAGERANK_ITERATIONS; iter++) {
+        for (let idx = 0; idx < n; idx++) {
+          let sum = 0
+          const inList = inbound[idx]
+          if (inList) {
+            for (let j = 0; j < inList.length; j++) {
+              const srcIdx = inList[j]
+              sum += rank[srcIdx] / (outDeg[srcIdx] || 1)
+            }
+          }
+          next[idx] = baseRank + PAGERANK_DAMPING * sum
+          if ((idx + 1) % YIELD_PAGERANK_STRIDE === 0) {
+            yield
+          }
+        }
+        const swap = rank
         rank = next
+        next = swap
+        yield
       }
 
-      for (const id of eligibleIds) {
-        if (!inbound.has(id)) continue
-        const excess = Math.max(0, (rank.get(id) || 0) - baseRank) * n
-        if (excess > 0) {
-          const bonus = Math.min(MAX_ENDORSEMENT_BONUS, MAX_ENDORSEMENT_BONUS * (1 - Math.exp(-excess * 0.5)))
-          endorsementBonus.set(id, bonus)
+      bonusByIdx = new Float64Array(n)
+      for (let idx = 0; idx < n; idx++) {
+        if (inbound[idx]) {
+          const excess = Math.max(0, rank[idx] - baseRank) * n
+          if (excess > 0) {
+            bonusByIdx[idx] = Math.min(MAX_ENDORSEMENT_BONUS, MAX_ENDORSEMENT_BONUS * (1 - Math.exp(-excess * 0.5)))
+          }
+        }
+        if ((idx + 1) % YIELD_PAGERANK_STRIDE === 0) {
+          yield
         }
       }
     }
   }
 
   const results = new Map()
-  for (const ep of sortedEndpoints) {
+  for (let i = 0; i < sortedEndpoints.length; i++) {
+    const ep = sortedEndpoints[i]
     const meta = metaById.get(ep.id)
     const base = baseScoreById.get(ep.id) ?? 0
     let finalScore
@@ -578,7 +729,8 @@ export function computeAuthorityScores(
     } else if (meta.isTemplateCluster) {
       finalScore = Math.min(TEMPLATE_AUTHORITY_CEILING, clamp01(base * 0.18))
     } else {
-      const bonus = endorsementBonus.get(ep.id) || 0
+      const idx = bonusByIdx ? idToIdx.get(ep.id) : undefined
+      const bonus = idx !== undefined ? bonusByIdx[idx] : 0
       finalScore = clamp01(Math.max(NON_TEMPLATE_FLOOR, base + bonus))
     }
 
@@ -587,7 +739,44 @@ export function computeAuthorityScores(
       host_fanout_score: meta.hostFanoutScore,
       is_template_cluster: meta.isTemplateCluster,
     })
+
+    if ((i + 1) % YIELD_ITEM_STRIDE === 0) {
+      yield
+    }
   }
 
   return results
+}
+
+/**
+ * Compute deterministic authority scores, host fan-out scores, and template-cluster flags (synchronous).
+ * Enforces strict ordering:
+ *   PROVEN_BY delivered > unverified non-template > failing (no loss) > failing (loss_sats > 0)
+ *   > template cluster (<= 0.12) > quarantined (<= 0.05)
+ */
+export function computeAuthorityScores(
+  endpoints,
+  outcomesByServiceId = new Map(),
+  hostFanoutMap = new Map(),
+  fallbackEdges = []
+) {
+  return runGeneratorSync(
+    computeAuthorityScoresSteps(endpoints, outcomesByServiceId, hostFanoutMap, fallbackEdges)
+  )
+}
+
+/**
+ * Event-loop-yielding async variant of computeAuthorityScores().
+ */
+export async function computeAuthorityScoresAsync(
+  endpoints,
+  outcomesByServiceId = new Map(),
+  hostFanoutMap = new Map(),
+  fallbackEdges = [],
+  opts = {}
+) {
+  return runGeneratorAsync(
+    computeAuthorityScoresSteps(endpoints, outcomesByServiceId, hostFanoutMap, fallbackEdges),
+    opts
+  )
 }

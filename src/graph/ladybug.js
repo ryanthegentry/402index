@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { applyGraphSchema } from './schema.js'
@@ -11,6 +12,13 @@ const MIN_BUFFER_POOL_MB = 32
 const MAX_BUFFER_POOL_MB = 1024
 const BYTES_PER_MIB = 1024 * 1024
 
+const MIN_MAX_THREADS = 1
+const MAX_MAX_THREADS = 8
+const DEFAULT_QUERY_TIMEOUT_MS = 10_000
+const MIN_QUERY_TIMEOUT_MS = 500
+const MAX_QUERY_TIMEOUT_MS = 60_000
+const MAX_PREPARED_STMT_CACHE = 128
+
 const SIDECAR_SUFFIXES = Object.freeze(['.wal', '.shadow', '.tmp', '.lock'])
 
 // Strict allowlist of filenames expected inside a LadybugDB directory if one exists on disk.
@@ -19,7 +27,7 @@ const SQLITE_FILE_PATTERN = /\.db(?:-(?:wal|shm|journal))?$/i
 
 export function isGraphEnabled(env = process.env) {
   const raw = String(env?.GRAPH_ENABLED ?? '').trim().toLowerCase()
-  return raw !== 'false' && raw !== '0'
+  return raw === 'true'
 }
 
 function isMemoryUri(value) {
@@ -60,14 +68,47 @@ export function clampBufferPoolMb(rawValue) {
   return Math.min(MAX_BUFFER_POOL_MB, Math.max(MIN_BUFFER_POOL_MB, truncated))
 }
 
+export function clampMaxThreads(rawValue) {
+  const defaultThreads = Math.min(4, Math.max(1, availableParallelism()))
+  if (rawValue === undefined || rawValue === null) {
+    return defaultThreads
+  }
+  if (typeof rawValue === 'string' && rawValue.trim() === '') {
+    return defaultThreads
+  }
+  const num = Number(rawValue)
+  if (!Number.isFinite(num)) {
+    return defaultThreads
+  }
+  const truncated = Math.trunc(num)
+  return Math.min(MAX_MAX_THREADS, Math.max(MIN_MAX_THREADS, truncated))
+}
+
+export function clampQueryTimeoutMs(rawValue) {
+  if (rawValue === undefined || rawValue === null) {
+    return DEFAULT_QUERY_TIMEOUT_MS
+  }
+  if (typeof rawValue === 'string' && rawValue.trim() === '') {
+    return DEFAULT_QUERY_TIMEOUT_MS
+  }
+  const num = Number(rawValue)
+  if (!Number.isFinite(num)) {
+    return DEFAULT_QUERY_TIMEOUT_MS
+  }
+  const truncated = Math.trunc(num)
+  return Math.min(MAX_QUERY_TIMEOUT_MS, Math.max(MIN_QUERY_TIMEOUT_MS, truncated))
+}
+
 // ─── Optional @ladybugdb/core dynamic load ───────────────────────────────────
+// Decoupled from isGraphEnabled(): importing @ladybugdb/core allocates zero DB,
+// disk, or buffer-pool resources until createGraphStore() is called.
 let lbug = null
 let LADYBUG_AVAILABLE = false
 let LADYBUG_VERSION = null
 let LADYBUG_STORAGE_VERSION = null
 
-if (!isGraphEnabled(process.env) || process.env.DISABLE_LADYBUG === '1') {
-  // Explicitly disabled; skip native addon load completely.
+if (process.env.DISABLE_LADYBUG === '1') {
+  // Explicitly disabled via test/ops kill-switch; skip native addon load completely.
 } else {
   try {
     if (process.env.FORCE_LADYBUG_FAIL === '1') {
@@ -118,6 +159,12 @@ function deregisterStore(canonicalPath, store) {
   }
 }
 
+export function getActiveGraphStoreCount(dbPath, env = process.env) {
+  const resolvedPath = resolveGraphDbPath(dbPath, env)
+  if (!resolvedPath || resolvedPath === ':memory:') return 0
+  return activeStoresByPath.get(resolve(resolvedPath))?.size ?? 0
+}
+
 function closeQueryResults(res) {
   if (!res) return
   if (Array.isArray(res)) {
@@ -133,13 +180,23 @@ function hasParams(params) {
   return params != null && typeof params === 'object' && Object.keys(params).length > 0
 }
 
-export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}) {
-  if (!LADYBUG_AVAILABLE || !isGraphEnabled(process.env)) {
+export function createGraphStore({
+  dbPath,
+  bufferPoolMb,
+  readOnly = false,
+  maxThreads,
+  queryTimeoutMs,
+  env = process.env,
+} = {}) {
+  const sourceEnv = env ?? process.env
+  if (!LADYBUG_AVAILABLE || !isGraphEnabled(sourceEnv)) {
     return null
   }
 
-  const resolvedPath = resolveGraphDbPath(dbPath, process.env)
-  const clampedMb = clampBufferPoolMb(bufferPoolMb ?? process.env.GRAPH_BUFFER_POOL_MB)
+  const resolvedPath = resolveGraphDbPath(dbPath, sourceEnv)
+  const clampedMb = clampBufferPoolMb(bufferPoolMb ?? sourceEnv?.GRAPH_BUFFER_POOL_MB)
+  const clampedThreads = clampMaxThreads(maxThreads ?? sourceEnv?.GRAPH_MAX_THREADS)
+  const clampedQueryTimeoutMs = clampQueryTimeoutMs(queryTimeoutMs ?? sourceEnv?.GRAPH_QUERY_TIMEOUT_MS)
   const isReadOnly = Boolean(readOnly)
 
   if (resolvedPath === ':memory:' && isReadOnly) {
@@ -156,7 +213,8 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
   // Verified 10-argument positional Database constructor from @ladybugdb/core@0.24.1 database.js:
   // (databasePath, bufferManagerSize, enableCompression, readOnly, maxDBSize,
   //  autoCheckpoint, checkpointThreshold, throwOnWalReplayFailure, enableChecksums, enableDefaultHashIndex)
-  // Slots 5, 7, 8, 10 default to null in database.js so engine defaults apply without coercion.
+  // Slot 8 (throwOnWalReplayFailure = true) surfaces corrupted .wal files deterministically
+  // so syncGraphOnce can trigger rebuildGraphStore() instead of silently dropping committed state.
   const db = new lbug.Database(
     resolvedPath,
     bufferManagerSize,
@@ -165,11 +223,41 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
     null,
     false,
     null,
-    null,
+    true,
     true,
     null
   )
-  const conn = new lbug.Connection(db)
+
+  const readConn = new lbug.Connection(db, clampedThreads)
+  readConn.setQueryTimeout(clampedQueryTimeoutMs)
+  const writeConn = isReadOnly ? null : new lbug.Connection(db, clampedThreads)
+
+  // Bounded per-connection prepared-statement caches (invalidated on applySchema() and close()).
+  const readStmtCache = new Map()
+  const writeStmtCache = new Map()
+
+  function invalidatePreparedCaches() {
+    readStmtCache.clear()
+    writeStmtCache.clear()
+  }
+
+  async function getPreparedStatement(conn, cache, cypher) {
+    const cached = cache.get(cypher)
+    if (cached) return cached
+    const stmt = await conn.prepare(cypher)
+    if (!stmt.isSuccess()) {
+      throw new Error(stmt.getErrorMessage() || 'Failed to prepare Cypher statement')
+    }
+    if (cache.size >= MAX_PREPARED_STMT_CACHE) {
+      const oldestKey = cache.keys().next().value
+      if (oldestKey !== undefined) cache.delete(oldestKey)
+    }
+    cache.set(cypher, stmt)
+    return stmt
+  }
+
+  // Cap concurrent readers to prevent buffer-pool exhaustion under bursty HTTP read traffic.
+  const maxConcurrentReaders = clampedMb < 64 ? 1 : 4
 
   // Fair read-write foldLog barrier state
   let activeReaders = 0
@@ -190,6 +278,15 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
     }
   }
 
+  function wakeReadersUpToLimit() {
+    let available = maxConcurrentReaders - activeReaders
+    while (available > 0 && readerQueue.length > 0) {
+      available--
+      const nextReader = readerQueue.shift()
+      nextReader()
+    }
+  }
+
   function wakeNext() {
     if (closing || closed) {
       for (const w of writerQueue.splice(0)) w()
@@ -203,8 +300,7 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
       return
     }
     if (!writerActive && pendingWriters === 0 && readerQueue.length > 0) {
-      const readers = readerQueue.splice(0)
-      for (const r of readers) r()
+      wakeReadersUpToLimit()
     }
     notifyIdleIfReady()
   }
@@ -214,7 +310,7 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
       if (closed || closing) {
         throw new Error('Graph store is closed')
       }
-      if (!writerActive && pendingWriters === 0) {
+      if (!writerActive && pendingWriters === 0 && activeReaders < maxConcurrentReaders) {
         activeReaders++
         return
       }
@@ -224,11 +320,14 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
 
   function releaseRead() {
     activeReaders--
+    if (activeReaders === 0 && drainWaiters.length > 0) {
+      const waiters = drainWaiters.splice(0)
+      for (const w of waiters) w()
+    }
+    if (!closing && !closed && !writerActive && pendingWriters === 0 && readerQueue.length > 0) {
+      wakeReadersUpToLimit()
+    }
     if (activeReaders === 0) {
-      if (drainWaiters.length > 0) {
-        const waiters = drainWaiters.splice(0)
-        for (const w of waiters) w()
-      }
       notifyIdleIfReady()
     }
   }
@@ -275,17 +374,18 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
     wakeNext()
   }
 
-  async function executeRaw(cypher, params, collectRows) {
-    let stmt = null
+  async function executeRaw(conn, cache, cypher, params, collectRows) {
     let res = null
     try {
       if (hasParams(params)) {
         const plainParams = { ...params }
-        stmt = await conn.prepare(cypher)
-        if (!stmt.isSuccess()) {
-          throw new Error(stmt.getErrorMessage() || 'Failed to prepare Cypher statement')
+        const stmt = await getPreparedStatement(conn, cache, cypher)
+        try {
+          res = await conn.execute(stmt, plainParams)
+        } catch (execErr) {
+          cache.delete(cypher)
+          throw execErr
         }
-        res = await conn.execute(stmt, plainParams)
       } else {
         res = await conn.query(cypher)
       }
@@ -299,25 +399,25 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
       return await res.getAll()
     } finally {
       closeQueryResults(res)
-      if (typeof stmt?.close === 'function') {
-        stmt.close()
-      }
     }
   }
 
-  // Barrier-scoped handle passed to withWriteBarrier(fn) — bypasses outer read barrier to avoid deadlock.
+  // Barrier-scoped handle passed to withWriteBarrier(fn) — bypasses outer read barrier to avoid deadlock
+  // and runs on writeConn (no read timeout) so long batches and CHECKPOINT are never aborted.
   const txHandle = Object.freeze({
     async query(cypher, params) {
-      return executeRaw(cypher, params, true)
+      return executeRaw(writeConn, writeStmtCache, cypher, params, true)
     },
     async exec(cypher, params) {
-      await executeRaw(cypher, params, false)
+      await executeRaw(writeConn, writeStmtCache, cypher, params, false)
     },
   })
 
   const store = {
     dbPath: resolvedPath,
     bufferPoolMb: clampedMb,
+    maxThreads: clampedThreads,
+    queryTimeoutMs: clampedQueryTimeoutMs,
     readOnly: isReadOnly,
 
     get closed() {
@@ -327,7 +427,7 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
     async query(cypher, params) {
       await acquireRead()
       try {
-        return await executeRaw(cypher, params, true)
+        return await executeRaw(readConn, readStmtCache, cypher, params, true)
       } finally {
         releaseRead()
       }
@@ -340,24 +440,24 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
       await acquireWrite()
       try {
         if (transactional) {
-          await executeRaw('BEGIN TRANSACTION', null, false)
+          await executeRaw(writeConn, writeStmtCache, 'BEGIN TRANSACTION', null, false)
           let result
           try {
             result = await fn(txHandle)
-            await executeRaw('COMMIT', null, false)
+            await executeRaw(writeConn, writeStmtCache, 'COMMIT', null, false)
           } catch (err) {
             try {
-              await executeRaw('ROLLBACK', null, false)
+              await executeRaw(writeConn, writeStmtCache, 'ROLLBACK', null, false)
             } catch {
               // Preserve the original failure error
             }
             throw err
           }
-          await executeRaw('CHECKPOINT', null, false)
+          await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
           return result
         }
         const result = await fn(txHandle)
-        await executeRaw('CHECKPOINT', null, false)
+        await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
         return result
       } finally {
         releaseWrite()
@@ -367,14 +467,19 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
     async foldLog() {
       await acquireWrite()
       try {
-        await executeRaw('CHECKPOINT', null, false)
+        await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
       } finally {
         releaseWrite()
       }
     },
 
     async applySchema() {
-      return store.withWriteBarrier((tx) => applyGraphSchema(tx), { transactional: false })
+      invalidatePreparedCaches()
+      try {
+        return await store.withWriteBarrier((tx) => applyGraphSchema(tx), { transactional: false })
+      } finally {
+        invalidatePreparedCaches()
+      }
     },
 
     async close() {
@@ -387,14 +492,21 @@ export function createGraphStore({ dbPath, bufferPoolMb, readOnly = false } = {}
         while (activeReaders > 0 || writerActive) {
           await new Promise((resolveWait) => idleWaiters.push(resolveWait))
         }
+        invalidatePreparedCaches()
         try {
-          await conn.close()
+          await readConn.close()
         } finally {
           try {
-            await db.close()
+            if (writeConn) {
+              await writeConn.close()
+            }
           } finally {
-            closed = true
-            deregisterStore(canonicalPath, store)
+            try {
+              await db.close()
+            } finally {
+              closed = true
+              deregisterStore(canonicalPath, store)
+            }
           }
         }
       })()
@@ -460,12 +572,12 @@ function unlinkIfExists(filePath) {
   }
 }
 
-async function performOnDiskRebuild(resolvedPath, canonicalPath, opts) {
-  assertSafeRebuildTarget(canonicalPath, process.env)
+async function performOnDiskRebuild(resolvedPath, canonicalPath, opts, env) {
+  assertSafeRebuildTarget(canonicalPath, env)
 
   const openHandles = activeStoresByPath.get(canonicalPath)
   if (openHandles && openHandles.size > 0) {
-    await Promise.all([...openHandles].map((handle) => handle.close()))
+    await Promise.all([...openHandles].map((handle) => handle.close().catch(() => {})))
   }
 
   if (existsSync(canonicalPath)) {
@@ -482,25 +594,36 @@ async function performOnDiskRebuild(resolvedPath, canonicalPath, opts) {
     unlinkIfExists(`${canonicalPath}${suffix}`)
   }
 
-  const fresh = createGraphStore({ ...opts, dbPath: resolvedPath, readOnly: false })
+  const fresh = createGraphStore({ ...opts, env, dbPath: resolvedPath, readOnly: false })
   if (!fresh) return null
-  await fresh.applySchema()
+  try {
+    await fresh.applySchema()
+  } catch (err) {
+    await fresh.close().catch(() => {})
+    throw err
+  }
   return fresh
 }
 
 export async function rebuildGraphStore(dbPath, opts = {}) {
-  if (!LADYBUG_AVAILABLE || !isGraphEnabled(process.env)) {
+  const sourceEnv = opts?.env ?? process.env
+  if (!LADYBUG_AVAILABLE || !isGraphEnabled(sourceEnv)) {
     return null
   }
   if (opts?.readOnly === true) {
     throw new Error('rebuildGraphStore cannot be called with readOnly: true')
   }
 
-  const resolvedPath = resolveGraphDbPath(dbPath, process.env)
+  const resolvedPath = resolveGraphDbPath(dbPath, sourceEnv)
   if (resolvedPath === ':memory:') {
-    const memStore = createGraphStore({ ...opts, dbPath: ':memory:', readOnly: false })
+    const memStore = createGraphStore({ ...opts, env: sourceEnv, dbPath: ':memory:', readOnly: false })
     if (!memStore) return null
-    await memStore.applySchema()
+    try {
+      await memStore.applySchema()
+    } catch (err) {
+      await memStore.close().catch(() => {})
+      throw err
+    }
     return memStore
   }
 
@@ -508,7 +631,7 @@ export async function rebuildGraphStore(dbPath, opts = {}) {
   const prev = rebuildQueuesByPath.get(canonicalPath) || Promise.resolve()
   const next = prev
     .catch(() => {})
-    .then(() => performOnDiskRebuild(resolvedPath, canonicalPath, opts))
+    .then(() => performOnDiskRebuild(resolvedPath, canonicalPath, opts, sourceEnv))
 
   rebuildQueuesByPath.set(canonicalPath, next)
   try {

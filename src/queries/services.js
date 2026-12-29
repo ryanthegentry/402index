@@ -31,6 +31,8 @@ const DEFAULT_ORDER = `ORDER BY
     CASE health_status WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 WHEN 'down' THEN 2 WHEN 'unknown' THEN 3 END,
     name`
 
+const GRAPH_SCORES_LEFT_JOIN = 'LEFT JOIN graph_endpoint_scores ges ON ges.service_id = services.id'
+
 const GRAPH_DEMOTED_DEFAULT_ORDER = `ORDER BY
     CASE WHEN COALESCE(is_template, 0) = 1 OR COALESCE(is_demo, 0) = 1 OR EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1) THEN 1 ELSE 0 END ASC,
     featured DESC,
@@ -39,6 +41,20 @@ const GRAPH_DEMOTED_DEFAULT_ORDER = `ORDER BY
     CASE WHEN featured = 1 THEN 0 ELSE CASE WHEN category != 'uncategorized' THEN 0 ELSE 1 END END,
     CASE health_status WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 WHEN 'down' THEN 2 WHEN 'unknown' THEN 3 END,
     name`
+
+const GRAPH_DEMOTED_JOIN_ORDER = `ORDER BY
+    CASE WHEN COALESCE(is_template, 0) = 1 OR COALESCE(is_demo, 0) = 1 OR COALESCE(ges.is_template_cluster, 0) = 1 THEN 1 ELSE 0 END ASC,
+    featured DESC,
+    domain_verified DESC,
+    COALESCE(ges.authority_score, 0) DESC,
+    CASE WHEN featured = 1 THEN 0 ELSE CASE WHEN category != 'uncategorized' THEN 0 ELSE 1 END END,
+    CASE health_status WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 WHEN 'down' THEN 2 WHEN 'unknown' THEN 3 END,
+    name`
+
+function wantsExcludeTemplatesFlag(raw) {
+  const val = Array.isArray(raw) ? raw[0] : raw
+  return val === true || val === 'true' || val === '1'
+}
 
 function hasGraphEndpointScoresTable(database) {
   try {
@@ -94,7 +110,11 @@ export function buildServiceQuery(opts = {}) {
     quarantined,
     _hasGraphScores,
     _useGraphDemotion,
+    _useGraphJoin,
   } = opts
+
+  const useJoin = Boolean(_useGraphJoin && _hasGraphScores !== false)
+  const join = useJoin ? GRAPH_SCORES_LEFT_JOIN : ''
 
   // Fix: use nullish coalescing to handle limit=0 correctly (0 is falsy but valid input)
   const parsedLimit = parseInt(rawLimit)
@@ -174,9 +194,10 @@ export function buildServiceQuery(opts = {}) {
   } else if (l402_compliant === 'false' || l402_compliant === '0') {
     conditions.push("l402_format IN ('v0_text', 'json', 'unknown')")
   }
-  const excludeTemplatesVal = Array.isArray(exclude_templates) ? exclude_templates[0] : exclude_templates
-  if (excludeTemplatesVal === true || excludeTemplatesVal === 'true' || excludeTemplatesVal === '1') {
-    if (_hasGraphScores !== false) {
+  if (wantsExcludeTemplatesFlag(exclude_templates)) {
+    if (useJoin) {
+      conditions.push('(COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0 AND COALESCE(ges.is_template_cluster, 0) = 0)')
+    } else if (_hasGraphScores !== false) {
       conditions.push(
         '(COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0 AND NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1))'
       )
@@ -191,23 +212,27 @@ export function buildServiceQuery(opts = {}) {
   const sortDir = order === 'desc' ? 'DESC' : 'ASC'
   const orderBy = sortCol
     ? `ORDER BY featured DESC, ${sortCol} ${sortDir}`
-    : (_useGraphDemotion ? GRAPH_DEMOTED_DEFAULT_ORDER : DEFAULT_ORDER)
+    : (_useGraphDemotion ? (useJoin ? GRAPH_DEMOTED_JOIN_ORDER : GRAPH_DEMOTED_DEFAULT_ORDER) : DEFAULT_ORDER)
 
-  return { where, params, orderBy, limit, offset }
+  return { join, where, params, orderBy, limit, offset }
 }
 
 /** Run a paginated service query with COUNT + SELECT. */
 export function queryServices(db, opts = {}, columns = API_COLUMNS) {
   const hasGraphScores = hasGraphEndpointScoresTable(db)
   const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
-  const { where, params, orderBy, limit, offset } = buildServiceQuery({
+  const wantsExcludeTemplates = wantsExcludeTemplatesFlag(opts?.exclude_templates)
+  const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
+  const { join, where, params, orderBy, limit, offset } = buildServiceQuery({
     ...opts,
     _hasGraphScores: hasGraphScores,
     _useGraphDemotion: useGraphDemotion,
+    _useGraphJoin: useGraphJoin,
   })
-  const total = db.prepare(`SELECT COUNT(*) as c FROM services ${where}`).get(params).c
+  const countJoin = wantsExcludeTemplates ? join : ''
+  const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
   const services = db.prepare(
-    `SELECT ${columns} FROM services ${where} ${orderBy} LIMIT @limit OFFSET @offset`
+    `SELECT ${columns} FROM services ${join} ${where} ${orderBy} LIMIT @limit OFFSET @offset`
   ).all({ ...params, limit, offset })
   for (const s of services) {
     if (typeof s.related_protocols === 'string') {
@@ -305,15 +330,19 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   // ─── Run LIKE query (always authoritative) ───────────────────────────────
   const hasGraphScores = hasGraphEndpointScoresTable(db)
   const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
-  const { where, params, orderBy, limit, offset } = buildServiceQuery({
+  const wantsExcludeTemplates = wantsExcludeTemplatesFlag(normalizedOpts?.exclude_templates)
+  const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
+  const { join, where, params, orderBy, limit, offset } = buildServiceQuery({
     ...normalizedOpts,
     _hasGraphScores: hasGraphScores,
     _useGraphDemotion: useGraphDemotion,
+    _useGraphJoin: useGraphJoin,
   })
+  const countJoin = wantsExcludeTemplates ? join : ''
   // Ensure LIKE fetch covers the requested pagination window + headroom for re-rank union
   const likeCap = Math.max(1000, offset + limit)
   const likeServices = db.prepare(
-    `SELECT ${columns} FROM services ${where} ${orderBy} LIMIT @_likeCap`
+    `SELECT ${columns} FROM services ${join} ${where} ${orderBy} LIMIT @_likeCap`
   ).all({ ...params, _likeCap: likeCap })
   for (const s of likeServices) {
     if (typeof s.related_protocols === 'string') s.related_protocols = JSON.parse(s.related_protocols)
@@ -325,7 +354,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
 
   if (degradedReason || !embedding) {
     // Semantic failed — return LIKE-only
-    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${where}`).get(params).c
+    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
     const paged = likeServices.slice(offset, offset + limit)
     return { services: paged, total, limit, offset, degradedReason: degradedReason || 'embed-error', semantic_cap: false }
   }
@@ -383,7 +412,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
 
   if (vecDegraded) {
     // Vec path failed — return LIKE-only with reason
-    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${where}`).get(params).c
+    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
     const paged = likeServices.slice(offset, offset + limit)
     return { services: paged, total, limit, offset, degradedReason: vecDegraded, semantic_cap: false }
   }
@@ -395,8 +424,15 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   // Fetch semantic-only services with ALL user filters applied (not just status/provider_deleted)
   let semanticOnlyServices = []
   if (semanticIds.length > 0) {
-    const noQOpts = { ...opts, q: undefined, rawLimit: undefined, rawOffset: undefined, _hasGraphScores: hasGraphScores }
-    const { where: filterWhere, params: filterParams } = buildServiceQuery(noQOpts)
+    const noQOpts = {
+      ...opts,
+      q: undefined,
+      rawLimit: undefined,
+      rawOffset: undefined,
+      _hasGraphScores: hasGraphScores,
+      _useGraphJoin: hasGraphScores && wantsExcludeTemplates,
+    }
+    const { join: filterJoin, where: filterWhere, params: filterParams } = buildServiceQuery(noQOpts)
     const idParams = {}
     const idNames = semanticIds.map((id, i) => {
       const key = `_semId${i}`
@@ -404,10 +440,10 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
       return `@${key}`
     })
     const semWhere = filterWhere
-      ? `${filterWhere} AND id IN (${idNames.join(',')})`
-      : `WHERE id IN (${idNames.join(',')})`
+      ? `${filterWhere} AND services.id IN (${idNames.join(',')})`
+      : `WHERE services.id IN (${idNames.join(',')})`
     semanticOnlyServices = db.prepare(
-      `SELECT ${columns} FROM services ${semWhere}`
+      `SELECT ${columns} FROM services ${filterJoin} ${semWhere}`
     ).all({ ...filterParams, ...idParams })
     for (const s of semanticOnlyServices) {
       if (typeof s.related_protocols === 'string') s.related_protocols = JSON.parse(s.related_protocols)
@@ -424,7 +460,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   }
 
   // True LIKE count (uncapped) + semantic-only count (post-overlap-filter)
-  const likeCount = db.prepare(`SELECT COUNT(*) as c FROM services ${where}`).get(params).c
+  const likeCount = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
   const total = likeCount + semanticOnlyServices.length
 
   const allCandidates = [...likeServices, ...semanticOnlyServices]

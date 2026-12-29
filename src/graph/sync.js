@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import db from '../db.js'
 import { runExclusive } from '../services/job-lock.js'
 import { getExcludedHosts } from '../services/visibility.js'
@@ -11,9 +12,9 @@ import {
 } from './ladybug.js'
 import {
   normalizeCapabilitySlug,
-  computeHostFanout,
-  deriveFallbackEdges,
-  computeAuthorityScores,
+  computeHostFanoutAsync,
+  deriveFallbackEdgesAsync,
+  computeAuthorityScoresAsync,
 } from './rank.js'
 
 export const GRAPH_SYNC_JOB_NAME = 'graph.sync'
@@ -25,21 +26,70 @@ export const DEFAULT_GRAPH_SYNC_INTERVAL_MS = 300_000
 const MIN_CHUNK_SIZE = 100
 const MAX_CHUNK_SIZE = 50_000
 const MAX_TIMER_MS = 2_147_483_647
-const BARRIER_BATCH_SIZE = 500
+const BARRIER_BATCH_SIZE = 2000
+const FALLBACK_BATCH_SIZE = 5000
+const SQLITE_IN_CHUNK_SIZE = 900
+const SQLITE_SCORE_WRITE_BATCH = 1000
+const FALLBACK_RECONCILE_PRIMARY_CHUNK = 1000
+const IMPLEMENTS_RECONCILE_ENDPOINT_CHUNK = 2000
+const JS_YIELD_STRIDE = 2000
 const SCORE_EPSILON = 1e-6
 
 const WATERMARK_SERVICE_UPDATED_AT = 'graph_last_service_updated_at'
 const WATERMARK_OUTCOME_SEQ = 'graph_last_outcome_seq'
 const WATERMARK_OUTCOME_ID = 'graph_last_outcome_id'
 const WATERMARK_FULL_SYNC_AT = 'graph_last_full_sync_at'
+const WATERMARK_SOURCE_FINGERPRINT = 'graph_last_source_fingerprint'
+const WATERMARK_CAPABILITIES_FINGERPRINT = 'graph_last_capabilities_fingerprint'
 
 const ELIGIBLE_SERVICES_WHERE =
   "(status IN ('active', 'pending') OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)"
 
+const ELIGIBLE_SERVICE_COLUMNS =
+  'id, url, protocol, hostname, category, provider, source, status, health_status, featured, domain_verified, verified, is_template, is_demo, updated_at'
+
+const LOCK_CONTENTION_ERROR_PATTERN =
+  /could not set lock on file|lock is held by pid|resource temporarily unavailable|eagain|ewouldblock/i
+
 const CORRUPTION_ERROR_PATTERN =
-  /corrupt|ioerr|i\/o|checksum|malformed|wal\b|catalog|deserialize|unexpected eof|truncated|invalid database/i
+  /not a valid lbug database file|storage exception|io exception|corrupt|ioerr|i\/o|checksum|malformed|wal\b|catalog|deserialize|unexpected eof|truncated|invalid database/i
 
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve))
+
+class GraphSyncAbortedError extends Error {
+  constructor() {
+    super('Shutdown requested')
+    this.code = 'GRAPH_SYNC_ABORTED'
+  }
+}
+
+let shutdownRequested = false
+
+export function requestGraphSyncShutdown() {
+  shutdownRequested = true
+}
+
+export function resetGraphSyncShutdown() {
+  shutdownRequested = false
+}
+
+function checkShutdownAbort() {
+  if (shutdownRequested) {
+    throw new GraphSyncAbortedError()
+  }
+}
+
+export function isLockContentionError(err) {
+  const msg = String(err?.message || err || '')
+  return LOCK_CONTENTION_ERROR_PATTERN.test(msg)
+}
+
+export function isRecoverableCorruptionError(err) {
+  if (err?.code === 'GRAPH_SYNC_ABORTED') return false
+  if (isLockContentionError(err)) return false
+  const msg = String(err?.message || err || '')
+  return CORRUPTION_ERROR_PATTERN.test(msg)
+}
 
 function parseChunkSize(raw, defaultValue = DEFAULT_GRAPH_SYNC_CHUNK_SIZE) {
   if (raw === undefined || raw === null) return defaultValue
@@ -126,7 +176,7 @@ export function getReadableGraphStore(env = process.env) {
   if (!isGraphEnabled(source) || source.DISABLE_LADYBUG === '1') {
     return { store: null, reason: 'graph-disabled' }
   }
-  if (fullReconciling || rebuilding || telemetry.syncing) {
+  if (fullReconciling || rebuilding) {
     return { store: null, reason: 'graph-rebuilding' }
   }
   if (!LADYBUG_AVAILABLE || !managedStore || managedStore.closed || !telemetry.ready) {
@@ -173,9 +223,15 @@ async function ensureManagedStore(env) {
     dbPath: targetPath,
     bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB,
     readOnly: false,
+    env,
   })
   if (!store) return { store: null, dbPath: targetPath }
-  await store.applySchema()
+  try {
+    await store.applySchema()
+  } catch (err) {
+    await store.close().catch(() => {})
+    throw err
+  }
   managedStore = store
   managedStorePath = targetPath
   return { store, dbPath: targetPath }
@@ -197,6 +253,11 @@ function toDouble(v) {
   if (v === null || v === undefined) return null
   const n = Number(v)
   return Number.isFinite(n) ? n : null
+}
+
+function toDoubleStr(v) {
+  const n = toDouble(v)
+  return n === null ? null : String(n)
 }
 
 function toStr(v) {
@@ -240,9 +301,10 @@ async function readChunkedRows(database, table, selectCols, whereClause, chunkSi
   if (!bounds || bounds.hi == null) return
   const where = whereClause ? `AND (${whereClause})` : ''
   const stmt = database.prepare(
-    `SELECT ${selectCols} FROM ${table} WHERE rowid > ? AND rowid <= ? ${where}`
+    `SELECT ${selectCols} FROM ${table} WHERE rowid > ? AND rowid <= ? ${where} ORDER BY rowid`
   )
   for (let from = (bounds.lo ?? 1) - 1; from < bounds.hi; from += chunkSize) {
+    checkShutdownAbort()
     const rows = stmt.all(from, from + chunkSize)
     for (const row of rows) {
       onRow(row)
@@ -267,29 +329,130 @@ function parseSafeWatermarkInt(raw) {
 function readServiceTextBatch(database, ids) {
   const map = new Map()
   if (ids.length === 0) return map
-  const placeholders = ids.map(() => '?').join(', ')
-  const rows = database.prepare(`
-    SELECT id, name, description, price_usd, price_sats, payment_network, payment_asset
-    FROM services
-    WHERE id IN (${placeholders})
-  `).all(...ids)
-  for (const row of rows) {
-    map.set(row.id, row)
+  for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = database.prepare(`
+      SELECT id, name, description, price_usd, price_sats, payment_network, payment_asset
+      FROM services
+      WHERE id IN (${placeholders})
+    `).all(...chunk)
+    for (const row of rows) {
+      map.set(row.id, row)
+    }
   }
   return map
 }
 
-// ─── Batched LadybugDB barrier helper ────────────────────────────────────────
+// ─── 5-source chunked no-op fingerprint ──────────────────────────────────────
 
-async function runBatchedBarrier(store, items, batchSize, applyItem) {
+function hashField(v) {
+  return v === null || v === undefined ? '\x01' : String(v)
+}
+
+async function computeSourceFingerprint(database, chunkSize) {
+  // (a) Chunked rowid streaming SHA-256 over eligible services rows
+  const servicesHash = createHash('sha256')
+  await readChunkedRows(
+    database,
+    'services',
+    ELIGIBLE_SERVICE_COLUMNS,
+    ELIGIBLE_SERVICES_WHERE,
+    chunkSize,
+    (r) => {
+      servicesHash.update(
+        `${hashField(r.id)}\0${hashField(r.url)}\0${hashField(r.protocol)}\0${hashField(r.hostname)}\0${hashField(r.category)}\0${hashField(r.provider)}\0${hashField(r.source)}\0${hashField(r.status)}\0${hashField(r.health_status)}\0${hashField(r.featured)}\0${hashField(r.domain_verified)}\0${hashField(r.verified)}\0${hashField(r.is_template)}\0${hashField(r.is_demo)}\0${hashField(r.updated_at)}\n`
+      )
+    }
+  )
+  checkShutdownAbort()
+
+  // (b) Indexed COUNT(*), MAX(resolution_seq), MAX(id) on router_outcomes
+  const outcomesRow = database
+    .prepare('SELECT COUNT(*) AS cnt, MAX(resolution_seq) AS max_seq, MAX(id) AS max_id FROM router_outcomes')
+    .get()
+  const outcomesSummary = `${outcomesRow?.cnt ?? 0}:${outcomesRow?.max_seq ?? ''}:${outcomesRow?.max_id ?? ''}`
+  await yieldEventLoop()
+  checkShutdownAbort()
+
+  // (c) Chunked streaming SHA-256 on endpoint_capabilities (stored separately too)
+  const capHash = createHash('sha256')
+  await readChunkedRows(
+    database,
+    'endpoint_capabilities',
+    'service_id, capability_slug, confidence, source, updated_at',
+    null,
+    chunkSize,
+    (r) => {
+      capHash.update(
+        `${hashField(r.service_id)}\0${hashField(r.capability_slug)}\0${hashField(r.confidence)}\0${hashField(r.source)}\0${hashField(r.updated_at)}\n`
+      )
+    }
+  )
+  const capabilitiesFingerprint = capHash.digest('hex')
+  checkShutdownAbort()
+
+  // (d) Chunked streaming SHA-256 on fallback_edges
+  const fbHash = createHash('sha256')
+  await readChunkedRows(
+    database,
+    'fallback_edges',
+    'from_service_id, to_service_id, capability_slug, priority, source, updated_at',
+    null,
+    chunkSize,
+    (r) => {
+      fbHash.update(
+        `${hashField(r.from_service_id)}\0${hashField(r.to_service_id)}\0${hashField(r.capability_slug)}\0${hashField(r.priority)}\0${hashField(r.source)}\0${hashField(r.updated_at)}\n`
+      )
+    }
+  )
+  checkShutdownAbort()
+
+  // (e) Sorted hash of getExcludedHosts(database)
+  const excludedHosts = getExcludedHosts(database)
+  const hostsHash = createHash('sha256')
+    .update([...excludedHosts].sort().join('\0'))
+    .digest('hex')
+
+  const sourceFingerprint = createHash('sha256')
+    .update(servicesHash.digest('hex'))
+    .update('|')
+    .update(outcomesSummary)
+    .update('|')
+    .update(capabilitiesFingerprint)
+    .update('|')
+    .update(fbHash.digest('hex'))
+    .update('|')
+    .update(hostsHash)
+    .digest('hex')
+
+  return { sourceFingerprint, capabilitiesFingerprint, excludedHosts }
+}
+
+// ─── Batched LadybugDB barrier helpers ───────────────────────────────────────
+
+async function runBatchedUnwind(store, items, batchSize, cypher, mapItem) {
   for (let i = 0; i < items.length; i += batchSize) {
+    checkShutdownAbort()
     const slice = items.slice(i, i + batchSize)
+    const rows = mapItem ? slice.map(mapItem) : slice
     await store.withWriteBarrier(async (tx) => {
-      for (const item of slice) {
-        await applyItem(tx, item)
-      }
+      await tx.exec(cypher, { rows })
     })
     if (i + batchSize < items.length) {
+      await yieldEventLoop()
+    }
+  }
+}
+
+async function detachDeleteKeysInBatches(store, label, pk, keys) {
+  for (let i = 0; i < keys.length; i += BARRIER_BATCH_SIZE) {
+    checkShutdownAbort()
+    const slice = keys.slice(i, i + BARRIER_BATCH_SIZE)
+    await store.withWriteBarrier(async (tx) => {
+      await tx.exec(`MATCH (n:${label}) WHERE n.${pk} IN $ids DETACH DELETE n`, { ids: slice })
+    })
+    if (i + BARRIER_BATCH_SIZE < keys.length) {
       await yieldEventLoop()
     }
   }
@@ -305,12 +468,11 @@ async function clearGraphStoreInBatches(store) {
     { label: 'Rail', pk: 'name' },
   ]
   for (const { label, pk } of labels) {
+    checkShutdownAbort()
     const rows = await store.query(`MATCH (n:${label}) RETURN n.${pk} AS k`)
     const keys = rows.map((r) => r.k).filter((k) => k !== null && k !== undefined)
     if (keys.length === 0) continue
-    await runBatchedBarrier(store, keys, BARRIER_BATCH_SIZE, async (tx, key) => {
-      await tx.exec(`MATCH (n:${label} {${pk}: $k}) DETACH DELETE n`, { k: key })
-    })
+    await detachDeleteKeysInBatches(store, label, pk, keys)
   }
 }
 
@@ -331,10 +493,59 @@ async function queryGraphCounts(store) {
   }
 }
 
+function serializeCapabilitiesList(caps) {
+  if (!caps || caps.length === 0) return ''
+  return [...caps]
+    .sort((a, b) => (a.capability_slug < b.capability_slug ? -1 : a.capability_slug > b.capability_slug ? 1 : 0))
+    .map((c) => `${c.capability_slug}\0${Number(c.confidence ?? 1)}\0${c.source ?? ''}`)
+    .join('\x02')
+}
+
+async function findCapabilitiesDirtyEndpoints(store, existingEligibleIds, capabilitiesByServiceId) {
+  const dirty = new Set()
+  for (let i = 0; i < existingEligibleIds.length; i += IMPLEMENTS_RECONCILE_ENDPOINT_CHUNK) {
+    checkShutdownAbort()
+    const chunk = existingEligibleIds.slice(i, i + IMPLEMENTS_RECONCILE_ENDPOINT_CHUNK)
+    const rows = await store.query(
+      'MATCH (e:Endpoint)-[r:IMPLEMENTS]->(c:Capability) WHERE e.id IN $ids RETURN e.id AS eid, c.slug AS slug, r.confidence AS conf, r.source AS src',
+      { ids: chunk }
+    )
+    const existingCapsById = new Map()
+    for (const r of rows) {
+      if (!r.eid || !r.slug) continue
+      let list = existingCapsById.get(r.eid)
+      if (!list) {
+        list = []
+        existingCapsById.set(r.eid, list)
+      }
+      list.push({
+        capability_slug: r.slug,
+        confidence: toDouble(r.conf) ?? 1.0,
+        source: toStr(r.src) || '',
+      })
+    }
+
+    for (const eid of chunk) {
+      const existingSig = serializeCapabilitiesList(existingCapsById.get(eid))
+      const desiredSig = serializeCapabilitiesList(capabilitiesByServiceId.get(eid))
+      if (existingSig !== desiredSig) {
+        dirty.add(eid)
+      }
+    }
+
+    if (i + IMPLEMENTS_RECONCILE_ENDPOINT_CHUNK < existingEligibleIds.length) {
+      await yieldEventLoop()
+    }
+  }
+  return dirty
+}
+
 // ─── Core projection pipeline ────────────────────────────────────────────────
 
 async function executeProjection({ database, store, forceFull, chunkSize }) {
-  // 1. Inspect live graph emptiness BEFORE trusting sync_state watermarks
+  checkShutdownAbort()
+
+  // 1. Inspect live graph emptiness & sync_state watermarks BEFORE trusting watermarks
   const existingCountRows = await store.query('MATCH (e:Endpoint) RETURN count(e) AS cnt')
   const existingEndpointCount = Number(existingCountRows[0]?.cnt ?? 0)
 
@@ -342,10 +553,51 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   const lastOutcomeSeq = parseSafeWatermarkInt(readSyncState(database, WATERMARK_OUTCOME_SEQ))
   const lastOutcomeId = parseSafeWatermarkInt(readSyncState(database, WATERMARK_OUTCOME_ID))
   const lastFullSyncAt = readSyncState(database, WATERMARK_FULL_SYNC_AT)
+  const lastSourceFingerprint = readSyncState(database, WATERMARK_SOURCE_FINGERPRINT) || ''
+  const lastCapabilitiesFingerprint = readSyncState(database, WATERMARK_CAPABILITIES_FINGERPRINT) || ''
   const parsedFullSyncMs = lastFullSyncAt ? Date.parse(lastFullSyncAt) : NaN
 
+  // 1b. Chunked 5-source fingerprint check — short-circuit idle ticks cleanly
+  const {
+    sourceFingerprint,
+    capabilitiesFingerprint,
+    excludedHosts,
+  } = await computeSourceFingerprint(database, chunkSize)
+
+  const isFullReconcileDue = Boolean(
+    forceFull ||
+    existingEndpointCount === 0 ||
+    Number.isNaN(parsedFullSyncMs) ||
+    (Date.now() - parsedFullSyncMs >= FULL_RECONCILE_INTERVAL_MS)
+  )
+
+  if (
+    !isFullReconcileDue &&
+    telemetry.ready === true &&
+    existingEndpointCount > 0 &&
+    (telemetry.endpoints === null || telemetry.endpoints === existingEndpointCount) &&
+    lastSourceFingerprint &&
+    sourceFingerprint === lastSourceFingerprint
+  ) {
+    const cachedCounts = telemetry.endpoints !== null
+      ? {
+        endpoints: telemetry.endpoints,
+        capabilities: telemetry.capabilities,
+        hosts: telemetry.hosts,
+        outcomes: telemetry.outcomes,
+        fallback_edges: telemetry.fallback_edges,
+      }
+      : await queryGraphCounts(store)
+    return {
+      ...cachedCounts,
+      noop: true,
+      full: false,
+      scores_written: 0,
+      scores_pruned: 0,
+    }
+  }
+
   // 2. Read eligible services in bounded rowid chunks (minimal columns — NO description/schemas)
-  const excludedHosts = getExcludedHosts(database)
   const eligibleEndpoints = []
   const eligibleById = new Map()
   let maxServiceUpdatedAt = ''
@@ -353,7 +605,7 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   await readChunkedRows(
     database,
     'services',
-    'id, url, protocol, hostname, category, provider, source, status, health_status, featured, domain_verified, verified, is_template, is_demo, updated_at',
+    ELIGIBLE_SERVICE_COLUMNS,
     ELIGIBLE_SERVICES_WHERE,
     chunkSize,
     (row) => {
@@ -377,7 +629,7 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   )
 
   // 3. Read explicit endpoint_capabilities and build merged capabilities map
-  const capabilitiesByServiceId = new Map()
+  let capabilitiesByServiceId = new Map()
   const capabilityLabels = new Map()
 
   await readChunkedRows(
@@ -408,28 +660,34 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     }
   )
 
-  for (const ep of eligibleEndpoints) {
+  for (let i = 0; i < eligibleEndpoints.length; i++) {
+    const ep = eligibleEndpoints[i]
     const slug = normalizeCapabilitySlug(ep.category)
-    if (!slug) continue
-    let list = capabilitiesByServiceId.get(ep.id)
-    if (!list) {
-      list = []
-      capabilitiesByServiceId.set(ep.id, list)
+    if (slug) {
+      let list = capabilitiesByServiceId.get(ep.id)
+      if (!list) {
+        list = []
+        capabilitiesByServiceId.set(ep.id, list)
+      }
+      if (!list.some((c) => c.capability_slug === slug)) {
+        list.push({
+          capability_slug: slug,
+          confidence: 1.0,
+          source: 'category',
+        })
+      }
+      if (!capabilityLabels.has(slug)) {
+        capabilityLabels.set(slug, formatCapabilityLabel(slug, ep.category))
+      }
     }
-    if (!list.some((c) => c.capability_slug === slug)) {
-      list.push({
-        capability_slug: slug,
-        confidence: 1.0,
-        source: 'category',
-      })
-    }
-    if (!capabilityLabels.has(slug)) {
-      capabilityLabels.set(slug, formatCapabilityLabel(slug, ep.category))
+    if ((i + 1) % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
     }
   }
 
   // 4. Read explicit fallback_edges in bounded rowid chunks
-  const explicitFallbacks = []
+  let explicitFallbacks = []
   await readChunkedRows(
     database,
     'fallback_edges',
@@ -452,9 +710,9 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   )
 
   // 5. Read router_outcomes in bounded rowid chunks: aggregate all for scoring + track delta to project
-  const outcomesAggMap = new Map()
-  const outcomesToProject = []
-  const outcomesByServiceId = new Map()
+  let outcomesAggMap = new Map()
+  let outcomesToProject = []
+  let outcomesByServiceId = new Map()
   let maxOutcomeSeq = lastOutcomeSeq
   let maxOutcomeId = lastOutcomeId
 
@@ -498,44 +756,71 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     }
   )
 
-  // 6. Full-aggregate scoring: computeHostFanout -> baseScores -> deriveFallbackEdges -> finalScores
-  const hostFanoutMap = computeHostFanout(eligibleEndpoints, excludedHosts)
-  const baseScores = computeAuthorityScores(eligibleEndpoints, outcomesAggMap, hostFanoutMap, [])
-  const derivedFallbacks = deriveFallbackEdges(
+  // 6. Full-aggregate yielded scoring: computeHostFanoutAsync -> baseScores -> deriveFallbackEdgesAsync -> finalScores
+  const rankOpts = { onYield: checkShutdownAbort }
+  const hostFanoutMap = await computeHostFanoutAsync(eligibleEndpoints, excludedHosts, rankOpts)
+  let baseScores = await computeAuthorityScoresAsync(eligibleEndpoints, outcomesAggMap, hostFanoutMap, [], rankOpts)
+  let derivedFallbacks = await deriveFallbackEdgesAsync(
     eligibleEndpoints,
     capabilitiesByServiceId,
     baseScores,
     excludedHosts,
-    { maxPerEndpoint: 5 }
+    { maxPerEndpoint: 5, onYield: checkShutdownAbort }
   )
+  // Release baseScores eagerly
+  baseScores = null
 
-  // Merge explicit + derived fallback edges (explicit takes precedence on identical triple)
-  const desiredFallbackMap = new Map()
-  for (const edge of explicitFallbacks) {
+  // Merge explicit + derived fallback edges (explicit takes precedence on identical triple).
+  // deriveFallbackEdgesAsync already guarantees unique (from, to, cap) triples, so we only
+  // need to index explicit edges rather than building a 500k-entry deduplication Map.
+  let desiredFallbacks = []
+  const explicitKeys = new Set()
+  for (let i = 0; i < explicitFallbacks.length; i++) {
+    const edge = explicitFallbacks[i]
     const key = `${edge.from_service_id}\0${edge.to_service_id}\0${edge.capability_slug}`
-    if (!desiredFallbackMap.has(key)) {
-      desiredFallbackMap.set(key, edge)
+    if (!explicitKeys.has(key)) {
+      explicitKeys.add(key)
+      desiredFallbacks.push(edge)
+    }
+    if ((i + 1) % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
     }
   }
-  for (const edge of derivedFallbacks) {
-    const key = `${edge.from_service_id}\0${edge.to_service_id}\0${edge.capability_slug}`
-    if (!desiredFallbackMap.has(key)) {
-      desiredFallbackMap.set(key, edge)
-    }
-  }
-  const desiredFallbacks = [...desiredFallbackMap.values()]
+  explicitFallbacks = null
 
-  const finalScores = computeAuthorityScores(
+  if (explicitKeys.size === 0) {
+    desiredFallbacks = derivedFallbacks
+  } else {
+    for (let i = 0; i < derivedFallbacks.length; i++) {
+      const edge = derivedFallbacks[i]
+      const key = `${edge.from_service_id}\0${edge.to_service_id}\0${edge.capability_slug}`
+      if (!explicitKeys.has(key)) {
+        desiredFallbacks.push(edge)
+      }
+      if ((i + 1) % JS_YIELD_STRIDE === 0) {
+        await yieldEventLoop()
+        checkShutdownAbort()
+      }
+    }
+    explicitKeys.clear()
+  }
+  derivedFallbacks = null
+
+  const finalScores = await computeAuthorityScoresAsync(
     eligibleEndpoints,
     outcomesAggMap,
     hostFanoutMap,
-    desiredFallbacks
+    desiredFallbacks,
+    rankOpts
   )
+  outcomesAggMap = null
 
   // Build expected lookup sets for Provider, Capability, Host, Rail
   const expectedProviders = new Map()
   const expectedRails = new Set()
-  for (const ep of eligibleEndpoints) {
+  for (let i = 0; i < eligibleEndpoints.length; i++) {
+    const ep = eligibleEndpoints[i]
     const providerName = typeof ep.provider === 'string' ? ep.provider.trim() : ''
     if (providerName) {
       const prev = expectedProviders.get(providerName)
@@ -550,6 +835,10 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     for (const rail of mapProtocolToRails(ep.protocol)) {
       expectedRails.add(rail)
     }
+    if ((i + 1) % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
+    }
   }
 
   // 7. Determine endpoints to upsert & remove in LadybugDB
@@ -558,7 +847,10 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   const newlyAddedEndpointIds = new Set()
 
   if (isFullReconcile) {
+    // Flip fullReconciling and telemetry.ready = false BEFORE destructive clear so readers
+    // cleanly degrade to SQLite and telemetry.ready stays false if reconcile aborts or throws.
     fullReconciling = true
+    telemetry.ready = false
   }
   try {
     if (isFullReconcile) {
@@ -566,439 +858,589 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
         await clearGraphStoreInBatches(store)
       }
     } else {
-    const existingRows = await store.query(
-      'MATCH (e:Endpoint) RETURN e.id AS id, e.authority_score AS authority_score, e.host_fanout_score AS host_fanout_score, e.supply_tier AS supply_tier'
-    )
-    const existingMap = new Map()
-    for (const r of existingRows) {
-      if (r.id) existingMap.set(r.id, r)
-    }
-
-    for (const id of existingMap.keys()) {
-      if (!eligibleById.has(id)) {
-        endpointsToDelete.push(id)
-      }
-    }
-
-    endpointsToUpsert = []
-    for (const ep of eligibleEndpoints) {
-      const existing = existingMap.get(ep.id)
-      const score = finalScores.get(ep.id)
-      const hostInfo = ep.hostname ? hostFanoutMap.get(ep.hostname) : null
-      const supplyTier = computeSupplyTier(ep, score?.is_template_cluster, Boolean(hostInfo?.quarantined))
-
-      if (!existing) {
-        endpointsToUpsert.push(ep)
-        newlyAddedEndpointIds.add(ep.id)
-        continue
-      }
-
-      const updatedDirty = !lastServiceUpdatedAt || (typeof ep.updated_at === 'string' && ep.updated_at >= lastServiceUpdatedAt)
-      const scoreDirty =
-        Math.abs((Number(existing.authority_score) || 0) - (score?.authority_score ?? 0)) > SCORE_EPSILON ||
-        Math.abs((Number(existing.host_fanout_score) || 0) - (score?.host_fanout_score ?? 0)) > SCORE_EPSILON ||
-        existing.supply_tier !== supplyTier
-
-      if (updatedDirty || scoreDirty) {
-        endpointsToUpsert.push(ep)
-      }
-    }
-  }
-
-  // 8. Delete ineligible Endpoints in bounded batches
-  if (endpointsToDelete.length > 0) {
-    await runBatchedBarrier(store, endpointsToDelete, BARRIER_BATCH_SIZE, async (tx, id) => {
-      await tx.exec('MATCH (e:Endpoint {id: $id}) DETACH DELETE e', { id })
-    })
-  }
-
-  // 9. Upsert dimension nodes (Rail, Provider, Capability, Host) in bounded batches
-  const railList = [...expectedRails].sort()
-  if (railList.length > 0) {
-    await runBatchedBarrier(store, railList, BARRIER_BATCH_SIZE, async (tx, name) => {
-      await tx.exec('MERGE (:Rail {name: $name})', { name })
-    })
-  }
-
-  const providerList = [...expectedProviders.values()]
-  if (providerList.length > 0) {
-    await runBatchedBarrier(store, providerList, BARRIER_BATCH_SIZE, async (tx, prov) => {
-      await tx.exec(
-        'MERGE (p:Provider {name: $name}) SET p.domain = $domain, p.verified = $verified',
-        { name: prov.name, domain: toStr(prov.domain), verified: toBool(prov.verified) }
+      checkShutdownAbort()
+      const existingRows = await store.query(
+        'MATCH (e:Endpoint) RETURN e.id AS id, e.authority_score AS authority_score, e.host_fanout_score AS host_fanout_score, e.supply_tier AS supply_tier, e.health_status AS health_status, e.featured AS featured, e.domain_verified AS domain_verified, e.is_template AS is_template, e.is_demo AS is_demo, e.category AS category'
       )
-    })
-  }
+      const existingMap = new Map()
+      for (let i = 0; i < existingRows.length; i++) {
+        const r = existingRows[i]
+        if (r.id) existingMap.set(r.id, r)
+        if ((i + 1) % JS_YIELD_STRIDE === 0) {
+          await yieldEventLoop()
+          checkShutdownAbort()
+        }
+      }
 
-  const capabilityList = [...capabilityLabels.entries()].map(([slug, label]) => ({ slug, label }))
-  if (capabilityList.length > 0) {
-    await runBatchedBarrier(store, capabilityList, BARRIER_BATCH_SIZE, async (tx, cap) => {
-      await tx.exec(
-        'MERGE (c:Capability {slug: $slug}) SET c.label = $label',
-        { slug: cap.slug, label: cap.label }
+      const existingEligibleIds = []
+      let delScanIdx = 0
+      for (const id of existingMap.keys()) {
+        if (!eligibleById.has(id)) {
+          endpointsToDelete.push(id)
+        } else {
+          existingEligibleIds.push(id)
+        }
+        delScanIdx += 1
+        if (delScanIdx % JS_YIELD_STRIDE === 0) {
+          await yieldEventLoop()
+          checkShutdownAbort()
+        }
+      }
+
+      // If endpoint_capabilities changed, reconcile IMPLEMENTS edges even when services.updated_at did not bump
+      const capabilitiesChanged = capabilitiesFingerprint !== lastCapabilitiesFingerprint
+      const capsDirtyEndpointIds = capabilitiesChanged && existingEligibleIds.length > 0
+        ? await findCapabilitiesDirtyEndpoints(store, existingEligibleIds, capabilitiesByServiceId)
+        : new Set()
+
+      endpointsToUpsert = []
+      for (let i = 0; i < eligibleEndpoints.length; i++) {
+        const ep = eligibleEndpoints[i]
+        const existing = existingMap.get(ep.id)
+        const score = finalScores.get(ep.id)
+        const hostInfo = ep.hostname ? hostFanoutMap.get(ep.hostname) : null
+        const supplyTier = computeSupplyTier(ep, score?.is_template_cluster, Boolean(hostInfo?.quarantined))
+
+        if (!existing) {
+          endpointsToUpsert.push(ep)
+          newlyAddedEndpointIds.add(ep.id)
+        } else {
+          const updatedDirty = !lastServiceUpdatedAt || (typeof ep.updated_at === 'string' && ep.updated_at >= lastServiceUpdatedAt)
+          const scoreDirty =
+            Math.abs((Number(existing.authority_score) || 0) - (score?.authority_score ?? 0)) > SCORE_EPSILON ||
+            Math.abs((Number(existing.host_fanout_score) || 0) - (score?.host_fanout_score ?? 0)) > SCORE_EPSILON ||
+            existing.supply_tier !== supplyTier
+          const scalarDirty =
+            (existing.health_status !== undefined && (existing.health_status ?? 'unknown') !== (toStr(ep.health_status) || 'unknown')) ||
+            (existing.featured !== undefined && Boolean(existing.featured) !== toBool(ep.featured)) ||
+            (existing.domain_verified !== undefined && Boolean(existing.domain_verified) !== toBool(ep.domain_verified)) ||
+            (existing.is_template !== undefined && Boolean(existing.is_template) !== toBool(ep.is_template)) ||
+            (existing.is_demo !== undefined && Boolean(existing.is_demo) !== toBool(ep.is_demo)) ||
+            (existing.category !== undefined && (existing.category ?? null) !== toStr(ep.category))
+          const capsDirty = capsDirtyEndpointIds.has(ep.id)
+
+          if (updatedDirty || scoreDirty || scalarDirty || capsDirty) {
+            endpointsToUpsert.push(ep)
+          }
+        }
+
+        if ((i + 1) % JS_YIELD_STRIDE === 0) {
+          await yieldEventLoop()
+          checkShutdownAbort()
+        }
+      }
+    }
+
+    // 8. Delete ineligible Endpoints in bounded batches using IN $ids
+    if (endpointsToDelete.length > 0) {
+      await detachDeleteKeysInBatches(store, 'Endpoint', 'id', endpointsToDelete)
+      endpointsToDelete = null
+    }
+
+    // 9. Upsert dimension nodes (Rail, Provider, Capability, Host) in bounded UNWIND batches
+    const railList = [...expectedRails].sort()
+    if (railList.length > 0) {
+      await runBatchedUnwind(
+        store,
+        railList,
+        BARRIER_BATCH_SIZE,
+        'UNWIND $rows AS row MERGE (:Rail {name: row.name})',
+        (name) => ({ name })
       )
-    })
-  }
+    }
 
-  const hostList = [...hostFanoutMap.values()]
-  if (hostList.length > 0) {
-    await runBatchedBarrier(store, hostList, BARRIER_BATCH_SIZE, async (tx, host) => {
-      await tx.exec(
-        'MERGE (h:Host {hostname: $hostname}) SET h.endpoint_count = $endpoint_count, h.template_ratio = $template_ratio, h.fanout_score = $fanout_score, h.quarantined = $quarantined',
-        {
+    const providerList = [...expectedProviders.values()]
+    if (providerList.length > 0) {
+      await runBatchedUnwind(
+        store,
+        providerList,
+        BARRIER_BATCH_SIZE,
+        'UNWIND $rows AS row MERGE (p:Provider {name: row.name}) SET p.domain = row.domain, p.verified = row.verified',
+        (prov) => ({ name: prov.name, domain: toStr(prov.domain), verified: toBool(prov.verified) })
+      )
+    }
+
+    const capabilityList = [...capabilityLabels.entries()].map(([slug, label]) => ({ slug, label }))
+    if (capabilityList.length > 0) {
+      await runBatchedUnwind(
+        store,
+        capabilityList,
+        BARRIER_BATCH_SIZE,
+        'UNWIND $rows AS row MERGE (c:Capability {slug: row.slug}) SET c.label = row.label',
+        (cap) => ({ slug: cap.slug, label: cap.label })
+      )
+    }
+
+    const hostList = [...hostFanoutMap.values()]
+    if (hostList.length > 0) {
+      await runBatchedUnwind(
+        store,
+        hostList,
+        BARRIER_BATCH_SIZE,
+        `UNWIND $rows AS row
+         MERGE (h:Host {hostname: row.hostname})
+         SET h.endpoint_count = row.endpoint_count,
+             h.template_ratio = CAST(row.template_ratio AS DOUBLE),
+             h.fanout_score = CAST(row.fanout_score AS DOUBLE),
+             h.quarantined = row.quarantined`,
+        (host) => ({
           hostname: host.hostname,
           endpoint_count: toInt64(host.endpoint_count) ?? 0,
-          template_ratio: toDouble(host.template_ratio) ?? 0,
-          fanout_score: toDouble(host.host_fanout_score) ?? 0,
+          template_ratio: String(toDouble(host.template_ratio) ?? 0),
+          fanout_score: String(toDouble(host.host_fanout_score) ?? 0),
           quarantined: toBool(host.quarantined),
-        }
+        })
       )
-    })
-  }
+    }
 
-  // 10. Upsert Endpoints and reconcile their edges in bounded batches, fetching text fields per batch
-  for (let i = 0; i < endpointsToUpsert.length; i += BARRIER_BATCH_SIZE) {
-    const slice = endpointsToUpsert.slice(i, i + BARRIER_BATCH_SIZE)
-    const textById = readServiceTextBatch(database, slice.map((ep) => ep.id))
+    // 10. Upsert Endpoints and reconcile their edges in bounded UNWIND batches, fetching text fields per batch
+    for (let i = 0; i < endpointsToUpsert.length; i += BARRIER_BATCH_SIZE) {
+      checkShutdownAbort()
+      const slice = endpointsToUpsert.slice(i, i + BARRIER_BATCH_SIZE)
+      const textById = readServiceTextBatch(database, slice.map((ep) => ep.id))
 
-    await store.withWriteBarrier(async (tx) => {
+      const endpointRows = []
+      const existingIdsInSlice = []
+      const operatesRows = []
+      const implementsRows = []
+      const acceptsRows = []
+      const hostedOnRows = []
+
       for (const ep of slice) {
         const text = textById.get(ep.id) || {}
         const score = finalScores.get(ep.id)
         const hostInfo = ep.hostname ? hostFanoutMap.get(ep.hostname) : null
         const supplyTier = computeSupplyTier(ep, score?.is_template_cluster, Boolean(hostInfo?.quarantined))
 
-        await tx.exec(
-          `MERGE (e:Endpoint {id: $id})
-           SET e.name = $name,
-               e.description = $description,
-               e.url = $url,
-               e.protocol = $protocol,
-               e.hostname = $hostname,
-               e.category = $category,
-               e.health_status = $health_status,
-               e.price_usd = $price_usd,
-               e.price_sats = $price_sats,
-               e.featured = $featured,
-               e.domain_verified = $domain_verified,
-               e.is_template = $is_template,
-               e.is_demo = $is_demo,
-               e.supply_tier = $supply_tier,
-               e.authority_score = $authority_score,
-               e.host_fanout_score = $host_fanout_score,
-               e.updated_at = $updated_at`,
-          {
-            id: ep.id,
-            name: toStr(text.name) || ep.id,
-            description: toStr(text.description),
-            url: toStr(ep.url) || '',
-            protocol: toStr(ep.protocol) || '',
-            hostname: toStr(ep.hostname),
-            category: toStr(ep.category),
-            health_status: toStr(ep.health_status) || 'unknown',
-            price_usd: toDouble(text.price_usd),
-            price_sats: toInt64(text.price_sats),
-            featured: toBool(ep.featured),
-            domain_verified: toBool(ep.domain_verified),
-            is_template: toBool(ep.is_template),
-            is_demo: toBool(ep.is_demo),
-            supply_tier: supplyTier,
-            authority_score: toDouble(score?.authority_score) ?? 0,
-            host_fanout_score: toDouble(score?.host_fanout_score) ?? 0,
-            updated_at: toStr(ep.updated_at),
-          }
-        )
+        endpointRows.push({
+          id: ep.id,
+          name: toStr(text.name) || ep.id,
+          description: toStr(text.description),
+          url: toStr(ep.url) || '',
+          protocol: toStr(ep.protocol) || '',
+          hostname: toStr(ep.hostname),
+          category: toStr(ep.category),
+          health_status: toStr(ep.health_status) || 'unknown',
+          price_usd: toDoubleStr(text.price_usd),
+          price_sats: toInt64(text.price_sats),
+          featured: toBool(ep.featured),
+          domain_verified: toBool(ep.domain_verified),
+          is_template: toBool(ep.is_template),
+          is_demo: toBool(ep.is_demo),
+          supply_tier: supplyTier,
+          authority_score: String(toDouble(score?.authority_score) ?? 0),
+          host_fanout_score: String(toDouble(score?.host_fanout_score) ?? 0),
+          updated_at: toStr(ep.updated_at),
+        })
 
-        // On incremental updates for existing endpoints, clear old rels before re-creating to stay 100% idempotent
         if (!isFullReconcile && !newlyAddedEndpointIds.has(ep.id)) {
-          await tx.exec('MATCH (:Provider)-[r:OPERATES]->(e:Endpoint {id: $id}) DELETE r', { id: ep.id })
-          await tx.exec('MATCH (e:Endpoint {id: $id})-[r:IMPLEMENTS]->(:Capability) DELETE r', { id: ep.id })
-          await tx.exec('MATCH (e:Endpoint {id: $id})-[r:ACCEPTS]->(:Rail) DELETE r', { id: ep.id })
-          await tx.exec('MATCH (e:Endpoint {id: $id})-[r:HOSTED_ON]->(:Host) DELETE r', { id: ep.id })
+          existingIdsInSlice.push(ep.id)
         }
 
         const providerName = typeof ep.provider === 'string' ? ep.provider.trim() : ''
         if (providerName) {
-          await tx.exec(
-            'MATCH (p:Provider {name: $pname}), (e:Endpoint {id: $eid}) CREATE (p)-[:OPERATES]->(e)',
-            { pname: providerName, eid: ep.id }
-          )
+          operatesRows.push({ pname: providerName, eid: ep.id })
         }
 
         const caps = capabilitiesByServiceId.get(ep.id) || []
         for (const cap of caps) {
-          await tx.exec(
-            'MATCH (e:Endpoint {id: $eid}), (c:Capability {slug: $slug}) CREATE (e)-[:IMPLEMENTS {confidence: $conf, source: $src}]->(c)',
-            { eid: ep.id, slug: cap.capability_slug, conf: toDouble(cap.confidence) ?? 1.0, src: cap.source }
-          )
+          implementsRows.push({
+            eid: ep.id,
+            slug: cap.capability_slug,
+            conf: String(toDouble(cap.confidence) ?? 1.0),
+            src: cap.source,
+          })
         }
 
         const rails = mapProtocolToRails(ep.protocol)
         for (const railName of rails) {
-          await tx.exec(
-            'MATCH (e:Endpoint {id: $eid}), (r:Rail {name: $rname}) CREATE (e)-[:ACCEPTS {network: $net, asset: $asset, price_usd: $usd, price_sats: $sats}]->(r)',
-            {
-              eid: ep.id,
-              rname: railName,
-              net: toStr(text.payment_network),
-              asset: toStr(text.payment_asset),
-              usd: toDouble(text.price_usd),
-              sats: toInt64(text.price_sats),
-            }
-          )
+          acceptsRows.push({
+            eid: ep.id,
+            rname: railName,
+            net: toStr(text.payment_network),
+            asset: toStr(text.payment_asset),
+            usd: toDoubleStr(text.price_usd),
+            sats: toInt64(text.price_sats),
+          })
         }
 
         if (ep.hostname) {
+          hostedOnRows.push({ eid: ep.id, host: ep.hostname })
+        }
+      }
+
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec(
+          `UNWIND $rows AS row
+           MERGE (e:Endpoint {id: row.id})
+           SET e.name = row.name,
+               e.description = row.description,
+               e.url = row.url,
+               e.protocol = row.protocol,
+               e.hostname = row.hostname,
+               e.category = row.category,
+               e.health_status = row.health_status,
+               e.price_usd = CASE WHEN row.price_usd IS NULL THEN NULL ELSE CAST(row.price_usd AS DOUBLE) END,
+               e.price_sats = row.price_sats,
+               e.featured = row.featured,
+               e.domain_verified = row.domain_verified,
+               e.is_template = row.is_template,
+               e.is_demo = row.is_demo,
+               e.supply_tier = row.supply_tier,
+               e.authority_score = CAST(row.authority_score AS DOUBLE),
+               e.host_fanout_score = CAST(row.host_fanout_score AS DOUBLE),
+               e.updated_at = row.updated_at`,
+          { rows: endpointRows }
+        )
+
+        // On incremental updates for existing endpoints, clear old rels before re-creating to stay 100% idempotent
+        if (existingIdsInSlice.length > 0) {
+          await tx.exec('MATCH (:Provider)-[r:OPERATES]->(e:Endpoint) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
+          await tx.exec('MATCH (e:Endpoint)-[r:IMPLEMENTS]->(:Capability) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
+          await tx.exec('MATCH (e:Endpoint)-[r:ACCEPTS]->(:Rail) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
+          await tx.exec('MATCH (e:Endpoint)-[r:HOSTED_ON]->(:Host) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
+        }
+
+        if (operatesRows.length > 0) {
           await tx.exec(
-            'MATCH (e:Endpoint {id: $eid}), (h:Host {hostname: $host}) CREATE (e)-[:HOSTED_ON]->(h)',
-            { eid: ep.id, host: ep.hostname }
+            'UNWIND $rows AS row MATCH (p:Provider {name: row.pname}), (e:Endpoint {id: row.eid}) CREATE (p)-[:OPERATES]->(e)',
+            { rows: operatesRows }
           )
         }
-      }
-    })
-
-    if (i + BARRIER_BATCH_SIZE < endpointsToUpsert.length) {
-      await yieldEventLoop()
-    }
-  }
-
-  // 11. Upsert Outcomes and PROVEN_BY edges in bounded batches
-  if (outcomesToProject.length > 0) {
-    await runBatchedBarrier(store, outcomesToProject, BARRIER_BATCH_SIZE, async (tx, row) => {
-      const oid = toInt64(row.id)
-      await tx.exec(
-        `MERGE (o:Outcome {id: $id})
-         SET o.service_id = $service_id,
-             o.rail = $rail,
-             o.network = $network,
-             o.route = $route,
-             o.delivered = $delivered,
-             o.latency_ms = $latency_ms,
-             o.settled_sats = $settled_sats,
-             o.charged_usd = $charged_usd,
-             o.loss_sats = $loss_sats,
-             o.failure_reason = $failure_reason,
-             o.resolved_at = $resolved_at`,
-        {
-          id: oid,
-          service_id: toStr(row.service_id),
-          rail: toStr(row.rail),
-          network: toStr(row.network),
-          route: toStr(row.route),
-          delivered: toBool(row.delivered),
-          latency_ms: toInt64(row.latency_ms),
-          settled_sats: toInt64(row.settled_sats),
-          charged_usd: toDouble(row.charged_usd),
-          loss_sats: toInt64(row.loss_sats) ?? 0,
-          failure_reason: toStr(row.failure_reason),
-          resolved_at: toStr(row.resolved_at),
+        if (implementsRows.length > 0) {
+          await tx.exec(
+            'UNWIND $rows AS row MATCH (e:Endpoint {id: row.eid}), (c:Capability {slug: row.slug}) CREATE (e)-[:IMPLEMENTS {confidence: CAST(row.conf AS DOUBLE), source: row.src}]->(c)',
+            { rows: implementsRows }
+          )
         }
-      )
-
-      if (row.service_id && eligibleById.has(row.service_id)) {
-        if (!isFullReconcile) {
-          await tx.exec('MATCH (:Endpoint)-[r:PROVEN_BY]->(o:Outcome {id: $oid}) DELETE r', { oid })
+        if (acceptsRows.length > 0) {
+          await tx.exec(
+            'UNWIND $rows AS row MATCH (e:Endpoint {id: row.eid}), (r:Rail {name: row.rname}) CREATE (e)-[:ACCEPTS {network: row.net, asset: row.asset, price_usd: CASE WHEN row.usd IS NULL THEN NULL ELSE CAST(row.usd AS DOUBLE) END, price_sats: row.sats}]->(r)',
+            { rows: acceptsRows }
+          )
         }
-        await tx.exec(
-          'MATCH (e:Endpoint {id: $eid}), (o:Outcome {id: $oid}) CREATE (e)-[:PROVEN_BY]->(o)',
-          { eid: row.service_id, oid }
-        )
-      }
-    })
-  }
-
-  // On incremental runs, link existing outcomes for any newly added endpoints
-  if (!isFullReconcile && newlyAddedEndpointIds.size > 0) {
-    const newLinks = []
-    const projectedIds = new Set(outcomesToProject.map((o) => toInt64(o.id)))
-    for (const eid of newlyAddedEndpointIds) {
-      const oids = outcomesByServiceId.get(eid) || []
-      for (const oid of oids) {
-        if (!projectedIds.has(oid)) {
-          newLinks.push({ eid, oid })
+        if (hostedOnRows.length > 0) {
+          await tx.exec(
+            'UNWIND $rows AS row MATCH (e:Endpoint {id: row.eid}), (h:Host {hostname: row.host}) CREATE (e)-[:HOSTED_ON]->(h)',
+            { rows: hostedOnRows }
+          )
         }
-      }
-    }
-    if (newLinks.length > 0) {
-      await runBatchedBarrier(store, newLinks, BARRIER_BATCH_SIZE, async (tx, link) => {
-        await tx.exec(
-          'MATCH (e:Endpoint {id: $eid}), (o:Outcome {id: $oid}) CREATE (e)-[:PROVEN_BY]->(o)',
-          link
-        )
       })
-    }
-  }
 
-  // 12. Reconcile FALLBACK_FOR edges: (fallback:Endpoint {id: to_service_id})-[:FALLBACK_FOR]->(primary:Endpoint {id: from_service_id})
-  if (isFullReconcile) {
-    if (desiredFallbacks.length > 0) {
-      await runBatchedBarrier(store, desiredFallbacks, BARRIER_BATCH_SIZE, async (tx, edge) => {
-        await tx.exec(
-          'MATCH (fb:Endpoint {id: $fbId}), (e:Endpoint {id: $primaryId}) CREATE (fb)-[:FALLBACK_FOR {capability: $cap, priority: $prio, source: $src}]->(e)',
-          {
-            fbId: edge.to_service_id,
-            primaryId: edge.from_service_id,
-            cap: edge.capability_slug,
-            prio: toInt64(edge.priority) ?? 100,
-            src: edge.source,
+      if (i + BARRIER_BATCH_SIZE < endpointsToUpsert.length) {
+        await yieldEventLoop()
+      }
+    }
+    endpointsToUpsert = null
+    capabilitiesByServiceId = null
+
+    // 11. Upsert Outcomes and PROVEN_BY edges in bounded UNWIND batches
+    if (outcomesToProject.length > 0) {
+      for (let i = 0; i < outcomesToProject.length; i += BARRIER_BATCH_SIZE) {
+        checkShutdownAbort()
+        const slice = outcomesToProject.slice(i, i + BARRIER_BATCH_SIZE)
+        const outcomeRows = []
+        const provenRows = []
+        const linkedOutcomeIds = []
+
+        for (const row of slice) {
+          const oid = toInt64(row.id)
+          outcomeRows.push({
+            id: oid,
+            service_id: toStr(row.service_id),
+            rail: toStr(row.rail),
+            network: toStr(row.network),
+            route: toStr(row.route),
+            delivered: toBool(row.delivered),
+            latency_ms: toInt64(row.latency_ms),
+            settled_sats: toInt64(row.settled_sats),
+            charged_usd: toDoubleStr(row.charged_usd),
+            loss_sats: toInt64(row.loss_sats) ?? 0,
+            failure_reason: toStr(row.failure_reason),
+            resolved_at: toStr(row.resolved_at),
+          })
+          if (row.service_id && eligibleById.has(row.service_id)) {
+            provenRows.push({ eid: row.service_id, oid })
+            if (!isFullReconcile) linkedOutcomeIds.push(oid)
           }
-        )
-      })
+        }
+
+        await store.withWriteBarrier(async (tx) => {
+          await tx.exec(
+            `UNWIND $rows AS row
+             MERGE (o:Outcome {id: row.id})
+             SET o.service_id = row.service_id,
+                 o.rail = row.rail,
+                 o.network = row.network,
+                 o.route = row.route,
+                 o.delivered = row.delivered,
+                 o.latency_ms = row.latency_ms,
+                 o.settled_sats = row.settled_sats,
+                 o.charged_usd = CASE WHEN row.charged_usd IS NULL THEN NULL ELSE CAST(row.charged_usd AS DOUBLE) END,
+                 o.loss_sats = row.loss_sats,
+                 o.failure_reason = row.failure_reason,
+                 o.resolved_at = row.resolved_at`,
+            { rows: outcomeRows }
+          )
+          if (linkedOutcomeIds.length > 0) {
+            await tx.exec('MATCH (:Endpoint)-[r:PROVEN_BY]->(o:Outcome) WHERE o.id IN $ids DELETE r', { ids: linkedOutcomeIds })
+          }
+          if (provenRows.length > 0) {
+            await tx.exec(
+              'UNWIND $rows AS row MATCH (e:Endpoint {id: row.eid}), (o:Outcome {id: row.oid}) CREATE (e)-[:PROVEN_BY]->(o)',
+              { rows: provenRows }
+            )
+          }
+        })
+
+        if (i + BARRIER_BATCH_SIZE < outcomesToProject.length) {
+          await yieldEventLoop()
+        }
+      }
     }
-  } else {
-    const existingFbRows = await store.query(
-      'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(e:Endpoint) RETURN fb.id AS to_id, e.id AS from_id, r.capability AS cap, r.priority AS prio, r.source AS src'
+
+    // On incremental runs, link existing outcomes for any newly added endpoints
+    if (!isFullReconcile && newlyAddedEndpointIds.size > 0) {
+      const newLinks = []
+      const projectedIds = new Set(outcomesToProject.map((o) => toInt64(o.id)))
+      for (const eid of newlyAddedEndpointIds) {
+        const oids = outcomesByServiceId.get(eid) || []
+        for (const oid of oids) {
+          if (!projectedIds.has(oid)) {
+            newLinks.push({ eid, oid })
+          }
+        }
+      }
+      if (newLinks.length > 0) {
+        await runBatchedUnwind(
+          store,
+          newLinks,
+          BARRIER_BATCH_SIZE,
+          'UNWIND $rows AS row MATCH (e:Endpoint {id: row.eid}), (o:Outcome {id: row.oid}) CREATE (e)-[:PROVEN_BY]->(o)'
+        )
+      }
+    }
+    outcomesToProject = null
+    outcomesByServiceId = null
+
+    // 12. Reconcile FALLBACK_FOR edges in bounded UNWIND batches & primary-ID chunks (never materializes all ~500k edges at once)
+    const fallbackCreateCypher =
+      'UNWIND $rows AS row MATCH (fb:Endpoint {id: row.fbId}), (e:Endpoint {id: row.primaryId}) CREATE (fb)-[:FALLBACK_FOR {capability: row.cap, priority: row.prio, source: row.src}]->(e)'
+    const mapFallbackEdge = (edge) => ({
+      fbId: edge.to_service_id,
+      primaryId: edge.from_service_id,
+      cap: edge.capability_slug,
+      prio: toInt64(edge.priority) ?? 100,
+      src: edge.source,
+    })
+
+    if (isFullReconcile) {
+      if (desiredFallbacks.length > 0) {
+        await runBatchedUnwind(store, desiredFallbacks, FALLBACK_BATCH_SIZE, fallbackCreateCypher, mapFallbackEdge)
+      }
+      desiredFallbacks = null
+    } else {
+      const desiredByPrimary = new Map()
+      for (let i = 0; i < desiredFallbacks.length; i++) {
+        const edge = desiredFallbacks[i]
+        let map = desiredByPrimary.get(edge.from_service_id)
+        if (!map) {
+          map = new Map()
+          desiredByPrimary.set(edge.from_service_id, map)
+        }
+        map.set(`${edge.to_service_id}\0${edge.capability_slug}`, edge)
+        if ((i + 1) % JS_YIELD_STRIDE === 0) {
+          await yieldEventLoop()
+          checkShutdownAbort()
+        }
+      }
+      desiredFallbacks = null
+
+      const primaryIds = [...eligibleById.keys()]
+      for (let i = 0; i < primaryIds.length; i += FALLBACK_RECONCILE_PRIMARY_CHUNK) {
+        checkShutdownAbort()
+        const chunkIds = primaryIds.slice(i, i + FALLBACK_RECONCILE_PRIMARY_CHUNK)
+        const existingChunkRows = await store.query(
+          'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(e:Endpoint) WHERE e.id IN $primaryIds RETURN fb.id AS to_id, e.id AS from_id, r.capability AS cap, r.priority AS prio, r.source AS src',
+          { primaryIds: chunkIds }
+        )
+
+        const existingByPrimary = new Map()
+        for (const r of existingChunkRows) {
+          let map = existingByPrimary.get(r.from_id)
+          if (!map) {
+            map = new Map()
+            existingByPrimary.set(r.from_id, map)
+          }
+          map.set(`${r.to_id}\0${r.cap}`, r)
+        }
+
+        const fbToDelete = []
+        const fbToCreate = []
+
+        for (const pid of chunkIds) {
+          const existingMap = existingByPrimary.get(pid)
+          const desiredMap = desiredByPrimary.get(pid)
+
+          if (existingMap) {
+            for (const [subKey, r] of existingMap.entries()) {
+              const desired = desiredMap?.get(subKey)
+              if (!desired || Number(r.prio) !== desired.priority || r.src !== desired.source) {
+                fbToDelete.push({ fromId: r.from_id, toId: r.to_id, cap: r.cap })
+              }
+            }
+          }
+
+          if (desiredMap) {
+            for (const [subKey, desired] of desiredMap.entries()) {
+              const existing = existingMap?.get(subKey)
+              if (!existing || Number(existing.prio) !== desired.priority || existing.src !== desired.source) {
+                fbToCreate.push(desired)
+              }
+            }
+          }
+        }
+
+        if (fbToDelete.length > 0) {
+          await runBatchedUnwind(
+            store,
+            fbToDelete,
+            FALLBACK_BATCH_SIZE,
+            'UNWIND $rows AS row MATCH (fb:Endpoint {id: row.toId})-[r:FALLBACK_FOR]->(e:Endpoint {id: row.fromId}) WHERE r.capability = row.cap DELETE r'
+          )
+        }
+        if (fbToCreate.length > 0) {
+          await runBatchedUnwind(store, fbToCreate, FALLBACK_BATCH_SIZE, fallbackCreateCypher, mapFallbackEdge)
+        }
+
+        if (i + FALLBACK_RECONCILE_PRIMARY_CHUNK < primaryIds.length) {
+          await yieldEventLoop()
+        }
+      }
+      desiredByPrimary.clear()
+    }
+
+    // 13. Prune orphaned Provider, Capability, Host, Rail nodes on incremental runs using batched IN $ids deletes
+    if (!isFullReconcile) {
+      const pruneTargets = [
+        { label: 'Provider', pk: 'name', expected: expectedProviders },
+        { label: 'Capability', pk: 'slug', expected: capabilityLabels },
+        { label: 'Host', pk: 'hostname', expected: hostFanoutMap },
+        { label: 'Rail', pk: 'name', expected: expectedRails },
+      ]
+      for (const { label, pk, expected } of pruneTargets) {
+        checkShutdownAbort()
+        const rows = await store.query(`MATCH (n:${label}) RETURN n.${pk} AS k`)
+        const stale = rows.map((r) => r.k).filter((k) => k !== null && k !== undefined && !expected.has(k))
+        if (stale.length > 0) {
+          await detachDeleteKeysInBatches(store, label, pk, stale)
+        }
+      }
+    }
+
+    // 14. Upsert graph_endpoint_scores in SQLite in bounded chunked txns, skipping unchanged rows & pruning stale ones
+    const existingScores = new Map()
+    await readChunkedRows(
+      database,
+      'graph_endpoint_scores',
+      'service_id, authority_score, host_fanout_score, is_template_cluster',
+      null,
+      chunkSize,
+      (row) => {
+        existingScores.set(row.service_id, row)
+      }
     )
-    const existingFbMap = new Map()
-    for (const r of existingFbRows) {
-      const key = `${r.from_id}\0${r.to_id}\0${r.cap}`
-      existingFbMap.set(key, r)
-    }
 
-    const fbToDelete = []
-    for (const [key, r] of existingFbMap.entries()) {
-      const desired = desiredFallbackMap.get(key)
-      if (!desired || Number(r.prio) !== desired.priority || r.src !== desired.source) {
-        fbToDelete.push({ fromId: r.from_id, toId: r.to_id, cap: r.cap })
-      }
-    }
-
-    const fbToCreate = []
-    for (const [key, desired] of desiredFallbackMap.entries()) {
-      const existing = existingFbMap.get(key)
-      if (!existing || Number(existing.prio) !== desired.priority || existing.src !== desired.source) {
-        fbToCreate.push(desired)
-      }
-    }
-
-    if (fbToDelete.length > 0) {
-      await runBatchedBarrier(store, fbToDelete, BARRIER_BATCH_SIZE, async (tx, item) => {
-        await tx.exec(
-          'MATCH (fb:Endpoint {id: $toId})-[r:FALLBACK_FOR]->(e:Endpoint {id: $fromId}) WHERE r.capability = $cap DELETE r',
-          item
-        )
-      })
-    }
-    if (fbToCreate.length > 0) {
-      await runBatchedBarrier(store, fbToCreate, BARRIER_BATCH_SIZE, async (tx, edge) => {
-        await tx.exec(
-          'MATCH (fb:Endpoint {id: $fbId}), (e:Endpoint {id: $primaryId}) CREATE (fb)-[:FALLBACK_FOR {capability: $cap, priority: $prio, source: $src}]->(e)',
-          {
-            fbId: edge.to_service_id,
-            primaryId: edge.from_service_id,
-            cap: edge.capability_slug,
-            prio: toInt64(edge.priority) ?? 100,
-            src: edge.source,
-          }
-        )
-      })
-    }
-  }
-
-  // 13. Prune orphaned Provider, Capability, Host, Rail nodes on incremental runs
-  if (!isFullReconcile) {
-    const pruneTargets = [
-      { label: 'Provider', pk: 'name', expected: expectedProviders },
-      { label: 'Capability', pk: 'slug', expected: capabilityLabels },
-      { label: 'Host', pk: 'hostname', expected: hostFanoutMap },
-      { label: 'Rail', pk: 'name', expected: expectedRails },
-    ]
-    for (const { label, pk, expected } of pruneTargets) {
-      const rows = await store.query(`MATCH (n:${label}) RETURN n.${pk} AS k`)
-      const stale = rows.map((r) => r.k).filter((k) => k !== null && k !== undefined && !expected.has(k))
-      if (stale.length > 0) {
-        await runBatchedBarrier(store, stale, BARRIER_BATCH_SIZE, async (tx, key) => {
-          await tx.exec(`MATCH (n:${label} {${pk}: $k}) DETACH DELETE n`, { k: key })
+    const scoresToUpsert = []
+    let scoreScanIdx = 0
+    for (const [serviceId, score] of finalScores.entries()) {
+      const prev = existingScores.get(serviceId)
+      const clusterInt = score.is_template_cluster ? 1 : 0
+      if (
+        !prev ||
+        Math.abs((Number(prev.authority_score) || 0) - score.authority_score) > SCORE_EPSILON ||
+        Math.abs((Number(prev.host_fanout_score) || 0) - score.host_fanout_score) > SCORE_EPSILON ||
+        Number(prev.is_template_cluster) !== clusterInt
+      ) {
+        scoresToUpsert.push({
+          service_id: serviceId,
+          authority_score: score.authority_score,
+          host_fanout_score: score.host_fanout_score,
+          is_template_cluster: clusterInt,
         })
       }
+      scoreScanIdx += 1
+      if (scoreScanIdx % JS_YIELD_STRIDE === 0) {
+        await yieldEventLoop()
+        checkShutdownAbort()
+      }
     }
-  }
 
-  // 14. Upsert graph_endpoint_scores in SQLite in bounded chunked txns, skipping unchanged rows & pruning stale ones
-  const existingScores = new Map()
-  await readChunkedRows(
-    database,
-    'graph_endpoint_scores',
-    'service_id, authority_score, host_fanout_score, is_template_cluster',
-    null,
-    chunkSize,
-    (row) => {
-      existingScores.set(row.service_id, row)
+    const scoresToDelete = []
+    let scoreDelIdx = 0
+    for (const serviceId of existingScores.keys()) {
+      if (!eligibleById.has(serviceId)) {
+        scoresToDelete.push(serviceId)
+      }
+      scoreDelIdx += 1
+      if (scoreDelIdx % JS_YIELD_STRIDE === 0) {
+        await yieldEventLoop()
+        checkShutdownAbort()
+      }
     }
-  )
+    existingScores.clear()
 
-  const scoresToUpsert = []
-  for (const [serviceId, score] of finalScores.entries()) {
-    const prev = existingScores.get(serviceId)
-    const clusterInt = score.is_template_cluster ? 1 : 0
-    if (
-      prev &&
-      Math.abs((Number(prev.authority_score) || 0) - score.authority_score) <= SCORE_EPSILON &&
-      Math.abs((Number(prev.host_fanout_score) || 0) - score.host_fanout_score) <= SCORE_EPSILON &&
-      Number(prev.is_template_cluster) === clusterInt
-    ) {
-      continue
+    const scoreWriteBatch = Math.min(chunkSize, SQLITE_SCORE_WRITE_BATCH)
+    if (scoresToUpsert.length > 0) {
+      const upsertScoreStmt = database.prepare(`
+        INSERT INTO graph_endpoint_scores (service_id, authority_score, host_fanout_score, is_template_cluster, updated_at)
+        VALUES (@service_id, @authority_score, @host_fanout_score, @is_template_cluster, datetime('now'))
+        ON CONFLICT(service_id) DO UPDATE SET
+          authority_score = excluded.authority_score,
+          host_fanout_score = excluded.host_fanout_score,
+          is_template_cluster = excluded.is_template_cluster,
+          updated_at = datetime('now')
+      `)
+      const upsertBatchTxn = database.transaction((batch) => {
+        for (const row of batch) upsertScoreStmt.run(row)
+      })
+      for (let i = 0; i < scoresToUpsert.length; i += scoreWriteBatch) {
+        checkShutdownAbort()
+        upsertBatchTxn(scoresToUpsert.slice(i, i + scoreWriteBatch))
+        await yieldEventLoop()
+      }
     }
-    scoresToUpsert.push({
-      service_id: serviceId,
-      authority_score: score.authority_score,
-      host_fanout_score: score.host_fanout_score,
-      is_template_cluster: clusterInt,
-    })
-  }
 
-  const scoresToDelete = []
-  for (const serviceId of existingScores.keys()) {
-    if (!eligibleById.has(serviceId)) {
-      scoresToDelete.push(serviceId)
+    if (scoresToDelete.length > 0) {
+      const deleteScoreStmt = database.prepare('DELETE FROM graph_endpoint_scores WHERE service_id = ?')
+      const deleteBatchTxn = database.transaction((batch) => {
+        for (const id of batch) deleteScoreStmt.run(id)
+      })
+      for (let i = 0; i < scoresToDelete.length; i += scoreWriteBatch) {
+        checkShutdownAbort()
+        deleteBatchTxn(scoresToDelete.slice(i, i + scoreWriteBatch))
+        await yieldEventLoop()
+      }
     }
-  }
 
-  if (scoresToUpsert.length > 0) {
-    const upsertScoreStmt = database.prepare(`
-      INSERT INTO graph_endpoint_scores (service_id, authority_score, host_fanout_score, is_template_cluster, updated_at)
-      VALUES (@service_id, @authority_score, @host_fanout_score, @is_template_cluster, datetime('now'))
-      ON CONFLICT(service_id) DO UPDATE SET
-        authority_score = excluded.authority_score,
-        host_fanout_score = excluded.host_fanout_score,
-        is_template_cluster = excluded.is_template_cluster,
-        updated_at = datetime('now')
+    // 15. Persist sync_state watermarks ONLY AFTER all LadybugDB writes, CHECKPOINT barriers, and SQLite score writes succeed
+    checkShutdownAbort()
+    const nowIso = new Date().toISOString()
+    const upsertWatermark = database.prepare(`
+      INSERT INTO sync_state (key, value, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
     `)
-    const upsertBatchTxn = database.transaction((batch) => {
-      for (const row of batch) upsertScoreStmt.run(row)
-    })
-    for (let i = 0; i < scoresToUpsert.length; i += chunkSize) {
-      upsertBatchTxn(scoresToUpsert.slice(i, i + chunkSize))
-      await yieldEventLoop()
-    }
-  }
-
-  if (scoresToDelete.length > 0) {
-    const deleteScoreStmt = database.prepare('DELETE FROM graph_endpoint_scores WHERE service_id = ?')
-    const deleteBatchTxn = database.transaction((batch) => {
-      for (const id of batch) deleteScoreStmt.run(id)
-    })
-    for (let i = 0; i < scoresToDelete.length; i += chunkSize) {
-      deleteBatchTxn(scoresToDelete.slice(i, i + chunkSize))
-      await yieldEventLoop()
-    }
-  }
-
-  // 15. Persist sync_state watermarks ONLY AFTER all LadybugDB writes, CHECKPOINT barriers, and SQLite score writes succeed
-  const nowIso = new Date().toISOString()
-  const upsertWatermark = database.prepare(`
-    INSERT INTO sync_state (key, value, updated_at)
-    VALUES (?, ?, datetime('now'))
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
-  `)
-  database.transaction(() => {
-    upsertWatermark.run(WATERMARK_SERVICE_UPDATED_AT, maxServiceUpdatedAt)
-    upsertWatermark.run(WATERMARK_OUTCOME_SEQ, String(maxOutcomeSeq))
-    upsertWatermark.run(WATERMARK_OUTCOME_ID, String(maxOutcomeId))
-    if (isFullReconcile) {
-      upsertWatermark.run(WATERMARK_FULL_SYNC_AT, nowIso)
-    }
-  })()
+    database.transaction(() => {
+      upsertWatermark.run(WATERMARK_SERVICE_UPDATED_AT, maxServiceUpdatedAt)
+      upsertWatermark.run(WATERMARK_OUTCOME_SEQ, String(maxOutcomeSeq))
+      upsertWatermark.run(WATERMARK_OUTCOME_ID, String(maxOutcomeId))
+      upsertWatermark.run(WATERMARK_SOURCE_FINGERPRINT, sourceFingerprint)
+      upsertWatermark.run(WATERMARK_CAPABILITIES_FINGERPRINT, capabilitiesFingerprint)
+      if (isFullReconcile) {
+        upsertWatermark.run(WATERMARK_FULL_SYNC_AT, nowIso)
+      }
+    })()
 
     const counts = await queryGraphCounts(store)
     return { ...counts, full: isFullReconcile, scores_written: scoresToUpsert.length, scores_pruned: scoresToDelete.length }
@@ -1024,6 +1466,9 @@ export async function syncGraphOnce({
   if (!graphStore && !LADYBUG_AVAILABLE) {
     return { ok: true, skipped: true, reason: 'unavailable' }
   }
+  if (shutdownRequested) {
+    return { ok: false, aborted: true, error: 'Shutdown requested' }
+  }
 
   return runExclusive(
     GRAPH_SYNC_JOB_NAME,
@@ -1031,6 +1476,7 @@ export async function syncGraphOnce({
       const started = Date.now()
       telemetry.syncing = true
       try {
+        checkShutdownAbort()
         let store = graphStore
         let managedPath = null
 
@@ -1041,13 +1487,20 @@ export async function syncGraphOnce({
             managedPath = opened.dbPath
           } catch (openErr) {
             const targetPath = resolveGraphDbPath(undefined, env)
-            if (targetPath !== ':memory:' && CORRUPTION_ERROR_PATTERN.test(String(openErr?.message || openErr))) {
+            if (isLockContentionError(openErr)) {
+              console.warn(`[graph-sync] Graph store locked by another process (${sanitizeGraphError(openErr)}); will retry next tick`)
+              throw openErr
+            }
+            if (targetPath !== ':memory:' && isRecoverableCorruptionError(openErr)) {
               console.warn(`[graph-sync] Managed store open failed (${sanitizeGraphError(openErr)}); rebuilding from SQLite...`)
               rebuilding = true
               telemetry.ready = false
               try {
                 await closeManagedGraphStore()
-                store = await rebuildGraphStore(targetPath, { bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB })
+                store = await rebuildGraphStore(targetPath, {
+                  bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB,
+                  env,
+                })
                 managedStore = store
                 managedStorePath = targetPath
                 managedPath = targetPath
@@ -1077,14 +1530,17 @@ export async function syncGraphOnce({
             !graphStore &&
             managedPath &&
             managedPath !== ':memory:' &&
-            CORRUPTION_ERROR_PATTERN.test(String(projErr?.message || projErr))
+            isRecoverableCorruptionError(projErr)
           ) {
             console.warn(`[graph-sync] Corruption/IO error during sync (${sanitizeGraphError(projErr)}); rebuilding managed store...`)
             rebuilding = true
             telemetry.ready = false
             try {
               await closeManagedGraphStore()
-              const rebuilt = await rebuildGraphStore(managedPath, { bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB })
+              const rebuilt = await rebuildGraphStore(managedPath, {
+                bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB,
+                env,
+              })
               if (!rebuilt) throw projErr
               managedStore = rebuilt
               managedStorePath = managedPath
@@ -1119,6 +1575,10 @@ export async function syncGraphOnce({
           ...result,
         }
       } catch (err) {
+        if (err?.code === 'GRAPH_SYNC_ABORTED') {
+          telemetry.last_sync_duration_ms = Date.now() - started
+          return { ok: false, aborted: true, error: 'Shutdown requested' }
+        }
         const sanitized = sanitizeGraphError(err)
         telemetry.last_error = sanitized
         telemetry.last_sync_duration_ms = Date.now() - started
