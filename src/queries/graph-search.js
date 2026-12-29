@@ -792,14 +792,14 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, maxPerPrimary 
     }
   }
 
-  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(primary)
+  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p)
   const hopLimit = Math.min(2000, Math.max(primaryIds.length * 10, 100))
   const hop1 = await store.query(
-    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(primary:Endpoint)
-     WHERE primary.id IN $ids AND fb.id <> primary.id
+    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint)
+     WHERE p.id IN $ids AND fb.id <> p.id
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN primary.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS source
+     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS src
      LIMIT ${hopLimit}`,
     { ids: primaryIds }
   )
@@ -809,18 +809,18 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, maxPerPrimary 
       r.fb_id,
       1,
       Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
-      r.source || 'derived',
+      r.src || 'derived',
       Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
     )
   }
 
-  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(primary)
+  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p)
   const hop2 = await store.query(
-    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(primary:Endpoint)
-     WHERE primary.id IN $ids AND fb.id <> primary.id AND mid.id <> primary.id
+    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint)
+     WHERE p.id IN $ids AND fb.id <> p.id AND mid.id <> p.id
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN primary.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS source
+     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS src
      LIMIT ${hopLimit}`,
     { ids: primaryIds }
   )
@@ -832,7 +832,7 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, maxPerPrimary 
       r.fb_id,
       2,
       p1 + p2,
-      r.source || 'derived',
+      r.src || 'derived',
       Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
     )
   }
@@ -1092,14 +1092,14 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
     }
   }
 
-  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(primary)
+  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p)
   const hopLimit = Math.min(200, Math.max(limit * 4, 50))
   const hop1 = await store.query(
-    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(primary:Endpoint {id: $serviceId})
+    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
      WHERE fb.id <> $serviceId
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN fb.id AS id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS source
+     RETURN fb.id AS id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS src
      LIMIT ${hopLimit}`,
     { serviceId }
   )
@@ -1108,18 +1108,18 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
       r.id,
       1,
       Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
-      r.source || 'derived',
+      r.src || 'derived',
       Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
     )
   }
 
-  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(primary)
+  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p)
   const hop2 = await store.query(
-    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(primary:Endpoint {id: $serviceId})
+    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
      WHERE fb.id <> $serviceId AND mid.id <> $serviceId
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN fb.id AS id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS source
+     RETURN fb.id AS id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS src
      LIMIT ${hopLimit}`,
     { serviceId }
   )
@@ -1130,7 +1130,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
       r.id,
       2,
       p1 + p2,
-      r.source || 'derived',
+      r.src || 'derived',
       Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
     )
   }
@@ -1138,7 +1138,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
   // If fewer than limit, supplement with shared-Capability healthy non-template siblings across distinct hosts/rails
   if (rawMap.size < limit) {
     const capRows = await store.query(
-      `MATCH (primary:Endpoint {id: $serviceId})-[:IMPLEMENTS]->(c:Capability)
+      `MATCH (p:Endpoint {id: $serviceId})-[:IMPLEMENTS]->(c:Capability)
        RETURN c.slug AS slug
        LIMIT 10`,
       { serviceId }

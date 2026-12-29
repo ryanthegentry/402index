@@ -675,6 +675,8 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
         recorded.push({ cypher, params })
         assert.match(cypher, /\bLIMIT\s+\d+\b/, `Cypher must have integer literal LIMIT: ${cypher}`)
         assert.ok(!cypher.includes('is_template_cluster'), `Cypher must never reference e.is_template_cluster: ${cypher}`)
+        assert.ok(!/\(\s*primary\s*:/i.test(cypher), `Cypher must not use reserved keyword 'primary' as a node variable: ${cypher}`)
+        assert.ok(!/\bAS\s+source\b/i.test(cypher), `Cypher must not use 'source' as an unquoted alias: ${cypher}`)
         if (params !== undefined) {
           for (const [k, v] of Object.entries(params)) {
             assert.notEqual(v, undefined, `Param $${k} must not be undefined`)
@@ -685,10 +687,10 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
           return [{ id: 'ep-verified', delivered: true, loss_sats: 0 }]
         }
         if (cypher.includes('[r1:FALLBACK_FOR]->(mid:Endpoint)')) {
-          return [{ primary_id: 'ep-verified', fb_id: 'ep-hop2', id: 'ep-hop2', authority_score: 0.6, p1: 10, p2: 20, source: 'explicit' }]
+          return [{ primary_id: 'ep-verified', fb_id: 'ep-hop2', id: 'ep-hop2', authority_score: 0.6, p1: 10, p2: 20, src: 'explicit' }]
         }
-        if (cypher.includes('[r:FALLBACK_FOR]->(primary:Endpoint')) {
-          return [{ primary_id: 'ep-verified', fb_id: 'ep-unverified-both', id: 'ep-unverified-both', authority_score: 0.7, priority: 10, source: 'explicit' }]
+        if (cypher.includes('[r:FALLBACK_FOR]->(p:Endpoint')) {
+          return [{ primary_id: 'ep-verified', fb_id: 'ep-unverified-both', id: 'ep-unverified-both', authority_score: 0.7, priority: 10, src: 'explicit' }]
         }
         if (cypher.includes('[:IMPLEMENTS]->(c:Capability)') && cypher.includes('e.id IN $ids')) {
           return [{ id: 'ep-verified', slug: 'finance-pricing' }]
@@ -716,6 +718,17 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
       assert.equal(disc.source, 'graph')
       assert.equal(disc.degraded_reason, null)
       assert.ok(recorded.some((r) => r.cypher.includes('OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)')))
+
+      const cap = await getCapabilityRoutes({
+        graphStore: mockStore,
+        db: testDb,
+        slug: 'finance-pricing',
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(cap.source, 'graph')
+      assert.equal(cap.degraded_reason, null)
+      assert.ok(cap.routes.length >= 1)
+      assert.ok(cap.routes[0].fallbacks.some((f) => f.id === 'ep-unverified-both' && f.hops === 1))
 
       const fb = await getServiceFallbacks({
         graphStore: mockStore,
