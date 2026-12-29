@@ -14,6 +14,8 @@ export const DEFAULT_RESTIC_CACHE_DIR = '/tmp/restic-cache'
 export const RESTIC_HOST = '402index'
 export const RESTIC_TAG = '402index'
 export const MIN_TMP_HEADROOM_BYTES = 512 * 1024 * 1024 // 512 MiB
+export const BACKUP_STALE_HOURS = 36
+export const BACKUP_STALE_MS = BACKUP_STALE_HOURS * 3_600_000
 
 const MAX_TIMER_MS = 2_147_483_647
 const MAX_CAPTURE_BYTES = 64 * 1024
@@ -59,6 +61,7 @@ const EMPTY_PERSISTED_STATUS = {
   last_lock_held_ms: null,
   last_snapshot_id: null,
   last_backup_error: null,
+  consecutive_failures: 0,
   last_verify_at: null,
   last_verify_attempt_at: null,
   last_verify_ok: null,
@@ -127,6 +130,72 @@ export function buildResticEnv(env = process.env, { cacheDir = DEFAULT_RESTIC_CA
   return childEnv
 }
 
+function addSecretToken(secretValues, val, minLen = 1) {
+  if (typeof val !== 'string') return
+  const trimmed = val.trim()
+  if (trimmed.length < minLen) return
+  if (val.length >= minLen) secretValues.add(val)
+  secretValues.add(trimmed)
+  try {
+    if (val.length >= minLen) secretValues.add(encodeURIComponent(val))
+    secretValues.add(encodeURIComponent(trimmed))
+  } catch {}
+}
+
+function addRepoRedactionTokens(repo, secretValues) {
+  if (typeof repo !== 'string') return
+  const trimmed = repo.trim()
+  if (!trimmed || !REMOTE_REPO_SCHEME.test(trimmed)) return
+
+  const stripped = trimmed.replace(/^(?:s3|sftp|rest|b2|azure|gs|rclone):/i, '')
+  if (stripped && stripped !== trimmed) {
+    addSecretToken(secretValues, stripped, 3)
+  }
+
+  let parsed = null
+  try {
+    if (/^https?:\/\//i.test(stripped)) {
+      parsed = new URL(stripped)
+    } else if (stripped && !stripped.startsWith('/') && stripped.includes('/')) {
+      parsed = new URL(`https://${stripped}`)
+    }
+  } catch {}
+
+  if (!parsed) return
+
+  if (parsed.username) {
+    addSecretToken(secretValues, parsed.username, 1)
+    try { addSecretToken(secretValues, decodeURIComponent(parsed.username), 1) } catch {}
+  }
+  if (parsed.password) {
+    addSecretToken(secretValues, parsed.password, 1)
+    try { addSecretToken(secretValues, decodeURIComponent(parsed.password), 1) } catch {}
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  if (parsed.origin && parsed.origin !== 'null') {
+    addSecretToken(secretValues, `${parsed.origin}${parsed.pathname}`, 3)
+    addSecretToken(secretValues, `${parsed.origin}${cleanPath}`, 3)
+    addSecretToken(secretValues, parsed.origin, 3)
+  }
+  if (parsed.host) {
+    addSecretToken(secretValues, `${parsed.host}${parsed.pathname}`, 3)
+    addSecretToken(secretValues, `${parsed.host}${cleanPath}`, 3)
+    addSecretToken(secretValues, parsed.host, 3)
+  }
+  if (parsed.hostname) {
+    addSecretToken(secretValues, `${parsed.hostname}${parsed.pathname}`, 3)
+    addSecretToken(secretValues, `${parsed.hostname}${cleanPath}`, 3)
+    addSecretToken(secretValues, parsed.hostname, 3)
+  }
+
+  const firstSeg = parsed.pathname.split('/').filter(Boolean)[0]
+  if (firstSeg) {
+    addSecretToken(secretValues, firstSeg, 3)
+    try { addSecretToken(secretValues, decodeURIComponent(firstSeg), 3) } catch {}
+  }
+}
+
 export function sanitizeBackupText(input, env = {}, maxLen = 500) {
   let text = String(input ?? '')
   const source = env || {}
@@ -136,15 +205,11 @@ export function sanitizeBackupText(input, env = {}, maxLen = 500) {
   for (const key of SECRET_ENV_KEYS) {
     const val = source[key]
     if (typeof val === 'string' && val.trim().length > 0) {
-      secretValues.add(val)
-      const trimmed = val.trim()
-      secretValues.add(trimmed)
-      try {
-        secretValues.add(encodeURIComponent(val))
-        secretValues.add(encodeURIComponent(trimmed))
-      } catch {}
+      addSecretToken(secretValues, val, 1)
     }
   }
+  addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues)
+
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length)
   for (const secret of sortedSecrets) {
     if (secret.length > 0) {
@@ -212,6 +277,9 @@ function readPersistedStatus(database) {
     for (const key of PERSISTED_STATUS_KEYS) {
       if (key in parsed) result[key] = parsed[key]
     }
+    if (!Number.isInteger(result.consecutive_failures) || result.consecutive_failures < 0) {
+      result.consecutive_failures = 0
+    }
     return result
   } catch {
     return { ...EMPTY_PERSISTED_STATUS }
@@ -249,6 +317,80 @@ export function getBackupStatus({ database = db, env = process.env } = {}) {
     running: isJobRunning(BACKUP_JOB_NAME),
     error: configError,
     ...persisted,
+  }
+}
+
+const EMPTY_PUBLIC_BACKUP_STATUS = Object.freeze({
+  enabled: false,
+  in_progress: false,
+  last_success_at: null,
+  age_hours: null,
+  stale: false,
+  last_lock_ms: null,
+  last_bytes: null,
+  last_snapshot_id: null,
+  last_error: null,
+  consecutive_failures: 0,
+  last_verify_at: null,
+  last_verify_ok: null,
+})
+
+export function getPublicBackupStatus({ database = db, env = process.env, now = Date.now } = {}) {
+  try {
+    const config = readBackupConfig(env)
+    const persisted = readPersistedStatus(database)
+    const nowMsRaw = typeof now === 'function' ? Number(now()) : Date.now()
+    const nowMs = Number.isFinite(nowMsRaw) ? nowMsRaw : Date.now()
+
+    const lastSuccessAt = typeof persisted.last_backup_at === 'string' ? persisted.last_backup_at : null
+    const lastSuccessMs = lastSuccessAt ? Date.parse(lastSuccessAt) : NaN
+    let ageHours = null
+    let stale = false
+
+    if (Number.isFinite(lastSuccessMs)) {
+      const rawAgeMs = nowMs - lastSuccessMs
+      const rounded = Math.round((Math.max(0, rawAgeMs) / 3_600_000) * 100) / 100
+      ageHours = Number.isFinite(rounded) ? rounded : null
+      stale = config.enabled ? rawAgeMs > BACKUP_STALE_MS : false
+    } else {
+      ageHours = null
+      stale = config.enabled
+    }
+
+    let lastError = null
+    if (config.enabled && !config.configured) {
+      lastError = 'Backup enabled but not configured'
+    } else {
+      const rawErr = persisted.last_backup_error || persisted.last_verify_error || null
+      if (typeof rawErr === 'string' && rawErr.trim().length > 0) {
+        if (/^Missing required backup env vars:/i.test(rawErr.trim())) {
+          lastError = 'Backup enabled but not configured'
+        } else {
+          lastError = sanitizeBackupText(rawErr, env) || null
+        }
+      }
+    }
+
+    return {
+      enabled: config.enabled,
+      in_progress: isJobRunning(BACKUP_JOB_NAME),
+      last_success_at: lastSuccessAt,
+      age_hours: ageHours,
+      stale,
+      last_lock_ms: typeof persisted.last_lock_held_ms === 'number' && Number.isFinite(persisted.last_lock_held_ms)
+        ? persisted.last_lock_held_ms
+        : null,
+      last_bytes: typeof persisted.last_backup_bytes === 'number' && Number.isFinite(persisted.last_backup_bytes)
+        ? persisted.last_backup_bytes
+        : null,
+      last_snapshot_id: typeof persisted.last_snapshot_id === 'string' ? persisted.last_snapshot_id : null,
+      last_error: lastError,
+      consecutive_failures: persisted.consecutive_failures,
+      last_verify_at: typeof persisted.last_verify_at === 'string' ? persisted.last_verify_at : null,
+      last_verify_ok: typeof persisted.last_verify_ok === 'boolean' ? persisted.last_verify_ok : null,
+    }
+  } catch {
+    return { ...EMPTY_PUBLIC_BACKUP_STATUS }
   }
 }
 
@@ -437,10 +579,12 @@ export async function runBackup({
   if (!config.configured) {
     const msg = recordMisconfigured(database, config.missingEnv, env)
     const nowIso = new Date(now()).toISOString()
+    const prevFailures = readPersistedStatus(database).consecutive_failures
     persistStatusPatch(database, {
       last_backup_attempt_at: nowIso,
       last_backup_ok: false,
       last_backup_error: sanitizeBackupText(msg, env),
+      consecutive_failures: prevFailures + 1,
       updated_at: nowIso,
     }, env)
     return { ok: false, error: msg }
@@ -546,6 +690,7 @@ export async function runBackup({
         last_lock_held_ms: snapshotMeta?.lockHeldMs ?? null,
         last_snapshot_id: snapshotId,
         last_backup_error: null,
+        consecutive_failures: 0,
         updated_at: completedAt,
       }, env)
 
@@ -573,11 +718,13 @@ export async function runBackup({
       const sanitizedError = sanitizeBackupText(err?.message || String(err), env)
 
       console.error(`[backup] Backup failed: ${sanitizedError}`)
+      const prevFailures = readPersistedStatus(database).consecutive_failures
       persistStatusPatch(database, {
         last_backup_attempt_at: attemptAt,
         last_backup_ok: false,
         last_backup_duration_ms: durationMs,
         last_backup_error: sanitizedError,
+        consecutive_failures: prevFailures + 1,
         updated_at: failedAt,
       }, env)
       recordSchedulerEvent(database, {

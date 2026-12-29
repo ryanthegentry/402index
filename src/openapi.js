@@ -270,6 +270,23 @@ export const openapiSpec = {
                     misses: { type: 'integer' },
                   },
                 },
+                backup: {
+                  type: 'object',
+                  properties: {
+                    enabled: { type: 'boolean' },
+                    in_progress: { type: 'boolean' },
+                    last_success_at: { type: ['string', 'null'], format: 'date-time' },
+                    age_hours: { type: ['number', 'null'] },
+                    stale: { type: 'boolean' },
+                    last_lock_ms: { type: ['integer', 'null'] },
+                    last_bytes: { type: ['integer', 'null'] },
+                    last_snapshot_id: { type: ['string', 'null'] },
+                    last_error: { type: ['string', 'null'] },
+                    consecutive_failures: { type: 'integer' },
+                    last_verify_at: { type: ['string', 'null'], format: 'date-time' },
+                    last_verify_ok: { type: ['boolean', 'null'] },
+                  },
+                },
               },
             } } },
           },
@@ -666,6 +683,62 @@ export const openapiSpec = {
           },
           '401': { description: 'Missing or invalid admin authorization' },
           '404': { description: 'No claim found for this domain' },
+        },
+      },
+    },
+
+    '/api/v1/admin/backup': {
+      post: {
+        summary: 'Trigger an immediate SQLite restic backup (admin only)',
+        operationId: 'adminRunBackup',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          '200': {
+            description: 'Backup completed successfully',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                snapshot_id: { type: ['string', 'null'] },
+                bytes: { type: ['integer', 'null'] },
+                lock_ms: { type: ['integer', 'null'] },
+                duration_ms: { type: ['integer', 'null'] },
+                backup: { type: 'object' },
+              },
+            } } },
+          },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '409': { description: 'Backup or verification job already in progress' },
+          '500': { description: 'Backup failed (sanitized error)' },
+          '503': { description: 'Admin auth not configured, or backups disabled/misconfigured' },
+        },
+      },
+    },
+
+    '/api/v1/admin/backup/verify': {
+      post: {
+        summary: 'Trigger an immediate restic backup verification (admin only)',
+        operationId: 'adminVerifyBackup',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          '200': {
+            description: 'Backup verification completed successfully',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                snapshot_count: { type: ['integer', 'null'] },
+                duration_ms: { type: ['integer', 'null'] },
+                backup: { type: 'object' },
+              },
+            } } },
+          },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '409': { description: 'Backup or verification job already in progress' },
+          '500': { description: 'Backup verification failed (sanitized error)' },
+          '503': { description: 'Admin auth not configured, or backups disabled/misconfigured' },
         },
       },
     },

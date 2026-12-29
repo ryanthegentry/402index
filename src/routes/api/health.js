@@ -6,6 +6,7 @@ import { getQueueDepth, getCircuitState, getQueryEmbeddingCacheStats } from '../
 import { LISTED, getExcludedHosts } from '../../services/visibility.js'
 import { bazaarPassMeta } from '../../aggregators/bazaar-presence.js'
 import { createStatsCache, runStepsSync, ttlFromEnv } from '../../services/stats-cache.js'
+import { getPublicBackupStatus } from '../../services/backup.js'
 
 const router = Router()
 
@@ -224,6 +225,7 @@ router.get('/health', (req, res) => {
         const qc = getQueryEmbeddingCacheStats()
         return { query_embedding_cache: { size: qc.size, hits: qc.hits, misses: qc.misses } }
       })(),
+      backup: getPublicBackupStatus(),
     })
   } catch (err) {
     console.error('GET /api/v1/health error:', err)

@@ -5,8 +5,40 @@ import db, { suppressBazaarUrl, unsuppressBazaarUrl, deleteVecEmbedding } from '
 import { extractHostname } from '../../services/url-normalize.js'
 import { generateEmbedding } from '../../services/embeddings.js'
 import { registerUpsert } from '../../services/service-registration.js'
+import {
+  readBackupConfig,
+  sanitizeBackupText,
+  getPublicBackupStatus,
+  runBackup as defaultRunBackup,
+  runVerify as defaultRunVerify,
+  BACKUP_JOB_NAME,
+} from '../../services/backup.js'
+import { isJobRunning } from '../../services/job-lock.js'
 
 const router = Router()
+
+let adminBackupRunners = {
+  runBackup: defaultRunBackup,
+  runVerify: defaultRunVerify,
+}
+
+export function setAdminBackupRunners({ runBackup, runVerify } = {}) {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('setAdminBackupRunners is not allowed in production')
+  }
+  if (typeof runBackup === 'function') adminBackupRunners.runBackup = runBackup
+  if (typeof runVerify === 'function') adminBackupRunners.runVerify = runVerify
+}
+
+export function resetAdminBackupRunners() {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('resetAdminBackupRunners is not allowed in production')
+  }
+  adminBackupRunners = {
+    runBackup: defaultRunBackup,
+    runVerify: defaultRunVerify,
+  }
+}
 
 const stmts = {}
 function stmt(key, sql) {
@@ -397,6 +429,84 @@ router.post('/admin/vacuum', (req, res) => {
     })
   } catch (err) {
     res.status(500).json({ error: `VACUUM failed: ${err.message}` })
+  }
+})
+
+router.post('/admin/backup', async (_req, res) => {
+  const config = readBackupConfig(process.env)
+  if (!config.enabled) {
+    return res.status(503).json({ ok: false, error: 'Backup is disabled' })
+  }
+  if (!config.configured) {
+    return res.status(503).json({ ok: false, error: 'Backup enabled but not configured' })
+  }
+  if (isJobRunning(BACKUP_JOB_NAME)) {
+    return res.status(409).json({ ok: false, error: 'Backup or verification job already in progress' })
+  }
+
+  try {
+    const result = await adminBackupRunners.runBackup()
+    if (res.headersSent || res.writableEnded) return
+    if (result?.skipped) {
+      if (result.reason === 'disabled') {
+        return res.status(503).json({ ok: false, error: 'Backup is disabled' })
+      }
+      return res.status(409).json({ ok: false, error: 'Backup or verification job already in progress' })
+    }
+    if (!result?.ok) {
+      const error = sanitizeBackupText(result?.error || 'Backup failed', process.env)
+      return res.status(500).json({ ok: false, error })
+    }
+    res.json({
+      ok: true,
+      snapshot_id: result.snapshotId ?? null,
+      bytes: result.bytes ?? null,
+      lock_ms: result.lockHeldMs ?? null,
+      duration_ms: result.durationMs ?? null,
+      backup: getPublicBackupStatus(),
+    })
+  } catch (err) {
+    if (res.headersSent || res.writableEnded) return
+    const error = sanitizeBackupText(err?.message || String(err), process.env)
+    res.status(500).json({ ok: false, error })
+  }
+})
+
+router.post('/admin/backup/verify', async (_req, res) => {
+  const config = readBackupConfig(process.env)
+  if (!config.enabled) {
+    return res.status(503).json({ ok: false, error: 'Backup is disabled' })
+  }
+  if (!config.configured) {
+    return res.status(503).json({ ok: false, error: 'Backup enabled but not configured' })
+  }
+  if (isJobRunning(BACKUP_JOB_NAME)) {
+    return res.status(409).json({ ok: false, error: 'Backup or verification job already in progress' })
+  }
+
+  try {
+    const result = await adminBackupRunners.runVerify()
+    if (res.headersSent || res.writableEnded) return
+    if (result?.skipped) {
+      if (result.reason === 'disabled') {
+        return res.status(503).json({ ok: false, error: 'Backup is disabled' })
+      }
+      return res.status(409).json({ ok: false, error: 'Backup or verification job already in progress' })
+    }
+    if (!result?.ok) {
+      const error = sanitizeBackupText(result?.error || 'Backup verification failed', process.env)
+      return res.status(500).json({ ok: false, error })
+    }
+    res.json({
+      ok: true,
+      snapshot_count: result.snapshotCount ?? null,
+      duration_ms: result.durationMs ?? null,
+      backup: getPublicBackupStatus(),
+    })
+  } catch (err) {
+    if (res.headersSent || res.writableEnded) return
+    const error = sanitizeBackupText(err?.message || String(err), process.env)
+    res.status(500).json({ ok: false, error })
   }
 })
 

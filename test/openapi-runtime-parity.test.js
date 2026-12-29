@@ -173,6 +173,14 @@ describe('OpenAPI runtime schema parity', () => {
       sortedKeys(healthSchema.properties.query_embedding_cache.properties),
       '/api/v1/health query_embedding_cache keys drifted from OpenAPI schema',
     )
+
+    assert.ok(body.backup && typeof body.backup === 'object', 'Expected /api/v1/health to include backup object')
+    assert.ok(healthSchema.properties.backup, 'Expected OpenAPI /api/v1/health schema to declare backup')
+    assert.deepEqual(
+      sortedKeys(body.backup),
+      sortedKeys(healthSchema.properties.backup.properties),
+      '/api/v1/health backup keys drifted from OpenAPI schema',
+    )
   })
 
   it('GET /api/v1/export.csv 503 response matches OpenAPI 503 schema when gateway is unavailable', async () => {

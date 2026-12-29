@@ -6,6 +6,7 @@ import { getExcludedHosts, quarantineSummary } from '../../services/visibility.j
 import { bazaarPassMeta } from '../../aggregators/bazaar-presence.js'
 import { getProvider } from '../../services/l402-provider.js'
 import { createStatsCache, runStepsAsync, ttlFromEnv } from '../../services/stats-cache.js'
+import { getPublicBackupStatus } from '../../services/backup.js'
 
 const router = Router()
 
@@ -384,6 +385,7 @@ router.get('/digest', async (req, res) => {
       generated_at: generatedAt,
       ...snapshot,
       payments,
+      backup: getPublicBackupStatus(),
     })
   } catch (err) {
     console.error('GET /api/v1/digest error:', err)
