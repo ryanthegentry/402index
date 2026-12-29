@@ -591,6 +591,65 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
   it('runs discoverServicesV2, getCapabilityRoutes, getServiceFallbacks, and queryGraphServiceRanking in LadybugDB :memory: graph mode', async (t) => {
     if (!assertLadybugOrSkip(t)) return
     const testDb = seedRichFixture()
+    // Add extra fixtures specifically exercising Cypher filter scoping in real LadybugDB:
+    // - An expensive endpoint (price_usd = 5.0) that must be filtered out by maxPriceUsd
+    // - A second-capability healthy endpoint ('weather-forecast') that must NEVER leak into finance-pricing fallbacks
+    // - An unhealthy same-capability endpoint ('down') that must NEVER leak into capability-sibling fallbacks
+    // - A healthy same-capability sibling with no explicit FALLBACK_FOR edge to prove sibling supplementation works
+    insertSvc(testDb, {
+      id: 'ep-expensive',
+      name: 'Expensive Institutional Price API',
+      description: 'Institutional BTC pricing tier',
+      url: 'https://expensive.example.com/price',
+      protocol: 'x402',
+      category: 'finance/pricing',
+      provider: 'ExpensiveCo',
+      price_usd: 5.0,
+      latency_p50_ms: 45,
+      reliability_score: 99,
+      featured: 1,
+      domain_verified: 1,
+    })
+    insertSvc(testDb, {
+      id: 'ep-other-cap',
+      name: 'Weather Forecast API',
+      description: 'Hourly rainfall and temperature radar',
+      url: 'https://weather.example.com/forecast',
+      protocol: 'x402',
+      category: 'weather/forecast',
+      provider: 'WeatherCo',
+      price_usd: 0.01,
+      latency_p50_ms: 35,
+      reliability_score: 99,
+      featured: 1,
+      domain_verified: 1,
+    })
+    insertSvc(testDb, {
+      id: 'ep-unhealthy-sibling',
+      name: 'Down Price Sibling API',
+      description: 'Currently offline BTC price feed',
+      url: 'https://downsib.example.com/price',
+      protocol: 'x402',
+      category: 'finance/pricing',
+      provider: 'DownCo',
+      price_usd: 0.01,
+      health_status: 'down',
+      featured: 1,
+      domain_verified: 1,
+    })
+    insertSvc(testDb, {
+      id: 'ep-healthy-sibling',
+      name: 'Healthy Sibling Quote API',
+      description: 'Alternative healthy BTC spot oracle',
+      url: 'https://healthysib.example.com/quote',
+      protocol: 'x402',
+      category: 'finance/pricing',
+      provider: 'HealthySibCo',
+      price_usd: 0.01,
+      latency_p50_ms: 70,
+      reliability_score: 94,
+    })
+
     const store = createGraphStore({ dbPath: ':memory:' })
     try {
       await store.applySchema()
@@ -623,8 +682,46 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
       assert.ok(!ids.includes('ep-quarantined'))
       assert.ok(!ids.includes('ep-pending'))
       assert.ok(!ids.includes('ep-template'))
+      assert.ok(!ids.includes('ep-other-cap'))
       assert.ok(ids.indexOf('ep-unverified-both') < ids.indexOf('ep-failing'))
       assert.ok(ids.indexOf('ep-unverified-both') < ids.indexOf('ep-loss'))
+
+      // Real LadybugDB ?q= filter (exercises lower() in Cypher, never degrades to graph-error)
+      const qDisc = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'RAINFALL',
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(qDisc.source, 'graph')
+      assert.equal(qDisc.degraded_reason, null)
+      assert.deepEqual(qDisc.candidates.map((c) => c.id), ['ep-other-cap'])
+
+      // Real LadybugDB maxPriceUsd filter (proves OPTIONAL MATCH ... WITH e, h WHERE scopes properly)
+      const cheapDisc = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        capability: 'finance-pricing',
+        maxPriceUsd: 0.02,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(cheapDisc.source, 'graph')
+      assert.equal(cheapDisc.degraded_reason, null)
+      assert.ok(cheapDisc.candidates.length >= 1)
+      assert.ok(!cheapDisc.candidates.some((c) => c.id === 'ep-expensive'), 'expensive row must be excluded by maxPriceUsd')
+      assert.ok(!cheapDisc.candidates.some((c) => c.id === 'ep-null-metrics'), 'null price row must be excluded by maxPriceUsd')
+      assert.ok(cheapDisc.candidates.every((c) => c.price_usd !== null && c.price_usd <= 0.02))
+
+      // Real LadybugDB protocol='both' filter
+      const bothDisc = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        protocol: 'both',
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(bothDisc.source, 'graph')
+      assert.equal(bothDisc.degraded_reason, null)
+      assert.deepEqual(bothDisc.candidates.map((c) => c.id), ['ep-unverified-both'])
 
       const cap = await getCapabilityRoutes({
         graphStore: store,
@@ -636,17 +733,23 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
       assert.equal(cap.routes[0].id, 'ep-verified')
       assert.ok(cap.routes[0].fallbacks.some((f) => f.id === 'ep-unverified-both'))
 
-      // Incoming FALLBACK_FOR*1..2 traversal: (ep-hop2)-[:FALLBACK_FOR]->(ep-unverified-both)-[:FALLBACK_FOR]->(ep-verified)
+      // Incoming FALLBACK_FOR*1..2 + capability-sibling supplementation in real LadybugDB:
+      // Must include explicit 1-hop, 2-hop, and healthy same-capability sibling, while excluding
+      // other-capability ('ep-other-cap'), unhealthy ('ep-unhealthy-sibling'), quarantined, and templates.
       const fb = await getServiceFallbacks({
         graphStore: store,
         db: testDb,
         serviceId: 'ep-verified',
+        limit: 10,
         env: { GRAPH_SEARCH_ENABLED: 'true' },
       })
       assert.equal(fb.source, 'graph')
       assert.ok(fb.fallbacks.some((f) => f.id === 'ep-unverified-both' && f.hops === 1))
       assert.ok(fb.fallbacks.some((f) => f.id === 'ep-hop2'))
+      assert.ok(fb.fallbacks.some((f) => f.id === 'ep-healthy-sibling'))
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-verified'))
+      assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-other-cap'), 'other-capability endpoint must not leak as sibling fallback')
+      assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-unhealthy-sibling'), 'down endpoint must not leak as sibling fallback')
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-quarantined'))
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-template'))
 
@@ -666,6 +769,33 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
     }
   })
 
+  it('chunks large SQLite IN (...) lookups in queryGraphServiceRanking without exceeding variable limits', async () => {
+    const testDb = createFullTestSqliteDb()
+    try {
+      insertSvc(testDb, { id: 'bulk-real-1', name: 'Bulk Real', is_template: 0 })
+      insertSvc(testDb, { id: 'bulk-tpl-1', name: 'Bulk Template', is_template: 1 })
+      testDb.prepare(`
+        INSERT INTO graph_endpoint_scores (service_id, authority_score, host_fanout_score, is_template_cluster)
+        VALUES ('bulk-real-1', 0.85, 0.0, 0)
+      `).run()
+
+      // Build > 1,500 IDs (spans multiple SQLITE_IN_CHUNK_SIZE=900 batches)
+      const ids = ['bulk-real-1']
+      for (let i = 0; i < 1500; i++) ids.push(`missing-${i}`)
+      ids.push('bulk-tpl-1')
+
+      const res = await queryGraphServiceRanking(null, testDb, {
+        ids,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(res.source, 'sqlite-fallback')
+      assert.equal(res.signals.get('bulk-real-1')?.authority_score, 0.85)
+      assert.equal(res.signals.get('bulk-tpl-1')?.is_template_cluster, true)
+    } finally {
+      testDb.close()
+    }
+  })
+
   it('enforces Cypher safety invariants (LIMIT literals, referenced params, incoming FALLBACK_FOR, no is_template_cluster) and falls back on graph error', async () => {
     const testDb = seedRichFixture()
     const recorded = []
@@ -677,6 +807,8 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
         assert.ok(!cypher.includes('is_template_cluster'), `Cypher must never reference e.is_template_cluster: ${cypher}`)
         assert.ok(!/\(\s*primary\s*:/i.test(cypher), `Cypher must not use reserved keyword 'primary' as a node variable: ${cypher}`)
         assert.ok(!/\bAS\s+source\b/i.test(cypher), `Cypher must not use 'source' as an unquoted alias: ${cypher}`)
+        assert.ok(!/\btoLower\s*\(/i.test(cypher), `LadybugDB Cypher must use lower(), not toLower(): ${cypher}`)
+        assert.ok(!/OPTIONAL\s+MATCH[\s\S]*?\n\s*WHERE\b/i.test(cypher.replace(/WITH[\s\S]*/i, '')), `OPTIONAL MATCH must be separated from outer WHERE by WITH: ${cypher}`)
         if (params !== undefined) {
           for (const [k, v] of Object.entries(params)) {
             assert.notEqual(v, undefined, `Param $${k} must not be undefined`)

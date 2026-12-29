@@ -189,35 +189,39 @@ export function compareRankedCandidates(a, b) {
 
 // ─── Shared SQLite Hydration & Aggregation Helpers ───────────────────────────
 
+const SQLITE_IN_CHUNK_SIZE = 900
+
 function hydrateServicesByIds(database, ids, { includeTemplates = false, minReliability = null } = {}) {
   const uniqueIds = [...new Set((ids || []).filter((id) => typeof id === 'string' && id.length > 0))]
   if (uniqueIds.length === 0) return new Map()
 
   const hasScores = hasTable(database, 'graph_endpoint_scores')
-  const placeholders = uniqueIds.map(() => '?').join(', ')
-  const conditions = [`id IN (${placeholders})`, LISTED]
-  const params = [...uniqueIds]
+  const extraConditions = [LISTED]
+  const extraParams = []
 
   if (!includeTemplates) {
-    conditions.push('COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0')
+    extraConditions.push('COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0')
     if (hasScores) {
-      conditions.push(
+      extraConditions.push(
         'NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1)'
       )
     }
   }
   if (minReliability !== null) {
-    conditions.push('reliability_score IS NOT NULL AND reliability_score >= ?')
-    params.push(minReliability)
+    extraConditions.push('reliability_score IS NOT NULL AND reliability_score >= ?')
+    extraParams.push(minReliability)
   }
 
-  const rows = database
-    .prepare(`SELECT ${HYDRATION_COLUMNS} FROM services WHERE ${conditions.join(' AND ')}`)
-    .all(...params)
-
   const map = new Map()
-  for (const row of rows) {
-    map.set(row.id, row)
+  for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = database
+      .prepare(`SELECT ${HYDRATION_COLUMNS} FROM services WHERE id IN (${placeholders}) AND ${extraConditions.join(' AND ')}`)
+      .all(...chunk, ...extraParams)
+    for (const row of rows) {
+      map.set(row.id, row)
+    }
   }
   return map
 }
@@ -225,17 +229,20 @@ function hydrateServicesByIds(database, ids, { includeTemplates = false, minReli
 function fetchSqliteScores(database, ids) {
   const map = new Map()
   if (!ids || ids.length === 0 || !hasTable(database, 'graph_endpoint_scores')) return map
-  const placeholders = ids.map(() => '?').join(', ')
-  const rows = database
-    .prepare(
-      `SELECT service_id, authority_score, is_template_cluster FROM graph_endpoint_scores WHERE service_id IN (${placeholders})`
-    )
-    .all(...ids)
-  for (const r of rows) {
-    map.set(r.service_id, {
-      authority_score: Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : 0,
-      is_template_cluster: r.is_template_cluster === 1,
-    })
+  for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = database
+      .prepare(
+        `SELECT service_id, authority_score, is_template_cluster FROM graph_endpoint_scores WHERE service_id IN (${placeholders})`
+      )
+      .all(...chunk)
+    for (const r of rows) {
+      map.set(r.service_id, {
+        authority_score: Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : 0,
+        is_template_cluster: r.is_template_cluster === 1,
+      })
+    }
   }
   return map
 }
@@ -243,21 +250,24 @@ function fetchSqliteScores(database, ids) {
 function fetchSqliteOutcomes(database, ids) {
   const map = new Map()
   if (!ids || ids.length === 0 || !hasTable(database, 'router_outcomes')) return map
-  const placeholders = ids.map(() => '?').join(', ')
-  const rows = database
-    .prepare(`
-      SELECT
-        service_id,
-        COUNT(*) AS outcomes_count,
-        SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END) AS delivered_count,
-        COALESCE(SUM(loss_sats), 0) AS loss_sats
-      FROM router_outcomes
-      WHERE service_id IN (${placeholders})
-      GROUP BY service_id
-    `)
-    .all(...ids)
-  for (const r of rows) {
-    map.set(r.service_id, buildOutcomeStats(r))
+  for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = database
+      .prepare(`
+        SELECT
+          service_id,
+          COUNT(*) AS outcomes_count,
+          SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END) AS delivered_count,
+          COALESCE(SUM(loss_sats), 0) AS loss_sats
+        FROM router_outcomes
+        WHERE service_id IN (${placeholders})
+        GROUP BY service_id
+      `)
+      .all(...chunk)
+    for (const r of rows) {
+      map.set(r.service_id, buildOutcomeStats(r))
+    }
   }
   return map
 }
@@ -273,15 +283,18 @@ function fetchSqliteCapabilities(database, hydratedRows) {
     map.set(row.id, set)
   }
   if (ids.length > 0 && hasTable(database, 'endpoint_capabilities')) {
-    const placeholders = ids.map(() => '?').join(', ')
-    const rows = database
-      .prepare(`SELECT service_id, capability_slug FROM endpoint_capabilities WHERE service_id IN (${placeholders})`)
-      .all(...ids)
-    for (const r of rows) {
-      const slug = normalizeCapabilitySlug(r.capability_slug)
-      if (!slug) continue
-      const set = map.get(r.service_id)
-      if (set) set.add(slug)
+    for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const rows = database
+        .prepare(`SELECT service_id, capability_slug FROM endpoint_capabilities WHERE service_id IN (${placeholders})`)
+        .all(...chunk)
+      for (const r of rows) {
+        const slug = normalizeCapabilitySlug(r.capability_slug)
+        if (!slug) continue
+        const set = map.get(r.service_id)
+        if (set) set.add(slug)
+      }
     }
   }
   const out = new Map()
@@ -508,17 +521,20 @@ export async function queryGraphServiceRanking(graphStore, database, { ids, env 
   // Also flag is_template/is_demo directly from services table so hybrid comparator
   // demotes templates even before the first graph sync populates graph_endpoint_scores.
   try {
-    const placeholders = uniqueIds.map(() => '?').join(', ')
-    const svcRows = database
-      .prepare(`SELECT id, is_template, is_demo FROM services WHERE id IN (${placeholders})`)
-      .all(...uniqueIds)
-    for (const r of svcRows) {
-      const isTpl = r.is_template === 1 || r.is_demo === 1
-      const existing = signals.get(r.id)
-      if (existing) {
-        if (isTpl) existing.is_template_cluster = true
-      } else if (isTpl) {
-        signals.set(r.id, { authority_score: 0, is_template_cluster: true })
+    for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const svcRows = database
+        .prepare(`SELECT id, is_template, is_demo FROM services WHERE id IN (${placeholders})`)
+        .all(...chunk)
+      for (const r of svcRows) {
+        const isTpl = r.is_template === 1 || r.is_demo === 1
+        const existing = signals.get(r.id)
+        if (existing) {
+          if (isTpl) existing.is_template_cluster = true
+        } else if (isTpl) {
+          signals.set(r.id, { authority_score: 0, is_template_cluster: true })
+        }
       }
     }
   } catch {
@@ -535,23 +551,23 @@ async function discoverViaGraph(store, database, opts) {
   const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
 
   const params = {}
-  const whereParts = ["e.supply_tier <> 'quarantined'", '(h IS NULL OR h.quarantined = false)']
+  const endpointWhere = ["e.supply_tier <> 'quarantined'"]
 
   if (!includeTemplates) {
-    whereParts.push("e.supply_tier <> 'template' AND e.is_template = false AND e.is_demo = false")
+    endpointWhere.push("e.supply_tier <> 'template' AND e.is_template = false AND e.is_demo = false")
   }
   if (q) {
     params.qLower = q.toLowerCase()
-    whereParts.push(
-      "(toLower(e.name) CONTAINS $qLower OR toLower(coalesce(e.description, '')) CONTAINS $qLower OR toLower(e.url) CONTAINS $qLower)"
+    endpointWhere.push(
+      "(lower(coalesce(e.name, '')) CONTAINS $qLower OR lower(coalesce(e.description, '')) CONTAINS $qLower OR lower(coalesce(e.url, '')) CONTAINS $qLower)"
     )
   }
   if (maxPriceUsd !== null) {
     params.maxPriceUsd = maxPriceUsd
-    whereParts.push('e.price_usd IS NOT NULL AND e.price_usd <= $maxPriceUsd')
+    endpointWhere.push('e.price_usd IS NOT NULL AND e.price_usd <= $maxPriceUsd')
   }
   if (protocol === 'both') {
-    whereParts.push("e.protocol = 'both'")
+    endpointWhere.push("e.protocol = 'both'")
   }
 
   let matchClause
@@ -565,10 +581,14 @@ async function discoverViaGraph(store, database, opts) {
     matchClause = 'MATCH (e:Endpoint)'
   }
 
+  // Keep endpoint predicates attached to MATCH (before OPTIONAL MATCH), then project via WITH e, h
+  // so WHERE filters post-join rows instead of only the OPTIONAL MATCH pattern.
   const cypher = `
     ${matchClause}
+    WHERE ${endpointWhere.join(' AND ')}
     OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
-    WHERE ${whereParts.join(' AND ')}
+    WITH e, h
+    WHERE h IS NULL OR h.quarantined = false
     RETURN e.id AS id, e.authority_score AS authority_score
     ORDER BY e.authority_score DESC, e.id ASC
     LIMIT ${fetchLimit}
@@ -1147,12 +1167,13 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
     if (slugs.length > 0) {
       const siblingRows = await store.query(
         `MATCH (sib:Endpoint)-[:IMPLEMENTS]->(c:Capability)
-         OPTIONAL MATCH (sib)-[:HOSTED_ON]->(h:Host)
          WHERE c.slug IN $slugs AND sib.id <> $serviceId
            AND sib.health_status = 'healthy'
            AND sib.supply_tier <> 'quarantined' AND sib.supply_tier <> 'template'
            AND sib.is_template = false AND sib.is_demo = false
-           AND (h IS NULL OR h.quarantined = false)
+         OPTIONAL MATCH (sib)-[:HOSTED_ON]->(h:Host)
+         WITH DISTINCT sib, h
+         WHERE h IS NULL OR h.quarantined = false
          RETURN sib.id AS id, sib.authority_score AS authority_score, sib.hostname AS hostname, sib.protocol AS protocol
          ORDER BY sib.authority_score DESC, sib.id ASC
          LIMIT ${hopLimit}`,
