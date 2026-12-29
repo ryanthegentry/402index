@@ -334,7 +334,7 @@ function buildCapabilitySqlClause(database, normalizedSlug, paramPrefix = 'cap')
   if (hasCapTable) {
     const slugKey = `${paramPrefix}Slug`
     params[slugKey] = normalizedSlug
-    parts.push(`id IN (SELECT service_id FROM endpoint_capabilities WHERE capability_slug = @${slugKey})`)
+    parts.push(`services.id IN (SELECT service_id FROM endpoint_capabilities WHERE capability_slug = @${slugKey})`)
   }
 
   if (parts.length === 0) {
@@ -654,15 +654,14 @@ async function discoverViaGraph(store, database, opts) {
 function discoverViaSqlite(database, opts, degradedReason) {
   const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
   const hasScores = hasTable(database, 'graph_endpoint_scores')
+  const joinSql = hasScores ? 'LEFT JOIN graph_endpoint_scores ges ON ges.service_id = services.id' : ''
   const conditions = [LISTED]
   const params = {}
 
   if (!includeTemplates) {
     conditions.push('COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0')
     if (hasScores) {
-      conditions.push(
-        'NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1)'
-      )
+      conditions.push('COALESCE(ges.is_template_cluster, 0) = 0')
     }
   }
   if (q) {
@@ -689,9 +688,7 @@ function discoverViaSqlite(database, opts, degradedReason) {
   }
 
   const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
-  const authOrderExpr = hasScores
-    ? 'COALESCE((SELECT ges.authority_score FROM graph_endpoint_scores ges WHERE ges.service_id = services.id), 0)'
-    : '0'
+  const authOrderExpr = hasScores ? 'COALESCE(ges.authority_score, 0)' : '0'
   const orderSql = `
     ORDER BY
       ${authOrderExpr} DESC,
@@ -699,11 +696,14 @@ function discoverViaSqlite(database, opts, degradedReason) {
       latency_p50_ms ASC,
       CASE WHEN price_usd IS NULL THEN 1 ELSE 0 END ASC,
       price_usd ASC,
-      id ASC
+      services.id ASC
   `
+  const selectCols = hasScores
+    ? `${HYDRATION_COLUMNS}, ges.authority_score AS _ges_authority_score`
+    : HYDRATION_COLUMNS
 
   const rows = database
-    .prepare(`SELECT ${HYDRATION_COLUMNS} FROM services WHERE ${conditions.join(' AND ')} ${orderSql} LIMIT @_fetchLimit`)
+    .prepare(`SELECT ${selectCols} FROM services ${joinSql} WHERE ${conditions.join(' AND ')} ${orderSql} LIMIT @_fetchLimit`)
     .all({ ...params, _fetchLimit: fetchLimit })
 
   if (rows.length === 0) {
@@ -717,17 +717,21 @@ function discoverViaSqlite(database, opts, degradedReason) {
   }
 
   const ids = rows.map((r) => r.id)
-  const scoresMap = fetchSqliteScores(database, ids)
   const outcomesMap = fetchSqliteOutcomes(database, ids)
   const capsMap = fetchSqliteCapabilities(database, rows)
 
-  const formatted = rows.map((row) =>
-    formatDiscoveryCandidate(row, {
-      authorityScore: scoresMap.get(row.id)?.authority_score,
+  const formatted = rows.map((row) => {
+    const rawAuth = hasScores ? row._ges_authority_score : null
+    const authorityScore =
+      rawAuth !== null && rawAuth !== undefined && Number.isFinite(Number(rawAuth))
+        ? Number(rawAuth)
+        : undefined
+    return formatDiscoveryCandidate(row, {
+      authorityScore,
       outcomes: outcomesMap.get(row.id),
       capabilities: capsMap.get(row.id),
     })
-  )
+  })
   formatted.sort(compareRankedCandidates)
 
   return {

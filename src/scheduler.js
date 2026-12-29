@@ -15,7 +15,13 @@ import { runJob } from './util/diag.js'
 import { runExclusive, isJobRunning, asPromise } from './services/job-lock.js'
 import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
 import { startOutcomesSyncScheduler, stopOutcomesSyncScheduler } from './services/outcomes-sync.js'
-import { startGraphSyncScheduler, stopGraphSyncScheduler } from './graph/sync.js'
+import {
+  startGraphSyncScheduler,
+  stopGraphSyncScheduler,
+  requestGraphSyncShutdown,
+  closeManagedGraphStore,
+  GRAPH_SYNC_JOB_NAME,
+} from './graph/sync.js'
 
 export { runExclusive, isJobRunning }
 
@@ -265,28 +271,122 @@ export function startScheduler() {
   startGraphSyncScheduler()
 }
 
-export function shutdown(server, signal) {
+let shutdownPromise = null
+
+/** Test-only: reset idempotent shutdown guard. */
+export function resetShutdownState() {
+  shutdownPromise = null
+}
+
+export function shutdown(
+  server,
+  signal,
+  {
+    exit = process.exit,
+    timeoutMs = 30_000,
+    pollIntervalMs = 200,
+    isHealthRunning = isHealthCheckRunning,
+    isGraphSyncRunning = () => isJobRunning(GRAPH_SYNC_JOB_NAME),
+    requestGraphAbort = requestGraphSyncShutdown,
+    closeGraphStore = closeManagedGraphStore,
+  } = {}
+) {
+  if (shutdownPromise) {
+    return shutdownPromise
+  }
+
   console.log(`[scheduler] ${signal} received, shutting down gracefully...`)
+  resetDerivedRefresh()
+  stopBackupScheduler()
   stopOutcomesSyncScheduler()
   stopGraphSyncScheduler()
-  server.close(() => {
-    console.log('[scheduler] HTTP server closed')
-    if (!healthCheckRunning) {
-      process.exit(0)
+  requestGraphAbort()
+
+  let exited = false
+  let pollTimer = null
+  let forceExitTimer = null
+  let resolveDone = null
+
+  const finish = (code) => {
+    if (exited) return
+    exited = true
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+    if (forceExitTimer) {
+      clearTimeout(forceExitTimer)
+      forceExitTimer = null
+    }
+    try {
+      exit(code)
+    } finally {
+      if (resolveDone) resolveDone()
+    }
+  }
+
+  shutdownPromise = new Promise((resolve) => {
+    resolveDone = resolve
+  })
+
+  // Unconditionally arm bounded forced-exit timeout so a hung HTTP socket or background job
+  // never traps Railway SIGTERM shutdown past its grace window.
+  forceExitTimer = setTimeout(() => {
+    console.warn(`[scheduler] Forced exit after ${timeoutMs}ms timeout`)
+    finish(1)
+  }, timeoutMs)
+
+  const serverClosed = new Promise((resolve) => {
+    if (!server || typeof server.close !== 'function') {
+      resolve()
+      return
+    }
+    try {
+      server.close(() => {
+        console.log('[scheduler] HTTP server closed')
+        resolve()
+      })
+    } catch {
+      resolve()
     }
   })
-  if (healthCheckRunning) {
-    console.log('[scheduler] Waiting for health check batch to finish...')
-    const check = setInterval(() => {
-      if (!healthCheckRunning) {
-        clearInterval(check)
-        console.log('[scheduler] Health check complete, exiting')
-        process.exit(0)
+
+  const waitForJobs = () => new Promise((resolve) => {
+    if (!isHealthRunning() && !isGraphSyncRunning()) {
+      resolve()
+      return
+    }
+    console.log('[scheduler] Waiting for in-flight health/graph jobs to finish...')
+    pollTimer = setInterval(() => {
+      if (exited) {
+        clearInterval(pollTimer)
+        pollTimer = null
+        resolve()
+        return
       }
-    }, 500)
-    setTimeout(() => {
-      console.warn('[scheduler] Forced exit after 30s timeout')
-      process.exit(1)
-    }, 30000)
-  }
+      if (!isHealthRunning() && !isGraphSyncRunning()) {
+        clearInterval(pollTimer)
+        pollTimer = null
+        resolve()
+      }
+    }, pollIntervalMs)
+    pollTimer.unref?.()
+  })
+
+  Promise.all([serverClosed, waitForJobs()])
+    .then(async () => {
+      if (exited) return
+      try {
+        await closeGraphStore()
+      } catch (err) {
+        console.error('[scheduler] Failed to close graph store:', err?.message || err)
+      }
+      finish(0)
+    })
+    .catch((err) => {
+      console.error('[scheduler] Shutdown error:', err?.message || err)
+      finish(1)
+    })
+
+  return shutdownPromise
 }

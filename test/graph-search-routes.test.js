@@ -326,6 +326,93 @@ describe('/api/v1/services backward compatibility, exclude_templates, and PageRa
 
     testDb.close()
   })
+
+  it('uses LEFT JOIN graph_endpoint_scores (zero correlated subqueries) and drops idx_graph_scores_cluster_auth (#465)', async () => {
+    const testDb = createFullTestSqliteDb()
+    try {
+      // Simulate a pre-existing legacy index on /data/402index.db and prove ensureGraphTablesSchema drops it
+      testDb.exec(
+        'CREATE INDEX IF NOT EXISTS idx_graph_scores_cluster_auth ON graph_endpoint_scores(is_template_cluster, authority_score DESC)'
+      )
+      ensureGraphTablesSchema(testDb)
+      const leftover = testDb.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_graph_scores_cluster_auth'"
+      ).get()
+      assert.equal(leftover, undefined, 'ensureGraphTablesSchema must drop idx_graph_scores_cluster_auth')
+
+      insertSvc(testDb, {
+        id: 'join-real',
+        name: 'Weather Alpha',
+        description: 'Live forecast',
+        protocol: 'L402',
+        category: 'weather/forecast',
+        price_usd: 0.01,
+        is_template: 0,
+        is_demo: 0,
+      })
+      insertSvc(testDb, {
+        id: 'join-cluster',
+        name: 'Weather Spam',
+        description: 'Live forecast',
+        protocol: 'x402',
+        category: 'weather/forecast',
+        price_usd: 0.01,
+        featured: 1,
+        is_template: 0,
+        is_demo: 0,
+      })
+      testDb.prepare(`
+        INSERT INTO graph_endpoint_scores (service_id, authority_score, host_fanout_score, is_template_cluster)
+        VALUES ('join-real', 0.9, 0.1, 0), ('join-cluster', 0.05, 0.95, 1)
+      `).run()
+
+      // Direct buildServiceQuery (export.csv style) remains 100% backward-compatible without emitting LEFT JOIN
+      const exportQ = buildServiceQuery({ protocol: 'L402', max_price_usd: '0.05', exclude_templates: 'true' })
+      assert.equal(exportQ.join, '')
+      const exportRows = testDb.prepare(
+        `SELECT id, name FROM services ${exportQ.where} ${exportQ.orderBy}`
+      ).all(exportQ.params)
+      assert.deepEqual(exportRows.map((r) => r.id), ['join-real'])
+
+      // Internal _useGraphJoin path emits LEFT JOIN with zero correlated graph_endpoint_scores subqueries
+      const joinedQ = buildServiceQuery({
+        exclude_templates: 'true',
+        _hasGraphScores: true,
+        _useGraphDemotion: true,
+        _useGraphJoin: true,
+      })
+      assert.match(joinedQ.join, /LEFT JOIN graph_endpoint_scores ges ON ges\.service_id = services\.id/i)
+      assert.doesNotMatch(joinedQ.where, /SELECT 1 FROM graph_endpoint_scores/i)
+      assert.doesNotMatch(joinedQ.orderBy, /SELECT ges\.authority_score FROM graph_endpoint_scores/i)
+
+      const plan = testDb.prepare(
+        `EXPLAIN QUERY PLAN SELECT services.id FROM services ${joinedQ.join} ${joinedQ.where} ${joinedQ.orderBy} LIMIT 50`
+      ).all(joinedQ.params)
+      const planText = plan.map((r) => r.detail).join('\n')
+      assert.doesNotMatch(planText, /CORRELATED SCALAR SUBQUERY/i)
+
+      // Exercise queryServices, queryServicesHybrid, and discoverViaSqlite across filters
+      process.env.GRAPH_SEARCH_ENABLED = 'true'
+      const qs = queryServices(testDb, { protocol: 'L402', max_price_usd: '0.05', exclude_templates: 'true', sort: 'price' })
+      assert.deepEqual(qs.services.map((s) => s.id), ['join-real'])
+
+      const qh = await queryServicesHybrid(testDb, { q: 'forecast', exclude_templates: 'true' })
+      assert.deepEqual(qh.services.map((s) => s.id), ['join-real'])
+
+      const disc = await discoverServicesV2({
+        graphStore: null,
+        db: testDb,
+        q: 'forecast',
+        capability: 'weather-forecast',
+        protocol: 'L402',
+        maxPriceUsd: 0.05,
+        env: { GRAPH_SEARCH_ENABLED: 'false' },
+      })
+      assert.deepEqual(disc.candidates.map((c) => c.id), ['join-real'])
+    } finally {
+      testDb.close()
+    }
+  })
 })
 
 describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parity)', () => {
