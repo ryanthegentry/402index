@@ -8,7 +8,7 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
 import db from '../src/db.js'
-import { checkService } from '../src/health/checker.js'
+import { checkService, persistHealthResult, resolveProbeBody, runHealthChecks, hostingErrorFor } from '../src/health/checker.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -259,23 +259,223 @@ describe('L402/MPP POST auto-detection regression guards', () => {
   })
 })
 
-// ─── Raw HTTP status at the insert site (#309 / #313) ───────────────────────
+// ─── HTTP 406 persistence & raw HTTP status at failed insert site (#309 / #313) ─
 
-describe('a health_checks write that fails names the raw HTTP status', () => {
-  it('406 → not_acceptable, which the CHECK enum rejects: the log line carries http=406 and the service id', async () => {
+describe('HTTP 406 persistence and failed health_checks write diagnostics', () => {
+  it('406 → not_acceptable persists cleanly in health_checks without a CHECK error', async () => {
     const svc = insertTestService({ protocol: 'L402' })
     globalThis.fetch = async () => mockResponse(406, {})
     const logged = []
-    const warn = mock.method(console, 'warn', (...a) => { logged.push(a.join(' ')) })
     const errorLog = mock.method(console, 'error', (...a) => { logged.push(a.join(' ')) })
     try {
-      await checkService({ ...svc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }).catch(() => {})
+      const result = await checkService({ ...svc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null })
+      assert.equal(result.healthStatus, 'degraded')
     } finally {
-      warn.mock.restore()
       errorLog.mock.restore()
     }
-    const line = logged.find(l => l.includes(svc.id) && l.includes('http=406'))
-    assert.ok(line, `expected a log line naming ${svc.id} and http=406, got: ${JSON.stringify(logged)}`)
-    assert.match(line, /status=not_acceptable/)
+    assert.equal(logged.filter(l => l.includes('could not store check')).length, 0)
+    const row = db.prepare('SELECT status, http_status FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1').get(svc.id)
+    assert.equal(row.status, 'not_acceptable')
+    assert.equal(row.http_status, 406)
+  })
+
+  it('a health_checks CHECK failure logs the service id, status, and raw http code', () => {
+    const svc = insertTestService({ protocol: 'L402' })
+    const logged = []
+    const errorLog = mock.method(console, 'error', (...a) => { logged.push(a.join(' ')) })
+    try {
+      assert.throws(() => persistHealthResult(svc.id, {
+        checkStatus: 'bogus_status',
+        healthStatus: 'degraded',
+        httpStatus: 418,
+        responseTimeMs: 42,
+        errorMessage: null,
+        consecutiveFailures: 0,
+        consecutiveLatencySpikes: 0,
+        historicalP50: null,
+        registeredAt: '2026-01-01 00:00:00',
+      }))
+    } finally {
+      errorLog.mock.restore()
+    }
+    const line = logged.find(l => l.includes(svc.id) && l.includes('http=418'))
+    assert.ok(line, `expected a log line naming ${svc.id} and http=418, got: ${JSON.stringify(logged)}`)
+    assert.match(line, /status=bogus_status/)
+  })
+})
+
+// ─── resolveProbeBody & input_schema.body fallback ──────────────────────────
+
+describe('resolveProbeBody', () => {
+  it('prefers explicit probe_body over input_schema.body', () => {
+    const schema = JSON.stringify({
+      type: 'http',
+      method: 'POST',
+      bodyType: 'json',
+      body: { fallback: true },
+    })
+    assert.equal(resolveProbeBody('{"explicit":true}', schema), '{"explicit":true}')
+  })
+
+  it('falls back to input_schema.body when probe_body is null and bodyType is json', () => {
+    const schema = JSON.stringify({
+      type: 'http',
+      method: 'POST',
+      bodyType: 'json',
+      body: { records: [{ id: 'rec-1', status: 'ok' }] },
+    })
+    assert.equal(
+      resolveProbeBody(null, schema),
+      JSON.stringify({ records: [{ id: 'rec-1', status: 'ok' }] }),
+    )
+  })
+
+  it('accepts input_schema.body when bodyType is omitted', () => {
+    const schema = JSON.stringify({ method: 'POST', body: { query: 'hello' } })
+    assert.equal(resolveProbeBody(null, schema), JSON.stringify({ query: 'hello' }))
+  })
+
+  it('accepts valid JSON string in input_schema.body', () => {
+    const schema = JSON.stringify({ bodyType: 'json', body: '{"url":"https://example.com"}' })
+    assert.equal(resolveProbeBody(null, schema), '{"url":"https://example.com"}')
+  })
+
+  it('ignores non-JSON bodyType (e.g. form-data) and falls back to {}', () => {
+    const schema = JSON.stringify({
+      type: 'http',
+      method: 'POST',
+      bodyType: 'form-data',
+      body: { file: '<multipart PDF>' },
+    })
+    assert.equal(resolveProbeBody(null, schema), '{}')
+  })
+
+  it('ignores JSON Schema definitions stored in input_schema.body', () => {
+    const schema = JSON.stringify({
+      bodyType: 'json',
+      body: { type: 'object', properties: { q: { type: 'string' } } },
+    })
+    assert.equal(resolveProbeBody(null, schema), '{}')
+  })
+
+  it('falls back to {} on malformed input_schema, empty body, or missing inputs', () => {
+    assert.equal(resolveProbeBody(null, null), '{}')
+    assert.equal(resolveProbeBody('', 'not-json'), '{}')
+    assert.equal(resolveProbeBody(null, JSON.stringify({ bodyType: 'json', body: {} })), '{}')
+    assert.equal(resolveProbeBody(null, JSON.stringify({ bodyType: 'json', body: 'not-json' })), '{}')
+  })
+})
+
+describe('health checker probe_body resolution and mid-sweep refresh', () => {
+  it('POST service with null probe_body sends input_schema.body and marks healthy/valid on 402', async () => {
+    const inputSchema = JSON.stringify({
+      type: 'http',
+      method: 'POST',
+      bodyType: 'json',
+      body: { input: { domains: ['example.com'] } },
+    })
+    const svc = insertTestService({ protocol: 'x402', http_method: 'POST' })
+    db.prepare('UPDATE services SET input_schema = ? WHERE id = ?').run(inputSchema, svc.id)
+
+    const validHeader = makePaymentHeader()
+    let seenBody = null
+    let seenContentType = null
+
+    globalThis.fetch = async (url, opts) => {
+      seenBody = opts?.body
+      seenContentType = opts?.headers?.['Content-Type']
+      if (opts?.body === JSON.stringify({ input: { domains: ['example.com'] } })) {
+        return mockResponse(402, { 'payment-required': validHeader })
+      }
+      return mockResponse(400, {})
+    }
+
+    const result = await checkService({
+      ...svc,
+      http_method: 'POST',
+      probe_body: null,
+      input_schema: inputSchema,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+    })
+
+    assert.equal(seenContentType, 'application/json')
+    assert.equal(seenBody, JSON.stringify({ input: { domains: ['example.com'] } }))
+    assert.equal(result.healthStatus, 'healthy')
+    const updated = getService(svc.id)
+    assert.equal(updated.x402_payment_valid, 1)
+  })
+
+  it('runHealthChecks refreshes probe_body from DB before probing so mid-sweep re-registrations take effect', async () => {
+    const s1 = insertTestService({ protocol: 'x402', http_method: 'POST', source: 'self-registered' })
+    const s2 = insertTestService({ protocol: 'x402', http_method: 'POST', source: 'self-registered' })
+    // Ensure deterministic order: s1 is checked before s2
+    db.prepare("UPDATE services SET last_checked = '2026-01-01 00:00:00' WHERE id = ?").run(s1.id)
+    db.prepare("UPDATE services SET last_checked = '2026-01-02 00:00:00' WHERE id = ?").run(s2.id)
+
+    const freshBody = '{"input":{"mode":"tools"}}'
+    const seen = new Map()
+
+    await runHealthChecks({
+      checkDisk: async () => 'continue',
+      evaluate: async () => {},
+      concurrency: 1,
+      check: async (service) => {
+        seen.set(service.id, service.probe_body)
+        if (service.id === s1.id) {
+          // Simulate provider re-registering s2 with a valid probe_body while sweep is in progress
+          db.prepare('UPDATE services SET probe_body = ? WHERE id = ?').run(freshBody, s2.id)
+        }
+        return { id: service.id, healthStatus: 'healthy', httpStatus: 402 }
+      },
+    })
+
+    assert.equal(seen.get(s2.id), freshBody, 'sweep worker must read updated probe_body instead of stale sweep-start snapshot')
+  })
+})
+
+describe('Vercel DEPLOYMENT_DISABLED 402 handling (#425 / #428)', () => {
+  it('hostingErrorFor flags 402 with x-vercel-error and ignores normal 402 or non-402', () => {
+    assert.equal(
+      hostingErrorFor(mockResponse(402, { 'x-vercel-error': 'DEPLOYMENT_DISABLED' })),
+      'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)',
+    )
+    assert.equal(hostingErrorFor(mockResponse(402, {})), null)
+    assert.equal(hostingErrorFor(mockResponse(500, { 'x-vercel-error': 'FUNCTION_INVOCATION_FAILED' })), null)
+  })
+
+  it('checkService fails a 402 with x-vercel-error, clears x402_payment_valid, and marks down on 3rd failure', async () => {
+    const svc = insertTestService({ protocol: 'x402' })
+    db.prepare('UPDATE services SET x402_payment_valid = 1, health_status = ? WHERE id = ?').run('healthy', svc.id)
+
+    globalThis.fetch = async () => mockResponse(402, { 'x-vercel-error': 'DEPLOYMENT_DISABLED' })
+
+    const first = await checkService({
+      ...svc,
+      latency_p50_ms: 120,
+      consecutive_failures: 0,
+      x402_payment_valid: 1,
+    })
+    assert.equal(first.healthStatus, 'unknown')
+    const afterFirst = getService(svc.id)
+    assert.equal(afterFirst.consecutive_failures, 1)
+    assert.equal(afterFirst.x402_payment_valid, 0, 'stale x402_payment_valid=1 must be cleared on hosting-disabled 402')
+
+    const latestCheck = db.prepare('SELECT status, http_status, error_message FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1').get(svc.id)
+    assert.equal(latestCheck.status, 'error')
+    assert.equal(latestCheck.http_status, 402)
+    assert.equal(latestCheck.error_message, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+
+    // 3rd consecutive failure transitions to down
+    const svc3 = insertTestService({ protocol: 'x402' })
+    const third = await checkService({
+      ...svc3,
+      latency_p50_ms: 120,
+      consecutive_failures: 2,
+      x402_payment_valid: 1,
+    })
+    assert.equal(third.healthStatus, 'down')
+    assert.equal(getService(svc3.id).x402_payment_valid, 0)
   })
 })

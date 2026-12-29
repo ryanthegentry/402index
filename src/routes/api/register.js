@@ -2,11 +2,11 @@ import { Router } from 'express'
 import { randomUUID } from 'crypto'
 import { decode as decodeBolt11 } from 'light-bolt11-decoder'
 import { constantTimeEqual } from '../../util/constant-time.js'
-import db from '../../db.js'
+import db, { unsuppressBazaarUrl } from '../../db.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { normalizeUrl, extractHostname } from '../../services/url-normalize.js'
 import { probeEndpoint } from '../../services/probe-endpoint.js'
-import { getPrimaryDetection } from '../../services/detect-protocol.js'
+import { extractMppPaymentDetails, getPrimaryDetection } from '../../services/detect-protocol.js'
 import { DEPRECATED_ENV_SECRET, DEPRECATED_HEADER, DEPRECATED_PROVIDER } from '../../services/partner-gateway-aliases.js'
 import { emit } from '../../services/events.js'
 import { discoverProbeConfig } from '../../services/wellknown-discovery.js'
@@ -104,12 +104,12 @@ function extractBonusPricing(detection) {
     }
 
     if (detection.protocol === 'MPP' && detection.details?.request) {
-      try {
-        const reqData = JSON.parse(Buffer.from(detection.details.request, 'base64url').toString())
-        const priceUsd = reqData.amount != null ? Number(reqData.amount) : null
-        return { price_sats: null, price_usd: Number.isFinite(priceUsd) ? priceUsd : null, payment_asset: null, payment_network: null }
-      } catch {
-        return nullPricing
+      const parsed = extractMppPaymentDetails(detection.details)
+      return {
+        price_sats: null,
+        price_usd: parsed.price_usd,
+        payment_asset: parsed.payment_asset,
+        payment_network: parsed.payment_network,
       }
     }
   } catch {
@@ -399,6 +399,11 @@ router.post('/register', async (req, res) => {
       httpMethod = probe.methodUsed
     }
 
+    const primaryDetection = getPrimaryDetection(probe.detections || [], protocol)
+    const primaryMppPricing = protocol === 'MPP' && primaryDetection.valid
+      ? extractBonusPricing(primaryDetection)
+      : { price_sats: null, price_usd: null, payment_asset: null, payment_network: null }
+
     // Insert with status='pending' for admin review
     const params = {
       id: randomUUID(),
@@ -406,10 +411,10 @@ router.post('/register', async (req, res) => {
       description: body.description || null,
       url,
       protocol,
-      price_sats: body.price_sats != null ? Number(body.price_sats) : null,
-      price_usd: body.price_usd != null ? Number(body.price_usd) : null,
-      payment_asset: body.payment_asset || null,
-      payment_network: body.payment_network || null,
+      price_sats: body.price_sats != null ? Number(body.price_sats) : primaryMppPricing.price_sats,
+      price_usd: body.price_usd != null ? Number(body.price_usd) : primaryMppPricing.price_usd,
+      payment_asset: body.payment_asset || primaryMppPricing.payment_asset,
+      payment_network: body.payment_network || primaryMppPricing.payment_network,
       category: body.category || 'uncategorized',
       provider: body.provider || null,
       contact_email: body.contact_email || null,
@@ -456,6 +461,8 @@ router.post('/register', async (req, res) => {
     }
 
     let service = registerUpsert().get(params)
+    // Explicit self-registration clears any prior Bazaar suppression for this URL
+    unsuppressBazaarUrl(url)
 
     // Auto-approve trusted providers — probe already validated compliance above
     // Requires PARTNER_GATEWAY_SECRET env var + matching X-Partner-Gateway-Secret header
@@ -473,13 +480,20 @@ router.post('/register', async (req, res) => {
       console.log(`[register] Auto-approved partner-gateway registration: ${url}`)
     }
 
-    // Auto-approve if registering domain is verified (reuse lookup from rate limit check)
-    if (service.status === 'pending' && isVerifiedDomain) {
-      db.prepare(
-        "UPDATE services SET status = 'active', approval_reason = 'domain-verified', updated_at = datetime('now') WHERE id = ?"
-      ).run(service.id)
-      service = { ...service, status: 'active', approval_reason: 'domain-verified' }
-      console.log(`[register] Auto-approved domain-verified registration: ${url}`)
+    // Auto-approve and flag domain_verified=1 if registering domain is verified
+    if (isVerifiedDomain) {
+      if (service.status === 'pending') {
+        db.prepare(
+          "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
+        ).run(service.id)
+        service = { ...service, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
+        console.log(`[register] Auto-approved domain-verified registration: ${url}`)
+      } else if (service.domain_verified !== 1) {
+        db.prepare(
+          "UPDATE services SET domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
+        ).run(service.id)
+        service = { ...service, domain_verified: 1 }
+      }
     }
 
     // Fire-and-forget event distribution (webhooks, Nostr, email — only on genuinely new registrations)
@@ -536,11 +550,18 @@ router.post('/register', async (req, res) => {
         bonusService = { ...bonusService, status: 'active', approval_reason: 'partner-gateway' }
       }
 
-      if (bonusService.status === 'pending' && isVerifiedDomain) {
-        db.prepare(
-          "UPDATE services SET status = 'active', approval_reason = 'domain-verified', updated_at = datetime('now') WHERE id = ?"
-        ).run(bonusService.id)
-        bonusService = { ...bonusService, status: 'active', approval_reason: 'domain-verified' }
+      if (isVerifiedDomain) {
+        if (bonusService.status === 'pending') {
+          db.prepare(
+            "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
+          ).run(bonusService.id)
+          bonusService = { ...bonusService, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
+        } else if (bonusService.domain_verified !== 1) {
+          db.prepare(
+            "UPDATE services SET domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
+          ).run(bonusService.id)
+          bonusService = { ...bonusService, domain_verified: 1 }
+        }
       }
 
       // Fire event for genuinely new bonus registrations
@@ -588,5 +609,5 @@ router.post('/register', async (req, res) => {
   }
 })
 
-export { domainProbeQueue, PROBE_INTER_DELAY_MS }
+export { domainProbeQueue, PROBE_INTER_DELAY_MS, extractBonusPricing }
 export default router

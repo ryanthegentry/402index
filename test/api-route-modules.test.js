@@ -99,6 +99,8 @@ const EXPECTED_ROUTES = [
   'POST /admin/protocol-changes/:id/approve',
   'POST /admin/protocol-changes/:id/dismiss',
   'POST /admin/vacuum',
+  'POST /admin/backup',
+  'POST /admin/backup/verify',
   // opportunities
   'GET /opportunities',
   // webhooks
@@ -108,6 +110,8 @@ const EXPECTED_ROUTES = [
   // domain verification — both /claim* and the verified-provider /services/:id edits
   'POST /claim',
   'POST /claim/verify',
+  'POST /claim/rotate',
+  'POST /claim/rotate/verify',
   'POST /claim/revoke',
   'PATCH /services/:id',
   'DELETE /services/:id',
@@ -127,12 +131,12 @@ describe('API route composer — actual mount coverage', () => {
     )
   })
 
-  it('exposes exactly 38 distinct (method, path) pairs', () => {
+  it('exposes exactly 42 distinct (method, path) pairs', () => {
     // Pin the total. If this changes, either a route was added (update
     // EXPECTED_ROUTES + this count) or a route was dropped (find out why
     // before bumping the number).
-    assert.equal(mountedSet.size, 38,
-      `expected 38 mounted routes, found ${mountedSet.size}. ` +
+    assert.equal(mountedSet.size, 42,
+      `expected 42 mounted routes, found ${mountedSet.size}. ` +
       `Mounted: [${[...mountedSet].sort().join(', ')}]`)
   })
 })
