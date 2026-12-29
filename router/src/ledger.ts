@@ -38,6 +38,29 @@ export interface LedgerSummary {
   perRoute: { route: string; jobs: number; delivered: number; lost: number; inFlight: number; sats: number; lossSats: number }[];
 }
 
+export interface ResolvedOutcome {
+  id: number;
+  resolution_seq: number;
+  service_id: string | null;
+  upstream: string | null;
+  rail: string | null;
+  network: string | null;
+  route: string | null;
+  delivered: number;
+  latency_ms: number | null;
+  settled_sats: number | null;
+  charged_usd: number | null;
+  loss_sats: number;
+  failure_reason: string | null;
+  resolved_at: string | null;
+}
+
+export interface ListResolvedSinceResult {
+  outcomes: ResolvedOutcome[];
+  next_since_seq: number;
+  has_more: boolean;
+}
+
 export function createLedger(db: Database) {
   const insert = db.prepare(`
     INSERT INTO spend_ledger
@@ -56,8 +79,20 @@ export function createLedger(db: Database) {
         failure_reason = @failureReason,
         latency_ms = @latencyMs,
         stage_timings = @stageTimings,
-        resolved_at = datetime('now')
+        resolved_at = datetime('now'),
+        resolution_seq = (SELECT COALESCE(MAX(resolution_seq), 0) + 1 FROM spend_ledger)
     WHERE id = @id
+  `);
+  const listResolvedStmt = db.prepare(`
+    SELECT id, resolution_seq, service_id, upstream, rail, network, route,
+           delivered, latency_ms, settled_sats, charged_usd, loss_sats,
+           failure_reason, resolved_at
+    FROM spend_ledger
+    WHERE resolution_seq IS NOT NULL
+      AND resolution_seq > @sinceSeq
+      AND delivered IN (0, 1)
+    ORDER BY resolution_seq ASC
+    LIMIT @limitPlusOne
   `);
 
   return {
@@ -87,6 +122,24 @@ export function createLedger(db: Database) {
         .all(`-${Math.floor(olderThanMs / 1000)} seconds`) as {
         id: number; upstream: string; sats: number; settled_at: string;
       }[];
+    },
+
+    listResolvedSince(sinceSeq: number, limit = 200): ListResolvedSinceResult {
+      const safeSinceSeq = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0;
+      const rawLimit = Number.isSafeInteger(limit) ? limit : 200;
+      const safeLimit = Math.min(500, Math.max(1, rawLimit));
+      const rows = listResolvedStmt.all({
+        sinceSeq: safeSinceSeq,
+        limitPlusOne: safeLimit + 1
+      }) as ResolvedOutcome[];
+      const hasMore = rows.length > safeLimit;
+      const outcomes = hasMore ? rows.slice(0, safeLimit) : rows;
+      const nextSinceSeq = outcomes.length > 0 ? outcomes[outcomes.length - 1].resolution_seq : safeSinceSeq;
+      return {
+        outcomes,
+        next_since_seq: nextSinceSeq,
+        has_more: hasMore
+      };
     },
 
     summary(): LedgerSummary {
