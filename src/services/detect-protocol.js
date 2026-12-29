@@ -6,16 +6,75 @@
 import { parseWwwAuthenticate, isValidMacaroon, isValidInvoice, validateL402Challenge } from './l402-utils.js'
 import { parsePaymentRequired, parsePaymentRequiredBody, validatePaymentRequirements, isLightningEntry } from './x402-utils.js'
 
+const MPP_REQUIRED_FIELDS = ['id', 'realm', 'method', 'intent', 'request']
+
+const MPP_KNOWN_CURRENCIES = {
+  '0x20c000000000000000000000b9537d11c60e8b50': { asset: 'USDC', decimals: 6, usdPegged: true },
+  usd: { asset: 'USD', decimals: 2, usdPegged: true },
+  usdc: { asset: 'USDC', decimals: 6, usdPegged: true },
+  usdt: { asset: 'USDT', decimals: 6, usdPegged: true },
+  'usdc.e': { asset: 'USDC.e', decimals: 6, usdPegged: true },
+  pathusd: { asset: 'pathUSD', decimals: 6, usdPegged: true },
+  ousd: { asset: 'OUSD', decimals: 6, usdPegged: true },
+  kas: { asset: 'KAS', decimals: 8, usdPegged: false },
+}
+
+const MPP_NETWORK_MAP = {
+  tempo: 'Tempo',
+  stripe: 'Stripe',
+  lightning: 'Lightning',
+  kaspa: 'Kaspa',
+}
+
+const MPP_METHOD_DEFAULTS = {
+  tempo: { asset: null, decimals: 6, usdPegged: true },
+  stripe: { asset: null, decimals: 2, usdPegged: true },
+  lightning: { asset: 'BTC', decimals: 0, usdPegged: false },
+  kaspa: { asset: 'KAS', decimals: 8, usdPegged: false },
+}
+
 /**
- * Parse the WWW-Authenticate header for MPP Payment scheme.
- * @param {string|null} wwwAuth - The WWW-Authenticate header value
- * @returns {object|null} Parsed fields, or null if not a Payment challenge
+ * Split comma-joined WWW-Authenticate Payment challenges outside quoted values.
+ * Fetch combines repeated WWW-Authenticate headers with ", ".
  */
-export function parseMppChallenge(wwwAuth) {
-  if (!wwwAuth || !wwwAuth.startsWith('Payment ')) return null
+function splitPaymentChallenges(wwwAuth) {
+  const segments = []
+  let start = 0
+  let inQuotes = false
+  let escaped = false
+
+  for (let i = 0; i < wwwAuth.length; i++) {
+    const ch = wwwAuth[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && inQuotes) {
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      continue
+    }
+    if (!inQuotes && ch === ',') {
+      const rest = wwwAuth.slice(i + 1)
+      const match = rest.match(/^\s*(Payment\s+)/i)
+      if (match) {
+        segments.push(wwwAuth.slice(start, i).trim())
+        start = i + 1 + rest.indexOf(match[1])
+      }
+    }
+  }
+  segments.push(wwwAuth.slice(start).trim())
+  return segments.filter(Boolean)
+}
+
+function parseSingleMppChallenge(segment) {
+  if (!segment || !/^Payment\s+/i.test(segment)) return null
 
   const extract = (key) => {
-    const m = wwwAuth.match(new RegExp(`\\b${key}="((?:[^"\\\\]|\\\\.)*)"`, 'i'))
+    const m = segment.match(new RegExp(`\\b${key}="((?:[^"\\\\]|\\\\.)*)"`, 'i'))
     return m ? m[1].replace(/\\(.)/g, '$1') : null
   }
 
@@ -31,6 +90,30 @@ export function parseMppChallenge(wwwAuth) {
 }
 
 /**
+ * Parse the WWW-Authenticate header for MPP Payment scheme.
+ * When multiple Payment challenges are joined in one header, isolates each
+ * challenge and prefers a complete intent="charge" challenge.
+ * @param {string|null} wwwAuth - The WWW-Authenticate header value
+ * @returns {object|null} Parsed fields, or null if not a Payment challenge
+ */
+export function parseMppChallenge(wwwAuth) {
+  if (!wwwAuth || !wwwAuth.startsWith('Payment ')) return null
+
+  const parsed = splitPaymentChallenges(wwwAuth)
+    .map(parseSingleMppChallenge)
+    .filter(Boolean)
+
+  if (parsed.length === 0) return null
+  if (parsed.length === 1) return parsed[0]
+
+  const isComplete = (c) => MPP_REQUIRED_FIELDS.every(f => !!c[f])
+  const chargeComplete = parsed.find(c => isComplete(c) && c.intent?.toLowerCase() === 'charge')
+  if (chargeComplete) return chargeComplete
+
+  return parsed.find(isComplete) || parsed[0]
+}
+
+/**
  * Decode the base64url-encoded request field from an MPP challenge.
  * @param {string} requestB64 - base64url-encoded JSON
  * @returns {object|null} Decoded JSON, or null on failure
@@ -43,7 +126,92 @@ export function decodeMppRequest(requestB64) {
   }
 }
 
-const MPP_REQUIRED_FIELDS = ['id', 'realm', 'method', 'intent', 'request']
+function resolveMppCurrencyInfo(currency, methodLower) {
+  if (typeof currency === 'string' && currency.trim()) {
+    const trimmed = currency.trim()
+    const lower = trimmed.toLowerCase()
+    if (MPP_KNOWN_CURRENCIES[lower]) return MPP_KNOWN_CURRENCIES[lower]
+    if (lower.startsWith('0x')) return { asset: 'USDC', decimals: 6, usdPegged: true }
+    const asset = /^[A-Za-z]+$/.test(trimmed) ? trimmed.toUpperCase() : trimmed
+    return { asset, decimals: null, usdPegged: false }
+  }
+  const methodDefaults = methodLower ? MPP_METHOD_DEFAULTS[methodLower] : null
+  if (methodDefaults) return methodDefaults
+  return { asset: null, decimals: 6, usdPegged: true }
+}
+
+/**
+ * Extract normalized payment metadata and display amount from a parsed MPP challenge.
+ * Never fabricates price_usd for non-USD native assets (e.g. KAS).
+ * @param {object} details - Parsed MPP challenge details ({ method, intent, request })
+ * @returns {{ price_usd: number|null, payment_asset: string|null, payment_network: string|null, nativeAmount: number|null, formattedAmount: string|null, methodDetailsNetwork: string|null }}
+ */
+export function extractMppPaymentDetails(details) {
+  const empty = {
+    price_usd: null,
+    payment_asset: null,
+    payment_network: null,
+    nativeAmount: null,
+    formattedAmount: null,
+    methodDetailsNetwork: null,
+  }
+  if (!details?.request) return empty
+
+  const reqData = decodeMppRequest(details.request)
+  if (!reqData || typeof reqData !== 'object') return empty
+
+  const methodLower = details.method ? String(details.method).trim().toLowerCase() : null
+  const currInfo = resolveMppCurrencyInfo(reqData.currency, methodLower)
+  const methodDetailsNetwork =
+    typeof reqData.methodDetails?.network === 'string' && reqData.methodDetails.network.trim()
+      ? reqData.methodDetails.network.trim()
+      : null
+  const paymentNetwork = methodDetailsNetwork || (methodLower ? (MPP_NETWORK_MAP[methodLower] || details.method) : null)
+  const paymentAsset = currInfo.asset
+
+  const explicitDecimals = reqData.methodDetails?.decimals ?? reqData.decimals
+  const decimals = Number.isInteger(explicitDecimals) && explicitDecimals >= 0
+    ? explicitDecimals
+    : currInfo.decimals
+
+  let priceUsd = null
+  let nativeAmount = null
+  let formattedAmount = null
+
+  if (reqData.amount != null && !reqData.dynamic) {
+    const rawStr = String(reqData.amount).trim()
+    const rawNum = Number(rawStr)
+    if (rawStr !== '' && Number.isFinite(rawNum)) {
+      const isDecimal = rawStr.includes('.')
+      if (currInfo.usdPegged) {
+        const dec = decimals ?? 6
+        const usdVal = isDecimal ? rawNum : rawNum / Math.pow(10, dec)
+        if (Number.isFinite(usdVal)) {
+          priceUsd = usdVal
+          formattedAmount = `$${usdVal.toFixed(4)}`
+        }
+      } else if (isDecimal || decimals != null) {
+        const nativeVal = isDecimal ? rawNum : rawNum / Math.pow(10, decimals)
+        if (Number.isFinite(nativeVal)) {
+          nativeAmount = nativeVal
+          const numStr = isDecimal
+            ? rawStr
+            : nativeVal.toFixed(decimals).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1')
+          formattedAmount = paymentAsset ? `${numStr} ${paymentAsset}` : numStr
+        }
+      }
+    }
+  }
+
+  return {
+    price_usd: priceUsd,
+    payment_asset: paymentAsset,
+    payment_network: paymentNetwork,
+    nativeAmount,
+    formattedAmount,
+    methodDetailsNetwork,
+  }
+}
 
 /** Null-protocol sentinel — returned by getPrimaryDetection when no match is found */
 const NULL_DETECTION = { protocol: null, valid: false, degradeReason: null, details: {}, rawHeaders: {} }

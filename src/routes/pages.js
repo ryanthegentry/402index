@@ -184,64 +184,71 @@ const SCAN_CHUNK_ROWS = 20_000
  * refresh gives HTTP a turn after each one (run it with runStepsSync/runStepsAsync).
  */
 export function* computeHomepageStats(database = db, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
-  const ACTIVE_FILTER = `WHERE ${LISTED}`
-
-  // Gather stats
-  const totalIndexed = database.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER}`).get().c
-  yield
-
-  const verifiedCount = database.prepare(
-    `SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND ((protocol = 'x402' AND x402_payment_valid = 1) OR (protocol = 'L402' AND health_status = 'healthy') OR (protocol = 'MPP' AND health_status = 'healthy'))`
-  ).get().c
-  yield
-
-  const healthRows = database.prepare(`SELECT health_status, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY health_status`).all()
+  let totalIndexed = 0
+  let verifiedCount = 0
   const healthMap = { healthy: 0, degraded: 0, down: 0, unknown: 0 }
-  for (const row of healthRows) {
-    healthMap[row.health_status] = row.c
-  }
-  yield
+  let l402Total = 0
+  let l402Healthy = 0
+  let x402Total = 0
+  let x402Verified = 0
+  let x402Healthy = 0
+  let mppTotal = 0
+  let mppHealthy = 0
+  let mppGatewayTotal = 0
+  let mppGatewayHealthy = 0
 
-  // Distinct providers (excluding templates/demos). Scanned in rowid ranges, one statement per
-  // range, instead of one .all() over every listed row.
+  // Single chunked rowid scan across listed rows instead of ~14 separate whole-table scans.
   const providerSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const allProviderSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
   const chunk = database.prepare(
-    `SELECT url, protocol, is_template, is_demo, x402_payment_valid, health_status FROM services NOT INDEXED
+    `SELECT url, protocol, is_template, is_demo, x402_payment_valid, health_status, hostname
+     FROM services NOT INDEXED
      WHERE rowid > ? AND rowid <= ? AND ${LISTED}`
   )
   for (let from = (bounds?.lo ?? 1) - 1; bounds?.hi != null && from < bounds.hi; from += chunkRows) {
     for (const svc of chunk.all(from, from + chunkRows)) {
-      if (svc.is_template || svc.is_demo) continue
-      let host
-      try { host = new URL(svc.url).hostname } catch { continue }
-      allProviderSets.total.add(host)
-      allProviderSets[svc.protocol]?.add(host)
-      // Verified providers: L402 healthy, x402 payment_valid=1, MPP healthy
-      if ((svc.protocol === 'L402' && svc.health_status === 'healthy') ||
-          (svc.protocol === 'x402' && svc.x402_payment_valid === 1) ||
-          (svc.protocol === 'MPP' && svc.health_status === 'healthy')) {
-        providerSets.total.add(host)
-        providerSets[svc.protocol]?.add(host)
+      totalIndexed++
+      healthMap[svc.health_status] = (healthMap[svc.health_status] || 0) + 1
+
+      const isVerified =
+        (svc.protocol === 'x402' && svc.x402_payment_valid === 1) ||
+        (svc.protocol === 'L402' && svc.health_status === 'healthy') ||
+        (svc.protocol === 'MPP' && svc.health_status === 'healthy')
+      if (isVerified) verifiedCount++
+
+      if (svc.protocol === 'L402') {
+        l402Total++
+        if (svc.health_status === 'healthy') l402Healthy++
+      } else if (svc.protocol === 'x402') {
+        x402Total++
+        if (svc.x402_payment_valid === 1) x402Verified++
+        if (svc.health_status === 'healthy') x402Healthy++
+      } else if (svc.protocol === 'MPP') {
+        mppTotal++
+        if (svc.health_status === 'healthy') mppHealthy++
+        const lowerHost = typeof svc.hostname === 'string' ? svc.hostname.toLowerCase() : ''
+        if (lowerHost.endsWith('.mpp.tempo.xyz') || lowerHost.endsWith('.mpp.paywithlocus.com')) {
+          mppGatewayTotal++
+          if (svc.health_status === 'healthy') mppGatewayHealthy++
+        }
+      }
+
+      if (!svc.is_template && !svc.is_demo) {
+        let host
+        try { host = new URL(svc.url).hostname } catch { continue }
+        allProviderSets.total.add(host)
+        allProviderSets[svc.protocol]?.add(host)
+        if (isVerified) {
+          providerSets.total.add(host)
+          providerSets[svc.protocol]?.add(host)
+        }
       }
     }
     yield
   }
 
-  // Protocol breakdowns
-  const count = (where) => database.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER} AND ${where}`).get().c
-  const l402Total = count("protocol = 'L402'"); yield
-  const l402Healthy = count("protocol = 'L402' AND health_status = 'healthy'"); yield
-  const x402Total = count("protocol = 'x402'"); yield
-  const x402Verified = count("protocol = 'x402' AND x402_payment_valid = 1"); yield
-  const x402Healthy = count("protocol = 'x402' AND health_status = 'healthy'"); yield
-  const mppTotal = count("protocol = 'MPP'"); yield
-  const mppHealthy = count("protocol = 'MPP' AND health_status = 'healthy'"); yield
   const mppVerified = mppHealthy
-  const mppGatewayTotal = count("protocol = 'MPP' AND (hostname LIKE '%.mpp.tempo.xyz' OR hostname LIKE '%.mpp.paywithlocus.com')"); yield
-  const mppGatewayHealthy = count("protocol = 'MPP' AND health_status = 'healthy' AND (hostname LIKE '%.mpp.tempo.xyz' OR hostname LIKE '%.mpp.paywithlocus.com')"); yield
-
   const lastHealthCheck = database.prepare('SELECT MAX(checked_at) as t FROM health_checks').get()?.t || null
   yield
 

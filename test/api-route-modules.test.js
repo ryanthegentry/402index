@@ -99,6 +99,8 @@ const EXPECTED_ROUTES = [
   'POST /admin/protocol-changes/:id/approve',
   'POST /admin/protocol-changes/:id/dismiss',
   'POST /admin/vacuum',
+  'POST /admin/backup',
+  'POST /admin/backup/verify',
   // opportunities
   'GET /opportunities',
   // webhooks
@@ -129,12 +131,12 @@ describe('API route composer — actual mount coverage', () => {
     )
   })
 
-  it('exposes exactly 40 distinct (method, path) pairs', () => {
+  it('exposes exactly 42 distinct (method, path) pairs', () => {
     // Pin the total. If this changes, either a route was added (update
     // EXPECTED_ROUTES + this count) or a route was dropped (find out why
     // before bumping the number).
-    assert.equal(mountedSet.size, 40,
-      `expected 40 mounted routes, found ${mountedSet.size}. ` +
+    assert.equal(mountedSet.size, 42,
+      `expected 42 mounted routes, found ${mountedSet.size}. ` +
       `Mounted: [${[...mountedSet].sort().join(', ')}]`)
   })
 })

@@ -12,6 +12,10 @@ import { captureSnapshot } from './services/daily-snapshot.js'
 import db, { runPaymentBackfill, pruneAll } from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
 import { runJob } from './util/diag.js'
+import { runExclusive, isJobRunning, asPromise } from './services/job-lock.js'
+import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
+
+export { runExclusive, isJobRunning }
 
 let healthCheckRunning = false
 let lastSnapshotDate = null
@@ -74,36 +78,61 @@ export function resetDerivedRefresh() {
   lastDerivedRefreshAt = 0
 }
 
-/**
- * In-flight guard for scheduled jobs. setInterval does not wait for the previous run, so a
- * Bazaar pass longer than its interval used to start a second one on top of it. A tick that
- * finds its job still running is skipped, logged and recorded in scheduler_events.
- *
- * @returns {Promise} the job's result, or `{ skipped: true }` when the previous run is active.
- */
-const runningJobs = new Set()
+let backupInitialTimer = null
+let backupCheckTimer = null
 
-export function runExclusive(name, fn) {
-  if (runningJobs.has(name)) {
-    console.warn(`[scheduler] ${name} skipped: previous run still in progress`)
-    recordSchedulerEvent(db, { job: name, event: 'skipped', reason: 'previous-run-active' })
-    return Promise.resolve({ skipped: true })
+export function stopBackupScheduler() {
+  if (backupInitialTimer) {
+    clearTimeout(backupInitialTimer)
+    backupInitialTimer = null
   }
-  runningJobs.add(name)
-  return asPromise(() => runJob(name, fn)).finally(() => runningJobs.delete(name))
-}
-
-/** runJob returns fn's value as is when [diag] is off, so a sync job gives a non-promise. */
-function asPromise(call) {
-  try {
-    return Promise.resolve(call())
-  } catch (err) {
-    return Promise.reject(err)
+  if (backupCheckTimer) {
+    clearInterval(backupCheckTimer)
+    backupCheckTimer = null
   }
 }
 
-export function isJobRunning(name) {
-  return runningJobs.has(name)
+export function startBackupScheduler({
+  env = process.env,
+  database = db,
+  tickFn = runScheduledBackupTick,
+} = {}) {
+  stopBackupScheduler()
+  const config = readBackupConfig(env)
+  if (!config.enabled) {
+    return { started: false, reason: 'disabled' }
+  }
+  if (!config.configured) {
+    const msg = `Missing required backup env vars: ${config.missingEnv.join(', ')}`
+    console.error(`[backup] Misconfigured — ${msg}`)
+    recordSchedulerEvent(database, {
+      job: BACKUP_JOB_NAME,
+      event: 'misconfigured',
+      reason: 'missing-env',
+      detail: msg,
+    })
+    return { started: false, reason: 'misconfigured', missingEnv: [...config.missingEnv] }
+  }
+
+  const runTick = () => {
+    Promise.resolve()
+      .then(() => tickFn({ database, env }))
+      .catch(err => console.error('[backup] Scheduled tick failed:', err?.message || err))
+  }
+
+  backupInitialTimer = setTimeout(() => {
+    backupInitialTimer = null
+    runTick()
+    backupCheckTimer = setInterval(runTick, config.checkIntervalMs)
+    backupCheckTimer.unref?.()
+  }, config.initialDelayMs)
+  backupInitialTimer.unref?.()
+
+  return {
+    started: true,
+    initialDelayMs: config.initialDelayMs,
+    checkIntervalMs: config.checkIntervalMs,
+  }
 }
 
 function runPolls() {
@@ -223,6 +252,9 @@ export function startScheduler() {
   setTimeout(runHealthCheckGuarded, 30000)
   const healthInterval = parseInt(process.env.HEALTH_CHECK_INTERVAL_MS) || 3600000
   setInterval(runHealthCheckGuarded, healthInterval)
+
+  // Opt-in persisted-timestamp restic backup & weekly verify scheduler (never runs at boot)
+  startBackupScheduler()
 }
 
 export function shutdown(server, signal) {

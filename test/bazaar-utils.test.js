@@ -15,6 +15,9 @@ describe('mapNetworkToPaymentNetwork', () => {
     assert.equal(mapNetworkToPaymentNetwork('arbitrum'), 'Arbitrum')
     assert.equal(mapNetworkToPaymentNetwork('optimism'), 'Optimism')
     assert.equal(mapNetworkToPaymentNetwork('polygon'), 'Polygon')
+    assert.equal(mapNetworkToPaymentNetwork('xrpl:0'), 'XRPL')
+    assert.equal(mapNetworkToPaymentNetwork('cardano:mainnet'), 'Cardano')
+    assert.equal(mapNetworkToPaymentNetwork('nano:mainnet'), 'Nano')
   })
 
   it('passes through unknown networks unchanged', () => {

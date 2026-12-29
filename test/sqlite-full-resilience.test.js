@@ -12,7 +12,7 @@ import {
   HEALTH_CHECK_STATUSES,
 } from '../src/db.js'
 import { refreshDerivedState } from '../src/scheduler.js'
-import { checkDiskSpace } from '../src/health/checker.js'
+import { checkDiskSpace, classifyHealthStatus } from '../src/health/checker.js'
 import { installProcessGuards } from '../src/util/process-guards.js'
 
 const OLD_STATUSES = "'healthy', 'degraded', 'down', 'timeout', 'error'"
@@ -114,6 +114,45 @@ describe('health_checks status CHECK migration', () => {
         () => db.prepare('INSERT INTO health_checks (service_id, status) VALUES (?, ?)').run('a', status),
         `status ${status} should be allowed`
       )
+    }
+  })
+
+  it('rebuilds a 7-status health_checks table that is missing not_acceptable (HTTP 406)', () => {
+    const pre406 = "'healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed'"
+    const db = createTestDb({ statusCheck: pre406 })
+    seedService(db, 'a')
+
+    assert.equal(migrateHealthChecksStatusConstraint(db), true, 'should rebuild when not_acceptable is missing')
+    assert.doesNotThrow(() =>
+      db.prepare("INSERT INTO health_checks (service_id, status, http_status) VALUES ('a', 'not_acceptable', 406)").run()
+    )
+    assert.equal(migrateHealthChecksStatusConstraint(db), false, 'subsequent run is a no-op')
+  })
+
+  it('every checkStatus emitted by classifyHealthStatus is in HEALTH_CHECK_STATUSES and inserts cleanly', () => {
+    const db = createTestDb()
+    seedService(db, 'a')
+    migrateHealthChecksStatusConstraint(db)
+
+    const emitted = new Set()
+    // Error paths
+    for (const err of ['timeout', 'ECONNREFUSED', 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)']) {
+      for (const prev of [0, 1, 2, 3]) {
+        emitted.add(classifyHealthStatus(null, err, prev, 100, null, 0).checkStatus)
+        emitted.add(classifyHealthStatus(402, err, prev, 100, 50, 0).checkStatus)
+      }
+    }
+    // Every HTTP status 100..599 across failure streaks and latency spikes
+    for (let code = 100; code <= 599; code++) {
+      emitted.add(classifyHealthStatus(code, null, 0, null, 100, 0).checkStatus)
+      emitted.add(classifyHealthStatus(code, null, 2, 100, 500, 2).checkStatus)
+    }
+
+    assert.ok(emitted.has('not_acceptable'), 'HTTP 406 must exercise not_acceptable')
+    const insert = db.prepare('INSERT INTO health_checks (service_id, status) VALUES (?, ?)')
+    for (const status of emitted) {
+      assert.ok(HEALTH_CHECK_STATUSES.includes(status), `HEALTH_CHECK_STATUSES missing emitted status: ${status}`)
+      assert.doesNotThrow(() => insert.run('a', status), `health_checks rejected emitted status: ${status}`)
     }
   })
 })
