@@ -1,0 +1,6 @@
+package: index402/market
+version: 0.1.0
+description: Search paid APIs across L402, x402, and MPP on 402index.io with live pricing, uptime, and Lightning fit.
+license: MIT
+job:
+  tools: [search, detail, categories, stats]
