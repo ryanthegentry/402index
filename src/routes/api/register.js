@@ -6,7 +6,7 @@ import db, { unsuppressBazaarUrl } from '../../db.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { normalizeUrl, extractHostname } from '../../services/url-normalize.js'
 import { probeEndpoint } from '../../services/probe-endpoint.js'
-import { getPrimaryDetection } from '../../services/detect-protocol.js'
+import { extractMppPaymentDetails, getPrimaryDetection } from '../../services/detect-protocol.js'
 import { DEPRECATED_ENV_SECRET, DEPRECATED_HEADER, DEPRECATED_PROVIDER } from '../../services/partner-gateway-aliases.js'
 import { emit } from '../../services/events.js'
 import { discoverProbeConfig } from '../../services/wellknown-discovery.js'
@@ -104,30 +104,12 @@ function extractBonusPricing(detection) {
     }
 
     if (detection.protocol === 'MPP' && detection.details?.request) {
-      try {
-        const reqData = JSON.parse(Buffer.from(detection.details.request, 'base64url').toString())
-        let priceUsd = null
-        if (reqData.amount != null && !reqData.dynamic) {
-          const rawStr = String(reqData.amount).trim()
-          const rawNum = Number(rawStr)
-          if (Number.isFinite(rawNum)) {
-            const isDecimalDollar = rawStr.includes('.') || (reqData.currency === 'usd' && reqData.decimals == null)
-            const decimals = reqData.decimals ?? 6
-            priceUsd = isDecimalDollar ? rawNum : rawNum / Math.pow(10, decimals)
-          }
-        }
-        const paymentAsset = reqData.currency === 'usd' ? 'USD' : (reqData.currency ? 'USDC' : null)
-        const methodLower = detection.details?.method ? String(detection.details.method).toLowerCase() : null
-        const networkMap = { tempo: 'Tempo', stripe: 'Stripe', lightning: 'Lightning' }
-        const paymentNetwork = methodLower ? (networkMap[methodLower] || detection.details.method) : null
-        return {
-          price_sats: null,
-          price_usd: priceUsd != null && Number.isFinite(priceUsd) ? priceUsd : null,
-          payment_asset: paymentAsset,
-          payment_network: paymentNetwork,
-        }
-      } catch {
-        return nullPricing
+      const parsed = extractMppPaymentDetails(detection.details)
+      return {
+        price_sats: null,
+        price_usd: parsed.price_usd,
+        payment_asset: parsed.payment_asset,
+        payment_network: parsed.payment_network,
       }
     }
   } catch {
@@ -417,6 +399,11 @@ router.post('/register', async (req, res) => {
       httpMethod = probe.methodUsed
     }
 
+    const primaryDetection = getPrimaryDetection(probe.detections || [], protocol)
+    const primaryMppPricing = protocol === 'MPP' && primaryDetection.valid
+      ? extractBonusPricing(primaryDetection)
+      : { price_sats: null, price_usd: null, payment_asset: null, payment_network: null }
+
     // Insert with status='pending' for admin review
     const params = {
       id: randomUUID(),
@@ -424,10 +411,10 @@ router.post('/register', async (req, res) => {
       description: body.description || null,
       url,
       protocol,
-      price_sats: body.price_sats != null ? Number(body.price_sats) : null,
-      price_usd: body.price_usd != null ? Number(body.price_usd) : null,
-      payment_asset: body.payment_asset || null,
-      payment_network: body.payment_network || null,
+      price_sats: body.price_sats != null ? Number(body.price_sats) : primaryMppPricing.price_sats,
+      price_usd: body.price_usd != null ? Number(body.price_usd) : primaryMppPricing.price_usd,
+      payment_asset: body.payment_asset || primaryMppPricing.payment_asset,
+      payment_network: body.payment_network || primaryMppPricing.payment_network,
       category: body.category || 'uncategorized',
       provider: body.provider || null,
       contact_email: body.contact_email || null,

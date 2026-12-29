@@ -4,8 +4,9 @@
  * protocol detection, and optional POST fallback.
  */
 
+import { randomUUID } from 'node:crypto'
 import net from 'node:net'
-import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
+import { isBlockedScheme, resolveAndCheck, hostingErrorFor } from '../health/checker.js'
 import { detectProtocol } from './detect-protocol.js'
 
 const PROBE_TIMEOUT_MS = 8000
@@ -79,7 +80,14 @@ export async function probeEndpoint(url, {
   const primaryResult = await fetchWithRedirects(url, method, body, timeoutMs, followRedirects, maxRedirects)
 
   if (primaryResult.errorMessage) {
-    return { ...empty, errorMessage: primaryResult.errorMessage }
+    return {
+      ...empty,
+      httpStatus: primaryResult.httpStatus ?? null,
+      responseTimeMs: primaryResult.responseTimeMs ?? null,
+      finalUrl: primaryResult.finalUrl || url,
+      redirectCount: primaryResult.redirectCount || 0,
+      errorMessage: primaryResult.errorMessage,
+    }
   }
 
   // Run protocol detection
@@ -191,6 +199,21 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
       continue
     }
 
+    // Hosting-platform 402 error (e.g. Vercel DEPLOYMENT_DISABLED) is not an active paywall
+    const hostingError = hostingErrorFor({ status: result.httpStatus, headers: result.headers })
+    if (hostingError) {
+      return {
+        httpStatus: result.httpStatus,
+        responseTimeMs: result.responseTimeMs,
+        errorMessage: hostingError,
+        finalUrl: currentUrl,
+        redirectCount,
+        wwwAuthenticate: null,
+        paymentRequired: null,
+        responseBody: null,
+      }
+    }
+
     // Non-redirect response — extract headers + optional body
     const wwwAuthenticate = result.headers.get('www-authenticate')
     const paymentRequired = result.headers.get('payment-required')
@@ -232,7 +255,13 @@ async function doFetch(url, method, body, timeoutMs) {
     const start = Date.now()
     const res = await fetch(url, {
       method: 'POST',
-      headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+      headers: {
+        ...baseHeaders,
+        'Content-Type': 'application/json',
+        // Fresh per-attempt idempotency key for unpaid POST probes (required by Stripe-backed
+        // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
+        'Idempotency-Key': `402index-probe-${randomUUID()}`,
+      },
       body,
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'manual',

@@ -1,4 +1,36 @@
 import { join } from 'node:path';
+import {
+  DEFAULT_BACKUP_INTERVAL_MS,
+  DEFAULT_CHECK_INTERVAL_MS,
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_INITIAL_DELAY_MS,
+  DEFAULT_RETRY_BACKOFF_MS,
+  DEFAULT_VERIFY_INTERVAL_MS,
+  REQUIRED_BACKUP_ENV,
+  parsePositiveIntMs
+} from './backup.js';
+
+export interface BackupConfig {
+  enabled: boolean;
+  configured: boolean;
+  missingEnv: string[];
+  repository: string;
+  password: string;
+  awsAccessKeyId: string;
+  awsSecretAccessKey: string;
+  awsDefaultRegion: string;
+  awsRegion: string;
+  awsSessionToken: string;
+  sslCertFile: string;
+  sslCertDir: string;
+  initialDelayMs: number;
+  checkIntervalMs: number;
+  backupIntervalMs: number;
+  verifyIntervalMs: number;
+  retryBackoffMs: number;
+  commandTimeoutMs: number;
+  pathEnv: string;
+}
 
 export interface RouterConfig {
   port: number;
@@ -35,6 +67,10 @@ export interface RouterConfig {
   publicUrl: string;
   // Host-header allow-list for /mcp; empty allows any host
   allowedHosts: string[];
+  // Operator bearer secret for /admin/* endpoints; empty or whitespace-only fails closed (503)
+  adminSecret: string;
+  // Automated restic backup + weekly verify configuration
+  backup: BackupConfig;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
@@ -59,6 +95,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   if (settlementAdapter === 'golem-http' && (!golemHttpUrl || !golemHttpApiKey)) {
     throw new Error('SETTLEMENT_ADAPTER=golem-http requires GOLEM_HTTP_URL and GOLEM_HTTP_API_KEY');
   }
+  const backupEnabled = env.BACKUP_ENABLED === 'true';
+  const missingBackupEnv = REQUIRED_BACKUP_ENV.filter(
+    (key) => typeof env[key] !== 'string' || env[key]!.trim() === ''
+  );
+  const backup: BackupConfig = {
+    enabled: backupEnabled,
+    configured: backupEnabled && missingBackupEnv.length === 0,
+    missingEnv: missingBackupEnv,
+    repository: String(env.RESTIC_REPOSITORY || '').trim(),
+    password: String(env.RESTIC_PASSWORD || ''),
+    awsAccessKeyId: String(env.AWS_ACCESS_KEY_ID || '').trim(),
+    awsSecretAccessKey: String(env.AWS_SECRET_ACCESS_KEY || ''),
+    awsDefaultRegion: String(env.AWS_DEFAULT_REGION || '').trim(),
+    awsRegion: String(env.AWS_REGION || '').trim(),
+    awsSessionToken: String(env.AWS_SESSION_TOKEN || '').trim(),
+    sslCertFile: String(env.SSL_CERT_FILE || '').trim(),
+    sslCertDir: String(env.SSL_CERT_DIR || '').trim(),
+    initialDelayMs: parsePositiveIntMs(env.BACKUP_INITIAL_DELAY_MS, DEFAULT_INITIAL_DELAY_MS),
+    checkIntervalMs: parsePositiveIntMs(env.BACKUP_CHECK_INTERVAL_MS, DEFAULT_CHECK_INTERVAL_MS),
+    backupIntervalMs: parsePositiveIntMs(env.BACKUP_INTERVAL_MS, DEFAULT_BACKUP_INTERVAL_MS),
+    verifyIntervalMs: parsePositiveIntMs(env.BACKUP_VERIFY_INTERVAL_MS, DEFAULT_VERIFY_INTERVAL_MS),
+    retryBackoffMs: parsePositiveIntMs(env.BACKUP_RETRY_BACKOFF_MS, DEFAULT_RETRY_BACKOFF_MS),
+    commandTimeoutMs: parsePositiveIntMs(env.BACKUP_COMMAND_TIMEOUT_MS, DEFAULT_COMMAND_TIMEOUT_MS),
+    pathEnv: env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+  };
+
   return {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
     dataDir: env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data'),
@@ -80,6 +142,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     principalMaxTotalSats: Number(env.ROUTER_PRINCIPAL_MAX_TOTAL_SATS || maxTotalSats),
     retryIntervalMinutes: Number(env.ROUTER_RETRY_INTERVAL_MINUTES || 0),
     publicUrl: env.ROUTER_PUBLIC_URL || '',
-    allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean)
+    allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean),
+    adminSecret: env.ROUTER_ADMIN_SECRET || '',
+    backup
   };
 }

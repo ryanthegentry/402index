@@ -140,6 +140,7 @@ function createTestDb() {
       protocol TEXT NOT NULL,
       http_method TEXT DEFAULT 'GET',
       probe_body TEXT,
+      input_schema TEXT,
       health_status TEXT DEFAULT 'unknown',
       consecutive_failures INTEGER DEFAULT 0,
       latency_p50_ms INTEGER,
@@ -212,6 +213,16 @@ describe('buildProbeConfig', () => {
     assert.equal(config.protocol, 'L402', 'should match pending service')
     assert.equal(config.httpMethod, 'POST')
     assert.equal(config.probeBody, '{"text":"hello"}')
+  })
+
+  it('falls back to input_schema.body when probe_body is NULL', () => {
+    const db = createTestDb()
+    const schema = JSON.stringify({ bodyType: 'json', method: 'POST', body: { records: [1, 2] } })
+    db.prepare(`INSERT INTO services (id, name, url, protocol, http_method, probe_body, input_schema) VALUES ('s1', 'Bazaar POST API', 'https://bazaar-post.example.com/api', 'x402', 'POST', NULL, ?)`).run(schema)
+
+    const config = buildProbeConfig(db, 'https://bazaar-post.example.com/api')
+    assert.equal(config.httpMethod, 'POST')
+    assert.equal(config.probeBody, JSON.stringify({ records: [1, 2] }))
   })
 
   it('returns stored config for rejected services', () => {
@@ -385,5 +396,12 @@ describe('formatProbeSteps — POST method display', () => {
     const request = Buffer.from(JSON.stringify(payload)).toString('base64url')
     const step = formatProbeSteps.mppValidation(true, { method: 'tempo', intent: 'charge', request })
     assert.ok(step.message.includes('$0.2000'), 'should decode and format price')
+  })
+
+  it('formats Stripe MPP USD price using 2 decimals when methodDetails.decimals is omitted', () => {
+    const payload = { amount: '100', currency: 'usd' }
+    const request = Buffer.from(JSON.stringify(payload)).toString('base64url')
+    const step = formatProbeSteps.mppValidation(true, { method: 'stripe', intent: 'charge', request })
+    assert.ok(step.message.includes('$1.0000'), `expected $1.0000, got: ${step.message}`)
   })
 })

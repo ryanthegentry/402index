@@ -74,6 +74,12 @@ if (process.env.DISABLE_SQLITE_VEC === '1') {
 console.log(`[db] SQLITE_VEC_AVAILABLE=${SQLITE_VEC_AVAILABLE}`)
 export { SQLITE_VEC_AVAILABLE }
 
+// Allowed values for health_checks.status (must cover every checkStatus emitted by classifyHealthStatus).
+export const HEALTH_CHECK_STATUSES = [
+  'healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed', 'not_acceptable',
+]
+const HEALTH_CHECK_STATUSES_SQL = HEALTH_CHECK_STATUSES.map(s => `'${s}'`).join(', ')
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS services (
     id TEXT PRIMARY KEY,
@@ -112,13 +118,14 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     service_id TEXT NOT NULL REFERENCES services(id),
     checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-    status TEXT NOT NULL CHECK(status IN ('healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed')),
+    status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES_SQL})),
     response_time_ms INTEGER,
     http_status INTEGER,
     error_message TEXT
   );
 
   CREATE INDEX IF NOT EXISTS idx_health_checks_service ON health_checks(service_id, checked_at);
+  CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at);
 
   CREATE TABLE IF NOT EXISTS sync_state (
     key TEXT PRIMARY KEY,
@@ -374,10 +381,7 @@ try {
   console.warn(`[db] Homepage cleanup note: ${err.message}`)
 }
 
-// Migration: expand health_checks status CHECK constraint to include rate_limited, method_not_allowed
-export const HEALTH_CHECK_STATUSES = [
-  'healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed',
-]
+// Migration: expand health_checks status CHECK constraint to cover all HEALTH_CHECK_STATUSES
 
 /**
  * Rebuild health_checks if its status CHECK constraint is missing any allowed value.
@@ -408,7 +412,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         service_id TEXT NOT NULL REFERENCES services(id),
         checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-        status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES.map(s => `'${s}'`).join(', ')})),
+        status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES_SQL})),
         response_time_ms INTEGER,
         http_status INTEGER,
         error_message TEXT
@@ -417,6 +421,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
       DROP TABLE health_checks;
       ALTER TABLE health_checks_new RENAME TO health_checks;
       CREATE INDEX IF NOT EXISTS idx_health_checks_service ON health_checks(service_id, checked_at);
+      CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at);
     `)
   })
   rebuild()
@@ -426,6 +431,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
 
 try {
   migrateHealthChecksStatusConstraint(db)
+  db.exec('CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at)')
 } catch (err) {
   console.warn(`[db] health_checks migration note: ${err.message}`)
 }
@@ -774,8 +780,17 @@ export function getVecIndexStats(database = db) {
   try {
     // One store since 2026-10-27: service_embeddings is no longer written, so both counters
     // come from the vec index. embeddings is kept for /health readers that compare the two.
+    // Count via sqlite-vec's compact rowids shadow table (covering PK index) instead of scanning
+    // the full vec0 virtual table, which reads gigabytes of float32 chunks (~5s synchronous block).
     if (hasVecIndex(database)) {
-      stats.indexed = database.prepare('SELECT COUNT(*) AS c FROM vec_service_embeddings').get().c
+      const hasRowids = database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_service_embeddings_rowids'"
+      ).get()
+      stats.indexed = database.prepare(
+        hasRowids
+          ? 'SELECT COUNT(*) AS c FROM vec_service_embeddings_rowids'
+          : 'SELECT COUNT(*) AS c FROM vec_service_embeddings'
+      ).get().c
       stats.embeddings = stats.indexed
     }
   } catch (err) {

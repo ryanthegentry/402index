@@ -259,4 +259,34 @@ describe('Group C — circuit breaker (#150)', () => {
       'halfOpenTrialInFlight should be false after trial completes',
     )
   })
+
+  it('C12: embedQueryForRead aborts the underlying fetch on timeout without logging a stray fetch error', async () => {
+    resetCircuit()
+    let seenSignal = null
+    globalThis.fetch = (_url, opts) => new Promise((_resolve, reject) => {
+      seenSignal = opts?.signal
+      seenSignal?.addEventListener('abort', () => {
+        const err = new Error('This operation was aborted')
+        err.name = 'AbortError'
+        reject(err)
+      })
+    })
+
+    const warnings = []
+    const origWarn = console.warn
+    console.warn = (...a) => warnings.push(a.join(' '))
+    try {
+      const result = await embedQueryForRead('abort-timeout-test', 25)
+      await new Promise(r => setTimeout(r, 20))
+      assert.equal(result.embedding, null)
+      assert.equal(result.degradedReason, 'embed-timeout')
+      assert.equal(seenSignal?.aborted, true, 'underlying fetch signal should be aborted on read timeout')
+      assert.ok(
+        !warnings.some(w => w.includes('[embeddings] fetch error')),
+        `expected no stray fetch error warning after read timeout, got: ${JSON.stringify(warnings)}`,
+      )
+    } finally {
+      console.warn = origWarn
+    }
+  })
 })
