@@ -15,6 +15,7 @@ import { runJob } from './util/diag.js'
 import { runExclusive, isJobRunning, asPromise } from './services/job-lock.js'
 import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
 import { startOutcomesSyncScheduler, stopOutcomesSyncScheduler } from './services/outcomes-sync.js'
+import { startGraphSyncScheduler, stopGraphSyncScheduler } from './graph/sync.js'
 
 export { runExclusive, isJobRunning }
 
@@ -259,11 +260,15 @@ export function startScheduler() {
 
   // Opt-in router outcomes mirror puller (disabled unless ROUTER_INTERNAL_URL & ROUTER_INTERNAL_SECRET are set)
   startOutcomesSyncScheduler()
+
+  // Trigger-free SQLite-to-LadybugDB projection sync (runs after listen, yields between chunks)
+  startGraphSyncScheduler()
 }
 
 export function shutdown(server, signal) {
   console.log(`[scheduler] ${signal} received, shutting down gracefully...`)
   stopOutcomesSyncScheduler()
+  stopGraphSyncScheduler()
   server.close(() => {
     console.log('[scheduler] HTTP server closed')
     if (!healthCheckRunning) {

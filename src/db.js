@@ -1112,12 +1112,46 @@ export function ensureRouterOutcomesSchema(database = db) {
   `)
 }
 
+export function ensureGraphTablesSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS endpoint_capabilities (
+      service_id TEXT NOT NULL,
+      capability_slug TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 1.0,
+      source TEXT NOT NULL DEFAULT 'category',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (service_id, capability_slug)
+    );
+    CREATE INDEX IF NOT EXISTS idx_endpoint_capabilities_slug ON endpoint_capabilities(capability_slug);
+
+    CREATE TABLE IF NOT EXISTS fallback_edges (
+      from_service_id TEXT NOT NULL,
+      to_service_id TEXT NOT NULL,
+      capability_slug TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 100,
+      source TEXT NOT NULL DEFAULT 'derived',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (from_service_id, to_service_id, capability_slug)
+    );
+    CREATE INDEX IF NOT EXISTS idx_fallback_edges_from_cap ON fallback_edges(from_service_id, capability_slug);
+
+    CREATE TABLE IF NOT EXISTS graph_endpoint_scores (
+      service_id TEXT PRIMARY KEY,
+      authority_score REAL NOT NULL DEFAULT 0,
+      host_fanout_score REAL NOT NULL DEFAULT 0,
+      is_template_cluster INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `)
+}
+
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
 syncVerifiedDomainFlags(db)
 ensureSchedulerEvents(db)
 ensureRouterOutcomesSchema(db)
+ensureGraphTablesSchema(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
 try {
