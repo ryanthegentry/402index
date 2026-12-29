@@ -1,0 +1,27 @@
+name: "HumanShot GEO Probe"
+description: "POST JSON to retrieve ChatGPT Search answers and available sources from South Korea, Japan, or the United States for GEO research. Pay 0.06 USDC per request via x402 v2 on Solana mainnet. OpenAPI: https://humanshot.dev/openapi.json"
+url: "https://humanshot.dev/v1/chat"
+protocol: "x402"
+price_usd: 0.06
+payment_asset: "USDC"
+payment_network: "Solana"
+category: "tools"
+provider: "HumanShot"
+input:
+  type: "object"
+  required: ["prompt"]
+  properties:
+    prompt:
+      type: "string"
+      description: "Question or web research task."
+    region:
+      type: "string"
+      pattern: "^([kK][rR]|[jJ][pP]|[uU][sS])$"
+      description: "Search region. Defaults to KR for a new session."
+    sessionId:
+      type: "string"
+      description: "Continue a session owned by the paying wallet in its original region."
+    timeoutSeconds:
+      type: "integer"
+      minimum: 1
+      maximum: 280

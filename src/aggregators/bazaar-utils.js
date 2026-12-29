@@ -24,6 +24,9 @@ export function mapNetworkToPaymentNetwork(network) {
     'eip155:42161': 'Arbitrum',
     'eip155:10': 'Optimism',
     'eip155:137': 'Polygon',
+    'nano:mainnet': 'Nano',
+    'xrpl:0': 'XRPL',
+    'cardano:mainnet': 'Cardano',
   }
   return map[network] || network
 }

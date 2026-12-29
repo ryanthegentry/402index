@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { createMcpExpressApp } from '@modelcontextprotocol/express';
 import { toNodeHandler } from '@modelcontextprotocol/node';
@@ -22,6 +23,14 @@ import { registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
 import { authContext, resolveToken } from './auth.js';
 import { startRecoverySchedule } from './recovery.js';
 import { createSetup, type SetupSurface } from './setup.js';
+import {
+  EMPTY_PUBLIC_BACKUP_STATUS,
+  constantTimeSecretEqual,
+  createBackupController,
+  sanitizeBackupText,
+  secretEnvFromConfig,
+  type BackupControllerOverrides
+} from './backup.js';
 
 export interface RouterOverrides {
   billing?: InvokeDeps['billing'];
@@ -35,6 +44,7 @@ export interface RouterOverrides {
   registrationStripeImpl?: Parameters<typeof createRegistration>[1]['stripeImpl'];
   checkoutUrlFactory?: (principal: string) => Promise<string>; // legacy test seam
   setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
+  backup?: BackupControllerOverrides;
 }
 
 function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterRegistry {
@@ -148,8 +158,114 @@ export function createRouterApp(
     nodeHandler(req, res, req.body);
   });
 
+  const backup = createBackupController({
+    db: routerDb,
+    config,
+    dbPath: join(config.dataDir, 'router.db'),
+    ...(overrides.backup ?? {})
+  });
+  backup.start();
+  const backupSecretEnv = secretEnvFromConfig(config);
+
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', uptime: process.uptime() });
+    let backupStatus = { ...EMPTY_PUBLIC_BACKUP_STATUS };
+    try {
+      backupStatus = backup.getPublicStatus();
+    } catch {
+      backupStatus = { ...EMPTY_PUBLIC_BACKUP_STATUS };
+    }
+    res.json({ status: 'ok', uptime: process.uptime(), backup: backupStatus });
+  });
+
+  const requireAdminBackupGuard = (req: Request, res: express.Response): boolean => {
+    if (config.adminSecret.trim().length === 0) {
+      res.status(503).json({ ok: false, error: 'Admin not configured' });
+      return false;
+    }
+    const authHeader = req.headers.authorization;
+    const bearerMatch = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const candidate = bearerMatch ? bearerMatch[1].trim() : '';
+    if (!candidate || !constantTimeSecretEqual(candidate, config.adminSecret)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return false;
+    }
+    if (!config.backup.enabled) {
+      res.status(503).json({ ok: false, error: 'Backup is disabled' });
+      return false;
+    }
+    if (!config.backup.configured) {
+      res.status(503).json({ ok: false, error: 'Backup enabled but not configured' });
+      return false;
+    }
+    if (backup.isRunning()) {
+      res.status(409).json({ ok: false, error: 'Backup or verification job already in progress' });
+      return false;
+    }
+    return true;
+  };
+
+  app.post('/admin/backup', async (req, res) => {
+    if (!requireAdminBackupGuard(req, res)) return;
+    try {
+      const result = await backup.runBackup();
+      if (res.headersSent || res.writableEnded) return;
+      if (result?.skipped) {
+        if (result.reason === 'disabled') {
+          res.status(503).json({ ok: false, error: 'Backup is disabled' });
+          return;
+        }
+        res.status(409).json({ ok: false, error: 'Backup or verification job already in progress' });
+        return;
+      }
+      if (!result?.ok) {
+        const error = sanitizeBackupText(result?.error || 'Backup failed', backupSecretEnv);
+        res.status(500).json({ ok: false, error });
+        return;
+      }
+      res.json({
+        ok: true,
+        snapshot_id: result.snapshotId ?? null,
+        bytes: result.bytes ?? null,
+        lock_ms: result.lockHeldMs ?? null,
+        duration_ms: result.durationMs ?? null,
+        backup: backup.getPublicStatus()
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      const error = sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv);
+      res.status(500).json({ ok: false, error });
+    }
+  });
+
+  app.post('/admin/backup/verify', async (req, res) => {
+    if (!requireAdminBackupGuard(req, res)) return;
+    try {
+      const result = await backup.runVerify();
+      if (res.headersSent || res.writableEnded) return;
+      if (result?.skipped) {
+        if (result.reason === 'disabled') {
+          res.status(503).json({ ok: false, error: 'Backup is disabled' });
+          return;
+        }
+        res.status(409).json({ ok: false, error: 'Backup or verification job already in progress' });
+        return;
+      }
+      if (!result?.ok) {
+        const error = sanitizeBackupText(result?.error || 'Backup verification failed', backupSecretEnv);
+        res.status(500).json({ ok: false, error });
+        return;
+      }
+      res.json({
+        ok: true,
+        snapshot_count: result.snapshotCount ?? null,
+        duration_ms: result.durationMs ?? null,
+        backup: backup.getPublicStatus()
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      const error = sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv);
+      res.status(500).json({ ok: false, error });
+    }
   });
 
   // The setup surface is the only human-interactive page (D2/D9) and it is
@@ -188,9 +304,10 @@ export function createRouterApp(
     app,
     routerDb,
     shutdown: async () => {
+      backup.stop();
       recovery?.stop();
       await handler.close();
-      routerDb.close();
+      if (routerDb.open) routerDb.close();
     }
   };
 }
@@ -198,11 +315,28 @@ export function createRouterApp(
 const isMain = process.argv[1] && import.meta.filename === process.argv[1];
 if (isMain) {
   const config = loadConfig();
-  const { app } = createRouterApp(config);
-  app.listen(config.port, config.bindHost, () => {
+  const { app, shutdown } = createRouterApp(config);
+  const server = app.listen(config.port, config.bindHost, () => {
     console.log(
       `402index router listening on http://${config.bindHost}:${config.port}/mcp ` +
         `(settlement: ${config.settlementAdapter}, routes: ${config.routeOrder.join(' → ')}, auth: ${config.authMode})`
     );
   });
+  let shuttingDown = false;
+  const handleSignal = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[router] Received ${signal}, shutting down...`);
+    server.close(async () => {
+      try {
+        await shutdown();
+      } catch (err) {
+        console.error(`[router] Shutdown error: ${(err as Error).message}`);
+      } finally {
+        process.exit(0);
+      }
+    });
+  };
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+  process.on('SIGINT', () => handleSignal('SIGINT'));
 }

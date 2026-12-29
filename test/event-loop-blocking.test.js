@@ -6,10 +6,19 @@
 
 import { describe, it, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
-import appDb, { runPaymentBackfill, paymentBackfillNeeded, PAYMENT_BACKFILL_VERSION } from '../src/db.js'
+import appDb, {
+  runPaymentBackfill,
+  paymentBackfillNeeded,
+  PAYMENT_BACKFILL_VERSION,
+  getVecIndexStats,
+  syncVecEmbedding,
+  deleteVecEmbedding,
+  SQLITE_VEC_AVAILABLE,
+} from '../src/db.js'
 import { createStatsCache, runStepsSync, runStepsAsync } from '../src/services/stats-cache.js'
 import { computeHomepageStats } from '../src/routes/pages.js'
 import { computeHealthStats } from '../src/routes/api/health.js'
+import { computeDigestData, digestStatsCache } from '../src/routes/api/digest.js'
 import { CONCURRENCY, persistHealthResult } from '../src/health/checker.js'
 import { mapNetworkToPaymentNetwork, normalizeItem } from '../src/aggregators/bazaar-utils.js'
 import { LISTED } from '../src/services/visibility.js'
@@ -198,6 +207,68 @@ describe('/api/v1/health stats (background computation)', () => {
     }
     assert.ok(base.total_endpoints > 0)
     assert.ok('vec_indexed' in base && 'vec_embeddings' in base)
+  })
+
+  it('indexes health_checks(checked_at) so MAX(checked_at) and pruning avoid full table scans', () => {
+    const idx = appDb.prepare(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_health_checks_checked_at'"
+    ).get()
+    assert.ok(idx, 'idx_health_checks_checked_at index must exist on health_checks')
+    assert.match(idx.sql, /\(checked_at\)/i)
+  })
+
+  it('getVecIndexStats matches vec_service_embeddings across inserts, updates, and deletes', { skip: !SQLITE_VEC_AVAILABLE }, () => {
+    const blobA = Buffer.from(new Float32Array(1536).fill(0.1).buffer)
+    const blobB = Buffer.from(new Float32Array(1536).fill(0.2).buffer)
+    try {
+      syncVecEmbedding('elb-vec-1', blobA, appDb)
+      syncVecEmbedding('elb-vec-2', blobB, appDb)
+      syncVecEmbedding('elb-vec-1', blobB, appDb) // update via delete+insert
+      const exactAfterInsert = appDb.prepare('SELECT COUNT(*) AS c FROM vec_service_embeddings').get().c
+      assert.equal(getVecIndexStats(appDb).indexed, exactAfterInsert)
+      assert.equal(getVecIndexStats(appDb).embeddings, exactAfterInsert)
+
+      deleteVecEmbedding('elb-vec-2', appDb)
+      const exactAfterDelete = appDb.prepare('SELECT COUNT(*) AS c FROM vec_service_embeddings').get().c
+      assert.equal(getVecIndexStats(appDb).indexed, exactAfterDelete)
+      assert.equal(exactAfterDelete, exactAfterInsert - 1)
+    } finally {
+      deleteVecEmbedding('elb-vec-1', appDb)
+      deleteVecEmbedding('elb-vec-2', appDb)
+    }
+  })
+})
+
+describe('/api/v1/digest stats (chunked + cached computation)', () => {
+  beforeEach(() => seed(appDb))
+
+  it('gives the same result across scan chunk sizes and yields between steps', async () => {
+    const base = runStepsSync(computeDigestData(appDb))
+    for (const chunkRows of [1, 7, 20_000]) {
+      const result = await runStepsAsync(computeDigestData(appDb, { chunkRows }))
+      assert.deepEqual(result, base, `chunkRows=${chunkRows}`)
+    }
+    assert.ok(base.totals.endpoints > 0)
+    assert.equal(typeof digestStatsCache.refresh, 'function')
+    assert.equal(digestStatsCache.name, 'digest')
+  })
+
+  it('serves cached digest stats without recomputing until refreshed', async () => {
+    let calls = 0
+    const cache = createStatsCache({
+      name: 'digest-test',
+      compute: (database) => {
+        calls++
+        return computeDigestData(database, { chunkRows: 10 })
+      },
+      ttlMs: 60_000,
+    })
+    assert.equal(cache.peek(), null)
+    const entry = await cache.refresh(appDb)
+    assert.equal(calls, 1)
+    assert.equal(cache.peek(), entry)
+    assert.equal(calls, 1, 'peek reads cache without re-running SQL')
+    assert.ok(entry.value.totals.endpoints > 0)
   })
 })
 

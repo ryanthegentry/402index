@@ -9,9 +9,13 @@ import { pollMppscan } from './aggregators/mppscan.js'
 import { runHealthChecks } from './health/checker.js'
 import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
-import db, { runPaymentBackfill } from './db.js'
+import db, { runPaymentBackfill, pruneAll } from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
 import { runJob } from './util/diag.js'
+import { runExclusive, isJobRunning, asPromise } from './services/job-lock.js'
+import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
+
+export { runExclusive, isJobRunning }
 
 let healthCheckRunning = false
 let lastSnapshotDate = null
@@ -74,41 +78,98 @@ export function resetDerivedRefresh() {
   lastDerivedRefreshAt = 0
 }
 
+let backupInitialTimer = null
+let backupCheckTimer = null
+
+export function stopBackupScheduler() {
+  if (backupInitialTimer) {
+    clearTimeout(backupInitialTimer)
+    backupInitialTimer = null
+  }
+  if (backupCheckTimer) {
+    clearInterval(backupCheckTimer)
+    backupCheckTimer = null
+  }
+}
+
+export function startBackupScheduler({
+  env = process.env,
+  database = db,
+  tickFn = runScheduledBackupTick,
+} = {}) {
+  stopBackupScheduler()
+  const config = readBackupConfig(env)
+  if (!config.enabled) {
+    return { started: false, reason: 'disabled' }
+  }
+  if (!config.configured) {
+    const msg = `Missing required backup env vars: ${config.missingEnv.join(', ')}`
+    console.error(`[backup] Misconfigured — ${msg}`)
+    recordSchedulerEvent(database, {
+      job: BACKUP_JOB_NAME,
+      event: 'misconfigured',
+      reason: 'missing-env',
+      detail: msg,
+    })
+    return { started: false, reason: 'misconfigured', missingEnv: [...config.missingEnv] }
+  }
+
+  const runTick = () => {
+    Promise.resolve()
+      .then(() => tickFn({ database, env }))
+      .catch(err => console.error('[backup] Scheduled tick failed:', err?.message || err))
+  }
+
+  backupInitialTimer = setTimeout(() => {
+    backupInitialTimer = null
+    runTick()
+    backupCheckTimer = setInterval(runTick, config.checkIntervalMs)
+    backupCheckTimer.unref?.()
+  }, config.initialDelayMs)
+  backupInitialTimer.unref?.()
+
+  return {
+    started: true,
+    initialDelayMs: config.initialDelayMs,
+    checkIntervalMs: config.checkIntervalMs,
+  }
+}
+
 function runPolls() {
   return Promise.all([
-    runJob('poll.bazaar', pollBazaar).catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
-    runJob('poll.satring', pollSatring).catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
+    runExclusive('poll.bazaar', pollBazaar).catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
+    runExclusive('poll.satring', pollSatring).catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
   ])
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] Bazaar/Satring cycle failed:', err.message))
 }
 
 function runL402AppsPoll() {
-  return runJob('poll.l402apps', pollL402Apps)
+  return runExclusive('poll.l402apps', pollL402Apps)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402apps poll failed:', err.message))
 }
 
 function runSpongePoll() {
-  return runJob('poll.sponge', pollSponge)
+  return runExclusive('poll.sponge', pollSponge)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] sponge poll failed:', err.message))
 }
 
 function runL402DirectoryPoll() {
-  return runJob('poll.l402directory', pollL402Directory)
+  return runExclusive('poll.l402directory', pollL402Directory)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] l402directory poll failed:', err.message))
 }
 
 function runMPPPoll() {
-  return runJob('poll.mpp', pollMPP)
+  return runExclusive('poll.mpp', pollMPP)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPP poll failed:', err.message))
 }
 
 function runMppscanPoll() {
-  return runJob('poll.mppscan', pollMppscan)
+  return runExclusive('poll.mppscan', pollMppscan)
     .then(() => scheduleDerivedRefresh())
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
@@ -178,10 +239,22 @@ export function startScheduler() {
       .catch(err => console.warn(`[db] Payment backfill note: ${err.message}`))
   }, 120_000).unref?.()
 
+  // Boot prune (src/db.js pruneAll): used to run at import, before listen (287s on 2026-12-01,
+  // an unindexed scan for purgeSoftDeleted). Nothing it deletes is needed to serve requests, so
+  // it now runs once shortly after listen; the hourly prune in db.js is unchanged.
+  const bootPruneDelay = parseInt(process.env.BOOT_PRUNE_DELAY_MS) || 60_000
+  setTimeout(() => {
+    asPromise(() => runJob('db.prune-boot', () => pruneAll({ boot: true })))
+      .catch(err => console.warn(`[db] Boot prune failed: ${err.message}`))
+  }, bootPruneDelay).unref?.()
+
   // Delay health checks 30s to let polls finish first
   setTimeout(runHealthCheckGuarded, 30000)
   const healthInterval = parseInt(process.env.HEALTH_CHECK_INTERVAL_MS) || 3600000
   setInterval(runHealthCheckGuarded, healthInterval)
+
+  // Opt-in persisted-timestamp restic backup & weekly verify scheduler (never runs at boot)
+  startBackupScheduler()
 }
 
 export function shutdown(server, signal) {
