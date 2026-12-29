@@ -71,8 +71,28 @@ export interface RouterConfig {
   adminSecret: string;
   // Shared bearer secret for /internal/outcomes; empty or whitespace-only fails closed (503)
   internalSecret: string;
+  // Base URL for the 402index API (default https://402index.io/api/v1)
+  indexApiBase: string;
   // Automated restic backup + weekly verify configuration
   backup: BackupConfig;
+}
+
+const DEFAULT_INDEX_API_BASE = 'https://402index.io/api/v1';
+
+function parseIndexApiBase(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return DEFAULT_INDEX_API_BASE;
+  const cleaned = trimmed.replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`ROUTER_INDEX_API_BASE must be a valid http(s) URL (got "${trimmed}")`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`ROUTER_INDEX_API_BASE must use http: or https: scheme (got "${parsed.protocol}")`);
+  }
+  return cleaned;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
@@ -147,6 +167,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean),
     adminSecret: env.ROUTER_ADMIN_SECRET || '',
     internalSecret: env.ROUTER_INTERNAL_SECRET || '',
+    indexApiBase: parseIndexApiBase(env.ROUTER_INDEX_API_BASE),
     backup
   };
 }

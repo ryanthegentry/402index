@@ -5,14 +5,18 @@ import type { Database } from 'better-sqlite3';
 // the gateway is the authoritative price ("the quote in the challenge is
 // authoritative — you never pay more than it states").
 //
-// Live-API gotchas (verified against production 2026-07-28): the health filter
-// is `health=healthy` (`health_status=` is silently ignored); `limit` caps
-// server-side at 200 so pagination is by offset; `price_usd` is 0.000/null on
-// most rows — filter on price_sats and convert with a live BTC rate.
+// Primary discovery uses v2 multi-rail, outcome-ranked endpoints:
+//   1. GET ${v1Base}/capabilities/:slug/routes?limit=100 (with multi-hop fallbacks[])
+//   2. GET ${v2Base}/discover?q=...&limit=100 (when slug is empty or routes yield 0 usable hits)
+// On any v2 HTTP/network/timeout/schema error or empty v2 result, transparently
+// degrades to legacy GET ${v1Base}/services?protocol=L402&health=healthy&exclude_templates=true.
 
 const GATEWAY = 'https://l402.space/l402/';
 const INDEX_API = 'https://402index.io/api/v1';
 const PAGE_SIZE = 200;
+const V2_LIMIT = 100;
+const DEFAULT_V2_TIMEOUT_MS = 5000;
+const MAX_CAPABILITY_SLUG_LENGTH = 64;
 
 export class QuoteError extends Error {
   code: 'NO_CHALLENGE' | 'INVALID_CHALLENGE' | 'NO_CANDIDATES';
@@ -40,6 +44,11 @@ export interface Candidate {
   // quote on some providers (llm402.ai advertises 357 and quotes 172; advertises
   // 177 and quotes 343). The floor is enforced against the firm quote instead.
   belowCatalogFloor: boolean;
+  protocol?: string;
+  rails?: string[];
+  authorityScore?: number;
+  deliveryRate?: number | null;
+  deliveryVerified?: boolean;
 }
 
 interface LiveServiceRow {
@@ -55,43 +64,313 @@ interface LiveServiceRow {
   capabilities?: string | null;
 }
 
-export async function fetchCandidates(
-  routerDb: Database,
-  opts: {
-    capability: string;
-    maxPriceUsd: number;
-    minSats: number;
-    btcUsd: number;
-    fetchImpl?: typeof fetch;
-    apiBase?: string;
-    // URLs proven to deliver end-to-end by hand; they bypass ONLY the
-    // lnget_compatible filter and rank after every compatible candidate.
-    provenFallbacks?: string[];
-    // the configured route names; a candidate degraded on all of them (or on
-    // '*') is dropped here instead of wasting a dead-candidate slot.
-    routeNames?: string[];
-  }
-): Promise<Candidate[]> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const apiBase = opts.apiBase ?? INDEX_API;
+interface V2CandidateRow {
+  id?: string;
+  name?: string;
+  url?: string;
+  protocol?: string;
+  rails?: unknown;
+  health_status?: string;
+  http_method?: string | null;
+  price_usd?: number | null;
+  price_sats?: number | null;
+  latency_p50_ms?: number | null;
+  lnget_compatible?: boolean | number | null;
+  authority_score?: number | null;
+  delivery_verified?: boolean | null;
+  delivery_rate?: number | null;
+  fallbacks?: unknown;
+  hops?: number;
+  priority?: number;
+}
 
-  const rows: LiveServiceRow[] = [];
-  for (let offset = 0; ; offset += PAGE_SIZE) {
-    const url = `${apiBase}/services?protocol=L402&health=healthy&limit=${PAGE_SIZE}&offset=${offset}`;
-    const res = await fetchImpl(url);
-    if (!res.ok) throw new QuoteError('NO_CANDIDATES', `live index API returned ${res.status}`);
-    const page = (await res.json()) as { services?: LiveServiceRow[] };
-    const pageRows = page.services ?? [];
-    rows.push(...pageRows);
-    if (pageRows.length < PAGE_SIZE) break;
-  }
+export interface FetchCandidatesOptions {
+  capability: string;
+  maxPriceUsd: number;
+  minSats: number;
+  btcUsd: number;
+  fetchImpl?: typeof fetch;
+  apiBase?: string;
+  // URLs proven to deliver end-to-end by hand; they bypass ONLY the
+  // lnget_compatible filter and rank after every compatible candidate.
+  provenFallbacks?: string[];
+  // the configured route names; a candidate degraded on all of them (or on
+  // '*') is dropped here instead of wasting a dead-candidate slot.
+  routeNames?: string[];
+  // Optional rail/protocol allow-list applied locally to v2 results.
+  protocols?: string[];
+  // Per-request timeout for v2 discovery endpoints before degrading to /services.
+  v2TimeoutMs?: number;
+}
 
+// Matches src/graph/rank.js:normalizeCapabilitySlug (returns '' instead of null).
+export function toCapabilitySlug(capability: string): string {
+  if (typeof capability !== 'string') return '';
+  const trimmed = capability.trim().toLowerCase();
+  if (!trimmed || trimmed === 'uncategorized') return '';
+
+  let slug = trimmed.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!slug || slug === 'uncategorized') return '';
+
+  if (slug.length > MAX_CAPABILITY_SLUG_LENGTH) {
+    slug = slug.slice(0, MAX_CAPABILITY_SLUG_LENGTH).replace(/-+$/g, '');
+  }
+  return slug || '';
+}
+
+export function resolveApiBases(apiBase: string): { v1Base: string; v2Base: string } {
+  const cleaned = apiBase.trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`Invalid index API base URL: "${apiBase}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Index API base URL must use http: or https: (got "${parsed.protocol}")`);
+  }
+  if (cleaned.endsWith('/api/v1')) {
+    const root = cleaned.slice(0, -'/api/v1'.length);
+    return { v1Base: `${root}/api/v1`, v2Base: `${root}/api/v2` };
+  }
+  if (cleaned.endsWith('/api/v2')) {
+    const root = cleaned.slice(0, -'/api/v2'.length);
+    return { v1Base: `${root}/api/v1`, v2Base: `${root}/api/v2` };
+  }
+  if (cleaned.endsWith('/api')) {
+    return { v1Base: `${cleaned}/v1`, v2Base: `${cleaned}/v2` };
+  }
+  return { v1Base: `${cleaned}/api/v1`, v2Base: `${cleaned}/api/v2` };
+}
+
+function normalizeRails(row: V2CandidateRow): string[] {
+  if (Array.isArray(row.rails) && row.rails.length > 0) {
+    const out: string[] = [];
+    for (const r of row.rails) {
+      if (typeof r !== 'string') continue;
+      const t = r.trim();
+      if (!t) continue;
+      if (t.toLowerCase() === 'both') {
+        out.push('L402', 'x402');
+      } else {
+        out.push(t);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  if (typeof row.protocol === 'string') {
+    const p = row.protocol.trim();
+    if (!p) return [];
+    if (p.toLowerCase() === 'both') return ['L402', 'x402'];
+    return [p];
+  }
+  return [];
+}
+
+function normalizeLngetCompatible(val: unknown): boolean | null {
+  if (val === true || val === 1) return true;
+  if (val === false || val === 0) return false;
+  return null;
+}
+
+function loadDegradedByService(routerDb: Database): Map<string, Set<string>> {
   const degradedBy = new Map<string, Set<string>>();
   for (const r of routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all() as {
     service_id: string;
     route: string;
   }[]) {
     (degradedBy.get(r.service_id) ?? degradedBy.set(r.service_id, new Set()).get(r.service_id)!).add(r.route);
+  }
+  return degradedBy;
+}
+
+function isFullyDegraded(degradedRoutes: Set<string> | undefined, routeNames?: string[]): boolean {
+  if (!degradedRoutes) return false;
+  if (degradedRoutes.has('*')) return true;
+  if (routeNames && routeNames.length > 0 && routeNames.every((name) => degradedRoutes.has(name))) {
+    return true;
+  }
+  return false;
+}
+
+function filterAndRankV2Rows(
+  items: { row: V2CandidateRow; isHopFallback: boolean }[],
+  degradedBy: Map<string, Set<string>>,
+  opts: FetchCandidatesOptions
+): Candidate[] {
+  const fallbacks = new Set(opts.provenFallbacks ?? []);
+  const wantedProtocols =
+    opts.protocols && opts.protocols.length > 0
+      ? new Set(opts.protocols.map((p) => p.trim().toLowerCase()).filter(Boolean))
+      : null;
+
+  const ranked: { candidate: Candidate; isHopFallback: boolean; orderIndex: number }[] = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const { row, isHopFallback } = items[i];
+    if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id || typeof row.url !== 'string' || !row.url) {
+      continue;
+    }
+    if (row.health_status !== 'healthy') continue;
+
+    const rails = normalizeRails(row);
+    if (wantedProtocols && wantedProtocols.size > 0) {
+      if (!rails.some((r) => wantedProtocols.has(r.toLowerCase()))) continue;
+    }
+
+    const isFallback = fallbacks.has(row.url);
+    const deliveryVerified = row.delivery_verified === true;
+    const lngetCompatible = normalizeLngetCompatible(row.lnget_compatible);
+    const lowerRails = rails.map((r) => r.toLowerCase());
+    const isL402Only = lowerRails.length > 0 && lowerRails.every((r) => r === 'l402');
+    if (isL402Only && !isFallback && !deliveryVerified && lngetCompatible !== true) {
+      continue;
+    }
+
+    const priceUsd = typeof row.price_usd === 'number' && Number.isFinite(row.price_usd) ? row.price_usd : null;
+    const rawPriceSats = typeof row.price_sats === 'number' && Number.isFinite(row.price_sats) ? row.price_sats : null;
+
+    if (priceUsd !== null && priceUsd > opts.maxPriceUsd) continue;
+    if (
+      rawPriceSats !== null &&
+      rawPriceSats > 0 &&
+      opts.btcUsd > 0 &&
+      (rawPriceSats / 1e8) * opts.btcUsd > opts.maxPriceUsd
+    ) {
+      continue;
+    }
+
+    let priceSats: number;
+    if (rawPriceSats !== null) {
+      priceSats = rawPriceSats;
+    } else if (priceUsd !== null && priceUsd > 0 && opts.btcUsd > 0) {
+      priceSats = Math.round((priceUsd / opts.btcUsd) * 1e8);
+    } else {
+      priceSats = 0;
+    }
+
+    const degradedRoutes = degradedBy.get(row.id);
+    if (isFullyDegraded(degradedRoutes, opts.routeNames)) continue;
+
+    const authorityScore =
+      typeof row.authority_score === 'number' && Number.isFinite(row.authority_score)
+        ? row.authority_score
+        : undefined;
+    const deliveryRate =
+      typeof row.delivery_rate === 'number' && Number.isFinite(row.delivery_rate) ? row.delivery_rate : null;
+    const latencyMs =
+      typeof row.latency_p50_ms === 'number' && Number.isFinite(row.latency_p50_ms) ? row.latency_p50_ms : null;
+    const httpMethod =
+      typeof row.http_method === 'string' && row.http_method.trim().length > 0 ? row.http_method : 'GET';
+
+    ranked.push({
+      candidate: {
+        id: row.id,
+        name: row.name ?? row.url,
+        url: row.url,
+        priceSats,
+        latencyMs,
+        httpMethod,
+        score: authorityScore ?? 0,
+        fallback: isFallback,
+        degradedRoutes: degradedRoutes ? [...degradedRoutes] : [],
+        belowCatalogFloor: priceSats < opts.minSats,
+        protocol: typeof row.protocol === 'string' ? row.protocol : undefined,
+        rails,
+        authorityScore,
+        deliveryRate,
+        deliveryVerified
+      },
+      isHopFallback,
+      orderIndex: i
+    });
+  }
+
+  // Preserve server outcome-ranked order: provenFallbacks last, primaries ahead of hop-only fallbacks,
+  // then original server order index ASC. Never re-sort by raw authorityScore DESC.
+  ranked.sort(
+    (a, b) =>
+      Number(a.candidate.fallback) - Number(b.candidate.fallback) ||
+      Number(a.isHopFallback) - Number(b.isHopFallback) ||
+      a.orderIndex - b.orderIndex
+  );
+
+  return ranked.map((entry) => entry.candidate);
+}
+
+function flattenCapabilityRoutes(routes: V2CandidateRow[]): { row: V2CandidateRow; isHopFallback: boolean }[] {
+  const primaries: { row: V2CandidateRow; isHopFallback: boolean }[] = [];
+  const primaryIds = new Set<string>();
+
+  for (const route of routes) {
+    if (!route || typeof route !== 'object' || typeof route.id !== 'string' || !route.id) continue;
+    if (primaryIds.has(route.id)) continue;
+    primaryIds.add(route.id);
+    primaries.push({ row: route, isHopFallback: false });
+  }
+
+  const fbById = new Map<string, { row: V2CandidateRow; hops: number; priority: number; encounter: number }>();
+  let encounter = 0;
+
+  for (const { row: route } of primaries) {
+    if (!Array.isArray(route.fallbacks)) continue;
+    for (const rawFb of route.fallbacks) {
+      if (!rawFb || typeof rawFb !== 'object') continue;
+      const fb = rawFb as V2CandidateRow;
+      if (typeof fb.id !== 'string' || !fb.id) continue;
+      if (primaryIds.has(fb.id)) continue;
+      // Protect against pre-rollout 402index servers whose FallbackCandidate omits http_method.
+      if (!('http_method' in fb)) continue;
+
+      const hops = typeof fb.hops === 'number' && Number.isFinite(fb.hops) ? fb.hops : Number.MAX_SAFE_INTEGER;
+      const priority =
+        typeof fb.priority === 'number' && Number.isFinite(fb.priority) ? fb.priority : Number.MAX_SAFE_INTEGER;
+      const existing = fbById.get(fb.id);
+      if (!existing || hops < existing.hops || (hops === existing.hops && priority < existing.priority)) {
+        fbById.set(fb.id, { row: fb, hops, priority, encounter: existing ? existing.encounter : encounter });
+      }
+      encounter += 1;
+    }
+  }
+
+  const sortedFallbacks = [...fbById.values()]
+    .sort((a, b) => a.hops - b.hops || a.priority - b.priority || a.encounter - b.encounter)
+    .map((entry) => ({ row: entry.row, isHopFallback: true }));
+
+  return [...primaries, ...sortedFallbacks];
+}
+
+async function fetchV2Json(
+  fetchImpl: typeof fetch,
+  url: string,
+  timeoutMs: number
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {
+  try {
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return { ok: false };
+    const body: unknown = await res.json();
+    if (!body || typeof body !== 'object') return { ok: false };
+    return { ok: true, body: body as Record<string, unknown> };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function fetchCandidatesLegacy(
+  v1Base: string,
+  degradedBy: Map<string, Set<string>>,
+  fetchImpl: typeof fetch,
+  opts: FetchCandidatesOptions
+): Promise<Candidate[]> {
+  const rows: LiveServiceRow[] = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const url = `${v1Base}/services?protocol=L402&health=healthy&exclude_templates=true&limit=${PAGE_SIZE}&offset=${offset}`;
+    const res = await fetchImpl(url);
+    if (!res.ok) throw new QuoteError('NO_CANDIDATES', `live index API returned ${res.status}`);
+    const page = (await res.json()) as { services?: LiveServiceRow[] };
+    const pageRows = page.services ?? [];
+    rows.push(...pageRows);
+    if (pageRows.length < PAGE_SIZE) break;
   }
 
   const terms = opts.capability.toLowerCase().split(/[-_\s]+/).filter(Boolean);
@@ -104,15 +383,7 @@ export async function fetchCandidates(
     if (row.lnget_compatible !== 1 && !isFallback) continue;
     if ((priceSats / 1e8) * opts.btcUsd > opts.maxPriceUsd) continue;
     const degradedRoutes = degradedBy.get(row.id);
-    if (degradedRoutes?.has('*')) continue;
-    if (
-      degradedRoutes &&
-      opts.routeNames &&
-      opts.routeNames.length > 0 &&
-      opts.routeNames.every((name) => degradedRoutes.has(name))
-    ) {
-      continue;
-    }
+    if (isFullyDegraded(degradedRoutes, opts.routeNames)) continue;
     const haystack = [row.name, row.description, row.category, row.capabilities, row.url]
       .filter(Boolean)
       .join(' ')
@@ -140,6 +411,52 @@ export async function fetchCandidates(
       (a.latencyMs ?? 99999) - (b.latencyMs ?? 99999)
   );
   return candidates;
+}
+
+export async function fetchCandidates(
+  routerDb: Database,
+  opts: FetchCandidatesOptions
+): Promise<Candidate[]> {
+  if (!opts.capability || opts.capability.trim() === '') return [];
+
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const { v1Base, v2Base } = resolveApiBases(opts.apiBase ?? INDEX_API);
+  const v2TimeoutMs =
+    typeof opts.v2TimeoutMs === 'number' && Number.isFinite(opts.v2TimeoutMs) && opts.v2TimeoutMs > 0
+      ? opts.v2TimeoutMs
+      : DEFAULT_V2_TIMEOUT_MS;
+  const degradedBy = loadDegradedByService(routerDb);
+
+  const slug = toCapabilitySlug(opts.capability);
+  let shouldTryDiscover = slug === '';
+
+  if (slug !== '') {
+    const routesUrl = `${v1Base}/capabilities/${encodeURIComponent(slug)}/routes?limit=${V2_LIMIT}`;
+    const routesRes = await fetchV2Json(fetchImpl, routesUrl, v2TimeoutMs);
+    if (routesRes.ok && Array.isArray(routesRes.body.routes)) {
+      const flattened = flattenCapabilityRoutes(routesRes.body.routes as V2CandidateRow[]);
+      const picks = filterAndRankV2Rows(flattened, degradedBy, opts);
+      if (picks.length > 0) return picks;
+      shouldTryDiscover = true;
+    }
+    // On any non-2xx, timeout, network error, invalid JSON, or malformed shape,
+    // skip /v2/discover and fall back directly to legacy /api/v1/services.
+  }
+
+  if (shouldTryDiscover) {
+    const discoverUrl = `${v2Base}/discover?q=${encodeURIComponent(opts.capability.trim())}&limit=${V2_LIMIT}`;
+    const discoverRes = await fetchV2Json(fetchImpl, discoverUrl, v2TimeoutMs);
+    if (discoverRes.ok && Array.isArray(discoverRes.body.candidates)) {
+      const items = (discoverRes.body.candidates as V2CandidateRow[]).map((row) => ({
+        row,
+        isHopFallback: false
+      }));
+      const picks = filterAndRankV2Rows(items, degradedBy, opts);
+      if (picks.length > 0) return picks;
+    }
+  }
+
+  return fetchCandidatesLegacy(v1Base, degradedBy, fetchImpl, opts);
 }
 
 export function wrapForGateway(upstreamUrl: string): string {

@@ -11,7 +11,16 @@ import { parseL402Challenge } from '../challenge.js';
 export function createDirectL402Route(): Route {
   return {
     name: 'direct-l402',
-    supports: () => true,
+    supports(candidate: Candidate): boolean {
+      if (Array.isArray(candidate.rails) && candidate.rails.length > 0) {
+        return candidate.rails.some((r) => typeof r === 'string' && r.trim().toLowerCase() === 'l402');
+      }
+      if (typeof candidate.protocol === 'string' && candidate.protocol.trim().length > 0) {
+        const proto = candidate.protocol.trim().toLowerCase();
+        return proto === 'l402' || proto === 'both';
+      }
+      return true;
+    },
 
     async quote(candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
       const res = await ctx.fetchImpl(req.url, {

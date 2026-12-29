@@ -362,6 +362,8 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
       price_usd: 0,
       latency_p50_ms: 90,
       reliability_score: 92,
+      http_method: 'POST',
+      lnget_compatible: 1,
     })
 
     // 3. Healthy unverified endpoint with NULL latency and NULL price (must sort LAST among ties)
@@ -456,6 +458,8 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
       provider: 'Hop2Co',
       price_usd: 0.03,
       latency_p50_ms: 200,
+      http_method: 'GET',
+      lnget_compatible: 0,
     })
 
     // Explicit fallback edges: ep-verified -> ep-unverified-both -> ep-hop2
@@ -567,6 +571,10 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
       assert.equal(capRoutes.routes[0].id, 'ep-verified')
       assert.ok(Array.isArray(capRoutes.routes[0].fallbacks))
       assert.ok(capRoutes.routes[0].fallbacks.every((fb) => fb.id !== 'ep-verified'))
+      const capDualFb = capRoutes.routes[0].fallbacks.find((f) => f.id === 'ep-unverified-both')
+      assert.ok(capDualFb, 'expected ep-unverified-both fallback on capability route')
+      assert.equal(capDualFb.http_method, 'POST')
+      assert.equal(capDualFb.lnget_compatible, true)
 
       // Fallbacks: 1-hop + 2-hop + null for pending/unknown
       const fb = await getServiceFallbacks({
@@ -576,8 +584,14 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
         env: { GRAPH_SEARCH_ENABLED: 'false' },
       })
       assert.equal(fb.service_id, 'ep-verified')
-      assert.ok(fb.fallbacks.some((f) => f.id === 'ep-unverified-both' && f.hops === 1))
-      assert.ok(fb.fallbacks.some((f) => f.id === 'ep-hop2'))
+      const fbDual = fb.fallbacks.find((f) => f.id === 'ep-unverified-both' && f.hops === 1)
+      assert.ok(fbDual)
+      assert.equal(fbDual.http_method, 'POST')
+      assert.equal(fbDual.lnget_compatible, true)
+      const fbHop2 = fb.fallbacks.find((f) => f.id === 'ep-hop2')
+      assert.ok(fbHop2)
+      assert.equal(fbHop2.http_method, 'GET')
+      assert.equal(fbHop2.lnget_compatible, false)
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-quarantined'))
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-template'))
 
@@ -731,7 +745,10 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
       })
       assert.equal(cap.source, 'graph')
       assert.equal(cap.routes[0].id, 'ep-verified')
-      assert.ok(cap.routes[0].fallbacks.some((f) => f.id === 'ep-unverified-both'))
+      const graphCapDualFb = cap.routes[0].fallbacks.find((f) => f.id === 'ep-unverified-both')
+      assert.ok(graphCapDualFb)
+      assert.equal(graphCapDualFb.http_method, 'POST')
+      assert.equal(graphCapDualFb.lnget_compatible, true)
 
       // Incoming FALLBACK_FOR*1..2 + capability-sibling supplementation in real LadybugDB:
       // Must include explicit 1-hop, 2-hop, and healthy same-capability sibling, while excluding
@@ -744,9 +761,18 @@ describe('graph-search query layer (LadybugDB graph mode & sqlite-fallback parit
         env: { GRAPH_SEARCH_ENABLED: 'true' },
       })
       assert.equal(fb.source, 'graph')
-      assert.ok(fb.fallbacks.some((f) => f.id === 'ep-unverified-both' && f.hops === 1))
-      assert.ok(fb.fallbacks.some((f) => f.id === 'ep-hop2'))
-      assert.ok(fb.fallbacks.some((f) => f.id === 'ep-healthy-sibling'))
+      const graphFbDual = fb.fallbacks.find((f) => f.id === 'ep-unverified-both' && f.hops === 1)
+      assert.ok(graphFbDual)
+      assert.equal(graphFbDual.http_method, 'POST')
+      assert.equal(graphFbDual.lnget_compatible, true)
+      const graphFbHop2 = fb.fallbacks.find((f) => f.id === 'ep-hop2')
+      assert.ok(graphFbHop2)
+      assert.equal(graphFbHop2.http_method, 'GET')
+      assert.equal(graphFbHop2.lnget_compatible, false)
+      const graphFbSibling = fb.fallbacks.find((f) => f.id === 'ep-healthy-sibling')
+      assert.ok(graphFbSibling)
+      assert.equal(graphFbSibling.http_method, 'GET')
+      assert.equal(graphFbSibling.lnget_compatible, null)
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-verified'))
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-other-cap'), 'other-capability endpoint must not leak as sibling fallback')
       assert.ok(!fb.fallbacks.some((f) => f.id === 'ep-unhealthy-sibling'), 'down endpoint must not leak as sibling fallback')
