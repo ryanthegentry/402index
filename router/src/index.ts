@@ -132,12 +132,77 @@ export function createRouterApp(
         })
       : null;
   const handler = createMcpHandler(() => buildServer(deps), { legacy: config.legacyMode });
+
+  // Outer Express app mounts /internal/outcomes ahead of createMcpExpressApp's
+  // hostHeaderValidation middleware so Railway private-network pulls
+  // (Host: router.railway.internal:<port>) succeed when ROUTER_ALLOWED_HOSTS
+  // lists only the public hostname.
+  const app = express();
+
+  app.get('/internal/outcomes', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    const expectedSecret = config.internalSecret.trim();
+    if (expectedSecret.length === 0) {
+      res.status(503).json({ ok: false, error: 'Internal outcomes endpoint not configured' });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    const bearerMatch = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const candidate = bearerMatch ? bearerMatch[1].trim() : '';
+    if (!candidate || !constantTimeSecretEqual(candidate, expectedSecret)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+
+    // Reject bracketed object-like query params (e.g. ?since_seq[a]=1 or ?limit[a]=1)
+    for (const key of Object.keys(req.query)) {
+      if (key.startsWith('since_seq[') || key.startsWith('limit[')) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+    }
+
+    let sinceSeq = 0;
+    if (req.query.since_seq !== undefined) {
+      const raw = req.query.since_seq;
+      if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+        res.status(400).json({ ok: false, error: 'Invalid since_seq parameter' });
+        return;
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        res.status(400).json({ ok: false, error: 'Invalid since_seq parameter' });
+        return;
+      }
+      sinceSeq = parsed;
+    }
+
+    let limit = 200;
+    if (req.query.limit !== undefined) {
+      const raw = req.query.limit;
+      if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+        res.status(400).json({ ok: false, error: 'Invalid limit parameter' });
+        return;
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        res.status(400).json({ ok: false, error: 'Invalid limit parameter' });
+        return;
+      }
+      limit = Math.min(500, parsed);
+    }
+
+    res.json(deps.ledger.listResolvedSince(sinceSeq, limit));
+  });
+
   // The SDK's app-wide host validation is the DNS-rebinding/allow-list layer:
   // localhost-only by default (its own default), the ROUTER_ALLOWED_HOSTS
   // hostnames when configured. It covers /health and /setup as well as /mcp —
   // which is also why the Railway healthchecker cannot probe this app unless
   // its Host header is on the list (DEPLOY.md).
-  const app = createMcpExpressApp({
+  const mcpApp = createMcpExpressApp({
     host: config.bindHost,
     ...(config.allowedHosts.length > 0 ? { allowedHosts: config.allowedHosts } : {})
   });
@@ -145,7 +210,7 @@ export function createRouterApp(
   // express.json() has already drained the stream; hand the parsed body over explicitly.
   // With auth required, the bearer token names the principal (D3) and the
   // AsyncLocalStorage context carries it into the tool handler.
-  app.all('/mcp', (req, res) => {
+  mcpApp.all('/mcp', (req, res) => {
     if (config.authMode === 'required') {
       const auth = resolveToken(routerDb, req.headers.authorization);
       if (!auth) {
@@ -167,7 +232,7 @@ export function createRouterApp(
   backup.start();
   const backupSecretEnv = secretEnvFromConfig(config);
 
-  app.get('/health', (_req, res) => {
+  mcpApp.get('/health', (_req, res) => {
     let backupStatus = { ...EMPTY_PUBLIC_BACKUP_STATUS };
     try {
       backupStatus = backup.getPublicStatus();
@@ -204,7 +269,7 @@ export function createRouterApp(
     return true;
   };
 
-  app.post('/admin/backup', async (req, res) => {
+  mcpApp.post('/admin/backup', async (req, res) => {
     if (!requireAdminBackupGuard(req, res)) return;
     try {
       const result = await backup.runBackup();
@@ -237,7 +302,7 @@ export function createRouterApp(
     }
   });
 
-  app.post('/admin/backup/verify', async (req, res) => {
+  mcpApp.post('/admin/backup/verify', async (req, res) => {
     if (!requireAdminBackupGuard(req, res)) return;
     try {
       const result = await backup.runVerify();
@@ -277,11 +342,11 @@ export function createRouterApp(
       : null;
   const reqBase = (req: Request) => `${req.protocol}://${req.get('host')}`;
   const UNAVAILABLE = 'setup unavailable: STRIPE_SECRET_KEY is not configured';
-  app.get('/setup', (req, res) => {
+  mcpApp.get('/setup', (req, res) => {
     if (!setup) return void res.status(503).send(UNAVAILABLE);
     res.type('html').send(setup.page(reqBase(req)));
   });
-  app.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
+  mcpApp.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
     if (!setup) return void res.status(503).send(UNAVAILABLE);
     try {
       const { url } = await setup.createSession((req.body ?? {}) as Record<string, unknown>, reqBase(req));
@@ -290,7 +355,7 @@ export function createRouterApp(
       res.status(502).send(`setup failed: ${(err as Error).message}`);
     }
   });
-  app.get('/setup/complete', async (req, res) => {
+  mcpApp.get('/setup/complete', async (req, res) => {
     if (!setup) return void res.status(503).send(UNAVAILABLE);
     const sessionId = String(req.query.session_id ?? '');
     if (!sessionId) return res.status(400).send('missing session_id');
@@ -300,6 +365,8 @@ export function createRouterApp(
       res.status(502).send(`setup failed: ${(err as Error).message}`);
     }
   });
+
+  app.use(mcpApp);
   return {
     app,
     routerDb,

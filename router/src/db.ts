@@ -28,8 +28,28 @@ const LEDGER_COLUMNS: [string, string][] = [
   ['latency_ms', 'INTEGER'],
   ['stage_timings', 'TEXT'],
   ['settled_at', 'TEXT'],
-  ['resolved_at', 'TEXT']
+  ['resolved_at', 'TEXT'],
+  ['resolution_seq', 'INTEGER']
 ];
+
+export function backfillResolutionSeq(db: Database.Database): void {
+  const run = db.transaction(() => {
+    const rows = db
+      .prepare('SELECT id FROM spend_ledger WHERE delivered IN (0, 1) AND resolution_seq IS NULL ORDER BY id ASC')
+      .all() as { id: number }[];
+    if (rows.length === 0) return;
+    const maxRow = db
+      .prepare('SELECT COALESCE(MAX(resolution_seq), 0) AS maxSeq FROM spend_ledger')
+      .get() as { maxSeq: number };
+    let nextSeq = maxRow.maxSeq;
+    const update = db.prepare('UPDATE spend_ledger SET resolution_seq = ? WHERE id = ?');
+    for (const row of rows) {
+      nextSeq += 1;
+      update.run(nextSeq, row.id);
+    }
+  });
+  run();
+}
 
 function migrateSpendLedger(db: Database.Database): void {
   const existing = new Set(
@@ -40,6 +60,8 @@ function migrateSpendLedger(db: Database.Database): void {
       db.exec(`ALTER TABLE spend_ledger ADD COLUMN ${name} ${type}`);
     }
   }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_resolution_seq ON spend_ledger (resolution_seq)');
+  backfillResolutionSeq(db);
 }
 
 // pending_jobs grew route/rail material in the multirail build; same

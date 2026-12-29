@@ -14,6 +14,7 @@ import { recordSchedulerEvent } from './services/scheduler-events.js'
 import { runJob } from './util/diag.js'
 import { runExclusive, isJobRunning, asPromise } from './services/job-lock.js'
 import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
+import { startOutcomesSyncScheduler, stopOutcomesSyncScheduler } from './services/outcomes-sync.js'
 
 export { runExclusive, isJobRunning }
 
@@ -255,10 +256,14 @@ export function startScheduler() {
 
   // Opt-in persisted-timestamp restic backup & weekly verify scheduler (never runs at boot)
   startBackupScheduler()
+
+  // Opt-in router outcomes mirror puller (disabled unless ROUTER_INTERNAL_URL & ROUTER_INTERNAL_SECRET are set)
+  startOutcomesSyncScheduler()
 }
 
 export function shutdown(server, signal) {
   console.log(`[scheduler] ${signal} received, shutting down gracefully...`)
+  stopOutcomesSyncScheduler()
   server.close(() => {
     console.log('[scheduler] HTTP server closed')
     if (!healthCheckRunning) {
