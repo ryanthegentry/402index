@@ -6,7 +6,7 @@ import { dirname } from 'path'
 import db, { DB_PATH } from '../db.js'
 import { parseWwwAuthenticate, isValidMacaroon, isValidInvoice } from '../services/l402-utils.js'
 import { parsePaymentRequired, parsePaymentRequiredBody, validatePaymentRequirements } from '../services/x402-utils.js'
-import { detectProtocol, getPrimaryDetection } from '../services/detect-protocol.js'
+import { detectProtocol, extractMppPaymentDetails, getPrimaryDetection } from '../services/detect-protocol.js'
 import { probeEndpoint } from '../services/probe-endpoint.js'
 import { LISTED } from '../services/visibility.js'
 import { evaluateQuarantine } from './quarantine.js'
@@ -108,8 +108,107 @@ function stmt(key, sql) {
 }
 
 // Quarantined hosts are excluded (LISTED): evaluateQuarantine() probes them once per run instead.
-export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, source, domain_verified, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
+export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, input_schema, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, source, domain_verified, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
 const getServices = () => stmt('getServices', SWEEP_SQL)
+
+/**
+ * Substitute :param or {param} path template segments using example values from
+ * input_schema.pathParams (e.g. Bazaar template rows like /cpi/:id with pathParams.id="US").
+ * Returns the original URL unchanged if not a template or no matching examples exist.
+ */
+export function resolveProbeUrl(url, inputSchema) {
+  if (!url || !inputSchema) return url
+  if (!url.includes(':') && !url.includes('{')) return url
+
+  let parsedSchema
+  try {
+    parsedSchema = typeof inputSchema === 'string' ? JSON.parse(inputSchema) : inputSchema
+  } catch {
+    return url
+  }
+  const pathParams = parsedSchema?.pathParams
+  if (!pathParams || typeof pathParams !== 'object') return url
+
+  try {
+    const parsedUrl = new URL(url)
+    const replacedPath = parsedUrl.pathname
+      .replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (match, name) => {
+        const val = pathParams[name]
+        if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
+        if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
+        return match
+      })
+      .replace(/(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_]*)(?:\}|%7[Dd])/g, (match, name) => {
+        const val = pathParams[name]
+        if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
+        if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
+        return match
+      })
+    if (replacedPath === parsedUrl.pathname) return url
+    parsedUrl.pathname = replacedPath
+    return parsedUrl.toString()
+  } catch {
+    return url
+  }
+}
+
+/**
+ * Resolve the JSON request body for a POST health-check probe.
+ * Priority:
+ *   1. Explicit `probe_body` stored on the service row (e.g. from self-registration).
+ *   2. Example JSON payload from `input_schema.body` (e.g. Bazaar v2 `extensions.bazaar.info.input`),
+ *      when `bodyType` is absent or JSON and `body` is a non-empty example (not a JSON Schema).
+ *   3. Default `'{}'`.
+ *
+ * @param {string|null|undefined} probeBody
+ * @param {string|object|null|undefined} inputSchema
+ * @returns {string}
+ */
+export function resolveProbeBody(probeBody, inputSchema) {
+  if (typeof probeBody === 'string' && probeBody.trim() !== '') {
+    return probeBody
+  }
+
+  if (inputSchema) {
+    let parsed
+    try {
+      parsed = typeof inputSchema === 'string' ? JSON.parse(inputSchema) : inputSchema
+    } catch {
+      parsed = null
+    }
+    if (parsed && typeof parsed === 'object') {
+      const bodyType = typeof parsed.bodyType === 'string' ? parsed.bodyType.toLowerCase() : null
+      const isJsonBodyType = !bodyType || bodyType === 'json' || bodyType === 'application/json'
+      const exampleBody = parsed.body
+      if (isJsonBodyType && exampleBody != null) {
+        if (typeof exampleBody === 'string') {
+          const trimmed = exampleBody.trim()
+          if (trimmed !== '') {
+            try {
+              JSON.parse(trimmed)
+              return trimmed
+            } catch {
+              // Not valid JSON string — fall through to default
+            }
+          }
+        } else if (typeof exampleBody === 'object') {
+          const isJsonSchema = !Array.isArray(exampleBody) && (
+            '$schema' in exampleBody ||
+            (typeof exampleBody.type === 'string' && exampleBody.properties && typeof exampleBody.properties === 'object')
+          )
+          const isNonEmpty = Array.isArray(exampleBody)
+            ? exampleBody.length > 0
+            : Object.keys(exampleBody).length > 0
+          if (!isJsonSchema && isNonEmpty) {
+            return JSON.stringify(exampleBody)
+          }
+        }
+      }
+    }
+  }
+
+  return '{}'
+}
 
 const insertHealthCheck = () => stmt('insertHealthCheck', `
   INSERT INTO health_checks (service_id, status, response_time_ms, http_status, error_message)
@@ -133,6 +232,8 @@ const updateService = () => stmt('updateService', `
     l402_degrade_reason = @l402_degrade_reason,
     l402_format = @l402_format,
     lnget_compatible = @lnget_compatible,
+    payment_asset = COALESCE(payment_asset, @mpp_payment_asset),
+    payment_network = COALESCE(payment_network, @mpp_payment_network),
     updated_at = datetime('now')
   WHERE id = @id
 `)
@@ -185,6 +286,17 @@ function calculateP50(serviceId) {
 }
 
 /**
+ * A disabled Vercel deployment answers every path with Vercel's own HTTP 402 and
+ * `x-vercel-error: DEPLOYMENT_DISABLED` (no payment terms). Treat that as a failed
+ * check, not as an active paywall. Returns an error message or null.
+ */
+export function hostingErrorFor(res) {
+  const vercelError = res?.headers?.get?.('x-vercel-error')
+  if (res?.status === 402 && vercelError) return `hosting disabled (x-vercel-error: ${vercelError})`
+  return null
+}
+
+/**
  * Perform the HTTP check.
  * For GET (default): HEAD → fallback GET.
  * For POST: sends POST with empty JSON body (L402 middleware fires before body validation).
@@ -216,6 +328,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
         signal: AbortSignal.timeout(TIMEOUT_MS),
         redirect: 'manual',
       })
+      const postHostingError = hostingErrorFor(postRes)
+      if (postHostingError) return { ...empty, httpStatus: postRes.status, responseTimeMs: Date.now() - startPost, errorMessage: postHostingError }
       return {
         httpStatus: postRes.status,
         responseTimeMs: Date.now() - startPost,
@@ -235,6 +349,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
     })
     let httpStatus = headRes.status
     let responseTimeMs = Date.now() - startHead
+    const headHostingError = hostingErrorFor(headRes)
+    if (headHostingError) return { ...empty, httpStatus, responseTimeMs, errorMessage: headHostingError }
     let wwwAuthenticate = headRes.headers.get('www-authenticate')
     let paymentRequired = headRes.headers.get('payment-required')
 
@@ -251,6 +367,8 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
       responseTimeMs = Date.now() - startGet
       wwwAuthenticate = getRes.headers.get('www-authenticate')
       paymentRequired = getRes.headers.get('payment-required')
+      const getHostingError = hostingErrorFor(getRes)
+      if (getHostingError) return { ...empty, httpStatus, responseTimeMs, errorMessage: getHostingError }
 
       // Capture response body for V1 x402 parsing (limit 64KB)
       if (httpStatus === 402 && !paymentRequired) {
@@ -481,7 +599,7 @@ let writeHealthResultTxFn = null
 const writeHealthResultTx = () => (writeHealthResultTxFn ??= db.transaction(writeHealthResult))
 
 /** The synchronous DB half of persistHealthResult. Returns the health_status before the update. */
-function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, responseTimeMs, errorMessage, consecutiveFailures, consecutiveLatencySpikes, historicalP50, registeredAt, x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Compliant, l402DegradeReason, l402Format, lngetCompatible }) {
+function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, responseTimeMs, errorMessage, consecutiveFailures, consecutiveLatencySpikes, historicalP50, registeredAt, x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Compliant, l402DegradeReason, l402Format, lngetCompatible, mppPaymentAsset, mppPaymentNetwork }) {
   // Read current status before update (for event emission)
   const oldStatus = db.prepare('SELECT health_status FROM services WHERE id = ?').get(serviceId)?.health_status
 
@@ -518,6 +636,8 @@ function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, r
     l402_degrade_reason: l402DegradeReason ?? null,
     l402_format: l402Format ?? null,
     lnget_compatible: lngetCompatible ?? null,
+    mpp_payment_asset: mppPaymentAsset ?? null,
+    mpp_payment_network: mppPaymentNetwork ?? null,
   })
 
   return oldStatus
@@ -539,7 +659,7 @@ async function buildProtocolFields(protocol, detection, result, service) {
   let x402AssetKnown = null
   let l402Format = null
 
-  if (protocol === 'x402' && result.httpStatus === 402) {
+  if (protocol === 'x402' && result.httpStatus === 402 && !result.errorMessage) {
     const currentPaymentValid = service.x402_payment_valid
     if (currentPaymentValid != null && !result.paymentRequired) {
       x402PaymentValid = currentPaymentValid
@@ -600,6 +720,9 @@ async function buildProtocolFields(protocol, detection, result, service) {
         x402PaymentValid = 0
       }
     }
+  } else if (protocol === 'x402' && result.errorMessage?.startsWith('hosting disabled')) {
+    // the 402 came from the host, not from an x402 paywall
+    x402PaymentValid = 0
   }
 
   // Gap 1: x402 endpoints that don't return 402 should get payment_valid=0, not NULL
@@ -618,6 +741,19 @@ async function buildProtocolFields(protocol, detection, result, service) {
     }
   }
 
+  // Extract MPP payment asset/network for NULL backfill (never overwrites non-null values)
+  let mppPaymentAsset = null
+  let mppPaymentNetwork = null
+  if (protocol === 'MPP' && result.httpStatus === 402 && !result.errorMessage) {
+    const postMpp = getPrimaryDetection(result.postFallback?.detection || [], protocol)
+    const det = postMpp.valid ? postMpp : detection
+    if (det?.valid && det.details?.request) {
+      const parsed = extractMppPaymentDetails(det.details)
+      mppPaymentAsset = parsed.payment_asset
+      mppPaymentNetwork = parsed.payment_network
+    }
+  }
+
   return {
     x402PaymentValid,
     x402FacilitatorReachable,
@@ -625,6 +761,8 @@ async function buildProtocolFields(protocol, detection, result, service) {
     l402Format,
     lngetCompatible: protocol === 'L402' ? (l402Format === 'v2_tlv' ? 1 : (l402Format ? 0 : null)) : null,
     l402Compliant: null,
+    mppPaymentAsset,
+    mppPaymentNetwork,
   }
 }
 
@@ -685,6 +823,10 @@ export function detectProtocolChanges(url, serviceId, protocol, allDetections, h
 
 const getSiblings = () => stmt('getSiblings', "SELECT id, url, protocol, http_method, probe_body, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, probe_status FROM services WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
 
+const getFreshProbeConfig = () => stmt('getFreshProbeConfig',
+  'SELECT http_method, probe_body, input_schema FROM services WHERE id = ?'
+)
+
 /**
  * Sweep order: self-registered and domain-verified rows first (providers who came to us), then
  * the longest-unchecked (never-checked first). Within that order, rows are dealt round-robin by
@@ -732,10 +874,12 @@ export async function checkService(service) {
   // Per-host rate limiting: wait if we probed this host recently
   await waitForHost(getHostname(url))
 
-  const result = await probeEndpoint(url, {
+  const probeUrl = resolveProbeUrl(url, service.input_schema)
+  const probeBody = resolveProbeBody(probe_body, service.input_schema)
+  const result = await probeEndpoint(probeUrl, {
     protocol,
     method: http_method || 'GET',
-    body: probe_body || '{}',
+    body: probeBody,
     followRedirects: true,
     postFallback: (!http_method || http_method === 'GET'),
   })
@@ -777,7 +921,7 @@ export async function checkService(service) {
   }
 
   // Build protocol-specific fields via extracted helper
-  const protoFields = await buildProtocolFields(protocol, getPrimaryDetection(result.detection, protocol), result, service)
+  const protoFields = await buildProtocolFields(protocol, getPrimaryDetection(result.detection, protocol), result, { ...service, url: probeUrl })
 
   persistHealthResult(id, {
     ...classification,
@@ -823,7 +967,7 @@ export async function checkService(service) {
         errorMessage: result.errorMessage,
         historicalP50: sibling.latency_p50_ms,
         registeredAt: sibling.registered_at,
-        x402PaymentValid: null,
+        x402PaymentValid: sibling.protocol === 'x402' && result.errorMessage?.startsWith('hosting disabled') ? 0 : null,
         x402FacilitatorReachable: null,
         x402AssetKnown: null,
         l402Compliant: null,
@@ -1037,10 +1181,14 @@ export async function runHealthChecks({ checkDisk = checkDiskSpace, evaluate = e
   await Promise.all(Array.from({ length: Math.min(concurrency, services.length) }, async () => {
     while (next < services.length && Date.now() - startTime < budgetMs) {
       const service = services[next++]
+      // Re-read mutable probe config right before probing so a re-registration or PATCH
+      // that landed while this sweep was in-flight is not probed with a stale snapshot.
+      const fresh = getFreshProbeConfig().get(service.id)
+      const target = fresh ? { ...service, ...fresh } : service
       try {
-        tally(service, { status: 'fulfilled', value: await check(service) })
+        tally(target, { status: 'fulfilled', value: await check(target) })
       } catch (reason) {
-        tally(service, { status: 'rejected', reason })
+        tally(target, { status: 'rejected', reason })
       }
     }
   }))

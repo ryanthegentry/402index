@@ -3,9 +3,10 @@ import db, { getVecIndexStats, SQLITE_VEC_AVAILABLE } from '../../db.js'
 import { extractHostname } from '../../services/url-normalize.js'
 import { getSnapshots } from '../../services/daily-snapshot.js'
 import { getQueueDepth, getCircuitState, getQueryEmbeddingCacheStats } from '../../services/embeddings.js'
-import { LISTED, countQuarantined } from '../../services/visibility.js'
-import { bazaarDrift } from '../../aggregators/bazaar-presence.js'
+import { LISTED, getExcludedHosts } from '../../services/visibility.js'
+import { bazaarPassMeta } from '../../aggregators/bazaar-presence.js'
 import { createStatsCache, runStepsSync, ttlFromEnv } from '../../services/stats-cache.js'
+import { getPublicBackupStatus } from '../../services/backup.js'
 
 const router = Router()
 
@@ -73,43 +74,75 @@ export function resetHealthStatsCache() {
 const SCAN_CHUNK_ROWS = 20_000
 
 /**
- * A generator: yields between statements so the background refresh gives HTTP a turn after
- * each one. Drive it with runStepsSync / runStepsAsync (src/services/stats-cache.js).
+ * A generator: computes all service-table aggregates in a single chunked rowid scan,
+ * yielding between chunks and secondary lookups so background refreshes give HTTP a turn.
+ * Drive it with runStepsSync / runStepsAsync (src/services/stats-cache.js).
  */
-export function* computeHealthStats(db, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
-  const ACTIVE_FILTER = `WHERE ${LISTED}`
-
-  const total = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER}`).get().c
-  yield
-
+export function* computeHealthStats(database, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
+  const excludedHosts = getExcludedHosts(database)
+  let total = 0
   const byProtocol = {}
-  db.prepare(`SELECT protocol, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY protocol`).all()
-    .forEach(r => { byProtocol[r.protocol] = r.c })
-  yield
-
   const byHealth = {}
-  db.prepare(`SELECT health_status, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY health_status`).all()
-    .forEach(r => { byHealth[r.health_status] = r.c })
-  yield
-
   const bySource = {}
-  db.prepare(`SELECT source, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY source`).all()
-    .forEach(r => { bySource[r.source] = r.c })
-  yield
+  let excludedTemplates = 0
+  let excludedDemos = 0
+  let excludedQuarantined = 0
+  let retired = 0
+  let upstreamMissing = 0
+  let lastBazaarSync = null
+  let lastSatringSync = null
+  let lastL402AppsSync = null
+  let lastMppSync = null
 
   // Distinct services (by hostname) and providers — computed in JS since SQLite
   // lacks a reliable URL hostname extractor. Hostname = provider key.
-  // Scanned in rowid ranges (one bounded statement each) rather than one .all() of every row.
+  // Scanned once in bounded rowid ranges rather than ~14 separate whole-table scans.
   const hostnameSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const rawProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const filteredProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
 
-  const bounds = db.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
-  const chunk = db.prepare(
-    `SELECT url, protocol, is_template, is_demo FROM services NOT INDEXED WHERE rowid > ? AND rowid <= ? AND ${LISTED}`
-  )
+  const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
+  const chunk = database.prepare(`
+    SELECT url, protocol, source, status, health_status, is_template, is_demo,
+           provider_deleted, hostname, updated_at, upstream_missing_since
+    FROM services NOT INDEXED
+    WHERE rowid > ? AND rowid <= ?
+  `)
   for (let from = (bounds?.lo ?? 1) - 1; bounds?.hi != null && from < bounds.hi; from += chunkRows) {
     for (const svc of chunk.all(from, from + chunkRows)) {
+      const isActive = (svc.status === 'active' || svc.status === null) &&
+        (svc.provider_deleted === 0 || svc.provider_deleted === null)
+      const isQuarantined = svc.hostname !== null && excludedHosts.has(svc.hostname)
+
+      if (svc.is_template === 1) excludedTemplates++
+      if (svc.is_demo === 1) excludedDemos++
+      if (isActive && isQuarantined) excludedQuarantined++
+      if (svc.status === 'retired') retired++
+      if (svc.source === 'bazaar' && isActive && svc.upstream_missing_since !== null) upstreamMissing++
+
+      if (svc.updated_at) {
+        if (svc.source === 'bazaar' && (lastBazaarSync === null || svc.updated_at > lastBazaarSync)) {
+          lastBazaarSync = svc.updated_at
+        }
+        if (svc.source === 'satring' && (lastSatringSync === null || svc.updated_at > lastSatringSync)) {
+          lastSatringSync = svc.updated_at
+        }
+        if (typeof svc.source === 'string' && svc.source.toLowerCase().includes('l402apps') &&
+            (lastL402AppsSync === null || svc.updated_at > lastL402AppsSync)) {
+          lastL402AppsSync = svc.updated_at
+        }
+        if (svc.source === 'mpp' && (lastMppSync === null || svc.updated_at > lastMppSync)) {
+          lastMppSync = svc.updated_at
+        }
+      }
+
+      if (!isActive || isQuarantined) continue
+
+      total++
+      byProtocol[svc.protocol] = (byProtocol[svc.protocol] || 0) + 1
+      byHealth[svc.health_status] = (byHealth[svc.health_status] || 0) + 1
+      bySource[svc.source] = (bySource[svc.source] || 0) + 1
+
       const host = extractHostname(svc.url)
       hostnameSets.total.add(host)
       hostnameSets[svc.protocol]?.add(host)
@@ -125,42 +158,15 @@ export function* computeHealthStats(db, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
     yield
   }
 
-  const excludedTemplates = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_template = 1').get().c
-  yield
-  const excludedDemos = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_demo = 1').get().c
-  yield
-  const excludedQuarantined = countQuarantined(db)
-  yield
-  const drift = bazaarDrift(db)
+  const passMeta = bazaarPassMeta(database)
   yield
 
-  const lastBazaarSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source = 'bazaar'"
-  ).get()?.t || null
-  yield
-
-  const lastSatringSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source = 'satring'"
-  ).get()?.t || null
-  yield
-
-  const lastL402AppsSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source LIKE '%l402apps%'"
-  ).get()?.t || null
-  yield
-
-  const lastMppSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source = 'mpp'"
-  ).get()?.t || null
-  yield
-
-  const lastHealthCheck = db.prepare(
+  const lastHealthCheck = database.prepare(
     'SELECT MAX(checked_at) as t FROM health_checks'
   ).get()?.t || null
   yield
 
-  // COUNT(*) over the vec index (5.1s on 2026-12-01): background only, its own step.
-  const vecStats = getVecIndexStats(db)
+  const vecStats = getVecIndexStats(database)
 
   return {
     total_endpoints: total,
@@ -170,8 +176,13 @@ export function* computeHealthStats(db, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
     excluded_templates: excludedTemplates,
     excluded_demos: excludedDemos,
     excluded_quarantined: excludedQuarantined,
-    excluded_retired: drift.retired,
-    bazaar: { upstream_total: drift.upstream_total, upstream_missing: drift.upstream_missing, last_complete_pass: drift.last_complete_pass, last_complete_pass_at: drift.last_complete_pass_at },
+    excluded_retired: retired,
+    bazaar: {
+      upstream_total: passMeta.upstream_total,
+      upstream_missing: upstreamMissing,
+      last_complete_pass: passMeta.last_complete_pass,
+      last_complete_pass_at: passMeta.last_complete_pass_at,
+    },
     by_protocol: Object.fromEntries(
       Object.entries(byProtocol).map(([proto, endpoints]) => [proto, {
         endpoints,
@@ -214,6 +225,7 @@ router.get('/health', (req, res) => {
         const qc = getQueryEmbeddingCacheStats()
         return { query_embedding_cache: { size: qc.size, hits: qc.hits, misses: qc.misses } }
       })(),
+      backup: getPublicBackupStatus(),
     })
   } catch (err) {
     console.error('GET /api/v1/health error:', err)
