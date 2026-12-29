@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { backfillResolutionSeq } from './db.js';
 
 // The five known payments of 2026-07-28/29, so the ledger reconciles against
 // the wallet from its first run. Three exist as unlabelled rows (updated by
@@ -49,6 +50,7 @@ export function backfillJuly29(db: Database): void {
     if (t0Count.n === 0) {
       for (const row of HISTORY.filter((r) => r.insert)) insertT0.run(row);
     }
+    backfillResolutionSeq(db);
   });
   run();
 }
