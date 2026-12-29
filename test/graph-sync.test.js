@@ -657,7 +657,7 @@ describe('LadybugDB integration: full projection, incremental sync, rebuild from
   it('projects eligible services, protocol=both, quarantined hosts, explicit+derived fallbacks, nullable fields, and outcomes', async (t) => {
     if (!assertLadybugOrSkip(t)) return
     const testDb = createTestSqliteDb()
-    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 })
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 128 })
     try {
       await store.applySchema()
 
@@ -756,7 +756,7 @@ describe('LadybugDB integration: full projection, incremental sync, rebuild from
 
       // FALLBACK_FOR direction matches test/graph-store.test.js: (fallback)-[:FALLBACK_FOR]->(primary)
       const fbRows = await store.query(
-        'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(primary:Endpoint {id: $id}) RETURN fb.id AS fb, r.capability AS cap, r.priority AS prio, r.source AS src',
+        'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(e:Endpoint {id: $id}) RETURN fb.id AS fb, r.capability AS cap, r.priority AS prio, r.source AS src',
         { id: 'svc-both' }
       )
       assert.ok(fbRows.some((r) => r.fb === 'svc-x402' && r.cap === 'finance-pricing' && r.prio === 5 && r.src === 'manual'))
@@ -794,7 +794,7 @@ describe('LadybugDB integration: full projection, incremental sync, rebuild from
   it('incremental sync picks up same-second updated_at, out-of-order resolution_seq outcomes, and skips unchanged score writes', async (t) => {
     if (!assertLadybugOrSkip(t)) return
     const testDb = createTestSqliteDb()
-    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 })
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 128 })
     try {
       await store.applySchema()
 

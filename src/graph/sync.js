@@ -809,7 +809,7 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     if (desiredFallbacks.length > 0) {
       await runBatchedBarrier(store, desiredFallbacks, BARRIER_BATCH_SIZE, async (tx, edge) => {
         await tx.exec(
-          'MATCH (fb:Endpoint {id: $fbId}), (primary:Endpoint {id: $primaryId}) CREATE (fb)-[:FALLBACK_FOR {capability: $cap, priority: $prio, source: $src}]->(primary)',
+          'MATCH (fb:Endpoint {id: $fbId}), (e:Endpoint {id: $primaryId}) CREATE (fb)-[:FALLBACK_FOR {capability: $cap, priority: $prio, source: $src}]->(e)',
           {
             fbId: edge.to_service_id,
             primaryId: edge.from_service_id,
@@ -822,7 +822,7 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     }
   } else {
     const existingFbRows = await store.query(
-      'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(primary:Endpoint) RETURN fb.id AS to_id, primary.id AS from_id, r.capability AS cap, r.priority AS prio, r.source AS src'
+      'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(e:Endpoint) RETURN fb.id AS to_id, e.id AS from_id, r.capability AS cap, r.priority AS prio, r.source AS src'
     )
     const existingFbMap = new Map()
     for (const r of existingFbRows) {
@@ -849,7 +849,7 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     if (fbToDelete.length > 0) {
       await runBatchedBarrier(store, fbToDelete, BARRIER_BATCH_SIZE, async (tx, item) => {
         await tx.exec(
-          'MATCH (fb:Endpoint {id: $toId})-[r:FALLBACK_FOR]->(primary:Endpoint {id: $fromId}) WHERE r.capability = $cap DELETE r',
+          'MATCH (fb:Endpoint {id: $toId})-[r:FALLBACK_FOR]->(e:Endpoint {id: $fromId}) WHERE r.capability = $cap DELETE r',
           item
         )
       })
@@ -857,7 +857,7 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     if (fbToCreate.length > 0) {
       await runBatchedBarrier(store, fbToCreate, BARRIER_BATCH_SIZE, async (tx, edge) => {
         await tx.exec(
-          'MATCH (fb:Endpoint {id: $fbId}), (primary:Endpoint {id: $primaryId}) CREATE (fb)-[:FALLBACK_FOR {capability: $cap, priority: $prio, source: $src}]->(primary)',
+          'MATCH (fb:Endpoint {id: $fbId}), (e:Endpoint {id: $primaryId}) CREATE (fb)-[:FALLBACK_FOR {capability: $cap, priority: $prio, source: $src}]->(e)',
           {
             fbId: edge.to_service_id,
             primaryId: edge.from_service_id,
