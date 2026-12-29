@@ -13,7 +13,6 @@ export const MAX_ATTEMPTS = 2;
 
 export type Protocol = "L402" | "x402" | "MPP";
 export type PaymentFit = "lightning_ready" | "lightning_via_sibling" | "needs_bridge";
-export type PaymentReadiness = "direct_lightning" | "requires_cross_rail_bridge";
 
 export interface HttpResponse {
   status: number;
@@ -210,16 +209,6 @@ export function classifyPaymentFit(
   return "needs_bridge";
 }
 
-/** Coarse readiness label for a Lightning-native Strut box. */
-export function classifyPaymentReadiness(
-  protocol: string | null | undefined,
-  related?: RelatedPaymentInfo,
-): PaymentReadiness {
-  return classifyPaymentFit(protocol, related) === "needs_bridge"
-    ? "requires_cross_rail_bridge"
-    : "direct_lightning";
-}
-
 /** Derive payment-verified boolean consistent with 402index.io's `verified=true` filter. */
 export function isVerifiedRecord(raw: Record<string, unknown>): boolean {
   if (raw["verified"] === 1 || raw["verified"] === true) return true;
@@ -262,22 +251,4 @@ export function parseJsonMaybe(value: unknown): unknown | null {
     }
   }
   return value;
-}
-
-/** Convert blank strings or nulls from workflow UI forms into undefined for optional fields. */
-export function emptyToUndefined(value: unknown): unknown {
-  if (value === null || value === undefined) return undefined;
-  if (typeof value === "string" && value.trim() === "") return undefined;
-  return value;
-}
-
-/** Convert blank strings/nulls to undefined and numeric strings to numbers for optional numeric fields. */
-export function optionalNumberInput(value: unknown): unknown {
-  const cleaned = emptyToUndefined(value);
-  if (cleaned === undefined) return undefined;
-  if (typeof cleaned === "string") {
-    const n = Number(cleaned);
-    return Number.isNaN(n) ? cleaned : n;
-  }
-  return cleaned;
 }

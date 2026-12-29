@@ -1,5 +1,5 @@
 import { defineStep, z } from "strut";
-import { asCtx, fetchIndexJson, optionalNumberInput } from "./_client.ts";
+import { asCtx, fetchIndexJson } from "./_client.ts";
 
 interface RawCategoryCounts {
   L402?: number;
@@ -84,7 +84,11 @@ export default defineStep({
       .default(false)
       .describe("Include subcategory counts under each top-level category (default false)"),
     limit: z
-      .preprocess(optionalNumberInput, z.number().int().min(1).max(100).default(50))
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .default(50)
       .describe("Max top-level categories to return (1-100, default 50)"),
   }),
   output: z.object({

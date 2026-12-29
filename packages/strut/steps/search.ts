@@ -3,11 +3,9 @@ import {
   asCtx,
   asFiniteNumber,
   classifyPaymentFit,
-  emptyToUndefined,
   fetchIndexJson,
   isVerifiedRecord,
   normalizeRelatedProtocols,
-  optionalNumberInput,
   truncateText,
   type PaymentFit,
   type QueryParams,
@@ -108,35 +106,54 @@ export default defineStep({
     "Returns matching services with pricing, uptime, latency, sibling rails, and payment_fit (lightning_ready, lightning_via_sibling, or needs_bridge) plus protocol counts.",
   input: z.object({
     q: z
-      .preprocess(emptyToUndefined, z.string().trim().min(1).optional())
+      .string()
+      .trim()
+      .min(1)
+      .optional()
       .describe("Search query across service name, description, and URL"),
     protocol: z
-      .preprocess(emptyToUndefined, z.enum(["L402", "x402", "MPP"]).optional())
+      .enum(["L402", "x402", "MPP"])
+      .optional()
       .describe("Filter by payment protocol"),
     category: z
-      .preprocess(emptyToUndefined, z.string().trim().min(1).optional())
+      .string()
+      .trim()
+      .min(1)
+      .optional()
       .describe('Filter by category prefix (for example "data", "ai", or "tools/search")'),
     health: z
-      .preprocess(emptyToUndefined, z.enum(["healthy", "degraded", "down", "unknown"]).optional())
+      .enum(["healthy", "degraded", "down", "unknown"])
+      .optional()
       .describe("Filter by live health status"),
     verified: z
       .boolean()
       .optional()
       .describe("Only payment-verified, healthy endpoints (defaults to true unless health is degraded, down, or unknown)"),
     max_price_usd: z
-      .preprocess(optionalNumberInput, z.number().nonnegative().optional())
+      .number()
+      .nonnegative()
+      .optional()
       .describe("Maximum price per call in USD"),
     sort: z
-      .preprocess(emptyToUndefined, z.enum(["name", "price", "latency", "uptime"]).optional())
+      .enum(["name", "price", "latency", "uptime"])
+      .optional()
       .describe("Sort field"),
     order: z
-      .preprocess(emptyToUndefined, z.enum(["asc", "desc"]).optional())
+      .enum(["asc", "desc"])
+      .optional()
       .describe("Sort direction"),
     limit: z
-      .preprocess(optionalNumberInput, z.number().int().min(1).max(50).default(10))
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .default(10)
       .describe("Number of services to return (1-50, default 10)"),
     offset: z
-      .preprocess(optionalNumberInput, z.number().int().min(0).default(0))
+      .number()
+      .int()
+      .min(0)
+      .default(0)
       .describe("Pagination offset (default 0)"),
   }),
   output: z.object({

@@ -22,7 +22,7 @@ steps:
     depends: []
     config:
       q: "{{ input.q }}"
-      protocol: "{{ input.protocol }}"
+      protocol: "{{ input.protocol || undefined }}"
       max_price_usd: "{{ input.max_price_usd }}"
       limit: "{{ input.limit }}"
   - id: market

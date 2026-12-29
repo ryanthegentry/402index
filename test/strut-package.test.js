@@ -140,6 +140,10 @@ describe('Strut package (index402/market) manifest and layout', () => {
         assert.ok(raw.includes(`type: "${expectedType}"`), `${rel} must declare type "${expectedType}"`)
         assert.ok(raw.includes('effect: "read"'), `${rel} must declare effect: "read"`)
         assert.ok(raw.includes('from "strut"'), `${rel} must import defineStep and z from "strut"`)
+        assert.ok(
+          !/\bz\.preprocess\s*\(/.test(stripped),
+          `${rel} must not use z.preprocess() — Strut zodToFields does not unwrap Zod v4 pipe schemas`,
+        )
       }
     }
   })
@@ -174,6 +178,7 @@ describe('Strut workflow (workflows/discover.yaml)', () => {
     assert.equal(matches.id, 'matches')
     assert.equal(matches.type, 'search')
     assert.deepEqual(matches.depends, [])
+    assert.equal(matches.config.protocol, '{{ input.protocol || undefined }}')
 
     assert.equal(market.id, 'market')
     assert.equal(market.type, 'stats')
@@ -210,6 +215,10 @@ describe('Strut Concept page (concepts/402index.md)', () => {
       'lightning_ready',
       'lightning_via_sibling',
       'needs_bridge',
+      'protocol: "L402"',
+      'l402_format',
+      'lnget_compatible',
+      'another Strut server',
     ]) {
       assert.ok(body.includes(token), `Concept body must reference ${token}`)
     }
@@ -268,7 +277,6 @@ export const z = {
   array() { return chain(); },
   enum() { return chain(); },
   unknown() { return chain(); },
-  preprocess() { return chain(); },
 };
 export function defineStep(def) { return def; }
 `
@@ -347,27 +355,20 @@ describe('Strut package runtime behavior (client + steps)', { skip: !hasStripTyp
     }
   })
 
-  it('classifies payment_fit and payment readiness across direct L402, siblings, and cross-rail', async () => {
+  it('classifies payment_fit across direct L402, siblings, and cross-rail', async () => {
     rt ??= await loadPackageRuntime()
-    const { classifyPaymentFit, classifyPaymentReadiness } = rt.client
+    const { classifyPaymentFit } = rt.client
 
     assert.equal(classifyPaymentFit('L402'), 'lightning_ready')
-    assert.equal(classifyPaymentReadiness('L402'), 'direct_lightning')
-
     assert.equal(classifyPaymentFit('x402', { related_protocols: ['L402'] }), 'lightning_via_sibling')
-    assert.equal(classifyPaymentReadiness('x402', { related_protocols: ['L402'] }), 'direct_lightning')
-
     assert.equal(classifyPaymentFit('MPP', { related_protocols: '["x402","L402"]' }), 'lightning_via_sibling')
     assert.equal(
       classifyPaymentFit('x402', { related_services: [{ protocol: 'L402' }] }),
       'lightning_via_sibling',
     )
-
     assert.equal(classifyPaymentFit('x402', { related_protocols: ['MPP'] }), 'needs_bridge')
-    assert.equal(classifyPaymentReadiness('x402', { related_protocols: ['MPP'] }), 'requires_cross_rail_bridge')
-
     assert.equal(classifyPaymentFit('MPP', { related_protocols: [] }), 'needs_bridge')
-    assert.equal(classifyPaymentReadiness('MPP'), 'requires_cross_rail_bridge')
+    assert.equal(classifyPaymentFit('MPP'), 'needs_bridge')
   })
 
   it('retries once on 5xx, never retries 4xx, and sends User-Agent and timeout', async () => {
