@@ -171,6 +171,28 @@ describe('probeEndpoint — core fetch', () => {
     assert.equal(capturedOpts.body, '{"test":1}')
   })
 
+  it('sends a fresh Idempotency-Key on every POST probe and omits it on GET/HEAD', async () => {
+    const seen = []
+    globalThis.fetch = async (_url, opts) => {
+      seen.push({ method: opts?.method, key: opts?.headers?.['Idempotency-Key'] })
+      return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
+    }
+
+    await probeEndpoint('https://example.com/api', { method: 'GET' })
+    await probeEndpoint('https://example.com/api', { method: 'POST', body: '{}' })
+    await probeEndpoint('https://example.com/api', { method: 'POST', body: '{}' })
+
+    const headOrGet = seen.filter(s => s.method !== 'POST')
+    const posts = seen.filter(s => s.method === 'POST')
+    assert.ok(headOrGet.length >= 1)
+    for (const req of headOrGet) assert.equal(req.key, undefined)
+    assert.equal(posts.length, 2)
+    for (const req of posts) {
+      assert.match(req.key, /^[a-zA-Z0-9_-]{24,100}$/)
+    }
+    assert.notEqual(posts[0].key, posts[1].key, 'each POST probe must send a fresh Idempotency-Key')
+  })
+
   it('uses 8s timeout by default', async () => {
     let capturedSignal
     globalThis.fetch = async (url, opts) => {
@@ -244,6 +266,40 @@ describe('probeEndpoint — core fetch', () => {
 
     await probeEndpoint('https://example.com/api')
     assert.equal(capturedHeaders['ngrok-skip-browser-warning'], 'true')
+  })
+
+  it('treats HTTP 402 with x-vercel-error as a hosting error instead of a live paywall', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'x-vercel-error': 'DEPLOYMENT_DISABLED',
+    })
+
+    const result = await probeEndpoint('https://disabled.vercel.app/api')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+    assert.equal(result.detection.length, 0)
+  })
+
+  it('treats POST HTTP 402 with x-vercel-error as a hosting error', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'x-vercel-error': 'DEPLOYMENT_DISABLED',
+    })
+
+    const result = await probeEndpoint('https://disabled.vercel.app/api', { method: 'POST' })
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+    assert.equal(result.detection.length, 0)
+  })
+
+  it('does not flag a normal 402 x402 response without x-vercel-error', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'payment-required': VALID_X402_HEADER,
+    })
+
+    const result = await probeEndpoint('https://live.vercel.app/api')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, null)
+    assert.equal(result.detection[0].protocol, 'x402')
+    assert.equal(result.detection[0].valid, true)
   })
 })
 
@@ -639,5 +695,33 @@ describe('probeEndpoint — POST fallback', () => {
     assert.equal(result.postFallback.attempted, true)
     assert.equal(result.postFallback.httpStatus, 402)
     assert.equal(result.postFallback.detection[0].protocol, 'L402')
+  })
+})
+
+describe('configureAutoSelectFamilyTimeout', () => {
+  it('raises default autoSelectFamilyAttemptTimeout above Node 250ms default on import', async () => {
+    const net = await import('node:net')
+    const mod = await import('../src/services/probe-endpoint.js')
+    if (typeof net.default.getDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+      assert.ok(
+        net.default.getDefaultAutoSelectFamilyAttemptTimeout() >= mod.DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS,
+        'expected Happy Eyeballs timeout >= 2000ms'
+      )
+    }
+  })
+
+  it('sets custom positive timeout and ignores non-positive values', async () => {
+    const net = await import('node:net')
+    const mod = await import('../src/services/probe-endpoint.js')
+    try {
+      assert.equal(mod.configureAutoSelectFamilyTimeout(1500), 1500)
+      if (typeof net.default.getDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+        assert.equal(net.default.getDefaultAutoSelectFamilyAttemptTimeout(), 1500)
+      }
+      assert.equal(mod.configureAutoSelectFamilyTimeout(0), null)
+      assert.equal(mod.configureAutoSelectFamilyTimeout(-100), null)
+    } finally {
+      mod.configureAutoSelectFamilyTimeout(mod.DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS)
+    }
   })
 })

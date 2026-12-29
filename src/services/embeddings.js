@@ -58,8 +58,16 @@ export function composeEmbeddingInput(service) {
  * Call OpenAI embeddings API via raw fetch.
  * Returns Float32Array(1536) on success, null on any failure.
  */
-async function callOpenAI(text) {
+async function callOpenAI(text, { signal } = {}) {
   const controller = new AbortController()
+  const onCallerAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort()
+    } else {
+      signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+  }
   const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS)
 
   try {
@@ -88,10 +96,15 @@ async function callOpenAI(text) {
 
     return new Float32Array(values)
   } catch (err) {
-    console.warn(`[embeddings] fetch error: ${err.message}`)
+    // Caller-driven aborts (e.g. embedQueryForRead's short read budget) are handled
+    // by the caller as degradedReason='embed-timeout' — don't log a noisy fetch error.
+    if (!signal?.aborted) {
+      console.warn(`[embeddings] fetch error: ${err.message}`)
+    }
     return null
   } finally {
     clearTimeout(timeout)
+    if (signal) signal.removeEventListener('abort', onCallerAbort)
   }
 }
 
@@ -285,10 +298,16 @@ export async function embedQueryForRead(text, timeoutMs = 1500) {
   }
 
   let timer
+  const readController = new AbortController()
   try {
     const result = await Promise.race([
-      callOpenAI(text),
-      new Promise(resolve => { timer = setTimeout(() => resolve('__timeout__'), timeoutMs) }),
+      callOpenAI(text, { signal: readController.signal }),
+      new Promise(resolve => {
+        timer = setTimeout(() => {
+          readController.abort()
+          resolve('__timeout__')
+        }, timeoutMs)
+      }),
     ])
     clearTimeout(timer)
 

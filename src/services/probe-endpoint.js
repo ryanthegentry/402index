@@ -4,11 +4,31 @@
  * protocol detection, and optional POST fallback.
  */
 
-import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
+import { randomUUID } from 'node:crypto'
+import net from 'node:net'
+import { isBlockedScheme, resolveAndCheck, hostingErrorFor } from '../health/checker.js'
 import { detectProtocol } from './detect-protocol.js'
 
 const PROBE_TIMEOUT_MS = 8000
 const MAX_BODY_SIZE = 65536
+
+// Node defaults autoSelectFamilyAttemptTimeout (Happy Eyeballs) to 250ms.
+// From EU West (no IPv6 egress -> immediate ENETUNREACH), dual-stack origins in
+// high-RTT regions (e.g. Australia ~260-300ms TCP RTT) have IPv4 aborted at 250ms
+// before falling over to unreachable IPv6 and throwing "fetch failed".
+export const DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS = 2000
+
+export function configureAutoSelectFamilyTimeout(
+  ms = parseInt(process.env.PROBE_AUTO_SELECT_FAMILY_TIMEOUT_MS, 10) || DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS
+) {
+  if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function' && Number.isFinite(ms) && ms > 0) {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(ms)
+    return ms
+  }
+  return null
+}
+
+configureAutoSelectFamilyTimeout()
 
 /**
  * @param {string} url
@@ -60,7 +80,14 @@ export async function probeEndpoint(url, {
   const primaryResult = await fetchWithRedirects(url, method, body, timeoutMs, followRedirects, maxRedirects)
 
   if (primaryResult.errorMessage) {
-    return { ...empty, errorMessage: primaryResult.errorMessage }
+    return {
+      ...empty,
+      httpStatus: primaryResult.httpStatus ?? null,
+      responseTimeMs: primaryResult.responseTimeMs ?? null,
+      finalUrl: primaryResult.finalUrl || url,
+      redirectCount: primaryResult.redirectCount || 0,
+      errorMessage: primaryResult.errorMessage,
+    }
   }
 
   // Run protocol detection
@@ -172,13 +199,28 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
       continue
     }
 
+    // Hosting-platform 402 error (e.g. Vercel DEPLOYMENT_DISABLED) is not an active paywall
+    const hostingError = hostingErrorFor({ status: result.httpStatus, headers: result.headers })
+    if (hostingError) {
+      return {
+        httpStatus: result.httpStatus,
+        responseTimeMs: result.responseTimeMs,
+        errorMessage: hostingError,
+        finalUrl: currentUrl,
+        redirectCount,
+        wwwAuthenticate: null,
+        paymentRequired: null,
+        responseBody: null,
+      }
+    }
+
     // Non-redirect response — extract headers + optional body
     const wwwAuthenticate = result.headers.get('www-authenticate')
     const paymentRequired = result.headers.get('payment-required')
 
-    // Capture response body for x402 V1 parsing (only on GET with 402 and no payment-required header)
+    // Capture response body on HTTP 402 (for x402 V1 fallback when PAYMENT-REQUIRED is absent or non-standard, and for diagnostics)
     let responseBody = null
-    if (result.httpStatus === 402 && !paymentRequired && result.hasBody) {
+    if (result.httpStatus === 402 && result.hasBody) {
       try {
         responseBody = await result.text()
         if (responseBody.length > MAX_BODY_SIZE) responseBody = null
@@ -213,7 +255,13 @@ async function doFetch(url, method, body, timeoutMs) {
     const start = Date.now()
     const res = await fetch(url, {
       method: 'POST',
-      headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+      headers: {
+        ...baseHeaders,
+        'Content-Type': 'application/json',
+        // Fresh per-attempt idempotency key for unpaid POST probes (required by Stripe-backed
+        // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
+        'Idempotency-Key': `402index-probe-${randomUUID()}`,
+      },
       body,
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'manual',

@@ -15,6 +15,8 @@ const ALLOWLIST = new Set([
   'PRIVATE_NETWORK_SUFFIXES',
   'DISABLE_SQLITE_VEC',       // test-only: force-skip sqlite-vec loading
   'FORCE_SQLITE_VEC_FAIL',    // test-only: simulate sqlite-vec load failure
+  'DISABLE_LADYBUG',          // test-only: force-skip @ladybugdb/core loading
+  'FORCE_LADYBUG_FAIL',       // test-only: simulate @ladybugdb/core load failure
 ])
 
 const ENV_REF_PATTERN = /process\.env\.([A-Z_][A-Z0-9_]*)/g

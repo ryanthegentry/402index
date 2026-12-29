@@ -79,6 +79,14 @@ export function recordQuarantineEvent(database, { hostname, from, to, detail = n
   }
 }
 
+/** Set of currently excluded (quarantined or held) hostnames. Empty when quarantine is disabled. */
+export function getExcludedHosts(database) {
+  if (!QUARANTINE_ENABLED) return new Set()
+  return new Set(
+    database.prepare(`SELECT hostname FROM quarantined_hosts WHERE state IN ${EXCLUDED_STATES}`).pluck().all()
+  )
+}
+
 /** Active rows hidden by quarantine. 0 when the flag is off. */
 export function countQuarantined(database) {
   if (!QUARANTINE_ENABLED) return 0
@@ -89,8 +97,8 @@ export function countQuarantined(database) {
 
 const EXCLUDED = new Set(['quarantined', 'held'])
 
-/** The digest's quarantine block. */
-export function quarantineSummary(database) {
+/** The digest's quarantine block. Accepts pre-counted rowsExcluded to avoid a redundant services scan. */
+export function quarantineSummary(database, { rowsExcluded } = {}) {
   const byState = Object.fromEntries(database.prepare('SELECT state, COUNT(*) AS n FROM quarantined_hosts GROUP BY state').all().map(r => [r.state, r.n]))
   const changes = database.prepare(
     "SELECT at, hostname, from_state, to_state, active_rows FROM quarantine_events WHERE at > datetime('now', '-24 hours') ORDER BY id"
@@ -101,7 +109,7 @@ export function quarantineSummary(database) {
     hosts_quarantined: byState.quarantined ?? 0,
     hosts_held: byState.held ?? 0,
     hosts_watching: byState.watch ?? 0,
-    rows_excluded: countQuarantined(database),
+    rows_excluded: rowsExcluded ?? countQuarantined(database),
     changes_24h: changes,
   }
 }
