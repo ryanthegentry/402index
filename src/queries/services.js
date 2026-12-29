@@ -1,5 +1,7 @@
 import { SQLITE_VEC_AVAILABLE } from '../db.js'
 import { ACTIVE, LISTED } from '../services/visibility.js'
+import { isGraphSearchEnabled } from '../graph/sync.js'
+import { queryGraphServiceRanking } from './graph-search.js'
 
 // Replicates SQLite's default NOCASE collation: folds only ASCII A-Z → a-z.
 // Non-ASCII characters (accented letters, etc.) are left untouched, matching
@@ -28,6 +30,25 @@ const DEFAULT_ORDER = `ORDER BY
     CASE WHEN featured = 1 THEN 0 ELSE CASE WHEN category != 'uncategorized' THEN 0 ELSE 1 END END,
     CASE health_status WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 WHEN 'down' THEN 2 WHEN 'unknown' THEN 3 END,
     name`
+
+const GRAPH_DEMOTED_DEFAULT_ORDER = `ORDER BY
+    CASE WHEN COALESCE(is_template, 0) = 1 OR COALESCE(is_demo, 0) = 1 OR EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1) THEN 1 ELSE 0 END ASC,
+    featured DESC,
+    domain_verified DESC,
+    COALESCE((SELECT ges.authority_score FROM graph_endpoint_scores ges WHERE ges.service_id = services.id), 0) DESC,
+    CASE WHEN featured = 1 THEN 0 ELSE CASE WHEN category != 'uncategorized' THEN 0 ELSE 1 END END,
+    CASE health_status WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 WHEN 'down' THEN 2 WHEN 'unknown' THEN 3 END,
+    name`
+
+function hasGraphEndpointScoresTable(database) {
+  try {
+    return Boolean(
+      database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_endpoint_scores'").get()
+    )
+  } catch {
+    return false
+  }
+}
 
 /**
  * Build a WHERE clause + params + ORDER BY for querying the services table.
@@ -65,11 +86,14 @@ export function buildServiceQuery(opts = {}) {
     l402_compliant,
     l402_format,
     lnget_compatible,
+    exclude_templates,
     sort,
     order,
     rawLimit,
     rawOffset,
     quarantined,
+    _hasGraphScores,
+    _useGraphDemotion,
   } = opts
 
   // Fix: use nullish coalescing to handle limit=0 correctly (0 is falsy but valid input)
@@ -150,6 +174,16 @@ export function buildServiceQuery(opts = {}) {
   } else if (l402_compliant === 'false' || l402_compliant === '0') {
     conditions.push("l402_format IN ('v0_text', 'json', 'unknown')")
   }
+  const excludeTemplatesVal = Array.isArray(exclude_templates) ? exclude_templates[0] : exclude_templates
+  if (excludeTemplatesVal === true || excludeTemplatesVal === 'true' || excludeTemplatesVal === '1') {
+    if (_hasGraphScores !== false) {
+      conditions.push(
+        '(COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0 AND NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1))'
+      )
+    } else {
+      conditions.push('(COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0)')
+    }
+  }
 
   const where = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : ''
 
@@ -157,14 +191,20 @@ export function buildServiceQuery(opts = {}) {
   const sortDir = order === 'desc' ? 'DESC' : 'ASC'
   const orderBy = sortCol
     ? `ORDER BY featured DESC, ${sortCol} ${sortDir}`
-    : DEFAULT_ORDER
+    : (_useGraphDemotion ? GRAPH_DEMOTED_DEFAULT_ORDER : DEFAULT_ORDER)
 
   return { where, params, orderBy, limit, offset }
 }
 
 /** Run a paginated service query with COUNT + SELECT. */
-export function queryServices(db, opts, columns = API_COLUMNS) {
-  const { where, params, orderBy, limit, offset } = buildServiceQuery(opts)
+export function queryServices(db, opts = {}, columns = API_COLUMNS) {
+  const hasGraphScores = hasGraphEndpointScoresTable(db)
+  const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
+  const { where, params, orderBy, limit, offset } = buildServiceQuery({
+    ...opts,
+    _hasGraphScores: hasGraphScores,
+    _useGraphDemotion: useGraphDemotion,
+  })
   const total = db.prepare(`SELECT COUNT(*) as c FROM services ${where}`).get(params).c
   const services = db.prepare(
     `SELECT ${columns} FROM services ${where} ${orderBy} LIMIT @limit OFFSET @offset`
@@ -181,9 +221,15 @@ export function queryServices(db, opts, columns = API_COLUMNS) {
  * Build a 5-tier hybrid re-rank comparator.
  * Pure function — no DB access, no side effects.
  */
-export function buildHybridComparator({ q, likeNameIdSet, likeDescIdSet, semanticScores }) {
+export function buildHybridComparator({ q, likeNameIdSet, likeDescIdSet, semanticScores, graphSignals }) {
   const qLower = asciiLower(q)
   return (a, b) => {
+    if (graphSignals) {
+      const aTpl = (a.is_template === 1 || a.is_demo === 1 || graphSignals.get(a.id)?.is_template_cluster === true) ? 1 : 0
+      const bTpl = (b.is_template === 1 || b.is_demo === 1 || graphSignals.get(b.id)?.is_template_cluster === true) ? 1 : 0
+      if (aTpl !== bTpl) return aTpl - bTpl
+    }
+
     // Tier A: exact name match — uses asciiLower() to match SQLite NOCASE semantics exactly
     const aExact = a.name && asciiLower(a.name) === qLower ? 1 : 0
     const bExact = b.name && asciiLower(b.name) === qLower ? 1 : 0
@@ -212,6 +258,12 @@ export function buildHybridComparator({ q, likeNameIdSet, likeDescIdSet, semanti
     const aDv = a.domain_verified || 0
     const bDv = b.domain_verified || 0
     if (bDv !== aDv) return bDv - aDv
+
+    if (graphSignals) {
+      const aAuth = graphSignals.get(a.id)?.authority_score ?? 0
+      const bAuth = graphSignals.get(b.id)?.authority_score ?? 0
+      if (bAuth !== aAuth) return bAuth - aAuth
+    }
 
     const aCat = (a.category && a.category !== 'uncategorized') ? 0 : 1
     const bCat = (b.category && b.category !== 'uncategorized') ? 0 : 1
@@ -251,7 +303,13 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   }
 
   // ─── Run LIKE query (always authoritative) ───────────────────────────────
-  const { where, params, orderBy, limit, offset } = buildServiceQuery(normalizedOpts)
+  const hasGraphScores = hasGraphEndpointScoresTable(db)
+  const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
+  const { where, params, orderBy, limit, offset } = buildServiceQuery({
+    ...normalizedOpts,
+    _hasGraphScores: hasGraphScores,
+    _useGraphDemotion: useGraphDemotion,
+  })
   // Ensure LIKE fetch covers the requested pagination window + headroom for re-rank union
   const likeCap = Math.max(1000, offset + limit)
   const likeServices = db.prepare(
@@ -337,7 +395,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   // Fetch semantic-only services with ALL user filters applied (not just status/provider_deleted)
   let semanticOnlyServices = []
   if (semanticIds.length > 0) {
-    const noQOpts = { ...opts, q: undefined, rawLimit: undefined, rawOffset: undefined }
+    const noQOpts = { ...opts, q: undefined, rawLimit: undefined, rawOffset: undefined, _hasGraphScores: hasGraphScores }
     const { where: filterWhere, params: filterParams } = buildServiceQuery(noQOpts)
     const idParams = {}
     const idNames = semanticIds.map((id, i) => {
@@ -381,7 +439,15 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
     if (s.description && asciiLower(s.description).includes(qLower)) likeDescIdSet.add(s.id)
   }
 
-  allCandidates.sort(buildHybridComparator({ q: qNormalized, likeNameIdSet, likeDescIdSet, semanticScores }))
+  let graphSignals
+  if (useGraphDemotion && allCandidates.length > 0) {
+    const rankRes = await queryGraphServiceRanking(undefined, db, {
+      ids: allCandidates.map((s) => s.id),
+    })
+    graphSignals = rankRes.signals
+  }
+
+  allCandidates.sort(buildHybridComparator({ q: qNormalized, likeNameIdSet, likeDescIdSet, semanticScores, graphSignals }))
 
   // Apply pagination
   const paged = allCandidates.slice(offset, offset + limit)

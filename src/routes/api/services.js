@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import db, { logQuery } from '../../db.js'
 import { queryServicesHybrid, buildServiceQuery, API_COLUMNS } from '../../queries/services.js'
+import { getServiceFallbacks, scalarParam } from '../../queries/graph-search.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { getProvider } from '../../services/l402-provider.js'
 import { sendGatewayUnavailable } from '../../services/l402-degraded.js'
@@ -10,8 +11,16 @@ const router = Router()
 router.get('/services', async (req, res) => {
   const startTime = Date.now()
   try {
-    const { limit: rawLimit, offset: rawOffset, ...filters } = req.query
-    const result = await queryServicesHybrid(db, { ...filters, rawLimit, rawOffset }, API_COLUMNS)
+    const { limit: rawLimit, offset: rawOffset, exclude_templates, ...filters } = req.query
+    const normalizedFilters = {
+      ...filters,
+      exclude_templates: scalarParam(exclude_templates),
+    }
+    const result = await queryServicesHybrid(
+      db,
+      { ...normalizedFilters, rawLimit: scalarParam(rawLimit), rawOffset: scalarParam(rawOffset) },
+      API_COLUMNS
+    )
 
     // Set degraded header if semantic path failed
     const { degradedReason, semantic_cap, ...responseBody } = result
@@ -60,6 +69,24 @@ router.get('/services/:id', (req, res) => {
     res.json({ ...service, health_checks, related_services })
   } catch (err) {
     console.error('GET /api/v1/services/:id error:', err)
+    res.status(500).json({ error: 'Internal Server Error' })
+  }
+})
+
+// GET /api/v1/services/:id/fallbacks
+router.get('/services/:id/fallbacks', async (req, res) => {
+  try {
+    const result = await getServiceFallbacks({
+      db,
+      serviceId: req.params.id,
+      limit: scalarParam(req.query.limit),
+    })
+    if (!result) {
+      return res.status(404).json({ error: 'Service not found' })
+    }
+    res.json(result)
+  } catch (err) {
+    console.error('GET /api/v1/services/:id/fallbacks error:', err)
     res.status(500).json({ error: 'Internal Server Error' })
   }
 })
