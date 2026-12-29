@@ -1087,11 +1087,37 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_query_log_timestamp ON query_log(timestamp);
 `)
+export function ensureRouterOutcomesSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS router_outcomes (
+      id INTEGER PRIMARY KEY,
+      resolution_seq INTEGER,
+      service_id TEXT,
+      upstream TEXT,
+      rail TEXT,
+      network TEXT,
+      route TEXT,
+      delivered INTEGER NOT NULL CHECK(delivered IN (0, 1)),
+      latency_ms INTEGER,
+      settled_sats INTEGER,
+      charged_usd REAL,
+      loss_sats INTEGER NOT NULL DEFAULT 0,
+      failure_reason TEXT,
+      resolved_at TEXT,
+      synced_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_service_id ON router_outcomes(service_id);
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolved_at ON router_outcomes(resolved_at);
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolution_seq ON router_outcomes(resolution_seq);
+  `)
+}
+
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
 syncVerifiedDomainFlags(db)
 ensureSchedulerEvents(db)
+ensureRouterOutcomesSchema(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
 try {

@@ -69,6 +69,8 @@ export interface RouterConfig {
   allowedHosts: string[];
   // Operator bearer secret for /admin/* endpoints; empty or whitespace-only fails closed (503)
   adminSecret: string;
+  // Shared bearer secret for /internal/outcomes; empty or whitespace-only fails closed (503)
+  internalSecret: string;
   // Automated restic backup + weekly verify configuration
   backup: BackupConfig;
 }
@@ -144,6 +146,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     publicUrl: env.ROUTER_PUBLIC_URL || '',
     allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean),
     adminSecret: env.ROUTER_ADMIN_SECRET || '',
+    internalSecret: env.ROUTER_INTERNAL_SECRET || '',
     backup
   };
 }

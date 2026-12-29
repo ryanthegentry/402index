@@ -52,6 +52,7 @@ const SECRET_ENV_KEYS = [
   'AWS_SESSION_TOKEN',
   'RESTIC_REPOSITORY',
   'ROUTER_ADMIN_SECRET',
+  'ROUTER_INTERNAL_SECRET',
   'ROUTER_STATE_KEY',
   'STRIPE_SECRET_KEY',
   'GOLEM_HTTP_API_KEY'
@@ -333,6 +334,7 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     SSL_CERT_FILE: config.backup.sslCertFile,
     SSL_CERT_DIR: config.backup.sslCertDir,
     ROUTER_ADMIN_SECRET: config.adminSecret,
+    ROUTER_INTERNAL_SECRET: config.internalSecret,
     ROUTER_STATE_KEY: config.stateKeyHex,
     STRIPE_SECRET_KEY: config.stripeSecretKey,
     GOLEM_HTTP_API_KEY: config.golemHttpApiKey
