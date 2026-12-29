@@ -8,12 +8,14 @@ import healthRoutes from './api/health.js'
 import opportunitiesRoutes from './api/opportunities.js'
 import registerRoutes, { domainProbeQueue, PROBE_INTER_DELAY_MS } from './api/register.js'
 import servicesRoutes from './api/services.js'
+import { capabilityRoutes } from './api/v2.js'
 import webhooksRoutes from './api/webhooks.js'
 
 const router = Router()
 
 router.use(docsRoutes)
 router.use(servicesRoutes)
+router.use(capabilityRoutes)
 router.use(healthRoutes)
 router.use(registerRoutes)
 router.use(digestRoutes)

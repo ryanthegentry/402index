@@ -101,6 +101,8 @@ export function sanitizeGraphError(err) {
 
 let managedStore = null
 let managedStorePath = null
+let fullReconciling = false
+let rebuilding = false
 
 const telemetry = {
   ready: false,
@@ -113,6 +115,24 @@ const telemetry = {
   hosts: null,
   outcomes: null,
   fallback_edges: null,
+}
+
+export function isGraphSearchEnabled(env = process.env) {
+  return String(env?.GRAPH_SEARCH_ENABLED ?? '').trim().toLowerCase() === 'true'
+}
+
+export function getReadableGraphStore(env = process.env) {
+  const source = env || {}
+  if (!isGraphEnabled(source) || source.DISABLE_LADYBUG === '1') {
+    return { store: null, reason: 'graph-disabled' }
+  }
+  if (fullReconciling || rebuilding || telemetry.syncing) {
+    return { store: null, reason: 'graph-rebuilding' }
+  }
+  if (!LADYBUG_AVAILABLE || !managedStore || managedStore.closed || !telemetry.ready) {
+    return { store: null, reason: 'graph-unavailable' }
+  }
+  return { store: managedStore, reason: null }
 }
 
 export function getPublicGraphStatus(env = process.env) {
@@ -137,6 +157,7 @@ export async function closeManagedGraphStore() {
   const store = managedStore
   managedStore = null
   managedStorePath = null
+  telemetry.ready = false
   if (store && !store.closed) {
     await store.close()
   }
@@ -537,10 +558,14 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   const newlyAddedEndpointIds = new Set()
 
   if (isFullReconcile) {
-    if (existingEndpointCount > 0) {
-      await clearGraphStoreInBatches(store)
-    }
-  } else {
+    fullReconciling = true
+  }
+  try {
+    if (isFullReconcile) {
+      if (existingEndpointCount > 0) {
+        await clearGraphStoreInBatches(store)
+      }
+    } else {
     const existingRows = await store.query(
       'MATCH (e:Endpoint) RETURN e.id AS id, e.authority_score AS authority_score, e.host_fanout_score AS host_fanout_score, e.supply_tier AS supply_tier'
     )
@@ -975,8 +1000,13 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     }
   })()
 
-  const counts = await queryGraphCounts(store)
-  return { ...counts, full: isFullReconcile, scores_written: scoresToUpsert.length, scores_pruned: scoresToDelete.length }
+    const counts = await queryGraphCounts(store)
+    return { ...counts, full: isFullReconcile, scores_written: scoresToUpsert.length, scores_pruned: scoresToDelete.length }
+  } finally {
+    if (isFullReconcile) {
+      fullReconciling = false
+    }
+  }
 }
 
 // ─── Public sync entrypoint ──────────────────────────────────────────────────
@@ -1013,12 +1043,18 @@ export async function syncGraphOnce({
             const targetPath = resolveGraphDbPath(undefined, env)
             if (targetPath !== ':memory:' && CORRUPTION_ERROR_PATTERN.test(String(openErr?.message || openErr))) {
               console.warn(`[graph-sync] Managed store open failed (${sanitizeGraphError(openErr)}); rebuilding from SQLite...`)
-              await closeManagedGraphStore()
-              store = await rebuildGraphStore(targetPath, { bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB })
-              managedStore = store
-              managedStorePath = targetPath
-              managedPath = targetPath
-              forceFull = true
+              rebuilding = true
+              telemetry.ready = false
+              try {
+                await closeManagedGraphStore()
+                store = await rebuildGraphStore(targetPath, { bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB })
+                managedStore = store
+                managedStorePath = targetPath
+                managedPath = targetPath
+                forceFull = true
+              } finally {
+                rebuilding = false
+              }
             } else {
               throw openErr
             }
@@ -1044,17 +1080,23 @@ export async function syncGraphOnce({
             CORRUPTION_ERROR_PATTERN.test(String(projErr?.message || projErr))
           ) {
             console.warn(`[graph-sync] Corruption/IO error during sync (${sanitizeGraphError(projErr)}); rebuilding managed store...`)
-            await closeManagedGraphStore()
-            const rebuilt = await rebuildGraphStore(managedPath, { bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB })
-            if (!rebuilt) throw projErr
-            managedStore = rebuilt
-            managedStorePath = managedPath
-            result = await executeProjection({
-              database,
-              store: rebuilt,
-              forceFull: true,
-              chunkSize: config.chunkSize,
-            })
+            rebuilding = true
+            telemetry.ready = false
+            try {
+              await closeManagedGraphStore()
+              const rebuilt = await rebuildGraphStore(managedPath, { bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB })
+              if (!rebuilt) throw projErr
+              managedStore = rebuilt
+              managedStorePath = managedPath
+              result = await executeProjection({
+                database,
+                store: rebuilt,
+                forceFull: true,
+                chunkSize: config.chunkSize,
+              })
+            } finally {
+              rebuilding = false
+            }
           } else {
             throw projErr
           }

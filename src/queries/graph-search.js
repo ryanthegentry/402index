@@ -1,0 +1,1394 @@
+import { ACTIVE, LISTED } from '../services/visibility.js'
+import { extractHostname, normalizeUrl } from '../services/url-normalize.js'
+import { normalizeCapabilitySlug } from '../graph/rank.js'
+import {
+  isGraphSearchEnabled,
+  getReadableGraphStore,
+  sanitizeGraphError,
+} from '../graph/sync.js'
+
+export { isGraphSearchEnabled }
+
+const HYDRATION_COLUMNS =
+  'id, name, description, url, protocol, category, provider, source, health_status, http_method, price_usd, price_sats, payment_asset, payment_network, latency_p50_ms, reliability_score, featured, domain_verified, verified, is_template, is_demo, x402_payment_valid, lnget_compatible, hostname'
+
+const INVALID_PROTOCOL = Symbol('INVALID_PROTOCOL')
+const ALLOWED_DEGRADED_REASONS = new Set([
+  'graph-disabled',
+  'graph-unavailable',
+  'graph-rebuilding',
+  'graph-error',
+])
+
+// ─── Input & Normalization Helpers ───────────────────────────────────────────
+
+export function scalarParam(val) {
+  const raw = Array.isArray(val) ? val[0] : val
+  if (raw === undefined || raw === null) return undefined
+  return String(raw)
+}
+
+export function parseBoolFlag(val) {
+  if (val === true || val === 1) return true
+  const s = scalarParam(val)?.trim().toLowerCase()
+  return s === 'true' || s === '1'
+}
+
+export function parseNonNegativeFloat(val) {
+  if (val === undefined || val === null) return null
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val >= 0 ? val : null
+  }
+  const s = scalarParam(val)?.trim()
+  if (!s) return null
+  const n = Number(s)
+  return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+export function parseReliability(val) {
+  if (val === undefined || val === null) return null
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? Math.min(100, Math.max(0, val)) : null
+  }
+  const s = scalarParam(val)?.trim()
+  if (!s) return null
+  const n = Number(s)
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : null
+}
+
+export function parseClampedLimit(val, defaultVal, minVal, maxVal) {
+  const s = scalarParam(val)
+  const parsed = parseInt(s, 10)
+  return Math.min(maxVal, Math.max(minVal, Number.isNaN(parsed) ? defaultVal : parsed))
+}
+
+export function canonicalizeProtocol(raw) {
+  const s = scalarParam(raw)?.trim()
+  if (!s) return null
+  switch (s.toLowerCase()) {
+    case 'l402': return 'L402'
+    case 'x402': return 'x402'
+    case 'mpp': return 'MPP'
+    case 'both': return 'both'
+    default: return INVALID_PROTOCOL
+  }
+}
+
+export function protocolToRails(protocol) {
+  if (protocol === 'both') return ['L402', 'x402']
+  if (typeof protocol === 'string' && protocol.trim()) return [protocol.trim()]
+  return []
+}
+
+function escapeLike(str) {
+  return str.replace(/[%_\\]/g, '\\$&')
+}
+
+function sanitizeDegradedReason(reason) {
+  if (reason === null || reason === undefined) return null
+  return ALLOWED_DEGRADED_REASONS.has(reason) ? reason : 'graph-unavailable'
+}
+
+function hasTable(database, tableName) {
+  try {
+    return Boolean(
+      database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName)
+    )
+  } catch {
+    return false
+  }
+}
+
+function resolveGraphReader(graphStore, env = process.env) {
+  if (graphStore === null) {
+    return {
+      store: null,
+      reason: isGraphSearchEnabled(env) ? 'graph-unavailable' : 'graph-disabled',
+    }
+  }
+  if (graphStore !== undefined) {
+    if (graphStore && !graphStore.closed) {
+      return { store: graphStore, reason: null }
+    }
+    return { store: null, reason: 'graph-unavailable' }
+  }
+  if (!isGraphSearchEnabled(env)) {
+    return { store: null, reason: 'graph-disabled' }
+  }
+  const readable = getReadableGraphStore(env)
+  return {
+    store: readable.store,
+    reason: sanitizeDegradedReason(readable.reason),
+  }
+}
+
+// ─── Authority Prior, Outcomes & Ranking Comparator ──────────────────────────
+
+function fallbackAuthorityPrior(row) {
+  if (row.is_template === 1 || row.is_demo === 1) return 0.08
+  let base
+  switch (row.health_status) {
+    case 'healthy': base = 0.55; break
+    case 'unknown': base = 0.44; break
+    case 'degraded': base = 0.36; break
+    case 'down': base = 0.28; break
+    default: base = 0.44
+  }
+  if (row.domain_verified === 1) base += 0.08
+  if (row.featured === 1) base += 0.05
+  return Math.min(1, Math.max(0, base))
+}
+
+function buildOutcomeStats(raw) {
+  const outcomesCount = Math.max(0, Number(raw?.outcomes_count) || 0)
+  const deliveredCount = Math.max(0, Number(raw?.delivered_count) || 0)
+  const lossSats = Math.max(0, Number(raw?.loss_sats) || 0)
+  const deliveryRate = outcomesCount > 0 ? deliveredCount / outcomesCount : null
+  const deliveryVerified = Boolean(
+    outcomesCount > 0 && deliveredCount > 0 && lossSats === 0 && deliveryRate >= 0.5
+  )
+  return {
+    outcomes_count: outcomesCount,
+    delivered_count: deliveredCount,
+    delivery_rate: deliveryRate,
+    delivery_verified: deliveryVerified,
+    loss_sats: lossSats,
+  }
+}
+
+function outcomeTier(item) {
+  if (item.delivery_verified) return 0
+  if ((item.outcomes_count || 0) === 0) return 1
+  return 2
+}
+
+function compareNullableAsc(a, b) {
+  const aNull = a === null || a === undefined || !Number.isFinite(Number(a))
+  const bNull = b === null || b === undefined || !Number.isFinite(Number(b))
+  if (aNull && bNull) return 0
+  if (aNull) return 1
+  if (bNull) return -1
+  return Number(a) - Number(b)
+}
+
+export function compareRankedCandidates(a, b) {
+  const tierDiff = outcomeTier(a) - outcomeTier(b)
+  if (tierDiff !== 0) return tierDiff
+
+  const authDiff = (Number(b.authority_score) || 0) - (Number(a.authority_score) || 0)
+  if (authDiff !== 0) return authDiff
+
+  const latDiff = compareNullableAsc(a.latency_p50_ms, b.latency_p50_ms)
+  if (latDiff !== 0) return latDiff
+
+  const priceDiff = compareNullableAsc(a.price_usd, b.price_usd)
+  if (priceDiff !== 0) return priceDiff
+
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+// ─── Shared SQLite Hydration & Aggregation Helpers ───────────────────────────
+
+const SQLITE_IN_CHUNK_SIZE = 900
+
+function hydrateServicesByIds(database, ids, { includeTemplates = false, minReliability = null } = {}) {
+  const uniqueIds = [...new Set((ids || []).filter((id) => typeof id === 'string' && id.length > 0))]
+  if (uniqueIds.length === 0) return new Map()
+
+  const hasScores = hasTable(database, 'graph_endpoint_scores')
+  const extraConditions = [LISTED]
+  const extraParams = []
+
+  if (!includeTemplates) {
+    extraConditions.push('COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0')
+    if (hasScores) {
+      extraConditions.push(
+        'NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1)'
+      )
+    }
+  }
+  if (minReliability !== null) {
+    extraConditions.push('reliability_score IS NOT NULL AND reliability_score >= ?')
+    extraParams.push(minReliability)
+  }
+
+  const map = new Map()
+  for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = database
+      .prepare(`SELECT ${HYDRATION_COLUMNS} FROM services WHERE id IN (${placeholders}) AND ${extraConditions.join(' AND ')}`)
+      .all(...chunk, ...extraParams)
+    for (const row of rows) {
+      map.set(row.id, row)
+    }
+  }
+  return map
+}
+
+function fetchSqliteScores(database, ids) {
+  const map = new Map()
+  if (!ids || ids.length === 0 || !hasTable(database, 'graph_endpoint_scores')) return map
+  for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = database
+      .prepare(
+        `SELECT service_id, authority_score, is_template_cluster FROM graph_endpoint_scores WHERE service_id IN (${placeholders})`
+      )
+      .all(...chunk)
+    for (const r of rows) {
+      map.set(r.service_id, {
+        authority_score: Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : 0,
+        is_template_cluster: r.is_template_cluster === 1,
+      })
+    }
+  }
+  return map
+}
+
+function fetchSqliteOutcomes(database, ids) {
+  const map = new Map()
+  if (!ids || ids.length === 0 || !hasTable(database, 'router_outcomes')) return map
+  for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = database
+      .prepare(`
+        SELECT
+          service_id,
+          COUNT(*) AS outcomes_count,
+          SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END) AS delivered_count,
+          COALESCE(SUM(loss_sats), 0) AS loss_sats
+        FROM router_outcomes
+        WHERE service_id IN (${placeholders})
+        GROUP BY service_id
+      `)
+      .all(...chunk)
+    for (const r of rows) {
+      map.set(r.service_id, buildOutcomeStats(r))
+    }
+  }
+  return map
+}
+
+function fetchSqliteCapabilities(database, hydratedRows) {
+  const map = new Map()
+  const ids = []
+  for (const row of hydratedRows) {
+    ids.push(row.id)
+    const set = new Set()
+    const catSlug = normalizeCapabilitySlug(row.category)
+    if (catSlug) set.add(catSlug)
+    map.set(row.id, set)
+  }
+  if (ids.length > 0 && hasTable(database, 'endpoint_capabilities')) {
+    for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const rows = database
+        .prepare(`SELECT service_id, capability_slug FROM endpoint_capabilities WHERE service_id IN (${placeholders})`)
+        .all(...chunk)
+      for (const r of rows) {
+        const slug = normalizeCapabilitySlug(r.capability_slug)
+        if (!slug) continue
+        const set = map.get(r.service_id)
+        if (set) set.add(slug)
+      }
+    }
+  }
+  const out = new Map()
+  for (const [id, set] of map.entries()) {
+    out.set(id, [...set].sort())
+  }
+  return out
+}
+
+function resolveRawCategoriesForSlug(database, normalizedSlug) {
+  const rows = database
+    .prepare('SELECT DISTINCT category FROM services WHERE category IS NOT NULL')
+    .all()
+  const matches = []
+  for (const row of rows) {
+    if (normalizeCapabilitySlug(row.category) === normalizedSlug) {
+      matches.push(row.category)
+    }
+  }
+  return matches
+}
+
+function buildCapabilitySqlClause(database, normalizedSlug, paramPrefix = 'cap') {
+  const rawCats = resolveRawCategoriesForSlug(database, normalizedSlug)
+  const hasCapTable = hasTable(database, 'endpoint_capabilities')
+  const parts = []
+  const params = {}
+
+  if (rawCats.length > 0) {
+    const catKeys = rawCats.map((cat, idx) => {
+      const key = `${paramPrefix}Cat${idx}`
+      params[key] = cat
+      return `@${key}`
+    })
+    parts.push(`category IN (${catKeys.join(', ')})`)
+  }
+  if (hasCapTable) {
+    const slugKey = `${paramPrefix}Slug`
+    params[slugKey] = normalizedSlug
+    parts.push(`id IN (SELECT service_id FROM endpoint_capabilities WHERE capability_slug = @${slugKey})`)
+  }
+
+  if (parts.length === 0) {
+    return { clause: '1 = 0', params: {} }
+  }
+  return { clause: `(${parts.join(' OR ')})`, params }
+}
+
+function buildProtocolSqlClause(protocol) {
+  if (!protocol) return null
+  if (protocol === 'L402' || protocol === 'x402') {
+    return { clause: "protocol IN (@protocol, 'both') COLLATE NOCASE", params: { protocol } }
+  }
+  return { clause: 'protocol = @protocol COLLATE NOCASE', params: { protocol } }
+}
+
+// ─── Graph-Mode Isolated Auxiliary Queries ───────────────────────────────────
+
+async function fetchGraphOutcomes(store, ids) {
+  const map = new Map()
+  if (!ids || ids.length === 0) return map
+  const maxRows = Math.min(50_000, Math.max(ids.length * 100, 1000))
+  const rows = await store.query(
+    `MATCH (e:Endpoint)-[:PROVEN_BY]->(o:Outcome)
+     WHERE e.id IN $ids
+     RETURN e.id AS id, o.delivered AS delivered, o.loss_sats AS loss_sats
+     LIMIT ${maxRows}`,
+    { ids }
+  )
+  const acc = new Map()
+  for (const r of rows) {
+    if (!r.id) continue
+    let entry = acc.get(r.id)
+    if (!entry) {
+      entry = { outcomes_count: 0, delivered_count: 0, loss_sats: 0 }
+      acc.set(r.id, entry)
+    }
+    entry.outcomes_count += 1
+    if (r.delivered === true || r.delivered === 1) entry.delivered_count += 1
+    const loss = Number(r.loss_sats)
+    if (Number.isFinite(loss) && loss > 0) entry.loss_sats += loss
+  }
+  for (const [id, raw] of acc.entries()) {
+    map.set(id, buildOutcomeStats(raw))
+  }
+  return map
+}
+
+async function fetchGraphCapabilities(store, ids, hydratedMap) {
+  const map = new Map()
+  for (const id of ids) {
+    const set = new Set()
+    const row = hydratedMap.get(id)
+    const catSlug = normalizeCapabilitySlug(row?.category)
+    if (catSlug) set.add(catSlug)
+    map.set(id, set)
+  }
+  if (ids.length === 0) return new Map()
+  const maxRows = Math.min(10_000, Math.max(ids.length * 10, 200))
+  const rows = await store.query(
+    `MATCH (e:Endpoint)-[:IMPLEMENTS]->(c:Capability)
+     WHERE e.id IN $ids
+     RETURN e.id AS id, c.slug AS slug
+     LIMIT ${maxRows}`,
+    { ids }
+  )
+  for (const r of rows) {
+    if (r.id && r.slug && map.has(r.id)) {
+      map.get(r.id).add(r.slug)
+    }
+  }
+  const out = new Map()
+  for (const [id, set] of map.entries()) {
+    out.set(id, [...set].sort())
+  }
+  return out
+}
+
+// ─── Response Formatters ─────────────────────────────────────────────────────
+
+function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities }) {
+  const stats = outcomes || buildOutcomeStats(null)
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description ?? null,
+    url: row.url,
+    protocol: row.protocol,
+    rails: protocolToRails(row.protocol),
+    category: row.category ?? null,
+    capabilities: capabilities || [],
+    provider: row.provider ?? null,
+    source: row.source ?? null,
+    health_status: row.health_status ?? 'unknown',
+    http_method: row.http_method ?? null,
+    price_usd: row.price_usd ?? null,
+    price_sats: row.price_sats ?? null,
+    payment_asset: row.payment_asset ?? null,
+    payment_network: row.payment_network ?? null,
+    latency_p50_ms: row.latency_p50_ms ?? null,
+    reliability_score: row.reliability_score ?? null,
+    featured: row.featured === 1,
+    domain_verified: row.domain_verified === 1,
+    verified: row.verified === 1,
+    x402_payment_valid: row.x402_payment_valid == null ? null : row.x402_payment_valid === 1,
+    lnget_compatible: row.lnget_compatible == null ? null : row.lnget_compatible === 1,
+    authority_score: Number.isFinite(authorityScore) ? authorityScore : fallbackAuthorityPrior(row),
+    delivery_verified: stats.delivery_verified,
+    delivery_rate: stats.delivery_rate,
+    outcomes_count: stats.outcomes_count,
+    loss_sats: stats.loss_sats,
+  }
+}
+
+function formatFallbackCandidate(row, { authorityScore, outcomes, hops, priority, fallbackSource }) {
+  const stats = outcomes || buildOutcomeStats(null)
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    protocol: row.protocol,
+    rails: protocolToRails(row.protocol),
+    category: row.category ?? null,
+    provider: row.provider ?? null,
+    health_status: row.health_status ?? 'unknown',
+    price_usd: row.price_usd ?? null,
+    price_sats: row.price_sats ?? null,
+    payment_asset: row.payment_asset ?? null,
+    payment_network: row.payment_network ?? null,
+    latency_p50_ms: row.latency_p50_ms ?? null,
+    reliability_score: row.reliability_score ?? null,
+    authority_score: Number.isFinite(authorityScore) ? authorityScore : fallbackAuthorityPrior(row),
+    delivery_verified: stats.delivery_verified,
+    delivery_rate: stats.delivery_rate,
+    outcomes_count: stats.outcomes_count,
+    loss_sats: stats.loss_sats,
+    hops,
+    priority,
+    fallback_source: fallbackSource,
+  }
+}
+
+// ─── 1. queryGraphServiceRanking ─────────────────────────────────────────────
+
+export async function queryGraphServiceRanking(graphStore, database, { ids, env = process.env } = {}) {
+  const uniqueIds = [...new Set((ids || []).filter((id) => typeof id === 'string' && id.length > 0))]
+  if (uniqueIds.length === 0) {
+    return { signals: new Map(), source: 'sqlite-fallback' }
+  }
+
+  const { store } = resolveGraphReader(graphStore, env)
+  if (store) {
+    try {
+      const maxRows = uniqueIds.length
+      const rows = await store.query(
+        `MATCH (e:Endpoint)
+         WHERE e.id IN $ids
+         RETURN e.id AS id, e.authority_score AS authority_score, e.supply_tier AS supply_tier, e.is_template AS is_template, e.is_demo AS is_demo
+         LIMIT ${maxRows}`,
+        { ids: uniqueIds }
+      )
+      const signals = new Map()
+      for (const r of rows) {
+        if (!r.id) continue
+        signals.set(r.id, {
+          authority_score: Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : 0,
+          is_template_cluster: Boolean(
+            r.supply_tier === 'template' || r.is_template === true || r.is_demo === true
+          ),
+        })
+      }
+      return { signals, source: 'graph' }
+    } catch (err) {
+      console.warn(`[graph-search] queryGraphServiceRanking graph error: ${sanitizeGraphError(err)}`)
+    }
+  }
+
+  const signals = new Map()
+  const scoreMap = fetchSqliteScores(database, uniqueIds)
+  for (const [id, entry] of scoreMap.entries()) {
+    signals.set(id, entry)
+  }
+
+  // Also flag is_template/is_demo directly from services table so hybrid comparator
+  // demotes templates even before the first graph sync populates graph_endpoint_scores.
+  try {
+    for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const svcRows = database
+        .prepare(`SELECT id, is_template, is_demo FROM services WHERE id IN (${placeholders})`)
+        .all(...chunk)
+      for (const r of svcRows) {
+        const isTpl = r.is_template === 1 || r.is_demo === 1
+        const existing = signals.get(r.id)
+        if (existing) {
+          if (isTpl) existing.is_template_cluster = true
+        } else if (isTpl) {
+          signals.set(r.id, { authority_score: 0, is_template_cluster: true })
+        }
+      }
+    }
+  } catch {
+    // Minimal test DB without is_template/is_demo columns
+  }
+
+  return { signals, source: 'sqlite-fallback' }
+}
+
+// ─── 2. discoverServicesV2 ───────────────────────────────────────────────────
+
+async function discoverViaGraph(store, database, opts) {
+  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
+  const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
+
+  const params = {}
+  const endpointWhere = ["e.supply_tier <> 'quarantined'"]
+
+  if (!includeTemplates) {
+    endpointWhere.push("e.supply_tier <> 'template' AND e.is_template = false AND e.is_demo = false")
+  }
+  if (q) {
+    params.qLower = q.toLowerCase()
+    endpointWhere.push(
+      "(lower(coalesce(e.name, '')) CONTAINS $qLower OR lower(coalesce(e.description, '')) CONTAINS $qLower OR lower(coalesce(e.url, '')) CONTAINS $qLower)"
+    )
+  }
+  if (maxPriceUsd !== null) {
+    params.maxPriceUsd = maxPriceUsd
+    endpointWhere.push('e.price_usd IS NOT NULL AND e.price_usd <= $maxPriceUsd')
+  }
+  if (protocol === 'both') {
+    endpointWhere.push("e.protocol = 'both'")
+  }
+
+  let matchClause
+  if (capability) {
+    params.capability = capability
+    matchClause = 'MATCH (e:Endpoint)-[:IMPLEMENTS]->(:Capability {slug: $capability})'
+  } else if (protocol && protocol !== 'both') {
+    params.protocol = protocol
+    matchClause = 'MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})'
+  } else {
+    matchClause = 'MATCH (e:Endpoint)'
+  }
+
+  // Keep endpoint predicates attached to MATCH (before OPTIONAL MATCH), then project via WITH e, h
+  // so WHERE filters post-join rows instead of only the OPTIONAL MATCH pattern.
+  const cypher = `
+    ${matchClause}
+    WHERE ${endpointWhere.join(' AND ')}
+    OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
+    WITH e, h
+    WHERE h IS NULL OR h.quarantined = false
+    RETURN e.id AS id, e.authority_score AS authority_score
+    ORDER BY e.authority_score DESC, e.id ASC
+    LIMIT ${fetchLimit}
+  `
+  const rawRows = await store.query(cypher, Object.keys(params).length > 0 ? params : undefined)
+  let candidateIds = []
+  const authById = new Map()
+  for (const r of rawRows) {
+    if (!r.id || authById.has(r.id)) continue
+    authById.set(r.id, Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null)
+    candidateIds.push(r.id)
+  }
+
+  // If both capability and a single rail protocol were specified, intersect via isolated Rail query
+  if (capability && protocol && protocol !== 'both' && candidateIds.length > 0) {
+    const railLimit = candidateIds.length
+    const railRows = await store.query(
+      `MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})
+       WHERE e.id IN $ids
+       RETURN e.id AS id
+       LIMIT ${railLimit}`,
+      { protocol, ids: candidateIds }
+    )
+    const allowed = new Set(railRows.map((r) => r.id))
+    candidateIds = candidateIds.filter((id) => allowed.has(id))
+  }
+
+  if (candidateIds.length === 0) {
+    return { candidates: [], total: 0, limit, source: 'graph', degraded_reason: null }
+  }
+
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates, minReliability })
+  const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
+  if (hydratedIds.length === 0) {
+    return { candidates: [], total: 0, limit, source: 'graph', degraded_reason: null }
+  }
+
+  const [outcomesMap, capsMap] = await Promise.all([
+    fetchGraphOutcomes(store, hydratedIds),
+    fetchGraphCapabilities(store, hydratedIds, hydratedMap),
+  ])
+
+  const formatted = hydratedIds.map((id) =>
+    formatDiscoveryCandidate(hydratedMap.get(id), {
+      authorityScore: authById.get(id),
+      outcomes: outcomesMap.get(id),
+      capabilities: capsMap.get(id),
+    })
+  )
+  formatted.sort(compareRankedCandidates)
+
+  return {
+    candidates: formatted.slice(0, limit),
+    total: formatted.length,
+    limit,
+    source: 'graph',
+    degraded_reason: null,
+  }
+}
+
+function discoverViaSqlite(database, opts, degradedReason) {
+  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
+  const hasScores = hasTable(database, 'graph_endpoint_scores')
+  const conditions = [LISTED]
+  const params = {}
+
+  if (!includeTemplates) {
+    conditions.push('COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0')
+    if (hasScores) {
+      conditions.push(
+        'NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1)'
+      )
+    }
+  }
+  if (q) {
+    params.q = `%${escapeLike(q)}%`
+    conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
+  }
+  if (capability) {
+    const cap = buildCapabilitySqlClause(database, capability, 'discCap')
+    conditions.push(cap.clause)
+    Object.assign(params, cap.params)
+  }
+  if (protocol) {
+    const proto = buildProtocolSqlClause(protocol)
+    conditions.push(proto.clause)
+    Object.assign(params, proto.params)
+  }
+  if (maxPriceUsd !== null) {
+    params.maxPriceUsd = maxPriceUsd
+    conditions.push('price_usd IS NOT NULL AND price_usd <= @maxPriceUsd')
+  }
+  if (minReliability !== null) {
+    params.minReliability = minReliability
+    conditions.push('reliability_score IS NOT NULL AND reliability_score >= @minReliability')
+  }
+
+  const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
+  const authOrderExpr = hasScores
+    ? 'COALESCE((SELECT ges.authority_score FROM graph_endpoint_scores ges WHERE ges.service_id = services.id), 0)'
+    : '0'
+  const orderSql = `
+    ORDER BY
+      ${authOrderExpr} DESC,
+      CASE WHEN latency_p50_ms IS NULL THEN 1 ELSE 0 END ASC,
+      latency_p50_ms ASC,
+      CASE WHEN price_usd IS NULL THEN 1 ELSE 0 END ASC,
+      price_usd ASC,
+      id ASC
+  `
+
+  const rows = database
+    .prepare(`SELECT ${HYDRATION_COLUMNS} FROM services WHERE ${conditions.join(' AND ')} ${orderSql} LIMIT @_fetchLimit`)
+    .all({ ...params, _fetchLimit: fetchLimit })
+
+  if (rows.length === 0) {
+    return {
+      candidates: [],
+      total: 0,
+      limit,
+      source: 'sqlite-fallback',
+      degraded_reason: sanitizeDegradedReason(degradedReason),
+    }
+  }
+
+  const ids = rows.map((r) => r.id)
+  const scoresMap = fetchSqliteScores(database, ids)
+  const outcomesMap = fetchSqliteOutcomes(database, ids)
+  const capsMap = fetchSqliteCapabilities(database, rows)
+
+  const formatted = rows.map((row) =>
+    formatDiscoveryCandidate(row, {
+      authorityScore: scoresMap.get(row.id)?.authority_score,
+      outcomes: outcomesMap.get(row.id),
+      capabilities: capsMap.get(row.id),
+    })
+  )
+  formatted.sort(compareRankedCandidates)
+
+  return {
+    candidates: formatted.slice(0, limit),
+    total: formatted.length,
+    limit,
+    source: 'sqlite-fallback',
+    degraded_reason: sanitizeDegradedReason(degradedReason),
+  }
+}
+
+export async function discoverServicesV2({
+  graphStore,
+  db: database,
+  q,
+  capability,
+  protocol,
+  maxPriceUsd,
+  minReliability,
+  includeTemplates = false,
+  limit = 20,
+  env = process.env,
+} = {}) {
+  const normalizedLimit = parseClampedLimit(limit, 20, 1, 100)
+  const normalizedProtocol = canonicalizeProtocol(protocol)
+  const normalizedQ = scalarParam(q)?.trim() || null
+  const rawCap = scalarParam(capability)?.trim() || null
+  const normalizedCap = rawCap ? normalizeCapabilitySlug(rawCap) : null
+  const parsedMaxPrice = parseNonNegativeFloat(maxPriceUsd)
+  const parsedMinRel = parseReliability(minReliability)
+  const includeTpl = parseBoolFlag(includeTemplates)
+
+  const { store, reason } = resolveGraphReader(graphStore, env)
+
+  // Unrecognized protocol or un-normalizable non-empty capability -> 0 matches cleanly
+  if (normalizedProtocol === INVALID_PROTOCOL || (rawCap && !normalizedCap)) {
+    return {
+      candidates: [],
+      total: 0,
+      limit: normalizedLimit,
+      source: store ? 'graph' : 'sqlite-fallback',
+      degraded_reason: store ? null : sanitizeDegradedReason(reason),
+    }
+  }
+
+  const opts = {
+    q: normalizedQ,
+    capability: normalizedCap,
+    protocol: normalizedProtocol,
+    maxPriceUsd: parsedMaxPrice,
+    minReliability: parsedMinRel,
+    includeTemplates: includeTpl,
+    limit: normalizedLimit,
+  }
+
+  if (store) {
+    try {
+      return await discoverViaGraph(store, database, opts)
+    } catch (err) {
+      console.warn(`[graph-search] discoverServicesV2 graph error: ${sanitizeGraphError(err)}`)
+      return discoverViaSqlite(database, opts, 'graph-error')
+    }
+  }
+
+  return discoverViaSqlite(database, opts, reason)
+}
+
+// ─── 3. getCapabilityRoutes ──────────────────────────────────────────────────
+
+async function fetchGraphFallbacksForPrimaries(store, primaryIds, maxPerPrimary = 5) {
+  const byPrimary = new Map()
+  if (!primaryIds || primaryIds.length === 0) return byPrimary
+
+  const addEntry = (primaryId, fbId, hops, priority, source, authScore) => {
+    if (!primaryId || !fbId || primaryId === fbId) return
+    let map = byPrimary.get(primaryId)
+    if (!map) {
+      map = new Map()
+      byPrimary.set(primaryId, map)
+    }
+    const prev = map.get(fbId)
+    if (!prev || hops < prev.hops || (hops === prev.hops && priority < prev.priority)) {
+      map.set(fbId, { id: fbId, hops, priority, source, authority_score: authScore })
+    }
+  }
+
+  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p)
+  const hopLimit = Math.min(2000, Math.max(primaryIds.length * 10, 100))
+  const hop1 = await store.query(
+    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint)
+     WHERE p.id IN $ids AND fb.id <> p.id
+       AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
+       AND fb.is_template = false AND fb.is_demo = false
+     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS src
+     LIMIT ${hopLimit}`,
+    { ids: primaryIds }
+  )
+  for (const r of hop1) {
+    addEntry(
+      r.primary_id,
+      r.fb_id,
+      1,
+      Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
+      r.src || 'derived',
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+    )
+  }
+
+  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p)
+  const hop2 = await store.query(
+    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint)
+     WHERE p.id IN $ids AND fb.id <> p.id AND mid.id <> p.id
+       AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
+       AND fb.is_template = false AND fb.is_demo = false
+     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS src
+     LIMIT ${hopLimit}`,
+    { ids: primaryIds }
+  )
+  for (const r of hop2) {
+    const p1 = Number.isFinite(Number(r.p1)) ? Number(r.p1) : 100
+    const p2 = Number.isFinite(Number(r.p2)) ? Number(r.p2) : 100
+    addEntry(
+      r.primary_id,
+      r.fb_id,
+      2,
+      p1 + p2,
+      r.src || 'derived',
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+    )
+  }
+
+  // Cap per primary
+  for (const [primaryId, map] of byPrimary.entries()) {
+    const sorted = [...map.values()].sort((a, b) => a.hops - b.hops || a.priority - b.priority)
+    byPrimary.set(primaryId, sorted.slice(0, maxPerPrimary * 2))
+  }
+  return byPrimary
+}
+
+async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPriceUsd, limit }) {
+  const disc = await discoverViaGraph(store, database, {
+    q: null,
+    capability: slug,
+    protocol,
+    maxPriceUsd,
+    minReliability: null,
+    includeTemplates: false,
+    limit,
+  })
+
+  if (disc.candidates.length === 0) {
+    return { capability: slug, routes: [], total: 0, source: 'graph', degraded_reason: null }
+  }
+
+  const primaryIds = disc.candidates.map((c) => c.id)
+  const rawFallbacksByPrimary = await fetchGraphFallbacksForPrimaries(store, primaryIds, 5)
+
+  const allFbIds = new Set()
+  for (const list of rawFallbacksByPrimary.values()) {
+    for (const item of list) allFbIds.add(item.id)
+  }
+
+  const fbIdList = [...allFbIds]
+  const hydratedFb = hydrateServicesByIds(database, fbIdList, { includeTemplates: false })
+  const hydratedFbIds = fbIdList.filter((id) => hydratedFb.has(id))
+  const fbOutcomes = hydratedFbIds.length > 0 ? await fetchGraphOutcomes(store, hydratedFbIds) : new Map()
+
+  const routes = disc.candidates.map((cand) => {
+    const fbEntries = rawFallbacksByPrimary.get(cand.id) || []
+    const fallbacks = []
+    const seen = new Set([cand.id])
+    for (const entry of fbEntries) {
+      if (seen.has(entry.id)) continue
+      const row = hydratedFb.get(entry.id)
+      if (!row) continue
+      seen.add(entry.id)
+      fallbacks.push(
+        formatFallbackCandidate(row, {
+          authorityScore: entry.authority_score,
+          outcomes: fbOutcomes.get(entry.id),
+          hops: entry.hops,
+          priority: entry.priority,
+          fallbackSource: entry.source,
+        })
+      )
+    }
+    fallbacks.sort((a, b) => a.hops - b.hops || compareRankedCandidates(a, b))
+    return { ...cand, fallbacks: fallbacks.slice(0, 5) }
+  })
+
+  return {
+    capability: slug,
+    routes,
+    total: disc.total,
+    source: 'graph',
+    degraded_reason: null,
+  }
+}
+
+function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limit }, degradedReason) {
+  const disc = discoverViaSqlite(
+    database,
+    {
+      q: null,
+      capability: slug,
+      protocol,
+      maxPriceUsd,
+      minReliability: null,
+      includeTemplates: false,
+      limit,
+    },
+    degradedReason
+  )
+
+  if (disc.candidates.length === 0) {
+    return {
+      capability: slug,
+      routes: [],
+      total: 0,
+      source: 'sqlite-fallback',
+      degraded_reason: sanitizeDegradedReason(degradedReason),
+    }
+  }
+
+  const primaryIds = disc.candidates.map((c) => c.id)
+  const hasFbTable = hasTable(database, 'fallback_edges')
+  const fbByPrimary = new Map()
+  const extraFbIds = new Set()
+
+  if (hasFbTable) {
+    const placeholders = primaryIds.map(() => '?').join(', ')
+    const edges = database
+      .prepare(`
+        SELECT from_service_id, to_service_id, priority, source
+        FROM fallback_edges
+        WHERE from_service_id IN (${placeholders})
+        ORDER BY priority ASC
+      `)
+      .all(...primaryIds)
+    for (const e of edges) {
+      if (e.from_service_id === e.to_service_id) continue
+      let list = fbByPrimary.get(e.from_service_id)
+      if (!list) {
+        list = []
+        fbByPrimary.set(e.from_service_id, list)
+      }
+      if (!list.some((x) => x.id === e.to_service_id)) {
+        list.push({ id: e.to_service_id, hops: 1, priority: e.priority ?? 100, source: e.source || 'explicit' })
+        extraFbIds.add(e.to_service_id)
+      }
+    }
+  }
+
+  // Also include shared-capability healthy non-template siblings from the candidate pool
+  const hydratedMap = hydrateServicesByIds(database, [...primaryIds, ...extraFbIds], { includeTemplates: false })
+  const allIds = [...hydratedMap.keys()]
+  const scoresMap = fetchSqliteScores(database, allIds)
+  const outcomesMap = fetchSqliteOutcomes(database, allIds)
+
+  const routes = disc.candidates.map((cand) => {
+    const primaryRow = hydratedMap.get(cand.id)
+    const primaryHost = primaryRow?.hostname || extractHostname(primaryRow?.url)
+    const seen = new Set([cand.id])
+    const fallbacks = []
+
+    for (const entry of fbByPrimary.get(cand.id) || []) {
+      if (seen.has(entry.id)) continue
+      const row = hydratedMap.get(entry.id)
+      if (!row) continue
+      seen.add(entry.id)
+      fallbacks.push(
+        formatFallbackCandidate(row, {
+          authorityScore: scoresMap.get(entry.id)?.authority_score,
+          outcomes: outcomesMap.get(entry.id),
+          hops: entry.hops,
+          priority: entry.priority,
+          fallbackSource: entry.source,
+        })
+      )
+    }
+
+    if (fallbacks.length < 5) {
+      for (const other of disc.candidates) {
+        if (fallbacks.length >= 5) break
+        if (seen.has(other.id)) continue
+        const row = hydratedMap.get(other.id)
+        if (!row || row.health_status !== 'healthy') continue
+        const otherHost = row.hostname || extractHostname(row.url)
+        if (primaryHost && otherHost && primaryHost === otherHost && row.protocol === primaryRow?.protocol) continue
+        seen.add(other.id)
+        fallbacks.push(
+          formatFallbackCandidate(row, {
+            authorityScore: scoresMap.get(other.id)?.authority_score,
+            outcomes: outcomesMap.get(other.id),
+            hops: 1,
+            priority: 200,
+            fallbackSource: 'capability_sibling',
+          })
+        )
+      }
+    }
+
+    fallbacks.sort((a, b) => a.hops - b.hops || compareRankedCandidates(a, b))
+    return { ...cand, fallbacks: fallbacks.slice(0, 5) }
+  })
+
+  return {
+    capability: slug,
+    routes,
+    total: disc.total,
+    source: 'sqlite-fallback',
+    degraded_reason: sanitizeDegradedReason(degradedReason),
+  }
+}
+
+export async function getCapabilityRoutes({
+  graphStore,
+  db: database,
+  slug,
+  protocol,
+  maxPriceUsd,
+  limit = 20,
+  env = process.env,
+} = {}) {
+  const rawSlug = scalarParam(slug)?.trim() || ''
+  const normalizedSlug = normalizeCapabilitySlug(rawSlug)
+  const normalizedLimit = parseClampedLimit(limit, 20, 1, 100)
+  const normalizedProtocol = canonicalizeProtocol(protocol)
+  const parsedMaxPrice = parseNonNegativeFloat(maxPriceUsd)
+
+  const { store, reason } = resolveGraphReader(graphStore, env)
+
+  if (!normalizedSlug) {
+    return {
+      capability: rawSlug,
+      routes: [],
+      total: 0,
+      source: store ? 'graph' : 'sqlite-fallback',
+      degraded_reason: store ? null : sanitizeDegradedReason(reason),
+    }
+  }
+
+  if (normalizedProtocol === INVALID_PROTOCOL) {
+    return {
+      capability: normalizedSlug,
+      routes: [],
+      total: 0,
+      source: store ? 'graph' : 'sqlite-fallback',
+      degraded_reason: store ? null : sanitizeDegradedReason(reason),
+    }
+  }
+
+  const opts = {
+    slug: normalizedSlug,
+    protocol: normalizedProtocol,
+    maxPriceUsd: parsedMaxPrice,
+    limit: normalizedLimit,
+  }
+
+  if (store) {
+    try {
+      return await capabilityRoutesViaGraph(store, database, opts)
+    } catch (err) {
+      console.warn(`[graph-search] getCapabilityRoutes graph error: ${sanitizeGraphError(err)}`)
+      return capabilityRoutesViaSqlite(database, opts, 'graph-error')
+    }
+  }
+
+  return capabilityRoutesViaSqlite(database, opts, reason)
+}
+
+// ─── 4. getServiceFallbacks ──────────────────────────────────────────────────
+
+async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
+  const serviceId = primaryRow.id
+  const primaryHost = primaryRow.hostname || extractHostname(primaryRow.url)
+  const rawMap = new Map()
+
+  const recordCandidate = (id, hops, priority, source, authorityScore) => {
+    if (!id || id === serviceId) return
+    const prev = rawMap.get(id)
+    if (!prev || hops < prev.hops || (hops === prev.hops && priority < prev.priority)) {
+      rawMap.set(id, { id, hops, priority, source, authority_score: authorityScore })
+    }
+  }
+
+  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p)
+  const hopLimit = Math.min(200, Math.max(limit * 4, 50))
+  const hop1 = await store.query(
+    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
+     WHERE fb.id <> $serviceId
+       AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
+       AND fb.is_template = false AND fb.is_demo = false
+     RETURN fb.id AS id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS src
+     LIMIT ${hopLimit}`,
+    { serviceId }
+  )
+  for (const r of hop1) {
+    recordCandidate(
+      r.id,
+      1,
+      Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
+      r.src || 'derived',
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+    )
+  }
+
+  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p)
+  const hop2 = await store.query(
+    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
+     WHERE fb.id <> $serviceId AND mid.id <> $serviceId
+       AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
+       AND fb.is_template = false AND fb.is_demo = false
+     RETURN fb.id AS id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS src
+     LIMIT ${hopLimit}`,
+    { serviceId }
+  )
+  for (const r of hop2) {
+    const p1 = Number.isFinite(Number(r.p1)) ? Number(r.p1) : 100
+    const p2 = Number.isFinite(Number(r.p2)) ? Number(r.p2) : 100
+    recordCandidate(
+      r.id,
+      2,
+      p1 + p2,
+      r.src || 'derived',
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+    )
+  }
+
+  // If fewer than limit, supplement with shared-Capability healthy non-template siblings across distinct hosts/rails
+  if (rawMap.size < limit) {
+    const capRows = await store.query(
+      `MATCH (p:Endpoint {id: $serviceId})-[:IMPLEMENTS]->(c:Capability)
+       RETURN c.slug AS slug
+       LIMIT 10`,
+      { serviceId }
+    )
+    const slugs = capRows.map((r) => r.slug).filter(Boolean)
+    if (slugs.length > 0) {
+      const siblingRows = await store.query(
+        `MATCH (sib:Endpoint)-[:IMPLEMENTS]->(c:Capability)
+         WHERE c.slug IN $slugs AND sib.id <> $serviceId
+           AND sib.health_status = 'healthy'
+           AND sib.supply_tier <> 'quarantined' AND sib.supply_tier <> 'template'
+           AND sib.is_template = false AND sib.is_demo = false
+         OPTIONAL MATCH (sib)-[:HOSTED_ON]->(h:Host)
+         WITH DISTINCT sib, h
+         WHERE h IS NULL OR h.quarantined = false
+         RETURN sib.id AS id, sib.authority_score AS authority_score, sib.hostname AS hostname, sib.protocol AS protocol
+         ORDER BY sib.authority_score DESC, sib.id ASC
+         LIMIT ${hopLimit}`,
+        { slugs, serviceId }
+      )
+      for (const r of siblingRows) {
+        if (primaryHost && r.hostname && r.hostname === primaryHost && r.protocol === primaryRow.protocol) {
+          continue
+        }
+        recordCandidate(
+          r.id,
+          1,
+          200,
+          'capability_sibling',
+          Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+        )
+      }
+    }
+  }
+
+  const candidateIds = [...rawMap.keys()]
+  if (candidateIds.length === 0) {
+    return { service_id: serviceId, fallbacks: [], total: 0, source: 'graph', degraded_reason: null }
+  }
+
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false })
+  const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
+  const outcomesMap = hydratedIds.length > 0 ? await fetchGraphOutcomes(store, hydratedIds) : new Map()
+
+  const fallbacks = hydratedIds.map((id) => {
+    const meta = rawMap.get(id)
+    return formatFallbackCandidate(hydratedMap.get(id), {
+      authorityScore: meta.authority_score,
+      outcomes: outcomesMap.get(id),
+      hops: meta.hops,
+      priority: meta.priority,
+      fallbackSource: meta.source,
+    })
+  })
+
+  fallbacks.sort((a, b) => a.hops - b.hops || compareRankedCandidates(a, b))
+
+  return {
+    service_id: serviceId,
+    fallbacks: fallbacks.slice(0, limit),
+    total: fallbacks.length,
+    source: 'graph',
+    degraded_reason: null,
+  }
+}
+
+function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason) {
+  const serviceId = primaryRow.id
+  const primaryHost = primaryRow.hostname || extractHostname(primaryRow.url)
+  const rawMap = new Map()
+
+  const recordCandidate = (id, hops, priority, source) => {
+    if (!id || id === serviceId) return
+    const prev = rawMap.get(id)
+    if (!prev || hops < prev.hops || (hops === prev.hops && priority < prev.priority)) {
+      rawMap.set(id, { id, hops, priority, source })
+    }
+  }
+
+  // 1. 1-hop and 2-hop fallback_edges
+  if (hasTable(database, 'fallback_edges')) {
+    const hop1 = database
+      .prepare('SELECT to_service_id, priority, source FROM fallback_edges WHERE from_service_id = ? ORDER BY priority ASC LIMIT 100')
+      .all(serviceId)
+    const hop1Ids = []
+    for (const e of hop1) {
+      if (e.to_service_id === serviceId) continue
+      recordCandidate(e.to_service_id, 1, e.priority ?? 100, e.source || 'explicit')
+      hop1Ids.push(e.to_service_id)
+    }
+
+    if (hop1Ids.length > 0) {
+      const placeholders = hop1Ids.map(() => '?').join(', ')
+      const hop2 = database
+        .prepare(`SELECT from_service_id, to_service_id, priority, source FROM fallback_edges WHERE from_service_id IN (${placeholders}) ORDER BY priority ASC LIMIT 200`)
+        .all(...hop1Ids)
+      for (const e of hop2) {
+        if (e.to_service_id === serviceId) continue
+        const p1 = rawMap.get(e.from_service_id)?.priority ?? 100
+        recordCandidate(e.to_service_id, 2, p1 + (e.priority ?? 100), e.source || 'explicit')
+      }
+    }
+  }
+
+  // 2. Exact-URL siblings
+  if (primaryRow.url) {
+    const exactRows = database
+      .prepare(`SELECT id, url FROM services WHERE url = ? AND id != ? AND ${LISTED} LIMIT 50`)
+      .all(primaryRow.url, serviceId)
+    for (const r of exactRows) {
+      recordCandidate(r.id, 1, 10, 'exact_url')
+    }
+
+    // Also check normalized URL match when raw URL differs slightly
+    const normPrimary = normalizeUrl(primaryRow.url)
+    if (normPrimary && normPrimary !== primaryRow.url) {
+      const normRows = database
+        .prepare(`SELECT id FROM services WHERE url = ? AND id != ? AND ${LISTED} LIMIT 50`)
+        .all(normPrimary, serviceId)
+      for (const r of normRows) {
+        recordCandidate(r.id, 1, 10, 'exact_url')
+      }
+    }
+  }
+
+  // 3. Shared normalized-capability healthy non-template siblings across distinct hosts/rails
+  const capSlugs = new Set()
+  const primaryCatSlug = normalizeCapabilitySlug(primaryRow.category)
+  if (primaryCatSlug) capSlugs.add(primaryCatSlug)
+  if (hasTable(database, 'endpoint_capabilities')) {
+    const rows = database
+      .prepare('SELECT capability_slug FROM endpoint_capabilities WHERE service_id = ?')
+      .all(serviceId)
+    for (const r of rows) {
+      const s = normalizeCapabilitySlug(r.capability_slug)
+      if (s) capSlugs.add(s)
+    }
+  }
+
+  const hasScores = hasTable(database, 'graph_endpoint_scores')
+  for (const slug of capSlugs) {
+    const cap = buildCapabilitySqlClause(database, slug, 'fbCap')
+    const conditions = [
+      'id != @serviceId',
+      LISTED,
+      "health_status = 'healthy'",
+      'COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0',
+      cap.clause,
+    ]
+    if (hasScores) {
+      conditions.push(
+        'NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1)'
+      )
+    }
+    const sibRows = database
+      .prepare(`SELECT id, hostname, url, protocol FROM services WHERE ${conditions.join(' AND ')} LIMIT 100`)
+      .all({ serviceId, ...cap.params })
+    for (const r of sibRows) {
+      const sibHost = r.hostname || extractHostname(r.url)
+      if (primaryHost && sibHost && primaryHost === sibHost && r.protocol === primaryRow.protocol) {
+        continue
+      }
+      recordCandidate(r.id, 1, 200, 'capability_sibling')
+    }
+  }
+
+  const candidateIds = [...rawMap.keys()]
+  if (candidateIds.length === 0) {
+    return {
+      service_id: serviceId,
+      fallbacks: [],
+      total: 0,
+      source: 'sqlite-fallback',
+      degraded_reason: sanitizeDegradedReason(degradedReason),
+    }
+  }
+
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false })
+  const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
+  const scoresMap = fetchSqliteScores(database, hydratedIds)
+  const outcomesMap = fetchSqliteOutcomes(database, hydratedIds)
+
+  const fallbacks = hydratedIds.map((id) => {
+    const meta = rawMap.get(id)
+    return formatFallbackCandidate(hydratedMap.get(id), {
+      authorityScore: scoresMap.get(id)?.authority_score,
+      outcomes: outcomesMap.get(id),
+      hops: meta.hops,
+      priority: meta.priority,
+      fallbackSource: meta.source,
+    })
+  })
+
+  fallbacks.sort((a, b) => a.hops - b.hops || compareRankedCandidates(a, b))
+
+  return {
+    service_id: serviceId,
+    fallbacks: fallbacks.slice(0, limit),
+    total: fallbacks.length,
+    source: 'sqlite-fallback',
+    degraded_reason: sanitizeDegradedReason(degradedReason),
+  }
+}
+
+export async function getServiceFallbacks({
+  graphStore,
+  db: database,
+  serviceId,
+  limit = 10,
+  env = process.env,
+} = {}) {
+  const id = scalarParam(serviceId)?.trim()
+  if (!id) return null
+
+  const primaryRow = database
+    .prepare(`SELECT id, url, protocol, category, hostname FROM services WHERE id = ? AND ${ACTIVE}`)
+    .get(id)
+  if (!primaryRow) return null
+
+  const normalizedLimit = parseClampedLimit(limit, 10, 1, 50)
+  const { store, reason } = resolveGraphReader(graphStore, env)
+
+  if (store) {
+    try {
+      return await serviceFallbacksViaGraph(store, database, primaryRow, normalizedLimit)
+    } catch (err) {
+      console.warn(`[graph-search] getServiceFallbacks graph error: ${sanitizeGraphError(err)}`)
+      return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, 'graph-error')
+    }
+  }
+
+  return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, reason)
+}

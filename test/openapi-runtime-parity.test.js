@@ -242,4 +242,73 @@ describe('OpenAPI runtime schema parity', () => {
     assert.ok(section.includes('l402_gateway_unavailable'), 'api-docs export.csv section should mention l402_gateway_unavailable')
     assert.ok(!section.includes('?l402=require'), 'api-docs export.csv section must not point to ?l402=require')
   })
+
+  it('GET /api/v2/discover runtime payload matches OpenAPI DiscoveryCandidate schema', async () => {
+    const res = await fetch(`${API}/api/v2/discover?limit=5`)
+    assert.equal(res.status, 200)
+    const body = await res.json()
+
+    const pathSpec = spec.paths['/api/v2/discover']?.get
+    assert.ok(pathSpec, 'OpenAPI spec must document /api/v2/discover')
+    const envelopeProps = pathSpec.responses['200'].content['application/json'].schema.properties
+    assert.deepEqual(sortedKeys(body), sortedKeys(envelopeProps))
+
+    assert.ok(body.candidates.length >= 1, 'Expected at least 1 discovery candidate')
+    const itemSchema = spec.components.schemas.DiscoveryCandidate
+    assert.ok(itemSchema, 'OpenAPI spec must declare DiscoveryCandidate schema')
+    assert.deepEqual(
+      sortedKeys(body.candidates[0]),
+      sortedKeys(itemSchema.properties),
+      'DiscoveryCandidate runtime keys drifted from OpenAPI schema',
+    )
+  })
+
+  it('GET /api/v1/capabilities/:slug/routes runtime payload matches OpenAPI CapabilityRoute schema', async () => {
+    const res = await fetch(`${API}/api/v1/capabilities/parity-proto/routes`)
+    assert.equal(res.status, 200)
+    const body = await res.json()
+
+    const pathSpec = spec.paths['/api/v1/capabilities/{slug}/routes']?.get
+    assert.ok(pathSpec, 'OpenAPI spec must document /api/v1/capabilities/{slug}/routes')
+    const envelopeProps = pathSpec.responses['200'].content['application/json'].schema.properties
+    assert.deepEqual(sortedKeys(body), sortedKeys(envelopeProps))
+
+    assert.ok(body.routes.length >= 1, 'Expected at least 1 capability route')
+    const routeSchema = spec.components.schemas.CapabilityRoute
+    assert.ok(routeSchema, 'OpenAPI spec must declare CapabilityRoute schema')
+    assert.deepEqual(
+      sortedKeys(body.routes[0]),
+      sortedKeys(routeSchema.properties),
+      'CapabilityRoute runtime keys drifted from OpenAPI schema',
+    )
+    if (body.routes[0].fallbacks.length > 0) {
+      const fbSchema = spec.components.schemas.FallbackCandidate
+      assert.ok(fbSchema, 'OpenAPI spec must declare FallbackCandidate schema')
+      assert.deepEqual(
+        sortedKeys(body.routes[0].fallbacks[0]),
+        sortedKeys(fbSchema.properties),
+        'CapabilityRoute.fallbacks item keys drifted from OpenAPI schema',
+      )
+    }
+  })
+
+  it('GET /api/v1/services/:id/fallbacks runtime payload matches OpenAPI FallbackCandidate schema', async () => {
+    const res = await fetch(`${API}/api/v1/services/parity-4/fallbacks`)
+    assert.equal(res.status, 200)
+    const body = await res.json()
+
+    const pathSpec = spec.paths['/api/v1/services/{id}/fallbacks']?.get
+    assert.ok(pathSpec, 'OpenAPI spec must document /api/v1/services/{id}/fallbacks')
+    const envelopeProps = pathSpec.responses['200'].content['application/json'].schema.properties
+    assert.deepEqual(sortedKeys(body), sortedKeys(envelopeProps))
+
+    assert.ok(body.fallbacks.length >= 1, 'Expected at least 1 fallback candidate')
+    const fbSchema = spec.components.schemas.FallbackCandidate
+    assert.ok(fbSchema, 'OpenAPI spec must declare FallbackCandidate schema')
+    assert.deepEqual(
+      sortedKeys(body.fallbacks[0]),
+      sortedKeys(fbSchema.properties),
+      'FallbackCandidate runtime keys drifted from OpenAPI schema',
+    )
+  })
 })
