@@ -196,6 +196,8 @@ jobs:
           create_dummy_file ".env"
           create_dummy_file ".env.local"
           create_dummy_file "data/smoke.db"
+          create_dummy_file "smoke.lbug"
+          create_dummy_file "smoke.lbug.wal"
           create_dummy_file "scripts/setup-bot-credentials.sh"
           create_dummy_file "scripts/cc-dispatch.sh"
           create_dummy_file "router/.env"
@@ -245,11 +247,68 @@ jobs:
             }
             const dbFiles = fs.readdirSync('/app').filter((f) => f.endsWith('.db'));
             assert.deepEqual(dbFiles, [], 'No *.db files may exist in /app');
+            const lbugFiles = fs.readdirSync('/app').filter((f) => f.endsWith('.lbug') || f.includes('.lbug.'));
+            assert.deepEqual(lbugFiles, [], 'No *.lbug* files may exist in /app');
 
             (async () => {
               const mod = await import('./src/db.js');
               assert.equal(mod.SQLITE_VEC_AVAILABLE, true, 'SQLITE_VEC_AVAILABLE must be true');
               assert.equal(mod.ensureVecIndex(), true, 'ensureVecIndex() must return true');
+
+              const lbCoreMod = await import('@ladybugdb/core');
+              const lbCore = lbCoreMod?.Database ? lbCoreMod : lbCoreMod?.default;
+              assert.equal(lbCore.VERSION, '0.24.1', '@ladybugdb/core VERSION must be 0.24.1');
+              assert.equal(lbCore.STORAGE_VERSION, 55, '@ladybugdb/core STORAGE_VERSION must be 55');
+
+              const graphMod = await import('./src/graph/ladybug.js');
+              assert.equal(graphMod.LADYBUG_AVAILABLE, true, 'LADYBUG_AVAILABLE must be true');
+              const store = graphMod.createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 });
+              assert.ok(store, 'createGraphStore must return a store');
+              try {
+                await store.applySchema();
+                await store.withWriteBarrier(async (tx) => {
+                  await tx.exec('CREATE (:Rail {name: \$name})', { name: 'smoke-rail' });
+                });
+                await store.foldLog();
+                const rows = await store.query('MATCH (r:Rail) RETURN r.name AS name');
+                assert.deepEqual(rows, [{ name: 'smoke-rail' }]);
+              } finally {
+                await store.close();
+              }
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          "
+
+          # 1b. Verify reverse native load order (@ladybugdb/core + ladybug.js BEFORE src/db.js) for Linux RTLD_GLOBAL coexistence
+          docker run --rm --network none -e DB_PATH=:memory: 402index-smoke node -e "
+            const assert = require('node:assert/strict');
+            (async () => {
+              const lbCoreMod = await import('@ladybugdb/core');
+              const lbCore = lbCoreMod?.Database ? lbCoreMod : lbCoreMod?.default;
+              assert.equal(lbCore.VERSION, '0.24.1', '@ladybugdb/core VERSION must be 0.24.1');
+              assert.equal(lbCore.STORAGE_VERSION, 55, '@ladybugdb/core STORAGE_VERSION must be 55');
+
+              const graphMod = await import('./src/graph/ladybug.js');
+              assert.equal(graphMod.LADYBUG_AVAILABLE, true, 'LADYBUG_AVAILABLE must be true');
+              const store = graphMod.createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 });
+              assert.ok(store, 'createGraphStore must return a store');
+              try {
+                await store.applySchema();
+                await store.withWriteBarrier(async (tx) => {
+                  await tx.exec('CREATE (:Rail {name: \$name})', { name: 'reverse-order-rail' });
+                });
+                await store.foldLog();
+                const rows = await store.query('MATCH (r:Rail) RETURN r.name AS name');
+                assert.deepEqual(rows, [{ name: 'reverse-order-rail' }]);
+              } finally {
+                await store.close();
+              }
+
+              const dbMod = await import('./src/db.js');
+              assert.equal(dbMod.SQLITE_VEC_AVAILABLE, true, 'SQLITE_VEC_AVAILABLE must be true');
+              assert.equal(dbMod.ensureVecIndex(), true, 'ensureVecIndex() must return true');
             })().catch((err) => {
               console.error(err);
               process.exit(1);

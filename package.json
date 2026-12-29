@@ -41,6 +41,7 @@
     "nodemon": "^3.1.0"
   },
   "optionalDependencies": {
+    "@ladybugdb/core": "0.24.1",
     "sqlite-vec": "~0.1.9"
   },
   "engines": {

@@ -3,6 +3,8 @@
 .env.*
 *.db
 *.db-*
+*.lbug
+*.lbug.*
 data/
 
 # Dependencies and VCS / CI / editor metadata
