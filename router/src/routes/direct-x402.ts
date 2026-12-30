@@ -10,7 +10,8 @@ export interface DirectX402RouteOptions {
 }
 
 function supportsX402OrDual(candidate: Candidate): boolean {
-  if (candidate.resaleTier?.toLowerCase() === 'zero_cogs_public') {
+  const tier = candidate.resaleTier?.toLowerCase();
+  if (tier === 'zero_cogs_public' || tier === 'commercial_wholesale') {
     return false;
   }
   if (Array.isArray(candidate.rails) && candidate.rails.length > 0) {
@@ -37,7 +38,7 @@ export function createDirectX402Route(routeOpts?: DirectX402RouteOptions): Route
     async quote(_candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
       const probe = ctx.directProbe
         ? await ctx.directProbe()
-        : await probeDirect402(req, { fetchImpl: ctx.fetchImpl, resolveDns });
+        : await probeDirect402(req, { fetchImpl: ctx.fetchImpl, resolveDns, timeoutMs: ctx.timeoutMs });
       if (probe.status !== 402) {
         throw new Error(`direct-x402 quote: upstream answered ${probe.status}, not 402`);
       }

@@ -63,6 +63,8 @@ function getHydrationColumns(database) {
   const cols = getServiceColumnSet(database)
   const extra = []
   if (cols.has('supply_tier')) extra.push('supply_tier')
+  if (cols.has('resale_tier')) extra.push('resale_tier')
+  if (cols.has('wrapper_slug')) extra.push('wrapper_slug')
   if (cols.has('status')) extra.push('status')
   if (cols.has('input_schema')) extra.push('input_schema')
   return extra.length > 0 ? `${HYDRATION_COLUMNS}, ${extra.join(', ')}` : HYDRATION_COLUMNS
@@ -538,6 +540,8 @@ function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities,
     category: row.category ?? null,
     capabilities: capabilities || [],
     supply_tier: supplyTier || computeSupplyTier(row, false, false),
+    resale_tier: row.resale_tier ?? null,
+    ...(row.wrapper_slug ? { wrapper_slug: row.wrapper_slug } : {}),
     provider: row.provider ?? null,
     source: row.source ?? null,
     health_status: row.health_status ?? 'unknown',
@@ -573,6 +577,8 @@ function formatFallbackCandidate(row, { authorityScore, outcomes, capabilities, 
     category: row.category ?? null,
     capabilities: capabilities || [],
     supply_tier: supplyTier || computeSupplyTier(row, false, false),
+    resale_tier: row.resale_tier ?? null,
+    ...(row.wrapper_slug ? { wrapper_slug: row.wrapper_slug } : {}),
     provider: row.provider ?? null,
     health_status: row.health_status ?? 'unknown',
     http_method: row.http_method ?? null,

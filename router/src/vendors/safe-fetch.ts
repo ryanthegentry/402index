@@ -315,6 +315,27 @@ export async function validateUpstreamUrl(
   return parsed;
 }
 
+const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-api-key',
+  'api-key',
+  'apikey',
+  'x-auth-token',
+  'x-access-token',
+  'payment-signature',
+  'x-payment',
+  'payment-authorization'
+]);
+
+const SENSITIVE_HEADER_PATTERN = /(?:^|-)(?:api-?key|token|secret|auth)(?:$|-)/i;
+
+function isSensitiveCrossOriginHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  return CROSS_ORIGIN_SENSITIVE_HEADERS.has(lower) || SENSITIVE_HEADER_PATTERN.test(lower);
+}
+
 function buildSafeHeaders(
   inputHeaders: Record<string, string> | undefined,
   userAgent: string
@@ -562,8 +583,7 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
           }
           const stripped: Record<string, string> = {};
           for (const [k, v] of Object.entries(headers)) {
-            const lower = k.toLowerCase();
-            if (lower === 'authorization' || lower === 'cookie' || lower === 'proxy-authorization') {
+            if (isSensitiveCrossOriginHeader(k)) {
               continue;
             }
             stripped[k] = v;

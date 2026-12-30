@@ -1909,3 +1909,90 @@ describe('input_schema hydration on discovery, capability routes, and fallbacks 
     }
   })
 })
+
+describe('resale_tier hydration on discovery and capability routes (#527)', () => {
+  it('propagates resale_tier on getCapabilityRoutes (primary + FALLBACK_FOR fallback) and discoverServicesV2 across SQLite and real :memory: LadybugDB', async (t) => {
+    const minDb = createMinimalSqliteDb()
+    try {
+      insertSvc(minDb, { id: 'min-no-resale', name: 'Minimal Service', category: 'web-search' })
+      const minDisc = await discoverServicesV2({ graphStore: null, db: minDb, capability: 'web-search' })
+      assert.equal(minDisc.candidates.length, 1)
+      assert.equal(minDisc.candidates[0].resale_tier, null)
+    } finally {
+      minDb.close()
+    }
+
+    const testDb = createFullTestSqliteDb()
+    testDb.exec('ALTER TABLE services ADD COLUMN resale_tier TEXT')
+    insertSvc(testDb, {
+      id: 'resale-primary',
+      name: 'Wholesale Primary Search',
+      url: 'https://wholesale-primary.example.com/v1/search',
+      category: 'web-search',
+      protocol: 'x402',
+      price_usd: 0.5,
+      latency_p50_ms: 80,
+    })
+    insertSvc(testDb, {
+      id: 'resale-fallback',
+      name: 'Zero COGS Fallback Search',
+      url: 'https://zero-fallback.example.com/v1/search',
+      category: 'web-search',
+      protocol: 'x402',
+      price_usd: 0.1,
+      latency_p50_ms: 120,
+    })
+    testDb.prepare('UPDATE services SET resale_tier = ? WHERE id = ?').run('commercial_wholesale', 'resale-primary')
+    testDb.prepare('UPDATE services SET resale_tier = ? WHERE id = ?').run('zero_cogs_public', 'resale-fallback')
+    testDb.prepare(`
+      INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source)
+      VALUES ('resale-primary', 'resale-fallback', 'web-search', 10, 'explicit')
+    `).run()
+
+    const assertResaleTier = (disc, routes, label) => {
+      const byId = new Map(disc.candidates.map((c) => [c.id, c]))
+      assert.equal(byId.get('resale-primary')?.resale_tier, 'commercial_wholesale', `${label}: discover primary`)
+      assert.equal(byId.get('resale-fallback')?.resale_tier, 'zero_cogs_public', `${label}: discover fallback`)
+
+      const primaryRoute = routes.routes.find((r) => r.id === 'resale-primary')
+      assert.ok(primaryRoute, `${label}: expected resale-primary route`)
+      assert.equal(primaryRoute.resale_tier, 'commercial_wholesale', `${label}: route primary resale_tier`)
+      const fb = primaryRoute.fallbacks.find((f) => f.id === 'resale-fallback')
+      assert.ok(fb, `${label}: expected resale-fallback on primary.fallbacks`)
+      assert.equal(fb.resale_tier, 'zero_cogs_public', `${label}: route fallback resale_tier`)
+    }
+
+    try {
+      clearDiscoveryCache()
+      const sqlDisc = await discoverServicesV2({ graphStore: null, db: testDb, capability: 'web-search', limit: 20 })
+      const sqlRoutes = await getCapabilityRoutes({ graphStore: null, db: testDb, slug: 'web-search', limit: 20 })
+      assert.equal(sqlDisc.source, 'sqlite-fallback')
+      assert.equal(sqlRoutes.source, 'sqlite-fallback')
+      assertResaleTier(sqlDisc, sqlRoutes, 'sqlite-fallback')
+
+      if (!assertLadybugOrSkip(t)) return
+      const store = createGraphStore({ dbPath: ':memory:', env: { GRAPH_ENABLED: 'true', GRAPH_SEARCH_ENABLED: 'true' } })
+      try {
+        await store.applySchema()
+        const syncRes = await syncGraphOnce({
+          database: testDb,
+          graphStore: store,
+          forceFull: true,
+          env: { GRAPH_ENABLED: 'true' },
+        })
+        assert.equal(syncRes.ok, true)
+        clearDiscoveryCache()
+        const gDisc = await discoverServicesV2({ graphStore: store, db: testDb, capability: 'web-search', limit: 20 })
+        const gRoutes = await getCapabilityRoutes({ graphStore: store, db: testDb, slug: 'web-search', limit: 20 })
+        assert.equal(gDisc.source, 'graph')
+        assert.equal(gRoutes.source, 'graph')
+        assertResaleTier(gDisc, gRoutes, 'graph')
+      } finally {
+        if (!store.closed) await store.close()
+      }
+    } finally {
+      clearDiscoveryCache()
+      testDb.close()
+    }
+  })
+})

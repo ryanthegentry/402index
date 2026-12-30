@@ -10,7 +10,10 @@ import { fetchQuote } from '../quote.js';
 export function createL402SpaceRoute(): Route {
   return {
     name: 'l402space',
-    supports: (candidate: Candidate) => candidate.resaleTier?.toLowerCase() !== 'zero_cogs_public',
+    supports: (candidate: Candidate) => {
+      const tier = candidate.resaleTier?.toLowerCase();
+      return tier !== 'zero_cogs_public' && tier !== 'commercial_wholesale';
+    },
 
     async quote(_candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
       const quoteHeaders = mergeQuoteHeaders(req.headers, Boolean(req.body));
@@ -18,7 +21,8 @@ export function createL402SpaceRoute(): Route {
         method: req.method,
         body: req.body,
         headers: quoteHeaders,
-        fetchImpl: ctx.fetchImpl
+        fetchImpl: ctx.fetchImpl,
+        timeoutMs: ctx.timeoutMs
       });
       const redeemHeadersOut = buildRedeemQuoteHeaders(req.headers, req.idempotencyKey);
       return {

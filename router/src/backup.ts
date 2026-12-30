@@ -62,6 +62,7 @@ const SECRET_ENV_KEYS = [
   'PRIVY_AUTHORIZATION_KEY'
 ] as const;
 
+const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
 const REMOTE_REPO_SCHEME = /^(?:s3|sftp|rest|b2|azure|gs|rclone|https?):/i;
 
 export interface PublicBackupStatus {
@@ -393,6 +394,12 @@ export function sanitizeBackupText(
       addSecretToken(secretValues, val, 1);
     }
   }
+  for (const [key, val] of Object.entries(source)) {
+    if (!VENDOR_KEY_ENV_RE.test(key)) continue;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      addSecretToken(secretValues, val, 1);
+    }
+  }
   addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues);
   addRedisUrlRedactionTokens(source.REDIS_URL, secretValues);
   addPemRedactionTokens(source.ROUTER_RECEIPT_SIGNING_KEY, secretValues);
@@ -408,8 +415,12 @@ export function sanitizeBackupText(
   // Redact URL userinfo (user:pass@ or user@ after ://)
   text = text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1[REDACTED]@');
 
-  // Redact Authorization headers, Privy authorization signatures, and AWS4-HMAC-SHA256 signatures
+  // Redact Authorization headers, API-key headers, Privy authorization signatures, and AWS4-HMAC-SHA256 signatures
   text = text.replace(/(authorization\s*[:=]\s*)([^\r\n;]+)/gi, '$1[REDACTED]');
+  text = text.replace(
+    /(["']?(?:x-api-key|api-?key|x-auth-token|x-access-token|x-vendor-key|x-secret-key)["']?\s*[:=]\s*["']?)([^\r\n;,}"']+)/gi,
+    '$1[REDACTED]'
+  );
   text = text.replace(
     /(["']?privy-authorization-signature["']?\s*[:=]\s*["']?)([^\r\n;,}"']+)/gi,
     '$1[REDACTED]'
@@ -431,6 +442,14 @@ export function sanitizeBackupText(
 }
 
 export function secretEnvFromConfig(config: RouterConfig): Record<string, string | undefined> {
+  const vendorKeyEntries: Record<string, string | undefined> = {};
+  if (config.vendorKeys && typeof config.vendorKeys === 'object') {
+    for (const [k, v] of Object.entries(config.vendorKeys)) {
+      if (VENDOR_KEY_ENV_RE.test(k) && typeof v === 'string' && v.trim().length > 0) {
+        vendorKeyEntries[k] = v;
+      }
+    }
+  }
   return {
     PATH: config.backup.pathEnv,
     RESTIC_REPOSITORY: config.backup.repository,
@@ -451,7 +470,8 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey,
     PRIVY_APP_ID: config.privy.appId,
     PRIVY_APP_SECRET: config.privy.appSecret,
-    PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey
+    PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey,
+    ...vendorKeyEntries
   };
 }
 

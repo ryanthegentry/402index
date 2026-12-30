@@ -24,6 +24,8 @@ const LEDGER_COLUMNS: [string, string][] = [
   ['job_nonce', 'TEXT'],
   ['delivered', 'INTEGER'],
   ['loss_sats', 'INTEGER NOT NULL DEFAULT 0'],
+  ['cogs_usd', 'REAL NOT NULL DEFAULT 0'],
+  ['loss_usd', 'REAL NOT NULL DEFAULT 0'],
   ['failure_reason', 'TEXT'],
   ['latency_ms', 'INTEGER'],
   ['stage_timings', 'TEXT'],
@@ -88,7 +90,9 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['pay_to', 'TEXT'],
   ['expires_at', 'INTEGER'],
   ['headers_json', 'TEXT'],
-  ['wrapper_params_json', 'TEXT']
+  ['wrapper_params_json', 'TEXT'],
+  ['cogs_usd', 'REAL'],
+  ['failover_chain_json', 'TEXT']
 ];
 
 // Canonical SQLite UTC format (`YYYY-MM-DD HH:MM:SS`) matching SQLite datetime('now').

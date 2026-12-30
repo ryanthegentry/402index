@@ -56,6 +56,7 @@ export interface Candidate {
   resaleTier?: string | null;
   wrapperSlug?: string | null;
   inputSchema?: Record<string, unknown> | null;
+  fallbacks?: Candidate[];
 }
 
 interface LiveServiceRow {
@@ -294,7 +295,7 @@ function isExemptFromL402Floor(
 ): boolean {
   if (!routeNames || routeNames.length === 0) return false;
   const configured = new Set(routeNames);
-  if (resaleTier === 'zero_cogs_public' && configured.has('saas-reseller')) {
+  if ((resaleTier === 'zero_cogs_public' || resaleTier === 'commercial_wholesale') && configured.has('saas-reseller')) {
     return true;
   }
   const hasDirectX402 = configured.has('direct-x402');
@@ -308,10 +309,147 @@ function isExemptFromL402Floor(
   return false;
 }
 
+function buildV2Candidate(
+  row: V2CandidateRow,
+  degradedBy: Map<string, Set<string>>,
+  opts: FetchCandidatesOptions,
+  fallbacks: Set<string>,
+  wantedProtocols: Set<string> | null
+): Candidate | null {
+  if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id || typeof row.url !== 'string' || !row.url) {
+    return null;
+  }
+  if (row.health_status !== 'healthy') return null;
+
+  const rails = normalizeRails(row);
+  if (wantedProtocols && wantedProtocols.size > 0) {
+    if (!rails.some((r) => wantedProtocols.has(r.toLowerCase()))) return null;
+  }
+
+  const resaleTier = normalizeSupplyTier(row.resale_tier);
+  const wrapperSlug =
+    typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
+      ? row.wrapper_slug.trim()
+      : null;
+  const isFallback = fallbacks.has(row.url);
+  const deliveryVerified = row.delivery_verified === true;
+  const lngetCompatible = normalizeLngetCompatible(row.lnget_compatible);
+  const lowerRails = rails.map((r) => r.toLowerCase());
+  const isL402Only = lowerRails.length > 0 && lowerRails.every((r) => r === 'l402');
+  const requiresDirectL402Only =
+    wantedProtocols !== null && wantedProtocols.size === 1 && wantedProtocols.has('l402');
+  const isResellerTier = resaleTier === 'zero_cogs_public' || resaleTier === 'commercial_wholesale';
+  const needsLngetCheck =
+    !isResellerTier &&
+    (isL402Only || (requiresDirectL402Only && lowerRails.includes('l402')));
+  if (needsLngetCheck && !isFallback && !deliveryVerified && lngetCompatible !== true) {
+    return null;
+  }
+
+  const priceUsd = typeof row.price_usd === 'number' && Number.isFinite(row.price_usd) ? row.price_usd : null;
+  const rawPriceSats = typeof row.price_sats === 'number' && Number.isFinite(row.price_sats) ? row.price_sats : null;
+
+  if (priceUsd !== null && priceUsd > opts.maxPriceUsd) return null;
+  if (
+    rawPriceSats !== null &&
+    rawPriceSats > 0 &&
+    opts.btcUsd > 0 &&
+    (rawPriceSats / 1e8) * opts.btcUsd > opts.maxPriceUsd
+  ) {
+    return null;
+  }
+
+  let priceSats: number;
+  if (rawPriceSats !== null) {
+    priceSats = rawPriceSats;
+  } else if (priceUsd !== null && priceUsd > 0 && opts.btcUsd > 0) {
+    priceSats = Math.round((priceUsd / opts.btcUsd) * 1e8);
+  } else {
+    priceSats = 0;
+  }
+
+  const degradedRoutes = degradedBy.get(row.id);
+  if (isFullyDegraded(degradedRoutes, opts.routeNames)) return null;
+
+  const authorityScore =
+    typeof row.authority_score === 'number' && Number.isFinite(row.authority_score)
+      ? row.authority_score
+      : undefined;
+  const deliveryRate =
+    typeof row.delivery_rate === 'number' && Number.isFinite(row.delivery_rate) ? row.delivery_rate : null;
+  const latencyMs =
+    typeof row.latency_p50_ms === 'number' && Number.isFinite(row.latency_p50_ms) ? row.latency_p50_ms : null;
+  const httpMethod =
+    typeof row.http_method === 'string' && row.http_method.trim().length > 0 ? row.http_method : 'GET';
+
+  const belowCatalogFloor = isExemptFromL402Floor(opts.routeNames, lowerRails, resaleTier)
+    ? false
+    : priceSats < opts.minSats;
+
+  return {
+    id: row.id,
+    name: row.name ?? row.url,
+    url: row.url,
+    priceSats,
+    latencyMs,
+    httpMethod,
+    score: authorityScore ?? 0,
+    fallback: isFallback,
+    degradedRoutes: degradedRoutes ? [...degradedRoutes] : [],
+    belowCatalogFloor,
+    protocol: typeof row.protocol === 'string' ? row.protocol : undefined,
+    rails,
+    authorityScore,
+    deliveryRate,
+    deliveryVerified,
+    capabilities: normalizeCandidateCapabilities(row.capabilities),
+    supplyTier: normalizeSupplyTier(row.supply_tier),
+    inputSchema: parseCandidateInputSchema(row.input_schema),
+    ...(resaleTier ? { resaleTier } : {}),
+    ...(wrapperSlug ? { wrapperSlug } : {})
+  };
+}
+
+function buildPerPrimaryFallbacks(
+  primaryRow: V2CandidateRow,
+  degradedBy: Map<string, Set<string>>,
+  opts: FetchCandidatesOptions,
+  fallbacks: Set<string>,
+  wantedProtocols: Set<string> | null
+): Candidate[] {
+  if (!Array.isArray(primaryRow.fallbacks) || primaryRow.fallbacks.length === 0) return [];
+  const fbById = new Map<string, { candidate: Candidate; hops: number; priority: number; encounter: number }>();
+  let encounter = 0;
+
+  for (const rawFb of primaryRow.fallbacks) {
+    if (!rawFb || typeof rawFb !== 'object') continue;
+    const fb = rawFb as V2CandidateRow;
+    if (typeof fb.id !== 'string' || !fb.id || fb.id === primaryRow.id) continue;
+    if (!('http_method' in fb)) continue;
+
+    const candidate = buildV2Candidate(fb, degradedBy, opts, fallbacks, wantedProtocols);
+    if (!candidate) continue;
+
+    const hops = typeof fb.hops === 'number' && Number.isFinite(fb.hops) ? fb.hops : Number.MAX_SAFE_INTEGER;
+    const priority =
+      typeof fb.priority === 'number' && Number.isFinite(fb.priority) ? fb.priority : Number.MAX_SAFE_INTEGER;
+    const existing = fbById.get(fb.id);
+    if (!existing || hops < existing.hops || (hops === existing.hops && priority < existing.priority)) {
+      fbById.set(fb.id, { candidate, hops, priority, encounter: existing ? existing.encounter : encounter });
+    }
+    encounter += 1;
+  }
+
+  return [...fbById.values()]
+    .sort((a, b) => a.hops - b.hops || a.priority - b.priority || a.encounter - b.encounter)
+    .map((entry) => entry.candidate);
+}
+
 function filterAndRankV2Rows(
   items: { row: V2CandidateRow; isHopFallback: boolean }[],
   degradedBy: Map<string, Set<string>>,
-  opts: FetchCandidatesOptions
+  opts: FetchCandidatesOptions,
+  attachPrimaryFallbacks = false
 ): Candidate[] {
   const fallbacks = new Set(opts.provenFallbacks ?? []);
   const wantedProtocols =
@@ -328,100 +466,20 @@ function filterAndRankV2Rows(
 
   for (let i = 0; i < items.length; i++) {
     const { row, isHopFallback } = items[i];
-    if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id || typeof row.url !== 'string' || !row.url) {
-      continue;
+    const candidate = buildV2Candidate(row, degradedBy, opts, fallbacks, wantedProtocols);
+    if (!candidate) continue;
+
+    if (attachPrimaryFallbacks && !isHopFallback) {
+      const perPrimaryFbs = buildPerPrimaryFallbacks(row, degradedBy, opts, fallbacks, wantedProtocols);
+      if (perPrimaryFbs.length > 0) {
+        candidate.fallbacks = perPrimaryFbs;
+      }
     }
-    if (row.health_status !== 'healthy') continue;
-
-    const rails = normalizeRails(row);
-    if (wantedProtocols && wantedProtocols.size > 0) {
-      if (!rails.some((r) => wantedProtocols.has(r.toLowerCase()))) continue;
-    }
-
-    const resaleTier = normalizeSupplyTier(row.resale_tier);
-    const wrapperSlug =
-      typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
-        ? row.wrapper_slug.trim()
-        : null;
-    const isFallback = fallbacks.has(row.url);
-    const deliveryVerified = row.delivery_verified === true;
-    const lngetCompatible = normalizeLngetCompatible(row.lnget_compatible);
-    const lowerRails = rails.map((r) => r.toLowerCase());
-    const isL402Only = lowerRails.length > 0 && lowerRails.every((r) => r === 'l402');
-    const requiresDirectL402Only =
-      wantedProtocols !== null && wantedProtocols.size === 1 && wantedProtocols.has('l402');
-    const needsLngetCheck =
-      resaleTier !== 'zero_cogs_public' &&
-      (isL402Only || (requiresDirectL402Only && lowerRails.includes('l402')));
-    if (needsLngetCheck && !isFallback && !deliveryVerified && lngetCompatible !== true) {
-      continue;
-    }
-
-    const priceUsd = typeof row.price_usd === 'number' && Number.isFinite(row.price_usd) ? row.price_usd : null;
-    const rawPriceSats = typeof row.price_sats === 'number' && Number.isFinite(row.price_sats) ? row.price_sats : null;
-
-    if (priceUsd !== null && priceUsd > opts.maxPriceUsd) continue;
-    if (
-      rawPriceSats !== null &&
-      rawPriceSats > 0 &&
-      opts.btcUsd > 0 &&
-      (rawPriceSats / 1e8) * opts.btcUsd > opts.maxPriceUsd
-    ) {
-      continue;
-    }
-
-    let priceSats: number;
-    if (rawPriceSats !== null) {
-      priceSats = rawPriceSats;
-    } else if (priceUsd !== null && priceUsd > 0 && opts.btcUsd > 0) {
-      priceSats = Math.round((priceUsd / opts.btcUsd) * 1e8);
-    } else {
-      priceSats = 0;
-    }
-
-    const degradedRoutes = degradedBy.get(row.id);
-    if (isFullyDegraded(degradedRoutes, opts.routeNames)) continue;
-
-    const authorityScore =
-      typeof row.authority_score === 'number' && Number.isFinite(row.authority_score)
-        ? row.authority_score
-        : undefined;
-    const deliveryRate =
-      typeof row.delivery_rate === 'number' && Number.isFinite(row.delivery_rate) ? row.delivery_rate : null;
-    const latencyMs =
-      typeof row.latency_p50_ms === 'number' && Number.isFinite(row.latency_p50_ms) ? row.latency_p50_ms : null;
-    const httpMethod =
-      typeof row.http_method === 'string' && row.http_method.trim().length > 0 ? row.http_method : 'GET';
-
-    const belowCatalogFloor = isExemptFromL402Floor(opts.routeNames, lowerRails, resaleTier)
-      ? false
-      : priceSats < opts.minSats;
 
     ranked.push({
-      candidate: {
-        id: row.id,
-        name: row.name ?? row.url,
-        url: row.url,
-        priceSats,
-        latencyMs,
-        httpMethod,
-        score: authorityScore ?? 0,
-        fallback: isFallback,
-        degradedRoutes: degradedRoutes ? [...degradedRoutes] : [],
-        belowCatalogFloor,
-        protocol: typeof row.protocol === 'string' ? row.protocol : undefined,
-        rails,
-        authorityScore,
-        deliveryRate,
-        deliveryVerified,
-        capabilities: normalizeCandidateCapabilities(row.capabilities),
-        supplyTier: normalizeSupplyTier(row.supply_tier),
-        inputSchema: parseCandidateInputSchema(row.input_schema),
-        ...(resaleTier ? { resaleTier } : {}),
-        ...(wrapperSlug ? { wrapperSlug } : {})
-      },
+      candidate,
       isHopFallback,
-      isLocusProxy: isLocusProxyHost(row.url),
+      isLocusProxy: isLocusProxyHost(candidate.url),
       orderIndex: i
     });
   }
@@ -600,7 +658,7 @@ export async function fetchCandidates(
     const routesRes = await fetchV2Json(fetchImpl, routesUrl, v2TimeoutMs);
     if (routesRes.ok && Array.isArray(routesRes.body.routes)) {
       const flattened = flattenCapabilityRoutes(routesRes.body.routes as V2CandidateRow[]);
-      const picks = filterAndRankV2Rows(flattened, degradedBy, opts);
+      const picks = filterAndRankV2Rows(flattened, degradedBy, opts, true);
       if (picks.length > 0) return picks;
       shouldTryDiscover = true;
     }
@@ -616,8 +674,24 @@ export async function fetchCandidates(
         row,
         isHopFallback: false
       }));
-      const picks = filterAndRankV2Rows(items, degradedBy, opts);
-      if (picks.length > 0) return picks;
+      const picks = filterAndRankV2Rows(items, degradedBy, opts, false);
+      if (picks.length > 0) {
+        // Attach up to 2 subsequent distinct-service_id healthy candidates as sibling fallbacks
+        const snapshot = picks.map((c) => ({ ...c }));
+        for (let i = 0; i < picks.length; i++) {
+          const seen = new Set<string>([picks[i].id]);
+          const siblings: Candidate[] = [];
+          for (let j = i + 1; j < snapshot.length && siblings.length < 2; j++) {
+            if (seen.has(snapshot[j].id)) continue;
+            seen.add(snapshot[j].id);
+            siblings.push(snapshot[j]);
+          }
+          if (siblings.length > 0) {
+            picks[i].fallbacks = siblings;
+          }
+        }
+        return picks;
+      }
     }
   }
 
@@ -638,7 +712,13 @@ export interface Quote {
 
 export async function fetchQuote(
   upstreamUrl: string,
-  opts: { method?: string; body?: string; headers?: Record<string, string>; fetchImpl?: typeof fetch } = {}
+  opts: {
+    method?: string;
+    body?: string;
+    headers?: Record<string, string>;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  } = {}
 ): Promise<Quote> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const wrappedUrl = wrapForGateway(upstreamUrl);
@@ -655,10 +735,15 @@ export async function fetchQuote(
   if (opts.body) {
     headers['content-type'] = 'application/json';
   }
+  const signal =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? AbortSignal.timeout(opts.timeoutMs)
+      : undefined;
   const res = await fetchImpl(wrappedUrl, {
     method: opts.method ?? 'GET',
     ...(opts.body ? { body: opts.body } : {}),
-    ...(Object.keys(headers).length > 0 ? { headers } : {})
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    ...(signal ? { signal } : {})
   });
   if (res.status !== 402) {
     throw new QuoteError('NO_CHALLENGE', `expected 402 from gateway, got ${res.status}`);
