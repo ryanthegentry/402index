@@ -30,6 +30,7 @@ export interface RouteQuote {
   httpMethod: string;
   body?: string;
   headers?: Record<string, string>;
+  params?: Record<string, unknown>;
   inputSchema?: Record<string, unknown>;
   wrapperParams?: Record<string, unknown>;
   credentialKind: 'macaroon' | 'token';

@@ -83,7 +83,7 @@ export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown>
   queryDataset: (dataset: unknown, params: TParams) => TResult;
 }
 
-export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown> {
+export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> {
   slug: string;
   name: string;
   description?: string;
@@ -100,15 +100,20 @@ export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown> {
   cacheTtlMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
+  allowCrossOriginRedirects?: boolean;
+  acceptedStatuses?: number[];
   timeoutMs?: number;
   buildRequest: (params: TParams) => BuiltUpstreamRequest;
   prepareFetch?: (req: BuiltUpstreamRequest, params?: TParams) => BuiltUpstreamRequest;
-  parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string, params?: TParams) => TResult;
+  parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string, params?: TParams) => TCached;
+  postProcess?: (cached: TCached, params: TParams) => TResult;
   datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
 }
 
 export interface VendorRegistry {
-  register<TParams, TResult>(spec: ZeroCogsWrapperSpec<TParams, TResult>): void;
+  register<TParams, TResult, TCached = TResult>(
+    spec: ZeroCogsWrapperSpec<TParams, TResult, TCached>
+  ): void;
   get(slug: string): ZeroCogsWrapperSpec | undefined;
   list(): ZeroCogsWrapperSpec[];
   findByCapability(capability: string): ZeroCogsWrapperSpec[];
@@ -296,13 +301,46 @@ function validateWrapperSpec(spec: unknown): asserts spec is ZeroCogsWrapperSpec
       `Wrapper "${s.slug}": maxRedirects must be an integer in [0, ${MAX_ALLOWED_REDIRECTS}]`
     );
   }
+  if (s.allowCrossOriginRedirects !== undefined && typeof s.allowCrossOriginRedirects !== 'boolean') {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${s.slug}": allowCrossOriginRedirects must be a boolean`
+    );
+  }
+  if (s.allowCrossOriginRedirects === true && s.httpMethod !== 'GET') {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${s.slug}": allowCrossOriginRedirects is only permitted when httpMethod is GET`
+    );
+  }
+  if (s.acceptedStatuses !== undefined) {
+    if (
+      !Array.isArray(s.acceptedStatuses) ||
+      !s.acceptedStatuses.every(
+        (code) => typeof code === 'number' && Number.isInteger(code) && code >= 200 && code <= 599
+      )
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": acceptedStatuses must be an array of integer HTTP statuses in [200, 599]`
+      );
+    }
+  }
+  if (s.postProcess !== undefined && typeof s.postProcess !== 'function') {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${s.slug}": postProcess must be a function`
+    );
+  }
 }
 
 export function createVendorRegistry(): VendorRegistry {
   const specs = new Map<string, ZeroCogsWrapperSpec>();
 
   return {
-    register<TParams, TResult>(spec: ZeroCogsWrapperSpec<TParams, TResult>): void {
+    register<TParams, TResult, TCached = TResult>(
+      spec: ZeroCogsWrapperSpec<TParams, TResult, TCached>
+    ): void {
       validateWrapperSpec(spec);
       if (specs.has(spec.slug)) {
         throw new VendorError('VALIDATION_ERROR', `Duplicate wrapper slug "${spec.slug}"`);
