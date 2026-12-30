@@ -228,6 +228,49 @@ export function openRouterDb(dataDir: string): Database.Database {
       error TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_backup_runs_kind_id ON backup_runs (kind, id DESC);
+    CREATE TABLE IF NOT EXISTS spend_reservations (
+      run_id TEXT PRIMARY KEY,
+      principal TEXT NOT NULL,
+      vk_id TEXT,
+      reserved_micros INTEGER NOT NULL CHECK (reserved_micros > 0),
+      actual_micros INTEGER CHECK (actual_micros IS NULL OR actual_micros >= 0),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'committed', 'released', 'expired')),
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      committed_at_ms INTEGER,
+      released_at_ms INTEGER,
+      refund_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_principal_pending
+      ON spend_reservations (principal, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_principal_committed
+      ON spend_reservations (principal, status, committed_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_vk_pending
+      ON spend_reservations (vk_id, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_vk_committed
+      ON spend_reservations (vk_id, status, committed_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_status_expires
+      ON spend_reservations (status, expires_at_ms);
+    CREATE TABLE IF NOT EXISTS refund_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL UNIQUE,
+      principal TEXT NOT NULL,
+      vk_id TEXT,
+      refunded_micros INTEGER NOT NULL CHECK (refunded_micros >= 0),
+      reason TEXT NOT NULL,
+      recorded_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_refund_events_principal_time
+      ON refund_events (principal, recorded_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_refund_events_vk_time
+      ON refund_events (vk_id, recorded_at_ms);
+    CREATE TABLE IF NOT EXISTS kill_switches (
+      scope TEXT PRIMARY KEY,
+      active INTEGER NOT NULL CHECK (active IN (0, 1)),
+      reason TEXT,
+      actor TEXT,
+      updated_at_ms INTEGER NOT NULL
+    );
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);

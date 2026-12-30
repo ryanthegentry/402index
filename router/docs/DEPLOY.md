@@ -39,6 +39,10 @@ Names only; values live in Railway. Nothing here may appear in a transcript.
 | `ROUTER_RETRY_INTERVAL_MINUTES` | `30` | scheduled credential recovery (Group E) |
 | `ROUTER_PUBLIC_URL` | the service's public URL | setup redirects + mcp add snippet |
 | `ROUTER_ALLOWED_HOSTS` | the service's public hostname | /mcp answers only for this Host header (421 otherwise); empty disables the check |
+| `REDIS_URL` | optional `redis://` or `rediss://` URL (default unset → SQLite) | Opt-in multi-replica Redis backend for `SpendCapStore` and instant kill switches |
+| `ROUTER_MAX_DAILY_REFUND_COUNT` | positive integer (default `10`) | Rolling-24h per-principal refund-abuse count cap |
+| `ROUTER_MAX_DAILY_REFUND_USD` | positive number `<= 2000` (default `25`) | Rolling-24h per-principal refund-abuse USD cap |
+| `ROUTER_RESERVATION_TTL_MS` | positive integer ms `<= 86400000` (default `300000`) | Spend reservation TTL before stale holds are reaped |
 
 `PORT` is injected by Railway; the router honors it when `ROUTER_PORT` is
 unset.

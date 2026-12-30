@@ -3,13 +3,17 @@ import type { Database } from 'better-sqlite3';
 // Spend caps for real sats. checkJob() must be called before any money moves;
 // recordSpend() after settlement succeeds. The ledger is persisted so the
 // cumulative cap survives restarts.
-type GuardCode =
+export type GuardCode =
   | 'JOB_CAP'
   | 'TOTAL_CAP'
   | 'PRINCIPAL_JOB_CAP'
   | 'PRINCIPAL_TOTAL_CAP'
   | 'USD_RUN_CAP'
-  | 'USD_DAILY_CAP';
+  | 'USD_DAILY_CAP'
+  | 'KILL_SWITCH_ACTIVE'
+  | 'RUN_CAP_EXCEEDED'
+  | 'DAILY_CAP_EXCEEDED'
+  | 'REFUND_ABUSE_CAP_EXCEEDED';
 
 export class GuardError extends Error {
   code: GuardCode;

@@ -22,6 +22,7 @@ export interface AuthPrincipal {
   maxTotalSats: number | null;
   authKind: 'legacy_402r' | 'vk_macaroon';
   vkId: string | null;
+  tokenHash: string | null;
   maxUsdPerRun: number | null;
   maxUsdDaily: number | null;
   expiresAt: string | null;
@@ -145,6 +146,33 @@ export function revokeToken(db: Database, rawToken: string): boolean {
     .prepare("UPDATE tokens SET revoked_at = datetime('now') WHERE token_hash = ? AND revoked_at IS NULL")
     .run(hashToken(rawToken));
   return res.changes > 0;
+}
+
+export function revokeTokenByHash(db: Database, tokenHash: string): boolean {
+  if (typeof tokenHash !== 'string' || !HEX64_RE.test(tokenHash)) {
+    throw new Error('tokenHash must be a 64-character hex string');
+  }
+  const normalized = tokenHash.toLowerCase();
+  const res = db
+    .prepare("UPDATE tokens SET revoked_at = datetime('now') WHERE token_hash = ? AND revoked_at IS NULL")
+    .run(normalized);
+  return res.changes > 0;
+}
+
+export function isCredentialRevoked(db: Database, auth: AuthPrincipal | undefined): boolean {
+  if (!auth) return false;
+  if (auth.authKind === 'vk_macaroon') {
+    if (!auth.vkId) return true;
+    const row = db
+      .prepare('SELECT revoked_at FROM verification_keys WHERE vk_id = ?')
+      .get(auth.vkId) as { revoked_at: string | null } | undefined;
+    return !row || row.revoked_at !== null;
+  }
+  if (!auth.tokenHash) return true;
+  const row = db
+    .prepare('SELECT revoked_at FROM tokens WHERE token_hash = ?')
+    .get(auth.tokenHash) as { revoked_at: string | null } | undefined;
+  return !row || row.revoked_at !== null;
 }
 
 export function issueVerificationKey(
@@ -290,6 +318,7 @@ export function resolveToken(
         maxTotalSats: null,
         authKind: 'vk_macaroon',
         vkId: verified.vkId,
+        tokenHash: null,
         maxUsdPerRun: verified.maxUsdPerRun,
         maxUsdDaily: verified.maxUsdDaily,
         expiresAt: verified.expiresAt,
@@ -303,9 +332,10 @@ export function resolveToken(
     }
   }
 
+  const tokenHash = hashToken(raw);
   const row = db
     .prepare('SELECT principal, max_sats_per_job, max_total_sats FROM tokens WHERE token_hash = ? AND revoked_at IS NULL')
-    .get(hashToken(raw)) as { principal: string; max_sats_per_job: number | null; max_total_sats: number | null } | undefined;
+    .get(tokenHash) as { principal: string; max_sats_per_job: number | null; max_total_sats: number | null } | undefined;
   if (!row) return null;
   return {
     principal: row.principal,
@@ -313,6 +343,7 @@ export function resolveToken(
     maxTotalSats: row.max_total_sats,
     authKind: 'legacy_402r',
     vkId: null,
+    tokenHash,
     maxUsdPerRun: null,
     maxUsdDaily: null,
     expiresAt: null,

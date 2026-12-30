@@ -55,7 +55,8 @@ const SECRET_ENV_KEYS = [
   'ROUTER_INTERNAL_SECRET',
   'ROUTER_STATE_KEY',
   'STRIPE_SECRET_KEY',
-  'GOLEM_HTTP_API_KEY'
+  'GOLEM_HTTP_API_KEY',
+  'REDIS_URL'
 ] as const;
 
 const REMOTE_REPO_SCHEME = /^(?:s3|sftp|rest|b2|azure|gs|rclone|https?):/i;
@@ -276,6 +277,42 @@ function addRepoRedactionTokens(repo: unknown, secretValues: Set<string>): void 
   }
 }
 
+function addRedisUrlRedactionTokens(redisUrl: unknown, secretValues: Set<string>): void {
+  if (typeof redisUrl !== 'string') return;
+  const trimmed = redisUrl.trim();
+  if (!trimmed) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return;
+  }
+  if (parsed.username) {
+    addSecretToken(secretValues, parsed.username, 1);
+    try {
+      addSecretToken(secretValues, decodeURIComponent(parsed.username), 1);
+    } catch {
+      // ignore
+    }
+  }
+  if (parsed.password) {
+    addSecretToken(secretValues, parsed.password, 1);
+    try {
+      addSecretToken(secretValues, decodeURIComponent(parsed.password), 1);
+    } catch {
+      // ignore
+    }
+  }
+  if (parsed.username && parsed.password) {
+    addSecretToken(secretValues, `${parsed.username}:${parsed.password}`, 2);
+  }
+  const hostLower = parsed.hostname.toLowerCase();
+  if (parsed.hostname && !['localhost', '127.0.0.1', '::1', '[::1]'].includes(hostLower)) {
+    addSecretToken(secretValues, parsed.hostname, 3);
+    if (parsed.host) addSecretToken(secretValues, parsed.host, 3);
+  }
+}
+
 export function sanitizeBackupText(
   input: unknown,
   env: Record<string, string | undefined> = {},
@@ -292,6 +329,7 @@ export function sanitizeBackupText(
     }
   }
   addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues);
+  addRedisUrlRedactionTokens(source.REDIS_URL, secretValues);
 
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length);
   for (const secret of sortedSecrets) {
@@ -337,7 +375,8 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     ROUTER_INTERNAL_SECRET: config.internalSecret,
     ROUTER_STATE_KEY: config.stateKeyHex,
     STRIPE_SECRET_KEY: config.stripeSecretKey,
-    GOLEM_HTTP_API_KEY: config.golemHttpApiKey
+    GOLEM_HTTP_API_KEY: config.golemHttpApiKey,
+    REDIS_URL: config.redisUrl
   };
 }
 

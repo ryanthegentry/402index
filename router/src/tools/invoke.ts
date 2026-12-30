@@ -6,7 +6,8 @@ import type { RouterConfig } from '../config.js';
 import { canonicalArgsDigest, mintState, verifyState, StateError, type StatePayload } from '../state.js';
 import { fetchCandidates, toCapabilitySlug, type Candidate } from '../quote.js';
 import { GuardError, type createGuards, type PrincipalLimits } from '../guards.js';
-import { authContext, type AuthPrincipal } from '../auth.js';
+import { authContext, isCredentialRevoked, type AuthPrincipal } from '../auth.js';
+import { SqliteSpendCapStore, type SpendCapStore } from '../spend-caps.js';
 import { SettlementError, type AdapterRegistry, type PaymentRequest, type Settlement } from '../settlement/index.js';
 import type { Route, RouteQuote } from '../routes/index.js';
 import type { Ledger } from '../ledger.js';
@@ -45,7 +46,10 @@ export interface InvokeDeps {
   redeemTimeoutMs?: number;
   registration?: Registration;
   nowMs?: () => number;
+  spendCapStore?: SpendCapStore;
 }
+
+type EffectiveInvokeDeps = InvokeDeps & { spendCapStore: SpendCapStore };
 
 interface McpReqSurface {
   requestState?: <T>() => T | undefined;
@@ -80,6 +84,7 @@ const receiptSchema = z.object({
 });
 
 interface JobMaterial {
+  runId: string;
   serviceId: string;
   upstream: string;
   route: string;
@@ -102,6 +107,19 @@ interface JobMaterial {
 
 function errResult(text: string) {
   return { content: [{ type: 'text' as const, text }], isError: true };
+}
+
+async function safeVoid(billing: BillingLike, paymentIntentId: string): Promise<void> {
+  try {
+    await billing.void(paymentIntentId);
+  } catch (err) {
+    console.warn(`[invoke] billing.void(${paymentIntentId}) failed: ${(err as Error)?.message ?? String(err)}`);
+  }
+}
+
+function killSwitchMessage(ks: { scope: string | null; reason: string | null }): string {
+  const detail = ks.reason ? `${ks.scope ?? 'active'} (${ks.reason})` : (ks.scope ?? 'active');
+  return `KILL_SWITCH_ACTIVE: spend blocked by kill switch ${detail}`;
 }
 
 function currentNowMs(deps: InvokeDeps): number {
@@ -208,6 +226,15 @@ function getMandate(db: Database, principal: string): { budgetUsd: number; spent
 }
 
 export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
+  const spendCapStore: SpendCapStore =
+    deps.spendCapStore ??
+    new SqliteSpendCapStore(deps.routerDb, {
+      maxDailyRefundCount: deps.config.maxDailyRefundCount,
+      maxDailyRefundUsd: deps.config.maxDailyRefundUsd,
+      reservationTtlMs: deps.config.reservationTtlMs
+    });
+  const effectiveDeps: EffectiveInvokeDeps = { ...deps, spendCapStore };
+
   server.registerTool(
     'invoke',
     {
@@ -224,22 +251,22 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
       const principal = auth?.principal ?? principalOf(mcpReq);
       const limits: PrincipalLimits = {
         principal,
-        maxSatsPerJob: auth?.maxSatsPerJob ?? deps.config.principalMaxSatsPerJob,
-        maxTotalSats: auth?.maxTotalSats ?? deps.config.principalMaxTotalSats,
+        maxSatsPerJob: auth?.maxSatsPerJob ?? effectiveDeps.config.principalMaxSatsPerJob,
+        maxTotalSats: auth?.maxTotalSats ?? effectiveDeps.config.principalMaxTotalSats,
         vkId: auth?.vkId ?? null,
         maxUsdPerRun: auth?.maxUsdPerRun ?? null,
         maxUsdDaily: auth?.maxUsdDaily ?? null,
-        stateTtlSeconds: deps.config.stateTtlSeconds
+        stateTtlSeconds: effectiveDeps.config.stateTtlSeconds
       };
-      if (isTokenExpired(auth, currentNowMs(deps))) {
+      if (isTokenExpired(auth, currentNowMs(effectiveDeps))) {
         return errResult('TOKEN_EXPIRED: delegated token has expired');
       }
       const argsDigest = canonicalArgsDigest(args);
       const rawState = mcpReq.requestState?.<string>();
       if (typeof rawState === 'string') {
-        return handleRetry(deps, mcpReq, args, principal, limits, argsDigest, rawState, auth);
+        return handleRetry(effectiveDeps, mcpReq, args, principal, limits, argsDigest, rawState, auth);
       }
-      return handleColdCall(deps, args, principal, limits, argsDigest, auth);
+      return handleColdCall(effectiveDeps, args, principal, limits, argsDigest, auth);
     }
   );
 }
@@ -248,12 +275,12 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
 // needs; consent (or a mandate) decides whether execution happens in this
 // round trip or the next.
 async function prepareJob(
-  deps: InvokeDeps,
+  deps: EffectiveInvokeDeps,
   args: InvokeArgs,
   limits: PrincipalLimits,
   card: { payment_method: string; customer?: string | null },
   auth?: AuthPrincipal
-): Promise<{ ok: true; material: Omit<JobMaterial, 'paymentIntentId' | 'chargedUsd'> & { quoteUsd: number; chargedUsd: number; candidateCapabilities: string[]; candidateSupplyTier: string | null } } | { ok: false; error: string }> {
+): Promise<{ ok: true; material: Omit<JobMaterial, 'runId' | 'paymentIntentId' | 'chargedUsd'> & { quoteUsd: number; chargedUsd: number; candidateCapabilities: string[]; candidateSupplyTier: string | null } } | { ok: false; error: string }> {
   if (auth?.allowedCapabilities !== null && auth?.allowedCapabilities !== undefined && auth.allowedCapabilities.length === 0) {
     return { ok: false, error: 'CAPABILITY_DENIED: delegated token allows no capabilities' };
   }
@@ -333,7 +360,14 @@ async function prepareJob(
         continue;
       }
       try {
-        deps.guards.checkUsdCaps(chargedUsd, limits);
+        await deps.spendCapStore.preflight({
+          principal: limits.principal,
+          vkId: limits.vkId ?? null,
+          amountUsd: chargedUsd,
+          maxPerRunUsd: limits.maxUsdPerRun ?? null,
+          maxDailyUsd: limits.maxUsdDaily ?? null,
+          nowMs: currentNowMs(deps)
+        });
         deps.guards.checkJob(pr.amountSats ?? 0, limits);
       } catch (err) {
         if (err instanceof GuardError) return { ok: false, error: `${err.code}: ${err.message}` };
@@ -368,13 +402,29 @@ async function prepareJob(
 }
 
 async function handleColdCall(
-  deps: InvokeDeps,
+  deps: EffectiveInvokeDeps,
   args: InvokeArgs,
   principal: string,
   limits: PrincipalLimits,
   argsDigest: string,
   auth?: AuthPrincipal
 ) {
+  const entryKs = await deps.spendCapStore.isKilled({ principal, vkId: auth?.vkId ?? null });
+  if (entryKs.killed) {
+    return errResult(killSwitchMessage(entryKs));
+  }
+  const entryAbuse = await deps.spendCapStore.checkRefundAbuse({
+    principal,
+    vkId: auth?.vkId ?? null,
+    nowMs: currentNowMs(deps)
+  });
+  if (entryAbuse.blocked) {
+    return errResult(
+      `REFUND_ABUSE_CAP_EXCEEDED: principal "${principal}" reached rolling 24h refund cap ` +
+        `(${entryAbuse.count24h}/${entryAbuse.limitCount} refunds, $${entryAbuse.usd24h.toFixed(2)}/$${entryAbuse.limitUsd.toFixed(2)})`
+    );
+  }
+
   console.log(`[invoke] cold call from "${principal}": ${args.capability} (max $${args.max_price_usd})`);
   const cardStmt = deps.routerDb.prepare('SELECT payment_method, customer FROM cards WHERE principal = ?');
   let card = cardStmt.get(principal) as { payment_method: string; customer?: string | null } | undefined;
@@ -417,66 +467,109 @@ async function handleColdCall(
   if (isTokenExpired(auth, currentNowMs(deps))) {
     return errResult('TOKEN_EXPIRED: delegated token expired before authorization');
   }
+  if (isCredentialRevoked(deps.routerDb, auth)) {
+    return errResult('TOKEN_REVOKED: credential revoked before authorization');
+  }
+
+  const mandate = getMandate(deps.routerDb, principal);
+  const willMandate = Boolean(mandate && mandate.budgetUsd - mandate.spentUsd >= m.chargedUsd);
+  const redeemTimeoutMs = deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS;
+  const baseTtlMs = deps.config.reservationTtlMs ?? 300_000;
+  const reserveTtlMs = willMandate
+    ? Math.max(baseTtlMs, redeemTimeoutMs + 60_000)
+    : Math.max(baseTtlMs, deps.config.stateTtlSeconds * 1000);
+  const runId = randomBytes(16).toString('hex');
+
   try {
-    deps.guards.checkUsdCaps(m.chargedUsd, limits);
+    await deps.spendCapStore.reserve({
+      principal,
+      vkId: auth?.vkId ?? null,
+      runId,
+      amountUsd: m.chargedUsd,
+      maxPerRunUsd: limits.maxUsdPerRun ?? null,
+      maxDailyUsd: limits.maxUsdDaily ?? null,
+      nowMs: currentNowMs(deps),
+      ttlMs: reserveTtlMs
+    });
   } catch (err) {
     if (err instanceof GuardError) return errResult(`${err.code}: ${err.message}`);
     throw err;
   }
 
   const authStart = Date.now();
-  const billingAuth = await deps.billing.authorize(m.quoteUsd, {
-    paymentMethod: card.payment_method,
-    customer: card.customer ?? undefined
-  });
+  let billingAuth: { paymentIntentId: string; chargedUsd: number };
+  try {
+    billingAuth = await deps.billing.authorize(m.quoteUsd, {
+      paymentMethod: card.payment_method,
+      customer: card.customer ?? undefined
+    });
+  } catch (err) {
+    await deps.spendCapStore
+      .release({ runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
+      .catch(() => {});
+    throw err;
+  }
   m.stageTimings.authorize_ms = Date.now() - authStart;
 
   // A standing budget the agent granted earlier covers this charge: execute
   // in THIS round trip. No interruption — this is the TTFP kill shot.
-  const mandate = getMandate(deps.routerDb, principal);
-  if (mandate && mandate.budgetUsd - mandate.spentUsd >= m.chargedUsd) {
+  if (willMandate) {
     return executeJob(
       deps,
-      { ...m, paymentIntentId: billingAuth.paymentIntentId },
+      { ...m, runId, paymentIntentId: billingAuth.paymentIntentId },
       { principal, limits, mandated: true, auth }
     );
   }
 
   m.stageTimings.consent_start = Date.now(); // epoch marker; replaced by consent_wait_ms on retry
-  const nonce = randomBytes(16).toString('hex');
-  const payload: StatePayload = {
-    principal,
-    upstream: m.upstream,
-    serviceId: m.serviceId,
-    argsDigest,
-    quotedSats: m.quotedSats,
-    quotedUsd: m.chargedUsd,
-    paymentIntentId: billingAuth.paymentIntentId,
-    issuedAt: Math.floor(currentNowMs(deps) / 1000),
-    ttlSeconds: deps.config.stateTtlSeconds,
-    nonce,
-    vkId: auth?.vkId ?? null,
-    candidateCapabilities: m.candidateCapabilities,
-    candidateSupplyTier: m.candidateSupplyTier
-  };
-  deps.routerDb
-    .prepare(
-      `INSERT INTO pending_jobs
-         (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
-          route, rail, network, btc_usd, stage_timings,
-          vk_id, charged_usd, candidate_capabilities, candidate_supply_tier)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
-      m.candidatesConsidered, m.route, m.rail, m.network, m.btcUsd,
-      JSON.stringify(m.stageTimings),
-      auth?.vkId ?? null,
-      m.chargedUsd,
-      JSON.stringify(m.candidateCapabilities),
-      m.candidateSupplyTier
-    );
-  const blob = mintState(deps.config.stateKeyHex, payload);
+  const nonce = runId;
+  let blob: string;
+  try {
+    const payload: StatePayload = {
+      principal,
+      upstream: m.upstream,
+      serviceId: m.serviceId,
+      argsDigest,
+      quotedSats: m.quotedSats,
+      quotedUsd: m.chargedUsd,
+      paymentIntentId: billingAuth.paymentIntentId,
+      issuedAt: Math.floor(currentNowMs(deps) / 1000),
+      ttlSeconds: deps.config.stateTtlSeconds,
+      nonce,
+      vkId: auth?.vkId ?? null,
+      candidateCapabilities: m.candidateCapabilities,
+      candidateSupplyTier: m.candidateSupplyTier
+    };
+    deps.routerDb
+      .prepare(
+        `INSERT INTO pending_jobs
+           (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
+            route, rail, network, btc_usd, stage_timings,
+            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
+        m.candidatesConsidered, m.route, m.rail, m.network, m.btcUsd,
+        JSON.stringify(m.stageTimings),
+        auth?.vkId ?? null,
+        m.chargedUsd,
+        JSON.stringify(m.candidateCapabilities),
+        m.candidateSupplyTier
+      );
+    blob = mintState(deps.config.stateKeyHex, payload);
+  } catch (err) {
+    try {
+      deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(nonce);
+    } catch {
+      // ignore cleanup error
+    }
+    await safeVoid(deps.billing, billingAuth.paymentIntentId);
+    await deps.spendCapStore
+      .release({ runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
+      .catch(() => {});
+    throw err;
+  }
 
   const host = new URL(m.upstream).host;
   const via = m.route === 'l402space' ? 'quoted firm by l402.space' : 'quoted directly by the provider';
@@ -502,7 +595,7 @@ async function handleColdCall(
 }
 
 async function handleRetry(
-  deps: InvokeDeps,
+  deps: EffectiveInvokeDeps,
   mcpReq: McpReqSurface,
   args: InvokeArgs,
   principal: string,
@@ -521,9 +614,39 @@ async function handleRetry(
     });
   } catch (err) {
     if (err instanceof StateError) {
+      const ks = await deps.spendCapStore.isKilled({ principal, vkId: auth?.vkId ?? null });
+      if (ks.killed) {
+        return errResult(killSwitchMessage(ks));
+      }
+      if (isCredentialRevoked(deps.routerDb, auth)) {
+        return errResult('TOKEN_REVOKED: credential has been revoked');
+      }
       return errResult(`${err.code}: requestState rejected (${err.message}). You were charged $0.`);
     }
     throw err;
+  }
+
+  const runId = payload.nonce;
+  const abortBeforeExecute = async (reasonText: string) => {
+    deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
+    await safeVoid(deps.billing, payload.paymentIntentId);
+    await deps.spendCapStore
+      .release({
+        runId,
+        refundReason: null,
+        refundedUsd: 0,
+        nowMs: currentNowMs(deps)
+      })
+      .catch(() => {});
+    return errResult(reasonText);
+  };
+
+  const retryKs = await deps.spendCapStore.isKilled({ principal, vkId: auth?.vkId ?? null });
+  if (retryKs.killed) {
+    return abortBeforeExecute(`${killSwitchMessage(retryKs)} — hold voided, you were charged $0.`);
+  }
+  if (isCredentialRevoked(deps.routerDb, auth)) {
+    return abortBeforeExecute('TOKEN_REVOKED: credential has been revoked — hold voided, you were charged $0.');
   }
 
   const consent = mcpReq.inputResponses?.['consent'] as
@@ -531,15 +654,13 @@ async function handleRetry(
     | undefined;
   const approved = consent?.action === 'accept' && consent.content?.approve === true;
   if (!approved) {
-    deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
-    await deps.billing.void(payload.paymentIntentId);
-    return errResult('Consent declined — the card hold was voided and you were charged $0.');
+    return abortBeforeExecute('Consent declined — the card hold was voided and you were charged $0.');
   }
 
   if (auth?.authKind === 'vk_macaroon' && consent?.content?.standing_budget_usd !== undefined) {
-    deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
-    await deps.billing.void(payload.paymentIntentId);
-    return errResult('MANDATE_DENIED: delegated tokens cannot create or modify standing mandates — hold voided, you were charged $0.');
+    return abortBeforeExecute(
+      'MANDATE_DENIED: delegated tokens cannot create or modify standing mandates — hold voided, you were charged $0.'
+    );
   }
 
   const job = deps.routerDb
@@ -561,13 +682,13 @@ async function handleRetry(
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
   if (!job) {
-    await deps.billing.void(payload.paymentIntentId);
-    return errResult('JOB_LOST: redemption material is gone (router restarted?) — hold voided, you were charged $0. Invoke again.');
+    return abortBeforeExecute(
+      'JOB_LOST: redemption material is gone (router restarted?) — hold voided, you were charged $0. Invoke again.'
+    );
   }
 
   if (isTokenExpired(auth, currentNowMs(deps))) {
-    await deps.billing.void(payload.paymentIntentId);
-    return errResult('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
+    return abortBeforeExecute('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
   }
 
   const boundCaps = payload.candidateCapabilities ?? parseStoredCapabilities(job.candidate_capabilities);
@@ -575,17 +696,27 @@ async function handleRetry(
     payload.candidateSupplyTier !== undefined ? payload.candidateSupplyTier : (job.candidate_supply_tier ?? null);
   const caveatCheck = checkCandidateCaveats(auth, boundCaps, boundTier);
   if (!caveatCheck.ok) {
-    await deps.billing.void(payload.paymentIntentId);
-    return errResult(`${caveatCheck.code}: ${caveatCheck.message} — hold voided, you were charged $0.`);
+    return abortBeforeExecute(`${caveatCheck.code}: ${caveatCheck.message} — hold voided, you were charged $0.`);
   }
 
+  const redeemTimeoutMs = deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS;
+  const baseTtlMs = deps.config.reservationTtlMs ?? 300_000;
   try {
-    deps.guards.checkUsdCaps(payload.quotedUsd, limits);
+    await deps.spendCapStore.extendReservation({
+      runId,
+      principal,
+      vkId: auth?.vkId ?? null,
+      amountUsd: payload.quotedUsd,
+      maxPerRunUsd: limits.maxUsdPerRun ?? null,
+      maxDailyUsd: limits.maxUsdDaily ?? null,
+      nowMs: currentNowMs(deps),
+      ttlMs: Math.max(baseTtlMs, redeemTimeoutMs + 60_000)
+    });
   } catch (err) {
     if (err instanceof GuardError) {
-      await deps.billing.void(payload.paymentIntentId);
-      return errResult(`${err.code}: ${err.message} — hold voided, you were charged $0.`);
+      return abortBeforeExecute(`${err.code}: ${err.message} — hold voided, you were charged $0.`);
     }
+    await abortBeforeExecute('SPEND_CAP_ERROR: failed to extend spend reservation — hold voided, you were charged $0.');
     throw err;
   }
 
@@ -611,6 +742,7 @@ async function handleRetry(
   return executeJob(
     deps,
     {
+      runId,
       serviceId: payload.serviceId,
       upstream: payload.upstream,
       route: job.route ?? 'l402space',
@@ -637,177 +769,228 @@ async function handleRetry(
 // Settlement → redemption → capture, with the two-phase ledger write and the
 // guarantee: any failure past this point voids the hold and the agent pays $0.
 async function executeJob(
-  deps: InvokeDeps,
+  deps: EffectiveInvokeDeps,
   m: JobMaterial,
   opts: { principal: string; limits: PrincipalLimits; mandated: boolean; auth?: AuthPrincipal }
 ) {
-  if (isTokenExpired(opts.auth, currentNowMs(deps))) {
-    await deps.billing.void(m.paymentIntentId);
-    return errResult('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
-  }
-
-  try {
-    deps.guards.checkUsdCaps(m.chargedUsd, opts.limits);
-    deps.guards.checkJob(m.quotedSats, opts.limits);
-  } catch (err) {
-    if (err instanceof GuardError) {
-      await deps.billing.void(m.paymentIntentId);
-      return errResult(`${err.code}: ${err.message} — hold voided, you were charged $0.`);
-    }
-    throw err;
-  }
-
-  const pr: PaymentRequest = {
-    rail: m.rail as PaymentRequest['rail'],
-    network: m.network,
-    asset: 'BTC',
-    amount: String(m.quotedSats),
-    amountSats: m.quotedSats,
-    payTo: null,
-    credential: m.credential,
-    raw: m.invoiceRaw,
-    expiresAt: null
+  let reservationFinalized = false;
+  const abortBeforeSettlement = async (reasonText: string) => {
+    await safeVoid(deps.billing, m.paymentIntentId);
+    await deps.spendCapStore
+      .release({ runId: m.runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
+      .catch(() => {});
+    reservationFinalized = true;
+    return errResult(reasonText);
   };
-  const adapter = deps.registry.select(pr);
-  if (!adapter) {
-    await deps.billing.void(m.paymentIntentId);
-    return errResult('NO_ADAPTER: no settlement adapter can pay this job — hold voided, you were charged $0.');
-  }
 
-  if (isTokenExpired(opts.auth, currentNowMs(deps))) {
-    await deps.billing.void(m.paymentIntentId);
-    return errResult('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
-  }
-
-  const started = Date.now();
-  let settlement: Settlement;
-  let t = Date.now();
   try {
-    settlement = await adapter.pay(pr, { maxSats: deps.config.maxSatsPerJob });
-  } catch (err) {
-    await deps.billing.void(m.paymentIntentId);
-    const detail = err instanceof SettlementError ? `${err.code}: ${err.message}` : (err as Error).message;
-    return errResult(`SETTLEMENT_FAILED (${detail}) — hold voided, you were charged $0.`);
-  }
-  m.stageTimings.settle_ms = Date.now() - t;
-
-  // first ledger write: the money has left the wallet, outcome unknown
-  let ledgerId: number | null = null;
-  if (adapter.movesRealFunds) {
-    ledgerId = deps.ledger.recordSettlement({
+    if (isTokenExpired(opts.auth, currentNowMs(deps))) {
+      return await abortBeforeSettlement('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
+    }
+    if (isCredentialRevoked(deps.routerDb, opts.auth)) {
+      return await abortBeforeSettlement('TOKEN_REVOKED: credential has been revoked — hold voided, you were charged $0.');
+    }
+    const prePayKs = await deps.spendCapStore.isKilled({
       principal: opts.principal,
-      vkId: opts.limits.vkId ?? null,
+      vkId: opts.auth?.vkId ?? null
+    });
+    if (prePayKs.killed) {
+      return await abortBeforeSettlement(`${killSwitchMessage(prePayKs)} — hold voided, you were charged $0.`);
+    }
+
+    try {
+      deps.guards.checkJob(m.quotedSats, opts.limits);
+    } catch (err) {
+      if (err instanceof GuardError) {
+        return await abortBeforeSettlement(`${err.code}: ${err.message} — hold voided, you were charged $0.`);
+      }
+      throw err;
+    }
+
+    const pr: PaymentRequest = {
+      rail: m.rail as PaymentRequest['rail'],
+      network: m.network,
+      asset: 'BTC',
+      amount: String(m.quotedSats),
+      amountSats: m.quotedSats,
+      payTo: null,
+      credential: m.credential,
+      raw: m.invoiceRaw,
+      expiresAt: null
+    };
+    const adapter = deps.registry.select(pr);
+    if (!adapter) {
+      return await abortBeforeSettlement(
+        'NO_ADAPTER: no settlement adapter can pay this job — hold voided, you were charged $0.'
+      );
+    }
+
+    if (isTokenExpired(opts.auth, currentNowMs(deps))) {
+      return await abortBeforeSettlement('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
+    }
+    if (isCredentialRevoked(deps.routerDb, opts.auth)) {
+      return await abortBeforeSettlement('TOKEN_REVOKED: credential has been revoked — hold voided, you were charged $0.');
+    }
+    const immediateKs = await deps.spendCapStore.isKilled({
+      principal: opts.principal,
+      vkId: opts.auth?.vkId ?? null
+    });
+    if (immediateKs.killed) {
+      return await abortBeforeSettlement(`${killSwitchMessage(immediateKs)} — hold voided, you were charged $0.`);
+    }
+
+    const started = Date.now();
+    let settlement: Settlement;
+    let t = Date.now();
+    try {
+      settlement = await adapter.pay(pr, { maxSats: deps.config.maxSatsPerJob });
+    } catch (err) {
+      const detail = err instanceof SettlementError ? `${err.code}: ${err.message}` : (err as Error).message;
+      return await abortBeforeSettlement(`SETTLEMENT_FAILED (${detail}) — hold voided, you were charged $0.`);
+    }
+    m.stageTimings.settle_ms = Date.now() - t;
+
+    // first ledger write: the money has left the wallet, outcome unknown
+    let ledgerId: number | null = null;
+    if (adapter.movesRealFunds) {
+      ledgerId = deps.ledger.recordSettlement({
+        principal: opts.principal,
+        vkId: opts.limits.vkId ?? null,
+        serviceId: m.serviceId,
+        upstream: m.upstream,
+        rail: m.rail,
+        network: m.network,
+        route: m.route,
+        adapter: adapter.name,
+        quotedSats: m.quotedSats,
+        settledSats: settlement.paidSats,
+        feeSats: settlement.feeSats,
+        chargedUsd: m.chargedUsd,
+        btcUsd: m.btcUsd,
+        paymentIntent: m.paymentIntentId,
+        jobNonce: null
+      });
+    }
+
+    // The credential is ours the moment the sats leave — persist it BEFORE
+    // redeeming, so a failed delivery can never destroy an asset we bought.
+    const credentialId = deps.credentials.record({
+      ledgerId,
       serviceId: m.serviceId,
       upstream: m.upstream,
-      rail: m.rail,
-      network: m.network,
       route: m.route,
-      adapter: adapter.name,
-      quotedSats: m.quotedSats,
-      settledSats: settlement.paidSats,
-      feeSats: settlement.feeSats,
-      chargedUsd: m.chargedUsd,
-      btcUsd: m.btcUsd,
-      paymentIntent: m.paymentIntentId,
-      jobNonce: null
+      redeemUrl: m.redeemUrl,
+      httpMethod: m.httpMethod,
+      body: m.body,
+      credential: m.credential,
+      proof: settlement.proof,
+      settledSats: settlement.paidSats + settlement.feeSats
     });
-  }
 
-  // The credential is ours the moment the sats leave — persist it BEFORE
-  // redeeming, so a failed delivery can never destroy an asset we bought.
-  const credentialId = deps.credentials.record({
-    ledgerId,
-    serviceId: m.serviceId,
-    upstream: m.upstream,
-    route: m.route,
-    redeemUrl: m.redeemUrl,
-    httpMethod: m.httpMethod,
-    body: m.body,
-    credential: m.credential,
-    proof: settlement.proof,
-    settledSats: settlement.paidSats + settlement.feeSats
-  });
+    const route = deps.routes.find((r) => r.name === m.route) ?? deps.routes[0];
+    let text: string | undefined;
+    let failure: string | undefined;
+    t = Date.now();
+    try {
+      const upstreamRes = await route.redeem(
+        { redeem_url: m.redeemUrl, http_method: m.httpMethod, body: m.body, credential: m.credential },
+        { proof: settlement.proof },
+        { timeoutMs: deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS, fetchImpl: deps.fetchImpl }
+      );
+      if (!upstreamRes.ok) {
+        failure = `upstream returned ${upstreamRes.status}`;
+      } else {
+        text = await upstreamRes.text();
+      }
+    } catch (err) {
+      failure = `upstream unreachable: ${(err as Error).message}`;
+    }
+    m.stageTimings.redeem_ms = Date.now() - t;
 
-  const route = deps.routes.find((r) => r.name === m.route) ?? deps.routes[0];
-  let upstreamRes: Response | undefined;
-  let failure: string | undefined;
-  t = Date.now();
-  try {
-    upstreamRes = await route.redeem(
-      { redeem_url: m.redeemUrl, http_method: m.httpMethod, body: m.body, credential: m.credential },
-      { proof: settlement.proof },
-      { timeoutMs: deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS, fetchImpl: deps.fetchImpl }
-    );
-    if (!upstreamRes.ok) failure = `upstream returned ${upstreamRes.status}`;
-  } catch (err) {
-    failure = `upstream unreachable: ${(err as Error).message}`;
-  }
-  m.stageTimings.redeem_ms = Date.now() - t;
+    if (failure || text === undefined) {
+      await safeVoid(deps.billing, m.paymentIntentId);
+      deps.routerDb
+        .prepare('INSERT OR REPLACE INTO degraded_candidates (service_id, route, reason) VALUES (?, ?, ?)')
+        .run(m.serviceId, m.route, failure ?? 'unknown');
+      if (ledgerId !== null) {
+        deps.ledger.recordDelivery(ledgerId, {
+          delivered: false,
+          latencyMs: Date.now() - started,
+          failureReason: failure,
+          stageTimings: m.stageTimings
+        });
+      }
+      deps.credentials.recordAttempt(credentialId, failure ?? 'unknown');
+      await deps.spendCapStore.release({
+        runId: m.runId,
+        refundReason: failure ?? 'upstream_failed',
+        refundedUsd: m.chargedUsd,
+        nowMs: currentNowMs(deps)
+      });
+      reservationFinalized = true;
+      return errResult(
+        `UPSTREAM_FAILED (${failure}) — card hold ${m.paymentIntentId} was voided and you were charged $0. ` +
+          `The candidate was marked degraded; the paid credential is retained for retry.`
+      );
+    }
 
-  if (failure || !upstreamRes) {
-    await deps.billing.void(m.paymentIntentId);
-    deps.routerDb
-      .prepare('INSERT OR REPLACE INTO degraded_candidates (service_id, route, reason) VALUES (?, ?, ?)')
-      .run(m.serviceId, m.route, failure ?? 'unknown');
+    t = Date.now();
+    await deps.billing.capture(m.paymentIntentId);
+    m.stageTimings.capture_ms = Date.now() - t;
+    await deps.spendCapStore.commit({
+      runId: m.runId,
+      actualUsd: m.chargedUsd,
+      nowMs: currentNowMs(deps)
+    });
+    reservationFinalized = true;
+
+    m.stageTimings.total_ms = Object.entries(m.stageTimings)
+      .filter(([k]) => k !== 'consent_wait_ms' && k !== 'total_ms')
+      .reduce((sum, [, v]) => sum + v, 0);
+
+    if (opts.mandated || getMandate(deps.routerDb, opts.principal)) {
+      deps.routerDb
+        .prepare('UPDATE mandates SET spent_usd = spent_usd + ? WHERE principal = ?')
+        .run(m.chargedUsd, opts.principal);
+    }
     if (ledgerId !== null) {
       deps.ledger.recordDelivery(ledgerId, {
-        delivered: false,
+        delivered: true,
         latencyMs: Date.now() - started,
-        failureReason: failure,
         stageTimings: m.stageTimings
       });
     }
-    deps.credentials.recordAttempt(credentialId, failure ?? 'unknown');
-    return errResult(
-      `UPSTREAM_FAILED (${failure}) — card hold ${m.paymentIntentId} was voided and you were charged $0. ` +
-        `The candidate was marked degraded; the paid credential is retained for retry.`
-    );
-  }
+    deps.credentials.markRedeemed(credentialId);
 
-  const text = await upstreamRes.text();
-  t = Date.now();
-  await deps.billing.capture(m.paymentIntentId);
-  m.stageTimings.capture_ms = Date.now() - t;
-  m.stageTimings.total_ms = Object.entries(m.stageTimings)
-    .filter(([k]) => k !== 'consent_wait_ms' && k !== 'total_ms')
-    .reduce((sum, [, v]) => sum + v, 0);
-
-  if (opts.mandated || getMandate(deps.routerDb, opts.principal)) {
-    deps.routerDb
-      .prepare('UPDATE mandates SET spent_usd = spent_usd + ? WHERE principal = ?')
-      .run(m.chargedUsd, opts.principal);
+    const receipt = {
+      upstream: m.upstream,
+      rail: m.rail,
+      route: m.route,
+      paid_sats: settlement.paidSats,
+      charged_usd: m.chargedUsd,
+      payment_intent: m.paymentIntentId,
+      latency_ms: Date.now() - started,
+      candidates_considered: m.candidatesConsidered,
+      mandated: opts.mandated,
+      stage_timings: m.stageTimings
+    };
+    const receiptLine =
+      `Receipt: charged $${m.chargedUsd.toFixed(2)} for ${settlement.paidSats} sats to ` +
+      `${new URL(m.upstream).host} via ${m.route}` +
+      `${opts.mandated ? ' under your standing budget' : ''} — delivered in ${(receipt.latency_ms / 1000).toFixed(1)}s.`;
+    return {
+      content: [
+        { type: 'text' as const, text },
+        { type: 'text' as const, text: receiptLine }
+      ],
+      structuredContent: receipt,
+      _meta: { 'io.402index/receipt': receipt }
+    };
+  } finally {
+    if (!reservationFinalized) {
+      await deps.spendCapStore
+        .release({ runId: m.runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
+        .catch(() => {});
+    }
   }
-  if (ledgerId !== null) {
-    deps.ledger.recordDelivery(ledgerId, {
-      delivered: true,
-      latencyMs: Date.now() - started,
-      stageTimings: m.stageTimings
-    });
-  }
-  deps.credentials.markRedeemed(credentialId);
-
-  const receipt = {
-    upstream: m.upstream,
-    rail: m.rail,
-    route: m.route,
-    paid_sats: settlement.paidSats,
-    charged_usd: m.chargedUsd,
-    payment_intent: m.paymentIntentId,
-    latency_ms: Date.now() - started,
-    candidates_considered: m.candidatesConsidered,
-    mandated: opts.mandated,
-    stage_timings: m.stageTimings
-  };
-  const receiptLine =
-    `Receipt: charged $${m.chargedUsd.toFixed(2)} for ${settlement.paidSats} sats to ` +
-    `${new URL(m.upstream).host} via ${m.route}` +
-    `${opts.mandated ? ' under your standing budget' : ''} — delivered in ${(receipt.latency_ms / 1000).toFixed(1)}s.`;
-  return {
-    content: [
-      { type: 'text' as const, text },
-      { type: 'text' as const, text: receiptLine }
-    ],
-    structuredContent: receipt,
-    _meta: { 'io.402index/receipt': receipt }
-  };
 }

@@ -824,7 +824,7 @@ test('MCP e2e: max_usd_per_run rejects below $0.50 Stripe floor even when quoteU
   );
   assert.equal(denied.status, 200);
   assert.equal(denied.body.result.isError, true);
-  assert.match(denied.body.result.content[0].text, /USD_RUN_CAP/);
+  assert.match(denied.body.result.content[0].text, /RUN_CAP_EXCEEDED/);
   assert.equal(r.billing.calls.authorize.length, 0);
 
   const { token: okTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.5, encryptionKeyHex: STATE_KEY });
@@ -866,7 +866,7 @@ test('MCP e2e: max_usd_daily tracks settlements and active pending_jobs per vk_i
   const res3 = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '3', max_price_usd: 2 }, { token: tok1 });
   assert.equal(res3.status, 200);
   assert.equal(res3.body.result.isError, true);
-  assert.match(res3.body.result.content[0].text, /USD_DAILY_CAP/);
+  assert.match(res3.body.result.content[0].text, /DAILY_CAP_EXCEEDED/);
 
   // Another vk_id under the SAME principal 'alice' is unaffected
   const resOtherVk = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '4', max_price_usd: 2 }, { token: tok2 });
@@ -885,11 +885,11 @@ test('MCP e2e: active pending_jobs hold counts against max_usd_daily for same vk
   assert.equal(first.status, 200);
   assert.equal(first.body.result.resultType, 'input_required');
 
-  // Concurrent second cold call before first completes must hit USD_DAILY_CAP
+  // Concurrent second cold call before first completes must hit DAILY_CAP_EXCEEDED
   const second = await callMcp(r.baseUrl, { capability: 'ai-llm', input: 'second', max_price_usd: 2 }, { token: tok });
   assert.equal(second.status, 200);
   assert.equal(second.body.result.isError, true);
-  assert.match(second.body.result.content[0].text, /USD_DAILY_CAP/);
+  assert.match(second.body.result.content[0].text, /DAILY_CAP_EXCEEDED/);
 
   // Approving the first call still succeeds (does NOT double-count its own pending_jobs row)
   const retry = await callMcp(
@@ -1108,7 +1108,7 @@ test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and 
     inputResponses: { consent: { action: 'accept', content: { approve: true } } }
   });
   assert.equal(retryNarrowUsd.body.result.isError, true);
-  assert.match(retryNarrowUsd.body.result.content[0].text, /USD_RUN_CAP/);
+  assert.match(retryNarrowUsd.body.result.content[0].text, /RUN_CAP_EXCEEDED/);
   assert.equal(r.billing.calls.void.length, 3, 'hold voided on narrowed-USD retry');
 
   // 5) Retrying with an attenuated token whose narrowed tiers no longer match -> voids hold!
