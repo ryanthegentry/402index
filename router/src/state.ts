@@ -21,6 +21,9 @@ export interface StatePayload {
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
   toolSchemaHash?: string | null;
+  billingMode?: 'legacy' | 'ledger';
+  reservedMicros?: number;
+  usedZeroCogsTrial?: boolean;
 }
 
 export type StateErrorCode = 'INTEGRITY' | 'EXPIRED' | 'PRINCIPAL' | 'DIGEST' | 'REPLAY';
@@ -97,6 +100,18 @@ function isStatePayload(value: unknown): value is StatePayload {
     p.toolSchemaHash !== null &&
     typeof p.toolSchemaHash !== 'string'
   ) {
+    return false;
+  }
+  if (p.billingMode !== undefined && p.billingMode !== 'legacy' && p.billingMode !== 'ledger') {
+    return false;
+  }
+  if (
+    p.reservedMicros !== undefined &&
+    (typeof p.reservedMicros !== 'number' || !Number.isSafeInteger(p.reservedMicros) || p.reservedMicros <= 0)
+  ) {
+    return false;
+  }
+  if (p.usedZeroCogsTrial !== undefined && typeof p.usedZeroCogsTrial !== 'boolean') {
     return false;
   }
   return (

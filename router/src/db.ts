@@ -92,7 +92,10 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['headers_json', 'TEXT'],
   ['wrapper_params_json', 'TEXT'],
   ['cogs_usd', 'REAL'],
-  ['failover_chain_json', 'TEXT']
+  ['failover_chain_json', 'TEXT'],
+  ['billing_mode', 'TEXT'],
+  ['reserved_micros', 'INTEGER'],
+  ['used_zero_cogs_trial', 'INTEGER']
 ];
 
 // Canonical SQLite UTC format (`YYYY-MM-DD HH:MM:SS`) matching SQLite datetime('now').
@@ -407,6 +410,47 @@ export function openRouterDb(dataDir: string): Database.Database {
       public_key_pem TEXT NOT NULL,
       first_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+    CREATE TABLE IF NOT EXISTS account_balances (
+      account_id TEXT PRIMARY KEY,
+      paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_micros >= 0),
+      trial_paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_micros >= 0),
+      trial_zero_cogs_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_micros >= 0),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS billing_ledger_entries (
+      entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('trial_grant','plan_allowance','credit_pack','x402_topup','reserve','commit','release','overage_meter')),
+      bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial')),
+      amount_micros INTEGER NOT NULL,
+      ref_id TEXT NOT NULL CHECK (length(trim(ref_id)) > 0),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_ledger_ref_kind_bucket
+      ON billing_ledger_entries (ref_id, kind, bucket);
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_time
+      ON billing_ledger_entries (account_id, created_at, entry_id);
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_ref
+      ON billing_ledger_entries (ref_id);
+    CREATE TABLE IF NOT EXISTS billing_reservations (
+      ref_id TEXT PRIMARY KEY CHECK (length(trim(ref_id)) > 0),
+      account_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending','committed','released','expired')),
+      reserved_micros INTEGER NOT NULL CHECK (reserved_micros > 0),
+      actual_micros INTEGER CHECK (actual_micros IS NULL OR (actual_micros >= 0 AND actual_micros <= reserved_micros)),
+      paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_debited_micros >= 0),
+      trial_paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_debited_micros >= 0),
+      trial_zero_cogs_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_debited_micros >= 0),
+      allow_zero_cogs_trial INTEGER NOT NULL CHECK (allow_zero_cogs_trial IN (0, 1)),
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      finalized_at_ms INTEGER,
+      CHECK (paid_debited_micros + trial_paid_debited_micros + trial_zero_cogs_debited_micros = reserved_micros)
+    );
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_status_expires
+      ON billing_reservations (status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_account_status
+      ON billing_reservations (account_id, status, expires_at_ms);
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);

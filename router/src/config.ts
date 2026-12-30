@@ -10,6 +10,12 @@ import {
   parsePositiveIntMs
 } from './backup.js';
 import { parseEd25519PrivateKey } from './receipts.js';
+import {
+  DEFAULT_SPREAD_BPS,
+  DEFAULT_ZERO_COGS_FEE_MICROS,
+  MAX_SPREAD_BPS,
+  MAX_ZERO_COGS_FEE_MICROS
+} from './billing/pricing.js';
 
 export interface BackupConfig {
   enabled: boolean;
@@ -103,6 +109,10 @@ export interface RouterConfig {
   tempoRpcUrl: string;
   // Opt-in Track 2 commercial wholesale vendor keys loaded from VENDOR_KEY_[A-Z0-9_]+
   vendorKeys: Record<string, string>;
+  // Reseller spread in basis points (default 500 = 5%, range 0..10000)
+  spreadBps: number;
+  // Default zero-COGS fee in micro-USD (default 2000 = $0.002, range 1..1000000)
+  zeroCogsFeeMicros: number;
 }
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -130,6 +140,25 @@ function parseRedisUrl(raw: string | undefined): string {
     throw new Error('REDIS_URL must be a valid redis:// or rediss:// URL with a non-empty hostname');
   }
   return trimmed;
+}
+
+function parseStrictIntRange(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: number,
+  minValue: number,
+  maxValue: number
+): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${envName} must be an integer between ${minValue} and ${maxValue}`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < minValue || n > maxValue) {
+    throw new Error(`${envName} must be an integer between ${minValue} and ${maxValue}`);
+  }
+  return n;
 }
 
 function parseStrictPositiveInt(
@@ -338,6 +367,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     backup,
     privy,
     tempoRpcUrl: parseTempoRpcUrl(env.TEMPO_RPC_URL),
-    vendorKeys
+    vendorKeys,
+    spreadBps: parseStrictIntRange(
+      env.ROUTER_SPREAD_BPS,
+      'ROUTER_SPREAD_BPS',
+      DEFAULT_SPREAD_BPS,
+      0,
+      MAX_SPREAD_BPS
+    ),
+    zeroCogsFeeMicros: parseStrictIntRange(
+      env.ROUTER_ZERO_COGS_FEE_MICROS,
+      'ROUTER_ZERO_COGS_FEE_MICROS',
+      DEFAULT_ZERO_COGS_FEE_MICROS,
+      1,
+      MAX_ZERO_COGS_FEE_MICROS
+    )
   };
 }
