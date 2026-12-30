@@ -1,5 +1,5 @@
 import { loadListings, loadCuratedListings, loadFeatured } from './listings.js'
-import { pollBazaar } from './aggregators/bazaar.js'
+import { pollBazaar, resolveBazaarStallTimeoutMs } from './aggregators/bazaar.js'
 import { pollSatring } from './aggregators/satring.js'
 import { pollL402Apps } from './aggregators/l402apps.js'
 import { pollSponge } from './aggregators/sponge.js'
@@ -18,7 +18,7 @@ import { captureSnapshot } from './services/daily-snapshot.js'
 import db, { runPaymentBackfill, pruneAll } from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
 import { runJob } from './util/diag.js'
-import { runExclusive, isJobRunning, asPromise } from './services/job-lock.js'
+import { runExclusive, isJobRunning, asPromise, abortJob } from './services/job-lock.js'
 import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
 import { startOutcomesSyncScheduler, stopOutcomesSyncScheduler } from './services/outcomes-sync.js'
 import {
@@ -184,7 +184,7 @@ export function startBackupScheduler({
 }
 
 function hasPollerDataChanges(result) {
-  return Boolean(result && !result.skipped && ((result.new || 0) + (result.updated || 0) + (result.swept || 0) > 0))
+  return Boolean(result && !result.skipped && !result.aborted && ((result.new || 0) + (result.updated || 0) + (result.swept || 0) > 0))
 }
 
 /**
@@ -194,13 +194,20 @@ function hasPollerDataChanges(result) {
 export async function runScheduledPoller(
   source,
   pollFn,
-  { database = db, now = Date.now, graceMs = 60_000, onDataChanged = scheduleDerivedRefresh } = {},
+  {
+    database = db,
+    now = Date.now,
+    graceMs = 60_000,
+    onDataChanged = scheduleDerivedRefresh,
+    maxStallMs = null,
+    onStall = null,
+  } = {},
 ) {
   if (shouldSkipAggregator(source, database, now(), { graceMs })) {
     console.log(`[scheduler] poll.${source} skipped: in watchdog backoff`)
     return { skipped: true, reason: 'backoff' }
   }
-  const result = await runExclusive(`poll.${source}`, pollFn, { database })
+  const result = await runExclusive(`poll.${source}`, pollFn, { database, maxStallMs, onStall, now })
   if (hasPollerDataChanges(result)) {
     onDataChanged?.()
   }
@@ -209,7 +216,10 @@ export async function runScheduledPoller(
 
 function runPolls() {
   return Promise.all([
-    runScheduledPoller('bazaar', pollBazaar, { onDataChanged: null })
+    runScheduledPoller('bazaar', pollBazaar, {
+      onDataChanged: null,
+      maxStallMs: resolveBazaarStallTimeoutMs(),
+    })
       .catch(err => { console.error('[scheduler] Bazaar poll failed:', err.message); return null }),
     runScheduledPoller('satring', pollSatring, { onDataChanged: null })
       .catch(err => { console.error('[scheduler] Satring poll failed:', err.message); return null }),
@@ -426,6 +436,7 @@ export function shutdown(
     pollIntervalMs = 200,
     isHealthRunning = isHealthCheckRunning,
     requestHealthAbort = requestHealthCheckShutdown,
+    requestBazaarAbort = () => abortJob('poll.bazaar', 'shutdown'),
     isGraphSyncRunning = () => isJobRunning(GRAPH_SYNC_JOB_NAME),
     requestGraphAbort = requestGraphSyncShutdown,
     closeGraphStore = closeManagedGraphStore,
@@ -444,6 +455,7 @@ export function shutdown(
   resetDerivedRefresh()
   stopHealthScheduler()
   requestHealthAbort()
+  requestBazaarAbort()
   stopBackupScheduler()
   stopOutcomesSyncScheduler()
   stopGraphSyncScheduler()

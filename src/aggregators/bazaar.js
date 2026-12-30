@@ -5,6 +5,7 @@ import { generateEmbedding } from '../services/embeddings.js'
 import { completePass, currentPassId } from './bazaar-presence.js'
 import { writeChunk } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
+import { clampTimeoutMs, parsePositiveMs } from '../services/job-lock.js'
 
 const BAZAAR_URL = 'https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources'
 const PAGE_SIZE = 100
@@ -12,8 +13,110 @@ const MAX_RETRIES = 5
 const PAGE_DELAY_MS = 1000
 const BAZAAR_FULL_PASS_TIMEOUT_HOURS = parseInt(process.env.BAZAAR_FULL_PASS_TIMEOUT_HOURS) || 24
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
+export const DEFAULT_BAZAAR_FETCH_TIMEOUT_MS = 30_000
+export const DEFAULT_BAZAAR_STALL_TIMEOUT_MS = 15 * 60 * 1000
+
+export function resolveBazaarFetchTimeoutMs({ fetchTimeoutMs, env = process.env } = {}) {
+  const ms = parsePositiveMs(fetchTimeoutMs)
+    ?? parsePositiveMs(env?.BAZAAR_FETCH_TIMEOUT_MS)
+    ?? DEFAULT_BAZAAR_FETCH_TIMEOUT_MS
+  return clampTimeoutMs(ms)
+}
+
+export function resolveBazaarStallTimeoutMs({ maxStallMs, env = process.env } = {}) {
+  const ms = parsePositiveMs(maxStallMs)
+    ?? parsePositiveMs(env?.BAZAAR_STALL_TIMEOUT_MS)
+    ?? DEFAULT_BAZAAR_STALL_TIMEOUT_MS
+  return clampTimeoutMs(ms)
+}
+
+function sleep(ms, signal = null) {
+  if (signal?.aborted) return Promise.resolve()
+  const delay = clampTimeoutMs(ms)
+  if (delay === null) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, delay)
+    // Keep sleep timer ref'd while awaited (otherwise standalone scripts/poll.js and
+    // unit tests exit the event loop mid-sleep when no socket is open); aborting signal
+    // clears it immediately in onAbort so shutdown never hangs.
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function fetchBazaarPageAttempt({ url, offset, attempt, timeoutMs, signal }) {
+  if (signal?.aborted) return { kind: 'aborted' }
+
+  const controller = new AbortController()
+  let timeoutTimer = null
+  let resolveRace
+  const raceControlPromise = new Promise((resolve) => {
+    resolveRace = resolve
+  })
+
+  const onExternalAbort = () => {
+    resolveRace({ kind: 'aborted' })
+    controller.abort(signal.reason)
+  }
+  signal?.addEventListener('abort', onExternalAbort, { once: true })
+
+  timeoutTimer = setTimeout(() => {
+    timeoutTimer = null
+    if (signal?.aborted) {
+      resolveRace({ kind: 'aborted' })
+      return
+    }
+    const timeoutErr = new DOMException(
+      `The operation was aborted due to timeout (${timeoutMs}ms)`,
+      'TimeoutError',
+    )
+    console.warn(`[bazaar] Fetch timed out after ${timeoutMs}ms at offset ${offset} (attempt ${attempt + 1})`)
+    resolveRace({ kind: 'timeout', error: timeoutErr })
+    controller.abort(timeoutErr)
+  }, timeoutMs)
+  timeoutTimer.unref?.()
+
+  const attemptPromise = (async () => {
+    const res = await fetch(url, { signal: controller.signal })
+    if (signal?.aborted || controller.signal.aborted) {
+      res?.body?.cancel?.().catch?.(() => {})
+      return { kind: 'aborted' }
+    }
+    if (res.status === 429) {
+      res?.body?.cancel?.().catch?.(() => {})
+      return { kind: 'rate-limited', status: 429 }
+    }
+    if (!res.ok) {
+      res?.body?.cancel?.().catch?.(() => {})
+      return { kind: 'http-error', status: res.status }
+    }
+    const data = await res.json()
+    if (signal?.aborted || controller.signal.aborted) {
+      return { kind: 'aborted' }
+    }
+    return { kind: 'ok', data }
+  })().then(
+    (outcome) => outcome,
+    (error) => ({ kind: 'error', error }),
+  )
+
+  try {
+    const outcome = await Promise.race([raceControlPromise, attemptPromise])
+    if (signal?.aborted) return { kind: 'aborted' }
+    return outcome
+  } finally {
+    if (timeoutTimer) {
+      clearTimeout(timeoutTimer)
+      timeoutTimer = null
+    }
+    signal?.removeEventListener('abort', onExternalAbort)
+  }
 }
 
 // Lazy-initialized prepared statements
@@ -85,7 +188,26 @@ const setSyncState = () => stmt('setSyncState', `
   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
 `)
 
-export async function pollBazaar() {
+export async function pollBazaar({
+  signal = null,
+  heartbeat = null,
+  fetchTimeoutMs,
+  retryDelayMs = 2000,
+  pageDelayMs = PAGE_DELAY_MS,
+  env = process.env,
+} = {}) {
+  if (signal?.aborted) {
+    return { new: 0, updated: 0, errors: 0 }
+  }
+
+  const effectiveFetchTimeoutMs = resolveBazaarFetchTimeoutMs({ fetchTimeoutMs, env })
+  const effectiveRetryDelayMs = typeof retryDelayMs === 'number' && Number.isFinite(retryDelayMs) && retryDelayMs >= 0
+    ? retryDelayMs
+    : 2000
+  const effectivePageDelayMs = typeof pageDelayMs === 'number' && Number.isFinite(pageDelayMs) && pageDelayMs >= 0
+    ? pageDelayMs
+    : PAGE_DELAY_MS
+
   console.log('[bazaar] Starting poll...')
 
   // Resume from last saved offset
@@ -99,6 +221,7 @@ export async function pollBazaar() {
   // Guard against malformed date strings (NaN comparison always returns false)
   if (!lastFullPassRow || isNaN(lastFullPassMs) || (Date.now() - lastFullPassMs) > timeoutMs) {
     if (offset > 0) {
+      if (signal?.aborted) return { new: 0, updated: 0, errors: 0 }
       console.log(`[bazaar] Forcing offset reset to 0 (last full pass >${BAZAAR_FULL_PASS_TIMEOUT_HOURS}h ago)`)
       offset = 0
       setSyncState().run('bazaar_offset', '0')
@@ -123,40 +246,68 @@ export async function pollBazaar() {
   const seen = new Set()
 
   while (total === null || offset < total) {
+    if (signal?.aborted) break
+
     const url = `${BAZAAR_URL}?limit=${PAGE_SIZE}&offset=${offset}`
 
     let data
     let fetched = false
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-      try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(30_000) })
-        if (res.status === 429) {
-          lastHttpStatus = 429
-          lastFetchError = 'HTTP 429'
-          const backoff = Math.pow(2, attempt + 1) * 1000
-          console.warn(`[bazaar] Rate limited at offset ${offset}, retrying in ${backoff / 1000}s...`)
-          await sleep(backoff)
-          continue
-        }
-        if (!res.ok) {
-          lastHttpStatus = res.status
-          lastFetchError = `HTTP ${res.status}`
-          console.error(`[bazaar] API returned ${res.status} at offset ${offset}`)
-          break
-        }
-        data = await res.json()
-        fetched = true
-        pagesFetched++
-        lastHttpStatus = null
-        lastFetchError = null
+      if (signal?.aborted) break
+
+      const outcome = await fetchBazaarPageAttempt({
+        url,
+        offset,
+        attempt,
+        timeoutMs: effectiveFetchTimeoutMs,
+        signal,
+      })
+
+      if (outcome.kind === 'aborted' || signal?.aborted) {
         break
-      } catch (err) {
-        lastHttpStatus = null
-        lastFetchError = err
-        console.error(`[bazaar] Fetch error at offset ${offset} (attempt ${attempt + 1}):`, err.message)
-        if (attempt < MAX_RETRIES - 1) await sleep(2000)
       }
+      if (outcome.kind === 'rate-limited') {
+        lastHttpStatus = 429
+        lastFetchError = 'HTTP 429'
+        const backoff = Math.pow(2, attempt) * effectiveRetryDelayMs
+        console.warn(`[bazaar] Rate limited at offset ${offset}, retrying in ${backoff / 1000}s...`)
+        if (attempt < MAX_RETRIES - 1) await sleep(backoff, signal)
+        if (signal?.aborted) break
+        continue
+      }
+      if (outcome.kind === 'http-error') {
+        lastHttpStatus = outcome.status
+        lastFetchError = `HTTP ${outcome.status}`
+        console.error(`[bazaar] API returned ${outcome.status} at offset ${offset}`)
+        break
+      }
+      if (outcome.kind === 'timeout') {
+        lastHttpStatus = null
+        lastFetchError = outcome.error
+        if (attempt < MAX_RETRIES - 1) await sleep(effectiveRetryDelayMs, signal)
+        if (signal?.aborted) break
+        continue
+      }
+      if (outcome.kind === 'error') {
+        lastHttpStatus = null
+        lastFetchError = outcome.error
+        console.error(`[bazaar] Fetch error at offset ${offset} (attempt ${attempt + 1}):`, outcome.error?.message || outcome.error)
+        if (attempt < MAX_RETRIES - 1) await sleep(effectiveRetryDelayMs, signal)
+        if (signal?.aborted) break
+        continue
+      }
+
+      data = outcome.data
+      fetched = true
+      pagesFetched++
+      lastHttpStatus = null
+      lastFetchError = null
+      heartbeat?.()
+      break
     }
+
+    if (signal?.aborted) break
+
     if (!fetched) {
       stoppedOnFetchFailure = true
       console.warn(`[bazaar] Stopping at offset ${offset} after failed retries. Will resume next poll.`)
@@ -171,6 +322,8 @@ export async function pollBazaar() {
     const items = data.items || []
     if (items.length === 0) break
 
+    if (signal?.aborted) break
+
     // Per-page counters for accurate summary line (not cumulative across pages)
     let pageNormalizedCount = 0
     let pageErrorCount = 0
@@ -179,6 +332,7 @@ export async function pollBazaar() {
     // event-loop blocks on 2026-12-01). Per-item errors are still caught and skipped inside
     // the loop; see src/util/batch-writes.js.
     writeChunk(db, items, (item) => {
+      if (signal?.aborted) return
       try {
         const normalized = normalizeItem(item)
 
@@ -223,6 +377,8 @@ export async function pollBazaar() {
       }
     }, { label: 'bazaar' })
 
+    if (signal?.aborted) break
+
     // Bug B fix: per-page summary line with accurate page-level counts
     if (pageErrorCount > 0 || pageNormalizedCount > 0) {
       console.log(`[bazaar] Normalization: ${pageNormalizedCount} succeeded, ${pageErrorCount} failed`)
@@ -232,11 +388,17 @@ export async function pollBazaar() {
 
     // Persist offset so next poll can resume here if we get rate-limited
     setSyncState().run('bazaar_offset', String(offset))
+    heartbeat?.()
 
     // Rate limit courtesy delay between pages
     if (total !== null && offset < total) {
-      await sleep(PAGE_DELAY_MS)
+      await sleep(effectivePageDelayMs, signal)
+      if (signal?.aborted) break
     }
+  }
+
+  if (signal?.aborted) {
+    return { new: newCount, updated: updatedCount, errors: errorCount }
   }
 
   // If we reached the end (or past it), reset offset for next full pass and record timestamp
