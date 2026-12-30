@@ -67,6 +67,7 @@ function migrateSpendLedger(db: Database.Database): void {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_resolution_seq ON spend_ledger (resolution_seq)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_vk_id_time ON spend_ledger (vk_id, settled_at, created_at)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_principal_id ON spend_ledger (principal, id DESC)');
   backfillResolutionSeq(db);
 }
 
@@ -399,6 +400,7 @@ export function openRouterDb(dataDir: string): Database.Database {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_merkle_receipts_ledger_id ON merkle_receipts (ledger_id);
+    CREATE INDEX IF NOT EXISTS idx_merkle_receipts_buyer_vk_seq ON merkle_receipts (buyer_vk_id, seq DESC);
     CREATE TABLE IF NOT EXISTS merkle_nodes (
       level INTEGER NOT NULL,
       node_index INTEGER NOT NULL,
@@ -451,6 +453,55 @@ export function openRouterDb(dataDir: string): Database.Database {
       ON billing_reservations (status, expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_billing_reservations_account_status
       ON billing_reservations (account_id, status, expires_at_ms);
+    CREATE TABLE IF NOT EXISTS accounts (
+      account_id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      github_id TEXT,
+      github_login TEXT,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email
+      ON accounts (email);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_github_id
+      ON accounts (github_id) WHERE github_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS account_sessions (
+      session_hash TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      revoked_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_account_sessions_account
+      ON account_sessions (account_id);
+    CREATE INDEX IF NOT EXISTS idx_account_sessions_expires
+      ON account_sessions (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS magic_link_tokens (
+      token_hash TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      used_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_email_created
+      ON magic_link_tokens (email, created_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_expires
+      ON magic_link_tokens (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS cli_device_codes (
+      device_code_hash TEXT PRIMARY KEY,
+      user_code TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
+      account_id TEXT,
+      caveats_json TEXT,
+      interval_sec INTEGER NOT NULL DEFAULT 5,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      approved_at_ms INTEGER,
+      consumed_at_ms INTEGER,
+      last_polled_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_cli_device_codes_expires
+      ON cli_device_codes (expires_at_ms);
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);

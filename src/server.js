@@ -10,6 +10,7 @@ import apiRoutes from './routes/api.js'
 import { validateServicesQueryParams } from './routes/api/services.js'
 import v2Routes from './routes/api/v2.js'
 import pageRoutes from './routes/pages.js'
+import { consoleRouter, deviceAuthRouter } from './routes/console.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
 import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
@@ -126,6 +127,8 @@ app.use('/api/v2', apiRequestLogger)
 
 app.use('/api/v1', apiRoutes)
 app.use('/api/v2', v2Routes)
+app.use('/console', express.urlencoded({ extended: false, limit: '16kb' }), express.json({ limit: '16kb' }), consoleRouter)
+app.use('/v1/auth/device', express.json({ limit: '16kb' }), deviceAuthRouter)
 app.use('/', pageRoutes)
 
 // Must be after routes

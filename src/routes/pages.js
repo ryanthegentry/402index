@@ -33,6 +33,8 @@ router.get('/robots.txt', (req, res) => {
 Allow: /
 Disallow: /admin
 Disallow: /admin/*
+Disallow: /console
+Disallow: /console/*
 Disallow: /stats-dev
 
 Sitemap: https://402index.io/sitemap.xml
@@ -792,6 +794,22 @@ router.get('/api-docs', (req, res) => {
 // Domain verification guide
 router.get('/verify', (req, res) => {
   res.send(verifyPage())
+})
+
+// Card registration confirmation (Stripe Checkout success_url from router/src/registration.ts)
+router.get('/registered', (req, res) => {
+  res.set('Cache-Control', 'no-store')
+  res.status(200).send(
+    layout(
+      'Card Registered',
+      `<div class="container" style="max-width:640px;padding:48px 20px;">
+        <h1 style="font-size:26px;color:var(--text-bright);margin-bottom:12px;">Card registered</h1>
+        <p style="margin-bottom:16px;">Your payment method has been saved. You can return to your agent or MCP client and retry your request.</p>
+        <p style="margin-bottom:24px;">Want to manage API keys, review delivery receipts, or check your developer account?</p>
+        <p><a href="/console" class="filter-btn" style="display:inline-block;text-decoration:none;">Open Developer Console</a></p>
+      </div>`
+    )
+  )
 })
 
 // Demo redirect (301 to homepage)
