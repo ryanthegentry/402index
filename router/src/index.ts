@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
 import { createMcpExpressApp } from '@modelcontextprotocol/express';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import express, { type Express, type Request } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import type { Database } from 'better-sqlite3';
 import { loadConfig, type RouterConfig } from './config.js';
 import { openRouterDb } from './db.js';
@@ -20,7 +20,15 @@ import { buildRoutes } from './routes/index.js';
 import { btcUsdRate } from './btcprice.js';
 import { createRegistration, type Registration } from './registration.js';
 import { registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
-import { authContext, resolveToken } from './auth.js';
+import { authContext, resolveToken, revokeTokenByHash, revokeVerificationKey } from './auth.js';
+import { createRedisClient, type RedisClient } from './redis-client.js';
+import {
+  HARD_MAX_DAILY_USD,
+  RedisSpendCapStore,
+  SqliteSpendCapStore,
+  validateKillSwitchScope,
+  type SpendCapStore
+} from './spend-caps.js';
 import { startRecoverySchedule } from './recovery.js';
 import { createSetup, type SetupSurface } from './setup.js';
 import {
@@ -46,6 +54,8 @@ export interface RouterOverrides {
   setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
   backup?: BackupControllerOverrides;
   nowMs?: () => number;
+  spendCapStore?: SpendCapStore;
+  redisClient?: RedisClient;
 }
 
 function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterRegistry {
@@ -82,11 +92,25 @@ export function buildServer(deps: InvokeDeps): McpServer {
 export function createRouterApp(
   config: RouterConfig = loadConfig(),
   overrides: RouterOverrides = {}
-): { app: Express; shutdown: () => Promise<void>; routerDb: Database } {
+): { app: Express; shutdown: () => Promise<void>; routerDb: Database; spendCapStore: SpendCapStore } {
   const routerDb = openRouterDb(config.dataDir);
+  const spendCapStoreConfig = {
+    maxDailyRefundCount: config.maxDailyRefundCount,
+    maxDailyRefundUsd: config.maxDailyRefundUsd,
+    reservationTtlMs: config.reservationTtlMs
+  };
+  const spendCapStore: SpendCapStore =
+    overrides.spendCapStore ??
+    (overrides.redisClient
+      ? new RedisSpendCapStore(overrides.redisClient, spendCapStoreConfig)
+      : config.redisUrl
+        ? new RedisSpendCapStore(createRedisClient(config.redisUrl), spendCapStoreConfig)
+        : new SqliteSpendCapStore(routerDb, spendCapStoreConfig));
+
   const deps: InvokeDeps = {
     config,
     routerDb,
+    spendCapStore,
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
     ledger: createLedger(routerDb),
     credentials: createCredentials(routerDb),
@@ -199,6 +223,234 @@ export function createRouterApp(
     res.json(deps.ledger.listResolvedSince(sinceSeq, limit));
   });
 
+  const backupSecretEnv = secretEnvFromConfig(config);
+  const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
+
+  const requireInternalControlAuth = (req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader('Cache-Control', 'no-store');
+    const adminSecret = config.adminSecret.trim();
+    const internalSecret = config.internalSecret.trim();
+    if (adminSecret.length === 0 && internalSecret.length === 0) {
+      res.status(503).json({ ok: false, error: 'Internal control endpoints not configured' });
+      return;
+    }
+    const authHeader = req.headers.authorization;
+    const bearerMatch = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const candidate = bearerMatch ? bearerMatch[1].trim() : '';
+    const authed =
+      candidate.length > 0 &&
+      ((adminSecret.length > 0 && constantTimeSecretEqual(candidate, adminSecret)) ||
+        (internalSecret.length > 0 && constantTimeSecretEqual(candidate, internalSecret)));
+    if (!authed) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+    next();
+  };
+
+  const internalJsonParser = express.json({ limit: '16kb' });
+  const internalJsonErrorHandler = (err: unknown, _req: Request, res: Response, next: NextFunction): void => {
+    if (!err) {
+      next();
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const e = err as { type?: string; status?: number; message?: string };
+    if (e?.type === 'entity.too.large' || e?.status === 413) {
+      res.status(413).json({ ok: false, error: 'Request body too large' });
+      return;
+    }
+    if (err instanceof SyntaxError || e?.type === 'entity.parse.failed' || e?.status === 400) {
+      res.status(400).json({ ok: false, error: 'Invalid JSON body' });
+      return;
+    }
+    const msg = sanitizeBackupText(e?.message || String(err), backupSecretEnv);
+    res.status(500).json({ ok: false, error: msg });
+  };
+
+  const hasInvalidQueryParams = (req: Request): boolean => {
+    const qIdx = req.originalUrl.indexOf('?');
+    if (qIdx !== -1) {
+      const rawQuery = req.originalUrl.slice(qIdx + 1);
+      const seen = new Set<string>();
+      for (const [k] of new URLSearchParams(rawQuery)) {
+        if (k.includes('[') || k.includes(']') || seen.has(k)) return true;
+        seen.add(k);
+      }
+    }
+    for (const [k, v] of Object.entries(req.query)) {
+      if (k.includes('[') || k.includes(']') || typeof v !== 'string') return true;
+    }
+    return false;
+  };
+
+  const VK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+  const HEX64_RE = /^[0-9a-f]{64}$/i;
+
+  app.get('/internal/kill-switch', requireInternalControlAuth, async (req, res) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      let includeInactive = false;
+      if (req.query.include_inactive !== undefined) {
+        if (req.query.include_inactive === 'true') includeInactive = true;
+        else if (req.query.include_inactive === 'false') includeInactive = false;
+        else {
+          res.status(400).json({ ok: false, error: 'Invalid include_inactive parameter' });
+          return;
+        }
+      }
+      const killSwitches = await spendCapStore.listKillSwitches({ includeInactive });
+      res.json({ ok: true, kill_switches: killSwitches });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
+    }
+  });
+
+  app.post('/internal/kill-switch', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      let scope: string;
+      try {
+        scope = validateKillSwitchScope(body.scope);
+      } catch (err) {
+        res.status(400).json({ ok: false, error: (err as Error).message });
+        return;
+      }
+      if (typeof body.active !== 'boolean') {
+        res.status(400).json({ ok: false, error: 'active must be a boolean' });
+        return;
+      }
+      if (body.reason !== undefined && body.reason !== null && (typeof body.reason !== 'string' || body.reason.length > 500)) {
+        res.status(400).json({ ok: false, error: 'reason must be a string <= 500 chars' });
+        return;
+      }
+      if (body.actor !== undefined && body.actor !== null && (typeof body.actor !== 'string' || body.actor.length > 128)) {
+        res.status(400).json({ ok: false, error: 'actor must be a string <= 128 chars' });
+        return;
+      }
+      const record = await spendCapStore.setKillSwitch({
+        scope,
+        active: body.active,
+        reason: typeof body.reason === 'string' ? body.reason : null,
+        actor: typeof body.actor === 'string' ? body.actor : null,
+        nowMs: currentNowMs()
+      });
+      res.json({ ok: true, kill_switch: record });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
+    }
+  });
+
+  app.get('/internal/spend-caps', requireInternalControlAuth, async (req, res) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      let principal: string | undefined;
+      if (req.query.principal !== undefined) {
+        const raw = req.query.principal as string;
+        if (raw.trim().length === 0 || raw.trim() !== raw || raw.length > 256) {
+          res.status(400).json({ ok: false, error: 'Invalid principal parameter' });
+          return;
+        }
+        principal = raw;
+      }
+      let vkId: string | undefined;
+      if (req.query.vk_id !== undefined) {
+        const raw = req.query.vk_id as string;
+        if (!VK_ID_RE.test(raw) || raw.startsWith('402r_')) {
+          res.status(400).json({ ok: false, error: 'Invalid vk_id parameter' });
+          return;
+        }
+        vkId = raw;
+      }
+      let limit = 50;
+      if (req.query.limit !== undefined) {
+        const raw = req.query.limit as string;
+        if (!/^\d+$/.test(raw)) {
+          res.status(400).json({ ok: false, error: 'Invalid limit parameter' });
+          return;
+        }
+        const parsed = Number(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 200) {
+          res.status(400).json({ ok: false, error: 'limit must be between 1 and 200' });
+          return;
+        }
+        limit = parsed;
+      }
+      const summary = await spendCapStore.getSpendSummary({
+        principal,
+        vkId,
+        nowMs: currentNowMs(),
+        limit
+      });
+      res.json({
+        ok: true,
+        hard_max_daily_usd: HARD_MAX_DAILY_USD,
+        config: {
+          max_daily_refund_count: config.maxDailyRefundCount,
+          max_daily_refund_usd: config.maxDailyRefundUsd,
+          reservation_ttl_ms: config.reservationTtlMs,
+          backend: summary.backend
+        },
+        as_of_ms: summary.as_of_ms,
+        ...(summary.principal_summary ? { principal_summary: summary.principal_summary } : {}),
+        ...(summary.vk_summary ? { vk_summary: summary.vk_summary } : {}),
+        ...(summary.totals ? { totals: summary.totals } : {}),
+        ...(summary.principals ? { principals: summary.principals } : {}),
+        active_kill_switches: summary.active_kill_switches
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
+    }
+  });
+
+  app.post('/internal/tokens/revoke', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const hasVk = body.vk_id !== undefined && body.vk_id !== null;
+      const hasHash = body.token_hash !== undefined && body.token_hash !== null;
+      if (hasVk === hasHash) {
+        res.status(400).json({ ok: false, error: 'Exactly one of vk_id or token_hash is required' });
+        return;
+      }
+      if (hasVk) {
+        if (typeof body.vk_id !== 'string' || !VK_ID_RE.test(body.vk_id) || body.vk_id.startsWith('402r_')) {
+          res.status(400).json({ ok: false, error: 'Invalid vk_id' });
+          return;
+        }
+        const revoked = revokeVerificationKey(routerDb, body.vk_id);
+        res.json({ ok: true, target: 'vk_id', id: body.vk_id, revoked });
+        return;
+      }
+      if (typeof body.token_hash !== 'string' || !HEX64_RE.test(body.token_hash)) {
+        res.status(400).json({ ok: false, error: 'token_hash must be a 64-character hex string' });
+        return;
+      }
+      const normalizedHash = body.token_hash.toLowerCase();
+      const revoked = revokeTokenByHash(routerDb, normalizedHash);
+      res.json({ ok: true, target: 'token_hash', id: `${normalizedHash.slice(0, 8)}...`, revoked });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
+    }
+  });
+
   // The SDK's app-wide host validation is the DNS-rebinding/allow-list layer:
   // localhost-only by default (its own default), the ROUTER_ALLOWED_HOSTS
   // hostnames when configured. It covers /health and /setup as well as /mcp —
@@ -240,7 +492,6 @@ export function createRouterApp(
     ...(overrides.backup ?? {})
   });
   backup.start();
-  const backupSecretEnv = secretEnvFromConfig(config);
 
   mcpApp.get('/health', (_req, res) => {
     let backupStatus = { ...EMPTY_PUBLIC_BACKUP_STATUS };
@@ -380,10 +631,12 @@ export function createRouterApp(
   return {
     app,
     routerDb,
+    spendCapStore,
     shutdown: async () => {
       backup.stop();
       recovery?.stop();
       await handler.close();
+      await spendCapStore.close();
       if (routerDb.open) routerDb.close();
     }
   };

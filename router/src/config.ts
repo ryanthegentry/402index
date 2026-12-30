@@ -73,11 +73,76 @@ export interface RouterConfig {
   internalSecret: string;
   // Base URL for the 402index API (default https://402index.io/api/v1)
   indexApiBase: string;
+  // Optional Redis URL for multi-replica SpendCapStore (default '' -> SQLite)
+  redisUrl: string;
+  // Rolling-24h per-principal refund-abuse count cap (default 10)
+  maxDailyRefundCount: number;
+  // Rolling-24h per-principal refund-abuse USD cap (default 25, max 2000)
+  maxDailyRefundUsd: number;
+  // Spend reservation TTL in milliseconds (default 300_000, max 86_400_000)
+  reservationTtlMs: number;
   // Automated restic backup + weekly verify configuration
   backup: BackupConfig;
 }
 
 const DEFAULT_INDEX_API_BASE = 'https://402index.io/api/v1';
+const DEFAULT_MAX_DAILY_REFUND_COUNT = 10;
+const DEFAULT_MAX_DAILY_REFUND_USD = 25;
+const DEFAULT_RESERVATION_TTL_MS = 300_000;
+const MAX_DAILY_REFUND_USD_CEILING = 2000;
+const MAX_RESERVATION_TTL_MS = 86_400_000;
+
+function parseRedisUrl(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('REDIS_URL must be a valid redis:// or rediss:// URL with a non-empty hostname');
+  }
+  if ((parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') || parsed.hostname.length === 0) {
+    throw new Error('REDIS_URL must be a valid redis:// or rediss:// URL with a non-empty hostname');
+  }
+  return trimmed;
+}
+
+function parseStrictPositiveInt(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: number,
+  maxValue?: number
+): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${envName} must be a positive integer`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n <= 0 || (maxValue !== undefined && n > maxValue)) {
+    throw new Error(
+      maxValue !== undefined
+        ? `${envName} must be a positive integer <= ${maxValue}`
+        : `${envName} must be a positive integer`
+    );
+  }
+  return n;
+}
+
+function parseStrictPositiveUsd(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: number,
+  maxValue: number
+): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n <= 0 || n > maxValue) {
+    throw new Error(`${envName} must be a positive finite number <= ${maxValue}`);
+  }
+  return n;
+}
 
 function parseIndexApiBase(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -168,6 +233,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     adminSecret: env.ROUTER_ADMIN_SECRET || '',
     internalSecret: env.ROUTER_INTERNAL_SECRET || '',
     indexApiBase: parseIndexApiBase(env.ROUTER_INDEX_API_BASE),
+    redisUrl: parseRedisUrl(env.REDIS_URL),
+    maxDailyRefundCount: parseStrictPositiveInt(
+      env.ROUTER_MAX_DAILY_REFUND_COUNT,
+      'ROUTER_MAX_DAILY_REFUND_COUNT',
+      DEFAULT_MAX_DAILY_REFUND_COUNT
+    ),
+    maxDailyRefundUsd: parseStrictPositiveUsd(
+      env.ROUTER_MAX_DAILY_REFUND_USD,
+      'ROUTER_MAX_DAILY_REFUND_USD',
+      DEFAULT_MAX_DAILY_REFUND_USD,
+      MAX_DAILY_REFUND_USD_CEILING
+    ),
+    reservationTtlMs: parseStrictPositiveInt(
+      env.ROUTER_RESERVATION_TTL_MS,
+      'ROUTER_RESERVATION_TTL_MS',
+      DEFAULT_RESERVATION_TTL_MS,
+      MAX_RESERVATION_TTL_MS
+    ),
     backup
   };
 }
