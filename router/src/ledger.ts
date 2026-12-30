@@ -9,6 +9,7 @@ import type { Database } from 'better-sqlite3';
 
 export interface SettlementRecord {
   principal: string | null;
+  vkId?: string | null;
   serviceId: string;
   upstream: string;
   rail: string;
@@ -64,11 +65,11 @@ export interface ListResolvedSinceResult {
 export function createLedger(db: Database) {
   const insert = db.prepare(`
     INSERT INTO spend_ledger
-      (sats, upstream, principal, service_id, rail, network, route, adapter,
+      (sats, upstream, principal, vk_id, service_id, rail, network, route, adapter,
        quoted_sats, settled_sats, fee_sats, charged_usd, btc_usd,
        payment_intent, job_nonce, delivered, loss_sats, settled_at)
     VALUES
-      (@sats, @upstream, @principal, @serviceId, @rail, @network, @route, @adapter,
+      (@sats, @upstream, @principal, @vkId, @serviceId, @rail, @network, @route, @adapter,
        @quotedSats, @settledSats, @feeSats, @chargedUsd, @btcUsd,
        @paymentIntent, @jobNonce, NULL, 0, datetime('now'))
   `);
@@ -97,7 +98,7 @@ export function createLedger(db: Database) {
 
   return {
     recordSettlement(rec: SettlementRecord): number {
-      const result = insert.run({ ...rec, sats: rec.settledSats + rec.feeSats });
+      const result = insert.run({ ...rec, vkId: rec.vkId ?? null, sats: rec.settledSats + rec.feeSats });
       return Number(result.lastInsertRowid);
     },
 

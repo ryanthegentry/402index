@@ -49,6 +49,8 @@ export interface Candidate {
   authorityScore?: number;
   deliveryRate?: number | null;
   deliveryVerified?: boolean;
+  capabilities?: string[];
+  supplyTier?: string | null;
 }
 
 interface LiveServiceRow {
@@ -62,6 +64,7 @@ interface LiveServiceRow {
   http_method?: string | null;
   category?: string | null;
   capabilities?: string | null;
+  supply_tier?: string | null;
 }
 
 interface V2CandidateRow {
@@ -70,6 +73,8 @@ interface V2CandidateRow {
   url?: string;
   protocol?: string;
   rails?: unknown;
+  capabilities?: unknown;
+  supply_tier?: string | null;
   health_status?: string;
   http_method?: string | null;
   price_usd?: number | null;
@@ -171,6 +176,38 @@ function normalizeLngetCompatible(val: unknown): boolean | null {
   if (val === true || val === 1) return true;
   if (val === false || val === 0) return false;
   return null;
+}
+
+function normalizeCandidateCapabilities(raw: unknown): string[] {
+  let items: unknown[] = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch {
+        items = [];
+      }
+    } else if (trimmed.length > 0) {
+      items = trimmed.split(',');
+    }
+  }
+  const slugs = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const slug = toCapabilitySlug(item);
+    if (slug) slugs.add(slug);
+  }
+  return [...slugs];
+}
+
+function normalizeSupplyTier(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function loadDegradedByService(routerDb: Database): Map<string, Set<string>> {
@@ -282,7 +319,9 @@ function filterAndRankV2Rows(
         rails,
         authorityScore,
         deliveryRate,
-        deliveryVerified
+        deliveryVerified,
+        capabilities: normalizeCandidateCapabilities(row.capabilities),
+        supplyTier: normalizeSupplyTier(row.supply_tier)
       },
       isHopFallback,
       orderIndex: i
@@ -419,7 +458,9 @@ async function fetchCandidatesLegacy(
       score,
       fallback: isFallback,
       degradedRoutes: degradedRoutes ? [...degradedRoutes] : [],
-      belowCatalogFloor: priceSats < opts.minSats
+      belowCatalogFloor: priceSats < opts.minSats,
+      capabilities: normalizeCandidateCapabilities(row.capabilities),
+      supplyTier: normalizeSupplyTier(row.supply_tier)
     });
   }
   candidates.sort(

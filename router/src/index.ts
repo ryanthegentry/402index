@@ -45,6 +45,7 @@ export interface RouterOverrides {
   checkoutUrlFactory?: (principal: string) => Promise<string>; // legacy test seam
   setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
   backup?: BackupControllerOverrides;
+  nowMs?: () => number;
 }
 
 function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterRegistry {
@@ -105,6 +106,7 @@ export function createRouterApp(
     fetchImpl: overrides.fetchImpl ?? fetch,
     btcUsd: overrides.btcUsd ?? (() => btcUsdRate()),
     redeemTimeoutMs: overrides.redeemTimeoutMs,
+    nowMs: overrides.nowMs,
     registration:
       overrides.registration ??
       (overrides.checkoutUrlFactory
@@ -212,7 +214,16 @@ export function createRouterApp(
   // AsyncLocalStorage context carries it into the tool handler.
   mcpApp.all('/mcp', (req, res) => {
     if (config.authMode === 'required') {
-      const auth = resolveToken(routerDb, req.headers.authorization);
+      let auth = null;
+      try {
+        auth = resolveToken(
+          routerDb,
+          req.headers.authorization,
+          overrides.nowMs ? { nowMs: overrides.nowMs() } : undefined
+        );
+      } catch {
+        auth = null;
+      }
       if (!auth) {
         res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
         return;
