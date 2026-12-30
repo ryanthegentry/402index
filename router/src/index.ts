@@ -18,7 +18,11 @@ import {
   type AdapterRegistry
 } from './settlement/index.js';
 import { buildRoutes } from './routes/index.js';
-import type { VendorRegistry } from './vendors/registry.js';
+import { CANONICAL_CAPABILITIES, type VendorRegistry } from './vendors/registry.js';
+import {
+  createDefaultZeroCogsRegistry,
+  serializeZeroCogsCatalog
+} from './vendors/zero-cogs/index.js';
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
 import { createRegistration, type Registration } from './registration.js';
@@ -60,6 +64,7 @@ export interface RouterOverrides {
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
   receiptsRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   vendorRegistry?: VendorRegistry;
   resolveDns?: ResolveDnsFn;
 }
@@ -156,6 +161,8 @@ export function createRouterApp(
         ? new RedisSpendCapStore(createRedisClient(config.redisUrl), spendCapStoreConfig)
         : new SqliteSpendCapStore(routerDb, spendCapStoreConfig));
 
+  const vendorRegistry = overrides.vendorRegistry ?? createDefaultZeroCogsRegistry();
+
   const deps: InvokeDeps = {
     config,
     routerDb,
@@ -176,7 +183,7 @@ export function createRouterApp(
           }),
     registry: registryFor(config, overrides),
     routes: buildRoutes(config.routeOrder, {
-      vendorRegistry: overrides.vendorRegistry,
+      vendorRegistry,
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs
@@ -585,6 +592,63 @@ export function createRouterApp(
       backupStatus = { ...EMPTY_PUBLIC_BACKUP_STATUS };
     }
     res.json({ status: 'ok', uptime: process.uptime(), backup: backupStatus });
+  });
+
+  const catalogCanonicalCapabilities = new Set<string>(CANONICAL_CAPABILITIES);
+  const catalogRateMaxRequests = overrides.catalogRateLimit?.maxRequests ?? 60;
+  const catalogRateWindowMs = overrides.catalogRateLimit?.windowMs ?? 60_000;
+  const catalogRateMaxBuckets = overrides.catalogRateLimit?.maxBuckets ?? 10_000;
+  const catalogRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  mcpApp.get('/zero-cogs/catalog', (req, res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const now = currentNowMs();
+    const clientIp = extractProofClientIp(req);
+    let bucket = catalogRateBuckets.get(clientIp);
+    if (!bucket || now >= bucket.resetAt) {
+      if (!bucket && catalogRateBuckets.size >= catalogRateMaxBuckets) {
+        for (const [k, b] of catalogRateBuckets) {
+          if (now >= b.resetAt) catalogRateBuckets.delete(k);
+        }
+        if (catalogRateBuckets.size >= catalogRateMaxBuckets) {
+          const oldest = catalogRateBuckets.keys().next().value;
+          if (oldest !== undefined) catalogRateBuckets.delete(oldest);
+        }
+      }
+      bucket = { count: 1, resetAt: now + catalogRateWindowMs };
+      catalogRateBuckets.set(clientIp, bucket);
+    } else {
+      if (bucket.count >= catalogRateMaxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(429).json({ ok: false, error: 'Too many requests' });
+        return;
+      }
+      bucket.count += 1;
+    }
+
+    const queryKeys = Object.keys(req.query);
+    if (hasInvalidQueryParams(req) || queryKeys.some((k) => k !== 'capability')) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+      return;
+    }
+
+    let capability: string | undefined;
+    if (req.query.capability !== undefined) {
+      const rawCapability = req.query.capability;
+      if (typeof rawCapability !== 'string' || !catalogCanonicalCapabilities.has(rawCapability)) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(400).json({ ok: false, error: 'Invalid capability parameter' });
+        return;
+      }
+      capability = rawCapability;
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.status(200).json(serializeZeroCogsCatalog(vendorRegistry, capability ? { capability } : undefined));
   });
 
   const proofRateMaxRequests = overrides.receiptsRateLimit?.maxRequests ?? 60;

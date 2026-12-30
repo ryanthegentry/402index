@@ -500,6 +500,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'sec-edgar-submissions',
     name: 'SEC EDGAR Company Submissions',
+    provider: 'SEC EDGAR',
     description: 'Fetch SEC EDGAR company metadata and recent filings by CIK.',
     capability: 'financial-filings',
     upstreamBaseUrl: 'https://data.sec.gov',
@@ -603,6 +604,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'sec-edgar-company-facts',
     name: 'SEC EDGAR Company XBRL Facts',
+    provider: 'SEC EDGAR',
     description: 'Fetch compacted SEC EDGAR XBRL company facts or a single company concept by CIK.',
     capability: 'financial-filings',
     upstreamBaseUrl: 'https://data.sec.gov',
@@ -724,6 +726,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'sec-edgar-fulltext-search',
     name: 'SEC EDGAR Full-Text Filing Search',
+    provider: 'SEC EDGAR',
     description: 'Search SEC EDGAR full-text index (EFTS) across filings.',
     capability: 'financial-filings',
     upstreamBaseUrl: 'https://efts.sec.gov',
@@ -834,6 +837,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'fred-series-observations',
     name: 'FRED Economic Series Observations',
+    provider: 'FRED',
     description: 'Fetch keyless Federal Reserve Economic Data (FRED) time series via fredgraph.csv.',
     capability: 'finance-pricing',
     upstreamBaseUrl: 'https://fred.stlouisfed.org',
@@ -932,6 +936,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'us-census-acs-query',
     name: 'US Census ACS Data Query',
+    provider: 'US Census Bureau',
     description: 'Query US Census Bureau American Community Survey (ACS) datasets.',
     capability: 'data-api',
     upstreamBaseUrl: 'https://api.census.gov',
@@ -1056,6 +1061,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'gleif-lei-lookup',
     name: 'GLEIF LEI Record Lookup',
+    provider: 'GLEIF',
     description: 'Look up a Legal Entity Identifier (LEI) record via the public GLEIF API.',
     capability: 'compliance-kyb',
     upstreamBaseUrl: 'https://api.gleif.org',
@@ -1092,6 +1098,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'gleif-lei-search',
     name: 'GLEIF LEI Entity Search',
+    provider: 'GLEIF',
     description: 'Search GLEIF Legal Entity Identifier records by entity legal name.',
     capability: 'compliance-kyb',
     upstreamBaseUrl: 'https://api.gleif.org',
@@ -1155,6 +1162,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'eu-vies-vat-check',
     name: 'EU VIES VAT Number Validation',
+    provider: 'European Commission VIES',
     description: 'Validate an EU or Northern Ireland (XI) VAT number via the European Commission VIES REST API.',
     capability: 'compliance-payments',
     upstreamBaseUrl: 'https://ec.europa.eu',
@@ -1225,6 +1233,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'openiban-validate',
     name: 'OpenIBAN Bank Account Validation',
+    provider: 'OpenIBAN',
     description: 'Validate an IBAN and retrieve bank code and BIC metadata via OpenIBAN.',
     capability: 'compliance-payments',
     upstreamBaseUrl: 'https://openiban.com',
@@ -1293,6 +1302,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'fr-annuaire-entreprises',
     name: 'France Annuaire des Entreprises Search',
+    provider: 'Annuaire des Entreprises (France)',
     description: 'Search French registered businesses (SIREN/SIRET/NAF) via Annuaire des Entreprises.',
     capability: 'compliance-kyb',
     upstreamBaseUrl: 'https://recherche-entreprises.api.gouv.fr',
@@ -1364,6 +1374,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
   registry.register({
     slug: 'ofac-sdn-screen',
     name: 'OFAC SDN Sanctions Screening',
+    provider: 'US Treasury OFAC',
     description: 'Screen an individual, entity, vessel, or aircraft name against the US Treasury OFAC SDN list.',
     capability: 'compliance-sanctions',
     upstreamBaseUrl: 'https://sanctionslistservice.ofac.treas.gov',

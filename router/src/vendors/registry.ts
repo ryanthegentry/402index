@@ -86,6 +86,7 @@ export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown>
 export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> {
   slug: string;
   name: string;
+  provider?: string;
   description?: string;
   capability: CanonicalCapability;
   upstreamBaseUrl: string;
@@ -142,6 +143,12 @@ function validateWrapperSpec(spec: unknown): asserts spec is ZeroCogsWrapperSpec
   }
   if (typeof s.name !== 'string' || s.name.trim().length === 0) {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": name must be a non-empty string`);
+  }
+  if (s.provider !== undefined && (typeof s.provider !== 'string' || s.provider.trim().length === 0)) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${s.slug}": provider must be a non-empty string when provided`
+    );
   }
   if (typeof s.capability !== 'string' || !CANONICAL_CAPABILITY_SET.has(s.capability)) {
     throw new VendorError(
