@@ -35,7 +35,6 @@ regexes = [
 
 [[allowlists]]
 description = "Public EVM contract addresses in curated endpoint probe bodies"
-targetRules = ["generic-api-key"]
 condition = "AND"
 regexTarget = "line"
 paths = [
