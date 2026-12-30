@@ -186,9 +186,89 @@ export function consoleMagicConfirmPage({ token, next = null, error = null } = {
   )
 }
 
+function formatIsoTimestamp(ms) {
+  const n = Number(ms)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  try {
+    return new Date(n).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC')
+  } catch {
+    return ''
+  }
+}
+
+function renderTrialAndWaitlistBlock({ account, trial, liveBillingEnabled, csrfToken }) {
+  const parts = []
+  const isTrialGranted = trial?.granted === true || account?.trial_granted_at_ms != null
+  const grantMethod = trial?.grant_method || account?.trial_grant_method || null
+
+  if (isTrialGranted) {
+    const methodSuffix = grantMethod ? ` via ${escConsoleHtml(grantMethod)}` : ''
+    parts.push(
+      `<div style="margin-top:12px;">
+        <span class="console-pill console-pill-ok">Free Trial Active</span>
+        <span class="console-sub" style="margin-left:6px;">$1.00 split grant ($0.25 Paid Trial + $0.75 Zero-COGS Trial${methodSuffix}).</span>
+      </div>`
+    )
+  } else {
+    const reasonHtml = trial?.ineligible_reason
+      ? `<p class="console-sub" style="margin-top:6px;">${escConsoleHtml(trial.ineligible_reason)}</p>`
+      : `<p class="console-sub" style="margin-top:6px;">Eligible GitHub accounts (30+ days old with public activity) receive $1.00 in free split trial credit ($0.25 Paid Trial + $0.75 Zero-COGS Trial).</p>`
+    parts.push(
+      `<div style="margin-top:12px;">
+        ${reasonHtml}
+        <form method="POST" action="/console/trial/claim" style="margin-top:8px;">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <button type="submit" class="console-btn console-btn-secondary">Claim $1.00 Free Trial</button>
+        </form>
+      </div>`
+    )
+  }
+
+  if (trial?.daily_cogs_cap_reached === true) {
+    parts.push(
+      `<div class="console-alert console-alert-token" style="margin-top:12px;margin-bottom:0;">
+        Daily paid-trial COGS limit reached for the current UTC day. Paid-trial calls resume at 00:00 UTC; Track 1 Zero-COGS wrappers and paid balances continue normally.
+      </div>`
+    )
+  }
+
+  if (!liveBillingEnabled) {
+    const isWaitlisted =
+      account?.waitlist_status === 'waitlisted' || trial?.waitlist_status === 'waitlisted'
+    const waitlistedAtMs = account?.waitlisted_at_ms ?? trial?.waitlisted_at_ms ?? null
+    const ts = formatIsoTimestamp(waitlistedAtMs)
+    if (isWaitlisted) {
+      parts.push(
+        `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+          <span class="console-pill console-pill-ok">Live USD Beta Waitlist Confirmed</span>
+          ${ts ? `<p class="console-sub" style="margin-top:6px;">Joined ${escConsoleHtml(ts)}. We will email you when self-serve USD top-ups open.</p>` : ''}
+        </div>`
+      )
+    } else {
+      parts.push(
+        `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+          <p class="console-sub" style="margin-bottom:8px;">Self-serve USD credit top-ups and plans are currently in closed beta.</p>
+          <form method="POST" action="/console/waitlist/join">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <button type="submit" class="console-btn">Join Live USD Beta</button>
+          </form>
+        </div>`
+      )
+    }
+  } else {
+    parts.push(
+      `<p class="console-sub" style="margin-top:12px;">Live USD billing is enabled for this deployment.</p>`
+    )
+  }
+
+  return parts.join('\n')
+}
+
 export function consoleDashboardPage({
   account,
   balance,
+  trial = null,
+  liveBillingEnabled = false,
   keys = [],
   history = [],
   csrfToken,
@@ -323,10 +403,14 @@ export function consoleDashboardPage({
           <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.paid_micros ?? 0))}</span>
         </div>
         <div class="console-kv">
-          <span class="console-kv-label">Trial Credit (Paid / Zero-COGS)</span>
-          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.trial_paid_micros ?? 0))} / ${escConsoleHtml(formatMicrosUsd(balance?.trial_zero_cogs_micros ?? 0))}</span>
+          <span class="console-kv-label">Paid Trial (curated non-LLM &le; $0.05/call)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.trial_paid_micros ?? 0))}</span>
         </div>
-        <p class="console-sub" style="margin-top:12px;">Self-serve credit top-ups and subscription plans are rolling out next (waitlist active for early accounts).</p>
+        <div class="console-kv">
+          <span class="console-kv-label">Zero-COGS Trial (Track 1 public wrappers)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.trial_zero_cogs_micros ?? 0))}</span>
+        </div>
+        ${renderTrialAndWaitlistBlock({ account, trial, liveBillingEnabled, csrfToken })}
       </section>
     </div>
 

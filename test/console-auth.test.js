@@ -66,15 +66,36 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
   const devicesByUserCode = new Map()
   const keysByVkId = new Map()
   const tokenMeta = new Map()
+  const balancesByAcct = new Map()
   const requests = []
+  let stripeLiveBillingEnabled = false
 
   function makeBalance(accountId) {
-    return {
+    return balancesByAcct.get(accountId) || {
       account_id: accountId,
       paid_micros: 0,
       trial_paid_micros: 0,
       trial_zero_cogs_micros: 0,
       total_micros: 0,
+    }
+  }
+
+  function makeTrialSummary(account) {
+    const granted = account.trial_granted_at_ms != null
+    return {
+      granted,
+      granted_at_ms: account.trial_granted_at_ms ?? null,
+      grant_method: account.trial_grant_method ?? null,
+      eligible_for_github_trial: !granted && Boolean(account.github_id),
+      ineligible_code: account.ineligible_code ?? null,
+      ineligible_reason: account.ineligible_reason ?? null,
+      waitlist_status: account.waitlist_status ?? null,
+      waitlisted_at_ms: account.waitlisted_at_ms ?? null,
+      paid_trial_grant_micros: 250_000,
+      zero_cogs_trial_grant_micros: 750_000,
+      paid_trial_max_price_micros: 50_000,
+      daily_cogs_cap_reached: false,
+      daily_cogs_cap_usd: 25,
     }
   }
 
@@ -358,8 +379,59 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
           ok: true,
           account,
           balance: makeBalance(account.account_id),
+          trial: makeTrialSummary(account),
+          stripe_live_billing_enabled: stripeLiveBillingEnabled,
           keys,
           history: [],
+        })
+      }
+
+      const trialClaimMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/trial\/claim$/.exec(pathname)
+      if (req.method === 'POST' && trialClaimMatch) {
+        const account = accountsById.get(trialClaimMatch[1])
+        if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
+        if (account.ineligible_code) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: account.ineligible_code,
+            error: account.ineligible_reason || 'Account is not eligible for free trial',
+          })
+        }
+        const already = account.trial_granted_at_ms != null
+        if (!already) {
+          account.trial_granted_at_ms = now
+          account.trial_grant_method = 'github'
+          balancesByAcct.set(account.account_id, {
+            account_id: account.account_id,
+            paid_micros: 0,
+            trial_paid_micros: 250_000,
+            trial_zero_cogs_micros: 750_000,
+            total_micros: 1_000_000,
+          })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          granted: !already,
+          idempotent: already,
+          account,
+          balance: makeBalance(account.account_id),
+        })
+      }
+
+      const waitlistMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/waitlist$/.exec(pathname)
+      if (req.method === 'POST' && waitlistMatch) {
+        const account = accountsById.get(waitlistMatch[1])
+        if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
+        if (stripeLiveBillingEnabled) {
+          return sendJson(res, 409, { ok: false, code: 'LIVE_BILLING_ENABLED', error: 'Live billing is already enabled' })
+        }
+        account.waitlist_status = 'waitlisted'
+        account.waitlisted_at_ms = account.waitlisted_at_ms ?? now
+        return sendJson(res, 200, {
+          ok: true,
+          waitlist_status: 'waitlisted',
+          waitlisted_at_ms: account.waitlisted_at_ms,
+          account,
         })
       }
 
@@ -405,6 +477,14 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
   return {
     requests,
     getAccounts: () => Array.from(accountsById.values()),
+    setStripeLiveBillingEnabled: (v) => { stripeLiveBillingEnabled = Boolean(v) },
+    setAccountIneligible: (email, code, reason) => {
+      const acct = accountsByEmail.get(String(email).toLowerCase())
+      if (acct) {
+        acct.ineligible_code = code
+        acct.ineligible_reason = reason
+      }
+    },
     start: () => new Promise((resolve) => {
       server.listen(0, '127.0.0.1', () => {
         resolve(`http://127.0.0.1:${server.address().port}`)
@@ -454,6 +534,7 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     'ROUTER_INTERNAL_SECRET',
     'RESEND_API_KEY',
     'NOTIFY_FROM',
+    'STRIPE_LIVE_BILLING_ENABLED',
   ]
 
   before(async () => {
@@ -994,5 +1075,219 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
       headers: { Cookie: `c402_session=${sess2}` },
     })).text()
     assert.match(afterLogout, /Sign in with GitHub|Send sign-in link/i)
+  })
+
+  it('WS6-3 GitHub OAuth forwards verified github_profile, calls /events/public only when repos=0 & gists=0 with valid login, fails closed on /events/public 500, and never leaks access_token', async () => {
+    enableConsoleEnv()
+    const { setGitHubFetchImpl } = await import('../src/routes/console.js')
+
+    async function runGithubOAuth({ ghUser, eventsHandler }) {
+      const fetchedUrls = []
+      const start = await fetch(`${baseUrl}/console/auth/github`, { redirect: 'manual' })
+      const state = new URL(start.headers.get('location')).searchParams.get('state')
+      const cookies = extractCookies(start).map
+      const reqStartIdx = stubRouter.requests.length
+
+      setGitHubFetchImpl(async (url) => {
+        const u = String(url)
+        fetchedUrls.push(u)
+        if (u.includes('login/oauth/access_token')) {
+          return new Response(JSON.stringify({ access_token: 'test-gh-secret-tok-ws63' }), { status: 200 })
+        }
+        if (u.endsWith('/user')) {
+          return new Response(JSON.stringify(ghUser), { status: 200 })
+        }
+        if (u.endsWith('/user/emails')) {
+          return new Response(JSON.stringify([{ email: `${ghUser.id}@example.com`, primary: true, verified: true }]), { status: 200 })
+        }
+        if (u.includes('/events/public')) {
+          return eventsHandler(u)
+        }
+        throw new Error(`unexpected GitHub URL ${u}`)
+      })
+
+      const cb = await fetch(`${baseUrl}/console/auth/github/callback?code=ok&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: cookieHeader(cookies) },
+        redirect: 'manual',
+      })
+      const oauthReq = stubRouter.requests
+        .slice(reqStartIdx)
+        .find((r) => r.method === 'POST' && r.url === '/internal/accounts/oauth/github')
+      return { cb, fetchedUrls, oauthReq }
+    }
+
+    // Case 1: public_repos > 0 -> MUST NOT call /events/public
+    const r1 = await runGithubOAuth({
+      ghUser: {
+        id: 7001,
+        login: 'repodev',
+        created_at: '2024-01-01T00:00:00Z',
+        public_repos: 4,
+        public_gists: 0,
+        type: 'User',
+      },
+      eventsHandler: () => {
+        throw new Error('/events/public must not be called when public_repos > 0')
+      },
+    })
+    assert.equal(r1.cb.status, 303)
+    assert.ok(!r1.fetchedUrls.some((u) => u.includes('/events/public')))
+    assert.deepEqual(r1.oauthReq.body.github_profile, {
+      created_at: '2024-01-01T00:00:00Z',
+      public_repos: 4,
+      public_gists: 0,
+      has_public_events: false,
+      type: 'User',
+    })
+    assert.ok(!JSON.stringify(r1.oauthReq.body).includes('test-gh-secret-tok-ws63'))
+
+    // Case 2: repos=0, gists=0, valid login -> calls /events/public?per_page=1 and sets has_public_events: true
+    const r2 = await runGithubOAuth({
+      ghUser: {
+        id: 7002,
+        login: 'event-dev',
+        created_at: '2024-01-01T00:00:00Z',
+        public_repos: 0,
+        public_gists: 0,
+        type: 'User',
+      },
+      eventsHandler: (u) => {
+        assert.equal(u, 'https://api.github.com/users/event-dev/events/public?per_page=1')
+        return new Response(JSON.stringify([{ id: '1', type: 'PushEvent' }]), { status: 200 })
+      },
+    })
+    assert.equal(r2.cb.status, 303)
+    assert.equal(r2.oauthReq.body.github_profile.has_public_events, true)
+
+    // Case 3: repos=0, gists=0, /events/public returns 500 -> fails closed to has_public_events: false WITHOUT breaking sign-in
+    const r3 = await runGithubOAuth({
+      ghUser: {
+        id: 7003,
+        login: 'flaky-events',
+        created_at: '2024-01-01T00:00:00Z',
+        public_repos: 0,
+        public_gists: 0,
+        type: 'User',
+      },
+      eventsHandler: () => new Response('Internal Server Error', { status: 500 }),
+    })
+    assert.equal(r3.cb.status, 303)
+    assert.equal(r3.oauthReq.body.github_profile.has_public_events, false)
+
+    // Case 4: invalid login (path traversal / punctuation) -> MUST NOT call /events/public
+    const r4 = await runGithubOAuth({
+      ghUser: {
+        id: 7004,
+        login: '../evil',
+        created_at: '2024-01-01T00:00:00Z',
+        public_repos: 0,
+        public_gists: 0,
+        type: 'User',
+      },
+      eventsHandler: () => {
+        throw new Error('/events/public must not be called for invalid login')
+      },
+    })
+    assert.equal(r4.cb.status, 303)
+    assert.equal(r4.oauthReq.body.github_profile.has_public_events, false)
+  })
+
+  it('WS6-3 SSR /console renders split $0.25/$0.75 trial balances, CSRF-protected claim & waitlist join, ignores forged eligibility body fields, and escapes HTML', async () => {
+    enableConsoleEnv()
+    stubRouter.setStripeLiveBillingEnabled(false)
+    const { setMagicLinkEmailTransport } = await import('../src/services/console-email.js')
+    const sent = []
+    setMagicLinkEmailTransport(async (msg) => {
+      sent.push(msg)
+      return { ok: true, id: 'email_ws63' }
+    })
+
+    // Sign in via magic link
+    await fetch(`${baseUrl}/console/auth/magic`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'email=ws63-console@example.com',
+    })
+    const tok = new URL(sent[0].magicUrl).searchParams.get('token')
+    const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(tok)}`,
+      redirect: 'manual',
+    })
+    const sessionCookie = `c402_session=${extractCookies(verifyRes).map.c402_session}`
+
+    // Dashboard shows Join Live USD Beta form + split trial labels
+    const dash1Html = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
+    const csrf = extractCsrfToken(dash1Html)
+    assert.ok(csrf)
+    assert.match(dash1Html, /Paid Trial/i)
+    assert.match(dash1Html, /Zero-COGS Trial/i)
+    assert.match(dash1Html, /action="\/console\/waitlist\/join"/)
+    assert.match(dash1Html, /Join Live USD Beta/i)
+
+    // Missing CSRF on POST /console/trial/claim -> 403
+    const claimNoCsrf = await fetch(`${baseUrl}/console/trial/claim`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'github_created_at=2020-01-01T00:00:00Z&public_repos=99',
+    })
+    assert.equal(claimNoCsrf.status, 403)
+
+    // Missing CSRF on POST /console/waitlist/join -> 403
+    const wlNoCsrf = await fetch(`${baseUrl}/console/waitlist/join`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: '',
+    })
+    assert.equal(wlNoCsrf.status, 403)
+
+    // POST /console/trial/claim with forged browser GitHub fields -> NEVER forwards forged fields to router, grants $0.25 / $0.75
+    const reqIdxBeforeClaim = stubRouter.requests.length
+    const claimRes = await fetch(`${baseUrl}/console/trial/claim`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(csrf)}&github_created_at=2018-01-01T00:00:00Z&public_repos=999&has_public_events=true`,
+    })
+    assert.equal(claimRes.status, 200)
+    const claimReq = stubRouter.requests
+      .slice(reqIdxBeforeClaim)
+      .find((r) => r.method === 'POST' && r.url.endsWith('/trial/claim'))
+    assert.ok(claimReq, 'expected router /trial/claim call')
+    assert.equal(claimReq.body.github_created_at, undefined)
+    assert.equal(claimReq.body.public_repos, undefined)
+    assert.equal(claimReq.body.has_public_events, undefined)
+
+    const claimHtml = await claimRes.text()
+    assert.match(claimHtml, /\$0\.25/)
+    assert.match(claimHtml, /\$0\.75/)
+    assert.match(claimHtml, /\$1\.00/)
+
+    // POST /console/waitlist/join transitions UI to Live USD Beta Waitlist Confirmed
+    const wlRes = await fetch(`${baseUrl}/console/waitlist/join`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(csrf)}`,
+    })
+    assert.equal(wlRes.status, 200)
+    const wlHtml = await wlRes.text()
+    assert.match(wlHtml, /Live USD Beta Waitlist Confirmed/i)
+    assert.ok(!/action="\/console\/waitlist\/join"/.test(wlHtml))
+
+    // XSS escaping on trial ineligible_reason
+    stubRouter.setAccountIneligible('ws63-console@example.com', 'GITHUB_TOO_NEW', `<script>alert('xss')</script>`)
+    const xssDash = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
+    assert.ok(!xssDash.includes(`<script>alert('xss')</script>`))
+
+    // Dual-service live billing gating: router=true + local=false stays in beta waitlist mode; only BOTH=true enables live mode
+    stubRouter.setStripeLiveBillingEnabled(true)
+    delete process.env.STRIPE_LIVE_BILLING_ENABLED
+    const halfEnabled = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
+    assert.match(halfEnabled, /Live USD Beta Waitlist Confirmed/i)
+
+    process.env.STRIPE_LIVE_BILLING_ENABLED = 'true'
+    const bothEnabled = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
+    assert.match(bothEnabled, /Live USD billing is enabled/i)
+    stubRouter.setStripeLiveBillingEnabled(false)
   })
 })

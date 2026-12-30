@@ -15,6 +15,7 @@ import {
   type LedgerReservation
 } from '../billing/ledger.js';
 import { formatChargedUsd, priceQuoteMicros, type PricedQuote } from '../billing/pricing.js';
+import { evaluatePaidTrialEndpoint, isPaidTrialCandidateAllowed } from '../billing/trial-faucet.js';
 import { SettlementError, type AdapterRegistry, type PaymentRequest, type Settlement } from '../settlement/index.js';
 import type { Route, RouteQuote, UpstreamRequest } from '../routes/index.js';
 import { probeDirect402, type DirectProbeResult } from '../routes/safe-direct-fetch.js';
@@ -159,6 +160,7 @@ interface JobMaterial {
   reservedMicros: number;
   chargedUsd: number;
   usedZeroCogsTrial: boolean;
+  usedPaidTrial: boolean;
   btcUsd: number;
   invoiceRaw: string;
   credential: string;
@@ -177,8 +179,12 @@ interface JobMaterial {
   args: InvokeArgs;
 }
 
-function errResult(text: string) {
-  return { content: [{ type: 'text' as const, text }], isError: true };
+function errResult(text: string, meta?: Record<string, unknown>) {
+  return {
+    content: [{ type: 'text' as const, text }],
+    isError: true,
+    ...(meta ? { _meta: meta } : {})
+  };
 }
 
 async function safeVoid(billing: BillingLike, paymentIntentId: string): Promise<void> {
@@ -533,7 +539,11 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
       maxDailyRefundUsd: deps.config.maxDailyRefundUsd,
       reservationTtlMs: deps.config.reservationTtlMs
     });
-  const billingLedger: BillingLedger = deps.billingLedger ?? createBillingLedger(deps.routerDb);
+  const billingLedger: BillingLedger =
+    deps.billingLedger ??
+    createBillingLedger(deps.routerDb, {
+      trialDailyCogsCapMicros: deps.config.trialDailyCogsCapMicros
+    });
   const effectiveDeps: EffectiveInvokeDeps = { ...deps, spendCapStore, billingLedger };
 
   server.registerTool(
@@ -592,16 +602,17 @@ async function prepareJob(
       ok: true;
       material: Omit<
         JobMaterial,
-        'runId' | 'paymentIntentId' | 'chargedUsd' | 'reservedMicros' | 'usedZeroCogsTrial' | 'args'
+        'runId' | 'paymentIntentId' | 'chargedUsd' | 'reservedMicros' | 'usedZeroCogsTrial' | 'usedPaidTrial' | 'args'
       > & {
         quoteUsd: number;
         chargedUsd: number;
         allowZeroCogsTrial: boolean;
+        allowPaidTrial: boolean;
         candidateCapabilities: string[];
         candidateSupplyTier: string | null;
       };
     }
-  | { ok: false; error: string }
+  | { ok: false; error: string; meta?: Record<string, unknown> }
 > {
   if (auth?.allowedCapabilities !== null && auth?.allowedCapabilities !== undefined && auth.allowedCapabilities.length === 0) {
     return { ok: false, error: 'CAPABILITY_DENIED: delegated token allows no capabilities' };
@@ -655,6 +666,7 @@ async function prepareJob(
   }
 
   const failures: string[] = [];
+  const trialPolicyRejections: string[] = [];
   const isStructuredParamsMode = args.input === undefined;
   const routableCandidates = candidates.filter((candidate) =>
     deps.routes.some((r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name))
@@ -665,7 +677,57 @@ async function prepareJob(
       error: `ALL_CANDIDATES_FAILED after 0: no configured route supports any matching candidate`
     };
   }
-  for (const candidate of routableCandidates.slice(0, MAX_DEAD_CANDIDATES)) {
+
+  let hasPaidTrialOnly = false;
+  let orderedCandidates = routableCandidates;
+  if (billingMode === 'ledger') {
+    const principalBalance = deps.billingLedger.getBalance(limits.principal, { nowMs: currentNowMs(deps) });
+    const hasPaid = Boolean(principalBalance && principalBalance.paidMicros > 0);
+    const hasTrialPaid = Boolean(principalBalance && principalBalance.trialPaidMicros > 0);
+    const hasTrialZero = Boolean(principalBalance && principalBalance.trialZeroCogsMicros > 0);
+    hasPaidTrialOnly = !hasPaid && hasTrialPaid;
+
+    if (!hasPaid && (hasTrialPaid || hasTrialZero)) {
+      const staticEligible: Candidate[] = [];
+      for (const c of routableCandidates) {
+        const isZeroCogs = c.resaleTier?.toLowerCase() === 'zero_cogs_public';
+        if (isZeroCogs) {
+          if (hasTrialZero) staticEligible.push(c);
+          continue;
+        }
+        if (hasTrialPaid) {
+          const paidCheck = isPaidTrialCandidateAllowed({
+            url: c.url,
+            capabilities: c.capabilities,
+            supplyTier: c.supplyTier ?? null,
+            resaleTier: c.resaleTier ?? null
+          });
+          if (paidCheck.allowed) {
+            staticEligible.push(c);
+          } else if (paidCheck.reason) {
+            trialPolicyRejections.push(`${c.url}: ${paidCheck.reason}`);
+          }
+        }
+      }
+      if (staticEligible.length > 0) {
+        orderedCandidates = staticEligible;
+      } else if (hasPaidTrialOnly && trialPolicyRejections.length > 0) {
+        const reason = trialPolicyRejections[0];
+        return {
+          ok: false,
+          error: `TRIAL_ENDPOINT_NOT_ALLOWED: ${reason}`,
+          meta: {
+            'io.402index/error': {
+              code: 'TRIAL_ENDPOINT_NOT_ALLOWED',
+              reason
+            }
+          }
+        };
+      }
+    }
+  }
+
+  for (const candidate of orderedCandidates.slice(0, MAX_DEAD_CANDIDATES)) {
     let upstream: UpstreamRequest;
     const isReseller = isResellerCandidate(candidate);
     if (isReseller) {
@@ -751,6 +813,7 @@ async function prepareJob(
       let chargedMicros: number;
       let cogsUsd: number;
       let allowZeroCogsTrial = false;
+      let allowPaidTrial = false;
 
       if (billingMode === 'ledger') {
         let priced: PricedQuote;
@@ -783,6 +846,29 @@ async function prepareJob(
           pr.network === 'zero-cogs' &&
           priced.cogsMicros === 0 &&
           candidate.resaleTier?.toLowerCase() === 'zero_cogs_public';
+
+        if (allowZeroCogsTrial) {
+          allowPaidTrial = false;
+        } else {
+          const paidTrialCheck = evaluatePaidTrialEndpoint({
+            candidate: {
+              url: candidate.url,
+              capabilities: candidate.capabilities,
+              supplyTier: candidate.supplyTier ?? null,
+              resaleTier: candidate.resaleTier ?? null
+            },
+            paymentRequest: pr,
+            buyerPriceMicros: priced.buyerPriceMicros,
+            cogsMicros: priced.cogsMicros
+          });
+          allowPaidTrial = paidTrialCheck.allowed;
+          if (!allowPaidTrial && hasPaidTrialOnly) {
+            trialPolicyRejections.push(
+              `${candidate.url} via ${route.name}: ${paidTrialCheck.reason ?? 'endpoint not allowed on paid trial'}`
+            );
+            continue;
+          }
+        }
       } else {
         quoteUsd =
           typeof pr.amountUsd === 'number' && Number.isFinite(pr.amountUsd)
@@ -845,6 +931,7 @@ async function prepareJob(
           quoteUsd,
           chargedUsd,
           allowZeroCogsTrial,
+          allowPaidTrial,
           btcUsd,
           invoiceRaw: pr.raw,
           credential: pr.credential,
@@ -862,6 +949,19 @@ async function prepareJob(
         }
       };
     }
+  }
+  if (hasPaidTrialOnly && failures.length === 0 && trialPolicyRejections.length > 0) {
+    const reason = trialPolicyRejections[0];
+    return {
+      ok: false,
+      error: `TRIAL_ENDPOINT_NOT_ALLOWED: ${reason}`,
+      meta: {
+        'io.402index/error': {
+          code: 'TRIAL_ENDPOINT_NOT_ALLOWED',
+          reason
+        }
+      }
+    };
   }
   return { ok: false, error: `ALL_CANDIDATES_FAILED after ${failures.length}: ${failures.join(' | ')}` };
 }
@@ -931,7 +1031,7 @@ async function handleColdCall(
   }
 
   const prepared = await prepareJob(deps, args, limits, billingMode, auth);
-  if (!prepared.ok) return errResult(prepared.error);
+  if (!prepared.ok) return errResult(prepared.error, prepared.meta);
   const m = prepared.material;
 
   if (isTokenExpired(auth, currentNowMs(deps))) {
@@ -970,6 +1070,7 @@ async function handleColdCall(
   const authStart = Date.now();
   let paymentIntentId: string;
   let usedZeroCogsTrial = false;
+  let usedPaidTrial = false;
 
   if (billingMode === 'ledger') {
     let ledgerRes: LedgerReservation;
@@ -979,20 +1080,71 @@ async function handleColdCall(
         amountMicros: m.chargedMicros,
         refId: runId,
         allowZeroCogsTrial: m.allowZeroCogsTrial,
+        allowPaidTrial: m.allowPaidTrial,
         ttlMs: ledgerReserveTtlMs,
         nowMs: currentNowMs(deps)
       });
     } catch (err) {
+      const errNowMs = currentNowMs(deps);
       await deps.spendCapStore
-        .release({ runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
+        .release({ runId, refundReason: null, refundedUsd: 0, nowMs: errNowMs })
         .catch(() => {});
       if (err instanceof LedgerError) {
+        if (err.code === 'TRIAL_DAILY_COGS_CAP_REACHED') {
+          return errResult(`TRIAL_DAILY_COGS_CAP_REACHED: ${err.message}`, {
+            'io.402index/error': {
+              code: 'TRIAL_DAILY_COGS_CAP_REACHED',
+              daily_cogs_cap_usd: deps.config.trialDailyCogsCapUsd
+            }
+          });
+        }
+        if (err.code === 'INSUFFICIENT_BALANCE') {
+          if (!m.allowZeroCogsTrial && !m.allowPaidTrial) {
+            const bal = deps.billingLedger.getBalance(principal, { nowMs: errNowMs });
+            if (bal && bal.paidMicros === 0 && bal.trialPaidMicros > 0) {
+              return errResult(
+                'TRIAL_ENDPOINT_NOT_ALLOWED: endpoint is not eligible for free trial credits; add paid balance to invoke it.',
+                {
+                  'io.402index/error': {
+                    code: 'TRIAL_ENDPOINT_NOT_ALLOWED'
+                  }
+                }
+              );
+            }
+          } else if (!deps.config.stripeLiveBillingEnabled && (m.allowZeroCogsTrial || m.allowPaidTrial)) {
+            const updated = deps.routerDb
+              .prepare(
+                `UPDATE accounts
+                 SET waitlist_status = 'waitlisted',
+                     waitlisted_at_ms = COALESCE(waitlisted_at_ms, ?),
+                     updated_at_ms = ?
+                 WHERE account_id = ? AND trial_granted_at_ms IS NOT NULL`
+              )
+              .run(errNowMs, errNowMs, principal);
+            if (updated.changes === 1) {
+              const exhaustedBucket = m.allowZeroCogsTrial ? 'zero_cogs_trial' : 'paid_trial';
+              const consoleUrl = `${deps.config.consolePublicUrl.replace(/\/+$/, '')}/console`;
+              return errResult(
+                `TRIAL_EXHAUSTED_WAITLIST: Your ${exhaustedBucket} trial credit is exhausted. You are on the Live USD Beta waitlist at ${consoleUrl}.`,
+                {
+                  'io.402index/error': {
+                    code: 'TRIAL_EXHAUSTED_WAITLIST',
+                    waitlist_status: 'waitlisted',
+                    exhausted_bucket: exhaustedBucket,
+                    console_url: consoleUrl
+                  }
+                }
+              );
+            }
+          }
+        }
         return errResult(`${err.code}: ${err.message}`);
       }
       throw err;
     }
     paymentIntentId = `ledger:${runId}`;
     usedZeroCogsTrial = ledgerRes.usedZeroCogsTrial;
+    usedPaidTrial = ledgerRes.usedPaidTrial;
   } else {
     let billingAuth: { paymentIntentId: string; chargedUsd: number };
     try {
@@ -1021,6 +1173,7 @@ async function handleColdCall(
         billingMode,
         reservedMicros: m.chargedMicros,
         usedZeroCogsTrial,
+        usedPaidTrial,
         paymentIntentId,
         args
       },
@@ -1049,7 +1202,8 @@ async function handleColdCall(
       toolSchemaHash: m.toolSchemaHash,
       billingMode,
       reservedMicros: m.chargedMicros,
-      usedZeroCogsTrial
+      usedZeroCogsTrial,
+      usedPaidTrial
     };
     deps.routerDb
       .prepare(
@@ -1058,8 +1212,8 @@ async function handleColdCall(
             route, rail, network, btc_usd, stage_timings,
             vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
             asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
-            cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -1081,7 +1235,8 @@ async function handleColdCall(
         m.failoverCandidates && m.failoverCandidates.length > 0 ? JSON.stringify(m.failoverCandidates) : null,
         billingMode,
         m.chargedMicros,
-        usedZeroCogsTrial ? 1 : 0
+        usedZeroCogsTrial ? 1 : 0,
+        usedPaidTrial ? 1 : 0
       );
     blob = mintState(deps.config.stateKeyHex, payload);
   } catch (err) {
@@ -1208,7 +1363,7 @@ async function handleRetry(
               route, rail, network, btc_usd, stage_timings, created_at,
               vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
               asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
-              cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial
+              cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -1224,7 +1379,8 @@ async function handleRetry(
         pay_to: string | null; expires_at: number | null;
         headers_json: string | null; wrapper_params_json: string | null;
         cogs_usd: number | null; failover_chain_json: string | null;
-        billing_mode: string | null; reserved_micros: number | null; used_zero_cogs_trial: number | null;
+        billing_mode: string | null; reserved_micros: number | null;
+        used_zero_cogs_trial: number | null; used_paid_trial: number | null;
       }
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
@@ -1331,6 +1487,7 @@ async function handleRetry(
       ? job.reserved_micros
       : usdToMicros(payload.quotedUsd));
   const usedZeroCogsTrial = payload.usedZeroCogsTrial ?? job.used_zero_cogs_trial === 1;
+  const usedPaidTrial = payload.usedPaidTrial ?? job.used_paid_trial === 1;
 
   return executeJob(
     deps,
@@ -1355,6 +1512,7 @@ async function handleRetry(
       reservedMicros,
       chargedUsd: microsToUsd(reservedMicros),
       usedZeroCogsTrial,
+      usedPaidTrial,
       btcUsd: job.btc_usd ?? 0,
       invoiceRaw: job.invoice,
       credential: job.token,
@@ -1802,6 +1960,17 @@ async function executeJob(
       }
 
       const safeFailure = redeemOut.failure ?? 'unknown';
+      if (m.billingMode === 'ledger' && m.usedPaidTrial && hopCogsUsd > 0) {
+        const hopCogsMicros = usdToMicros(hopCogsUsd, { allowZero: true });
+        if (hopCogsMicros > 0) {
+          deps.billingLedger.recordPaidTrialCogsLoss({
+            refId: m.runId,
+            accountId: opts.principal,
+            cogsMicros: hopCogsMicros,
+            nowMs: currentNowMs(deps)
+          });
+        }
+      }
       if (redeemOut.degradeCandidate) {
         recordDegradedCandidate(deps.routerDb, {
           serviceId: hop.serviceId,
@@ -1922,6 +2091,15 @@ async function executeJob(
 
         if (m.billingMode === 'ledger' && m.usedZeroCogsTrial && fb.resaleTier?.toLowerCase() !== 'zero_cogs_public') {
           continue;
+        }
+        if (m.billingMode === 'ledger' && m.usedPaidTrial) {
+          const fbStaticAllowed = isPaidTrialCandidateAllowed({
+            url: fb.url,
+            capabilities: fb.capabilities,
+            supplyTier: fb.supplyTier ?? null,
+            resaleTier: fb.resaleTier ?? null
+          });
+          if (!fbStaticAllowed.allowed) continue;
         }
 
         const activeDegraded = loadActiveDegradedRoutesForService(deps.routerDb, fb.id, currentNowMs(deps));
@@ -2051,6 +2229,20 @@ async function executeJob(
             ) {
               continue;
             }
+            if (m.usedPaidTrial) {
+              const fbPaidCheck = evaluatePaidTrialEndpoint({
+                candidate: {
+                  url: fbCandidate.url,
+                  capabilities: fbCandidate.capabilities,
+                  supplyTier: fbCandidate.supplyTier ?? null,
+                  resaleTier: fbCandidate.resaleTier ?? null
+                },
+                paymentRequest: fbPr,
+                buyerPriceMicros: fbPriced.buyerPriceMicros,
+                cogsMicros: fbPriced.cogsMicros
+              });
+              if (!fbPaidCheck.allowed) continue;
+            }
             if (!(fbPriced.buyerPriceMicros <= reservedMicros && fbPriced.buyerPriceMicros <= effectiveMaxPriceMicros)) {
               continue;
             }
@@ -2140,6 +2332,14 @@ async function executeJob(
         });
         if (preFbPayKs.killed) {
           lastFailure = killSwitchMessage(preFbPayKs);
+          break;
+        }
+        if (
+          m.billingMode === 'ledger' &&
+          m.usedPaidTrial &&
+          deps.billingLedger.isDailyPaidTrialCapExceeded({ nowMs: currentNowMs(deps) })
+        ) {
+          lastFailure = 'TRIAL_DAILY_COGS_CAP_REACHED';
           break;
         }
 

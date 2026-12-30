@@ -13,6 +13,10 @@ import { createCredentials } from './credentials.js';
 import { createBilling } from './billing/stripe.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import {
+  createTrialFaucet,
+  type TrialSetupIntentStripeLike
+} from './billing/trial-faucet.js';
+import {
   buildRegistry,
   createAdapterRegistry,
   type SettlementAdapter,
@@ -38,7 +42,7 @@ import {
   revokeVerificationKey,
   revokeVerificationKeyForPrincipal
 } from './auth.js';
-import { AccountsError, createAccountsService } from './accounts.js';
+import { AccountsError, assertValidAccountId, createAccountsService } from './accounts.js';
 import { createRedisClient, type RedisClient } from './redis-client.js';
 import {
   HARD_MAX_DAILY_USD,
@@ -72,6 +76,7 @@ export interface RouterOverrides {
   registrationStripeImpl?: Parameters<typeof createRegistration>[1]['stripeImpl'];
   checkoutUrlFactory?: (principal: string) => Promise<string>; // legacy test seam
   setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
+  trialStripeImpl?: TrialSetupIntentStripeLike;
   backup?: BackupControllerOverrides;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
@@ -175,7 +180,11 @@ export function createRouterApp(
 } {
   const routerDb = openRouterDb(config.dataDir);
   const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
-  const billingLedger = overrides.billingLedger ?? createBillingLedger(routerDb);
+  const billingLedger =
+    overrides.billingLedger ??
+    createBillingLedger(routerDb, {
+      trialDailyCogsCapMicros: config.trialDailyCogsCapMicros
+    });
   if (
     overrides.billingLedger ||
     routerDb.prepare("SELECT 1 FROM billing_reservations WHERE status = 'pending' LIMIT 1").get()
@@ -629,10 +638,21 @@ export function createRouterApp(
     }
   });
 
+  const trialFaucet = createTrialFaucet(routerDb, {
+    billingLedger,
+    stripeLiveBillingEnabled: config.stripeLiveBillingEnabled,
+    stripeSecretKey: config.stripeSecretKey,
+    stripeImpl: overrides.trialStripeImpl,
+    trialDailyCogsCapUsd: config.trialDailyCogsCapUsd,
+    nowMs: overrides.nowMs
+  });
+
   const accountsService = createAccountsService(routerDb, {
     encryptionKeyHex: config.stateKeyHex,
     consolePublicUrl: config.consolePublicUrl,
     billingLedger,
+    trialFaucet,
+    stripeLiveBillingEnabled: config.stripeLiveBillingEnabled,
     nowMs: overrides.nowMs
   });
 
@@ -661,8 +681,52 @@ export function createRouterApp(
       const result = accountsService.oauthGithubLogin({
         github_id: body.github_id,
         github_login: body.github_login,
-        email: body.email
+        email: body.email,
+        github_profile: body.github_profile
       });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/trial/claim', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, async (req: Request, res: Response) => {
+    try {
+      const accountId = assertValidAccountId(String(req.params.accountId));
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const result = await trialFaucet.claimTrial(accountId, {
+        method: body.method,
+        setup_intent_id: body.setup_intent_id
+      });
+      if (!result.ok) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code,
+          error: result.error
+        });
+        return;
+      }
+      const account = accountsService.getAccountById(accountId);
+      res.json({
+        ok: true,
+        granted: result.granted,
+        idempotent: result.idempotent,
+        grant: result.grant,
+        balance: result.balance,
+        ...(account ? { account } : {})
+      });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/waitlist', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const accountId = assertValidAccountId(String(req.params.accountId));
+      const result = accountsService.joinWaitlist(accountId);
       res.json({ ok: true, ...result });
     } catch (err) {
       handleAccountsError(res, err);

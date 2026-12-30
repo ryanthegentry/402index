@@ -14,11 +14,13 @@ import {
   type MacaroonCaveat
 } from './macaroon.js';
 import type { BillingLedger, AccountBalance } from './billing/ledger.js';
+import { parseGithubProfile, type ParsedGithubProfile, type TrialFaucet } from './billing/trial-faucet.js';
 
 export type AccountsErrorCode =
   | 'INVALID_INPUT'
   | 'NOT_FOUND'
   | 'CONFLICT'
+  | 'LIVE_BILLING_ENABLED'
   | 'RATE_LIMITED'
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
@@ -54,8 +56,61 @@ export interface DeveloperAccount {
   email: string;
   github_id: string | null;
   github_login: string | null;
+  trial_granted_at_ms: number | null;
+  trial_grant_method: string | null;
+  waitlist_status: string | null;
+  waitlisted_at_ms: number | null;
+  github_created_at_ms: number | null;
+  github_public_repos: number | null;
+  github_public_gists: number | null;
+  github_has_public_events: boolean | null;
+  github_account_type: string | null;
+  github_eligibility_checked_at_ms: number | null;
   created_at_ms: number;
   updated_at_ms: number;
+}
+
+interface RawDeveloperAccountRow {
+  account_id: string;
+  email: string;
+  github_id: string | null;
+  github_login: string | null;
+  trial_granted_at_ms: number | null;
+  trial_grant_method: string | null;
+  waitlist_status: string | null;
+  waitlisted_at_ms: number | null;
+  github_created_at_ms: number | null;
+  github_public_repos: number | null;
+  github_public_gists: number | null;
+  github_has_public_events: number | null;
+  github_account_type: string | null;
+  github_eligibility_checked_at_ms: number | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+function toDeveloperAccount(row: RawDeveloperAccountRow): DeveloperAccount {
+  return {
+    account_id: row.account_id,
+    email: row.email,
+    github_id: row.github_id,
+    github_login: row.github_login,
+    trial_granted_at_ms: row.trial_granted_at_ms ?? null,
+    trial_grant_method: row.trial_grant_method ?? null,
+    waitlist_status: row.waitlist_status ?? null,
+    waitlisted_at_ms: row.waitlisted_at_ms ?? null,
+    github_created_at_ms: row.github_created_at_ms ?? null,
+    github_public_repos: row.github_public_repos ?? null,
+    github_public_gists: row.github_public_gists ?? null,
+    github_has_public_events:
+      row.github_has_public_events === null || row.github_has_public_events === undefined
+        ? null
+        : row.github_has_public_events === 1,
+    github_account_type: row.github_account_type ?? null,
+    github_eligibility_checked_at_ms: row.github_eligibility_checked_at_ms ?? null,
+    created_at_ms: row.created_at_ms,
+    updated_at_ms: row.updated_at_ms
+  };
 }
 
 export interface SerializedAccountBalance {
@@ -120,6 +175,8 @@ export interface AccountsServiceOptions {
   encryptionKeyHex: string;
   consolePublicUrl: string;
   billingLedger: BillingLedger;
+  trialFaucet?: TrialFaucet;
+  stripeLiveBillingEnabled?: boolean;
   nowMs?: () => number;
   sessionTtlMs?: number;
   magicLinkTtlMs?: number;
@@ -355,15 +412,14 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   const consolePublicUrl = opts.consolePublicUrl.replace(/\/+$/, '');
 
   // Prepared statements
-  const stmtFindAccountById = db.prepare(
-    'SELECT account_id, email, github_id, github_login, created_at_ms, updated_at_ms FROM accounts WHERE account_id = ?'
-  );
-  const stmtFindAccountByEmail = db.prepare(
-    'SELECT account_id, email, github_id, github_login, created_at_ms, updated_at_ms FROM accounts WHERE email = ?'
-  );
-  const stmtFindAccountByGithubId = db.prepare(
-    'SELECT account_id, email, github_id, github_login, created_at_ms, updated_at_ms FROM accounts WHERE github_id = ?'
-  );
+  const ACCOUNT_SELECT =
+    `account_id, email, github_id, github_login, trial_granted_at_ms, trial_grant_method,
+     waitlist_status, waitlisted_at_ms, github_created_at_ms, github_public_repos,
+     github_public_gists, github_has_public_events, github_account_type,
+     github_eligibility_checked_at_ms, created_at_ms, updated_at_ms`;
+  const stmtFindAccountById = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE account_id = ?`);
+  const stmtFindAccountByEmail = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE email = ?`);
+  const stmtFindAccountByGithubId = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE github_id = ?`);
   const stmtInsertAccount = db.prepare(
     `INSERT INTO accounts (account_id, email, github_id, github_login, created_at_ms, updated_at_ms)
      VALUES (?, ?, ?, ?, ?, ?)`
@@ -374,6 +430,24 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   );
   const stmtUpdateGithubLogin = db.prepare(
     `UPDATE accounts SET github_login = ?, updated_at_ms = ? WHERE account_id = ?`
+  );
+  const stmtUpdateGithubProfile = db.prepare(
+    `UPDATE accounts
+     SET github_created_at_ms = ?,
+         github_public_repos = ?,
+         github_public_gists = ?,
+         github_has_public_events = ?,
+         github_account_type = ?,
+         github_eligibility_checked_at_ms = ?,
+         updated_at_ms = ?
+     WHERE account_id = ?`
+  );
+  const stmtJoinWaitlist = db.prepare(
+    `UPDATE accounts
+     SET waitlist_status = 'waitlisted',
+         waitlisted_at_ms = COALESCE(waitlisted_at_ms, ?),
+         updated_at_ms = ?
+     WHERE account_id = ?`
   );
   const stmtInitAccountBalance = db.prepare(
     `INSERT OR IGNORE INTO account_balances (account_id, paid_micros, trial_paid_micros, trial_zero_cogs_micros)
@@ -395,7 +469,10 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   );
   const stmtResolveSession = db.prepare(
     `SELECT s.account_id, s.created_at_ms AS session_created_at_ms, s.expires_at_ms AS session_expires_at_ms,
-            a.email, a.github_id, a.github_login, a.created_at_ms, a.updated_at_ms
+            a.email, a.github_id, a.github_login, a.trial_granted_at_ms, a.trial_grant_method,
+            a.waitlist_status, a.waitlisted_at_ms, a.github_created_at_ms, a.github_public_repos,
+            a.github_public_gists, a.github_has_public_events, a.github_account_type,
+            a.github_eligibility_checked_at_ms, a.created_at_ms, a.updated_at_ms
      FROM account_sessions s
      INNER JOIN accounts a ON a.account_id = s.account_id
      WHERE s.session_hash = ? AND s.revoked_at_ms IS NULL AND s.expires_at_ms > ?`
@@ -522,33 +599,34 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   }
 
   function upsertAccountByEmailInTx(normalizedEmail: string, nowMs: number): DeveloperAccount {
-    const existing = stmtFindAccountByEmail.get(normalizedEmail) as DeveloperAccount | undefined;
+    const existing = stmtFindAccountByEmail.get(normalizedEmail) as RawDeveloperAccountRow | undefined;
     if (existing) {
       stmtInitAccountBalance.run(existing.account_id);
-      return existing;
+      return toDeveloperAccount(existing);
     }
     const accountId = `acct_${randomBytes(16).toString('hex')}`;
     stmtInsertAccount.run(accountId, normalizedEmail, null, null, nowMs, nowMs);
     stmtInitAccountBalance.run(accountId);
-    return {
-      account_id: accountId,
-      email: normalizedEmail,
-      github_id: null,
-      github_login: null,
-      created_at_ms: nowMs,
-      updated_at_ms: nowMs
-    };
+    const created = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow;
+    return toDeveloperAccount(created);
   }
 
   const upsertGithubAndCreateSessionTxn = db.transaction(
-    (githubId: string, githubLogin: string, normalizedEmail: string, nowMs: number) => {
-      let account = stmtFindAccountByGithubId.get(githubId) as DeveloperAccount | undefined;
-      if (account) {
-        stmtUpdateGithubLogin.run(githubLogin, nowMs, account.account_id);
-        stmtInitAccountBalance.run(account.account_id);
-        account = { ...account, github_login: githubLogin, updated_at_ms: nowMs };
+    (
+      githubId: string,
+      githubLogin: string,
+      normalizedEmail: string,
+      githubProfile: ParsedGithubProfile | null,
+      nowMs: number
+    ) => {
+      let accountId: string;
+      const existingByGh = stmtFindAccountByGithubId.get(githubId) as RawDeveloperAccountRow | undefined;
+      if (existingByGh) {
+        stmtUpdateGithubLogin.run(githubLogin, nowMs, existingByGh.account_id);
+        stmtInitAccountBalance.run(existingByGh.account_id);
+        accountId = existingByGh.account_id;
       } else {
-        const byEmail = stmtFindAccountByEmail.get(normalizedEmail) as DeveloperAccount | undefined;
+        const byEmail = stmtFindAccountByEmail.get(normalizedEmail) as RawDeveloperAccountRow | undefined;
         if (byEmail) {
           if (byEmail.github_id !== null && byEmail.github_id !== githubId) {
             throw new AccountsError(
@@ -566,38 +644,54 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
             );
           }
           stmtInitAccountBalance.run(byEmail.account_id);
-          account = {
-            ...byEmail,
-            github_id: githubId,
-            github_login: githubLogin,
-            updated_at_ms: nowMs
-          };
+          accountId = byEmail.account_id;
         } else {
-          const accountId = `acct_${randomBytes(16).toString('hex')}`;
+          accountId = `acct_${randomBytes(16).toString('hex')}`;
           stmtInsertAccount.run(accountId, normalizedEmail, githubId, githubLogin, nowMs, nowMs);
           stmtInitAccountBalance.run(accountId);
-          account = {
-            account_id: accountId,
-            email: normalizedEmail,
-            github_id: githubId,
-            github_login: githubLogin,
-            created_at_ms: nowMs,
-            updated_at_ms: nowMs
-          };
         }
       }
-      const session = createSessionInTx(account.account_id, nowMs);
-      return { account, session };
+
+      if (githubProfile !== null) {
+        stmtUpdateGithubProfile.run(
+          githubProfile.createdAtMs,
+          githubProfile.publicRepos,
+          githubProfile.publicGists,
+          githubProfile.hasPublicEvents,
+          githubProfile.accountType,
+          nowMs,
+          nowMs,
+          accountId
+        );
+      }
+
+      const freshAccount = toDeveloperAccount(stmtFindAccountById.get(accountId) as RawDeveloperAccountRow);
+      const session = createSessionInTx(accountId, nowMs);
+      return { account: freshAccount, session };
     }
   );
 
   const createSessionTxn = db.transaction((accountId: string, nowMs: number) => {
-    const account = stmtFindAccountById.get(accountId) as DeveloperAccount | undefined;
-    if (!account) {
+    const raw = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow | undefined;
+    if (!raw) {
       throw new AccountsError('NOT_FOUND', 404, 'Account not found');
     }
     const session = createSessionInTx(accountId, nowMs);
-    return { account, session };
+    return { account: toDeveloperAccount(raw), session };
+  });
+
+  const joinWaitlistTxn = db.transaction((accountId: string, nowMs: number) => {
+    const raw = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow | undefined;
+    if (!raw) {
+      throw new AccountsError('NOT_FOUND', 404, 'Account not found');
+    }
+    stmtJoinWaitlist.run(nowMs, nowMs, accountId);
+    const updated = toDeveloperAccount(stmtFindAccountById.get(accountId) as RawDeveloperAccountRow);
+    return {
+      account: updated,
+      waitlist_status: 'waitlisted' as const,
+      waitlisted_at_ms: updated.waitlisted_at_ms ?? nowMs
+    };
   });
 
   const createMagicLinkTxn = db.transaction((normalizedEmail: string, nowMs: number) => {
@@ -807,7 +901,12 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   }
 
   return {
-    oauthGithubLogin(input: { github_id: unknown; github_login: unknown; email: unknown }) {
+    oauthGithubLogin(input: {
+      github_id: unknown;
+      github_login: unknown;
+      email: unknown;
+      github_profile?: unknown;
+    }) {
       const githubId = typeof input.github_id === 'number'
         ? String(input.github_id)
         : typeof input.github_id === 'string'
@@ -821,33 +920,65 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
         throw new AccountsError('INVALID_INPUT', 400, 'github_login must be a non-empty string');
       }
       const normalizedEmail = normalizeEmail(input.email);
+      const githubProfile = parseGithubProfile(input.github_profile);
       const nowMs = currentNowMs();
-      const { account, session } = upsertGithubAndCreateSessionTxn.immediate(
+      const { account: initialAccount, session } = upsertGithubAndCreateSessionTxn.immediate(
         githubId,
         githubLogin,
         normalizedEmail,
+        githubProfile,
         nowMs
       );
+
+      let trialClaim = null;
+      if (opts.trialFaucet) {
+        try {
+          trialClaim = opts.trialFaucet.tryGrantGithubTrial(initialAccount.account_id, nowMs);
+        } catch {
+          trialClaim = null;
+        }
+      }
+
+      const freshRow = stmtFindAccountById.get(initialAccount.account_id) as RawDeveloperAccountRow | undefined;
+      const account = freshRow ? toDeveloperAccount(freshRow) : initialAccount;
       return {
         account,
         balance: getBalanceSerialized(account.account_id, nowMs),
-        session
+        session,
+        ...(trialClaim ? { trial_claim: trialClaim } : {})
       };
     },
 
     getAccountDashboard(accountId: string, historyLimit = 50) {
       const validId = assertValidAccountId(accountId);
-      const account = stmtFindAccountById.get(validId) as DeveloperAccount | undefined;
-      if (!account) {
+      const raw = stmtFindAccountById.get(validId) as RawDeveloperAccountRow | undefined;
+      if (!raw) {
         throw new AccountsError('NOT_FOUND', 404, 'Account not found');
       }
+      const account = toDeveloperAccount(raw);
       const nowMs = currentNowMs();
       return {
         account,
         balance: getBalanceSerialized(validId, nowMs),
+        trial: opts.trialFaucet ? opts.trialFaucet.getAccountTrialStatus(validId, nowMs) : null,
+        stripe_live_billing_enabled: Boolean(opts.stripeLiveBillingEnabled),
         keys: listKeys(validId),
         history: getAccountHistory(validId, historyLimit)
       };
+    },
+
+    joinWaitlist(accountId: string) {
+      const validId = assertValidAccountId(accountId);
+      if (opts.stripeLiveBillingEnabled === true) {
+        throw new AccountsError('LIVE_BILLING_ENABLED', 409, 'Live USD billing is already enabled');
+      }
+      return joinWaitlistTxn.immediate(validId, currentNowMs());
+    },
+
+    getAccountById(accountId: string): DeveloperAccount | null {
+      const validId = assertValidAccountId(accountId);
+      const raw = stmtFindAccountById.get(validId) as RawDeveloperAccountRow | undefined;
+      return raw ? toDeveloperAccount(raw) : null;
     },
 
     createSession(accountId: string) {
@@ -868,19 +999,12 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       const nowMs = currentNowMs();
       const hash = sha256Hex(rawToken.trim());
       const row = stmtResolveSession.get(hash, nowMs) as
-        | (DeveloperAccount & { session_created_at_ms: number; session_expires_at_ms: number })
+        | (RawDeveloperAccountRow & { session_created_at_ms: number; session_expires_at_ms: number })
         | undefined;
       if (!row) {
         throw new AccountsError('UNAUTHORIZED', 401, 'Session is invalid or expired');
       }
-      const account: DeveloperAccount = {
-        account_id: row.account_id,
-        email: row.email,
-        github_id: row.github_id,
-        github_login: row.github_login,
-        created_at_ms: row.created_at_ms,
-        updated_at_ms: row.updated_at_ms
-      };
+      const account = toDeveloperAccount(row);
       return {
         account,
         balance: getBalanceSerialized(account.account_id, nowMs),

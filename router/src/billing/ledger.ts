@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 
 export type LedgerErrorCode =
   | 'INSUFFICIENT_BALANCE'
+  | 'TRIAL_DAILY_COGS_CAP_REACHED'
   | 'INVALID_AMOUNT'
   | 'IDEMPOTENCY_CONFLICT'
   | 'RESERVATION_NOT_FOUND'
@@ -28,6 +29,27 @@ const VALID_CREDIT_KINDS = new Set<string>(['trial_grant', 'plan_allowance', 'cr
 const VALID_BUCKETS = new Set<string>(['paid', 'zero_cogs_trial', 'paid_trial']);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const DEFAULT_REAP_BATCH_SIZE = 100;
+const MS_PER_UTC_DAY = 86_400_000;
+
+export function utcDayBoundsMs(nowMs: number): { utcDayStartMs: number; utcDayEndMs: number } {
+  const utcDayStartMs = Math.floor(nowMs / MS_PER_UTC_DAY) * MS_PER_UTC_DAY;
+  return { utcDayStartMs, utcDayEndMs: utcDayStartMs + MS_PER_UTC_DAY };
+}
+
+export interface CreateBillingLedgerOptions {
+  trialDailyCogsCapMicros?: number | null;
+}
+
+export interface DailyPaidTrialCogsStatus {
+  utcDayStartMs: number;
+  utcDayEndMs: number;
+  pendingMicros: number;
+  committedMicros: number;
+  lossMicros: number;
+  usedMicros: number;
+  capMicros: number | null;
+  capReached: boolean;
+}
 
 export interface AccountBalance {
   accountId: string;
@@ -70,6 +92,8 @@ export interface ReserveFundsParams {
   amountMicros: number;
   refId: string;
   allowZeroCogsTrial: boolean;
+  allowPaidTrial?: boolean;
+  dailyPaidTrialCapMicros?: number | null;
   ttlMs: number;
   nowMs?: number;
 }
@@ -83,7 +107,9 @@ export interface LedgerReservation {
   trialPaidDebitedMicros: number;
   trialZeroCogsDebitedMicros: number;
   allowZeroCogsTrial: boolean;
+  allowPaidTrial: boolean;
   usedZeroCogsTrial: boolean;
+  usedPaidTrial: boolean;
   expiresAtMs: number;
   idempotent: boolean;
 }
@@ -156,6 +182,8 @@ interface ReservationRow {
   trial_paid_debited_micros: number;
   trial_zero_cogs_debited_micros: number;
   allow_zero_cogs_trial: number;
+  allow_paid_trial: number;
+  trial_paid_committed_micros: number | null;
   created_at_ms: number;
   expires_at_ms: number;
   finalized_at_ms: number | null;
@@ -212,7 +240,12 @@ function toAccountBalance(row: AccountBalanceRow): AccountBalance {
   };
 }
 
-export function createBillingLedger(db: Database) {
+export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOptions) {
+  const defaultDailyPaidTrialCapMicros: number | null =
+    opts?.trialDailyCogsCapMicros === undefined || opts.trialDailyCogsCapMicros === null
+      ? null
+      : validateNonNegativeSafeInt(opts.trialDailyCogsCapMicros, 'trialDailyCogsCapMicros');
+
   const stmtHasAccount = db.prepare('SELECT 1 AS present FROM account_balances WHERE account_id = ?');
   const stmtGetBalance = db.prepare(
     'SELECT account_id, paid_micros, trial_paid_micros, trial_zero_cogs_micros FROM account_balances WHERE account_id = ?'
@@ -242,8 +275,9 @@ export function createBillingLedger(db: Database) {
     `INSERT INTO billing_reservations
       (ref_id, account_id, status, reserved_micros, actual_micros,
        paid_debited_micros, trial_paid_debited_micros, trial_zero_cogs_debited_micros,
-       allow_zero_cogs_trial, created_at_ms, expires_at_ms, finalized_at_ms)
-     VALUES (?, ?, 'pending', ?, NULL, ?, ?, ?, ?, ?, ?, NULL)`
+       allow_zero_cogs_trial, allow_paid_trial, trial_paid_committed_micros,
+       created_at_ms, expires_at_ms, finalized_at_ms)
+     VALUES (?, ?, 'pending', ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)`
   );
   const stmtSelectExpiredAll = db.prepare(
     `SELECT * FROM billing_reservations
@@ -257,6 +291,38 @@ export function createBillingLedger(db: Database) {
      ORDER BY expires_at_ms ASC, ref_id ASC
      LIMIT ?`
   );
+  const stmtSelectExpiredPaidTrialAll = db.prepare(
+    `SELECT * FROM billing_reservations
+     WHERE status = 'pending' AND trial_paid_debited_micros > 0 AND expires_at_ms <= ?
+     ORDER BY expires_at_ms ASC, ref_id ASC
+     LIMIT ?`
+  );
+  const stmtSumPendingPaidTrialToday = db.prepare(
+    `SELECT COALESCE(SUM(trial_paid_debited_micros), 0) AS total
+     FROM billing_reservations
+     WHERE status = 'pending'
+       AND trial_paid_debited_micros > 0
+       AND expires_at_ms > ?
+       AND created_at_ms >= ?
+       AND created_at_ms < ?`
+  );
+  const stmtSumCommittedPaidTrialToday = db.prepare(
+    `SELECT COALESCE(SUM(COALESCE(trial_paid_committed_micros, trial_paid_debited_micros)), 0) AS total
+     FROM billing_reservations
+     WHERE status = 'committed'
+       AND trial_paid_debited_micros > 0
+       AND finalized_at_ms >= ?
+       AND finalized_at_ms < ?`
+  );
+  const stmtSumPaidTrialLossesToday = db.prepare(
+    `SELECT COALESCE(SUM(cogs_micros), 0) AS total
+     FROM trial_paid_cogs_losses
+     WHERE recorded_at_ms >= ? AND recorded_at_ms < ?`
+  );
+  const stmtInsertPaidTrialLoss = db.prepare(
+    `INSERT INTO trial_paid_cogs_losses (ref_id, account_id, cogs_micros, recorded_at_ms)
+     VALUES (?, ?, ?, ?)`
+  );
   const stmtMarkExpired = db.prepare(
     `UPDATE billing_reservations
      SET status = 'expired', finalized_at_ms = ?
@@ -269,7 +335,7 @@ export function createBillingLedger(db: Database) {
   );
   const stmtMarkCommitted = db.prepare(
     `UPDATE billing_reservations
-     SET status = 'committed', actual_micros = ?, finalized_at_ms = ?
+     SET status = 'committed', actual_micros = ?, trial_paid_committed_micros = ?, finalized_at_ms = ?
      WHERE ref_id = ? AND status = 'pending'`
   );
   const stmtExtendReservation = db.prepare(
@@ -340,6 +406,59 @@ export function createBillingLedger(db: Database) {
       if (reapedCount < DEFAULT_REAP_BATCH_SIZE) break;
     }
   }
+
+  function reapAllExpiredPaidTrialInTx(nowMs: number): void {
+    while (true) {
+      const rows = stmtSelectExpiredPaidTrialAll.all(nowMs, DEFAULT_REAP_BATCH_SIZE) as ReservationRow[];
+      let reapedCount = 0;
+      for (const row of rows) {
+        if (expireSingleReservationInTx(row, nowMs)) reapedCount += 1;
+      }
+      if (rows.length < DEFAULT_REAP_BATCH_SIZE || reapedCount === 0) break;
+    }
+  }
+
+  function computeDailyPaidTrialStatusInTx(nowMs: number, capMicros: number | null): DailyPaidTrialCogsStatus {
+    const { utcDayStartMs, utcDayEndMs } = utcDayBoundsMs(nowMs);
+    const pendingMicros = (
+      stmtSumPendingPaidTrialToday.get(nowMs, utcDayStartMs, utcDayEndMs) as { total: number }
+    ).total;
+    const committedMicros = (
+      stmtSumCommittedPaidTrialToday.get(utcDayStartMs, utcDayEndMs) as { total: number }
+    ).total;
+    const lossMicros = (
+      stmtSumPaidTrialLossesToday.get(utcDayStartMs, utcDayEndMs) as { total: number }
+    ).total;
+    const usedMicros = safeAdd(
+      pendingMicros,
+      safeAdd(committedMicros, lossMicros, 'daily paid trial used'),
+      'daily paid trial used'
+    );
+    const capReached = capMicros !== null && (capMicros === 0 || usedMicros >= capMicros);
+    return {
+      utcDayStartMs,
+      utcDayEndMs,
+      pendingMicros,
+      committedMicros,
+      lossMicros,
+      usedMicros,
+      capMicros,
+      capReached
+    };
+  }
+
+  const getDailyPaidTrialStatusTxn = db.transaction(
+    (nowMs: number, capMicros: number | null): DailyPaidTrialCogsStatus => {
+      reapAllExpiredPaidTrialInTx(nowMs);
+      return computeDailyPaidTrialStatusInTx(nowMs, capMicros);
+    }
+  );
+
+  const recordPaidTrialLossTxn = db.transaction(
+    (refId: string, accountId: string, cogsMicros: number, nowMs: number): void => {
+      stmtInsertPaidTrialLoss.run(refId, accountId, cogsMicros, nowMs);
+    }
+  );
 
   const reapBatchTxn = db.transaction((nowMs: number, accountId: string | undefined, batchSize: number) =>
     reapBatchInTx(nowMs, accountId, batchSize)
@@ -431,10 +550,15 @@ export function createBillingLedger(db: Database) {
       amountMicros: number,
       refId: string,
       allowZeroCogsTrial: boolean,
+      allowPaidTrial: boolean,
+      effectiveCapMicros: number | null,
       ttlMs: number,
       nowMs: number
     ): LedgerReservation => {
       reapAllForAccountInTx(accountId, nowMs);
+      if (allowPaidTrial && effectiveCapMicros !== null) {
+        reapAllExpiredPaidTrialInTx(nowMs);
+      }
 
       const existingRes = stmtGetReservation.get(refId) as ReservationRow | undefined;
       if (existingRes) {
@@ -443,7 +567,8 @@ export function createBillingLedger(db: Database) {
           existingRes.expires_at_ms > nowMs &&
           existingRes.account_id === accountId &&
           existingRes.reserved_micros === amountMicros &&
-          (existingRes.allow_zero_cogs_trial === 1) === allowZeroCogsTrial
+          (existingRes.allow_zero_cogs_trial === 1) === allowZeroCogsTrial &&
+          (existingRes.allow_paid_trial === 1) === allowPaidTrial
         ) {
           return {
             refId: existingRes.ref_id,
@@ -454,7 +579,9 @@ export function createBillingLedger(db: Database) {
             trialPaidDebitedMicros: existingRes.trial_paid_debited_micros,
             trialZeroCogsDebitedMicros: existingRes.trial_zero_cogs_debited_micros,
             allowZeroCogsTrial,
+            allowPaidTrial,
             usedZeroCogsTrial: existingRes.trial_zero_cogs_debited_micros > 0,
+            usedPaidTrial: existingRes.trial_paid_debited_micros > 0,
             expiresAtMs: existingRes.expires_at_ms,
             idempotent: true
           };
@@ -481,11 +608,52 @@ export function createBillingLedger(db: Database) {
         trialZeroDebited = Math.min(bal.trial_zero_cogs_micros, remaining);
         remaining -= trialZeroDebited;
       }
-      trialPaidDebited = Math.min(bal.trial_paid_micros, remaining);
-      remaining -= trialPaidDebited;
 
-      paidDebited = Math.min(bal.paid_micros, remaining);
-      remaining -= paidDebited;
+      if (remaining > 0) {
+        if (!allowPaidTrial) {
+          paidDebited = Math.min(bal.paid_micros, remaining);
+          remaining -= paidDebited;
+        } else {
+          // Verify eligible balance affordability first so genuine exhaustion is
+          // never misclassified as TRIAL_DAILY_COGS_CAP_REACHED.
+          if (BigInt(bal.trial_paid_micros) + BigInt(bal.paid_micros) < BigInt(remaining)) {
+            throw new LedgerError(
+              'INSUFFICIENT_BALANCE',
+              `account "${accountId}" has insufficient eligible balance for ${amountMicros} micros`
+            );
+          }
+
+          const potentialTrialPaid = Math.min(bal.trial_paid_micros, remaining);
+          if (potentialTrialPaid > 0 && effectiveCapMicros !== null) {
+            const dailyStatus = computeDailyPaidTrialStatusInTx(nowMs, effectiveCapMicros);
+            const wouldExceed =
+              effectiveCapMicros === 0 ||
+              BigInt(dailyStatus.usedMicros) + BigInt(potentialTrialPaid) > BigInt(effectiveCapMicros);
+            if (wouldExceed) {
+              if (bal.paid_micros >= remaining) {
+                trialPaidDebited = 0;
+                paidDebited = remaining;
+                remaining = 0;
+              } else {
+                throw new LedgerError(
+                  'TRIAL_DAILY_COGS_CAP_REACHED',
+                  `daily paid-trial COGS cap reached for UTC day (${dailyStatus.usedMicros}/${effectiveCapMicros} micros)`
+                );
+              }
+            } else {
+              trialPaidDebited = potentialTrialPaid;
+              remaining -= trialPaidDebited;
+              paidDebited = Math.min(bal.paid_micros, remaining);
+              remaining -= paidDebited;
+            }
+          } else {
+            trialPaidDebited = potentialTrialPaid;
+            remaining -= trialPaidDebited;
+            paidDebited = Math.min(bal.paid_micros, remaining);
+            remaining -= paidDebited;
+          }
+        }
+      }
 
       if (remaining > 0) {
         throw new LedgerError(
@@ -507,6 +675,7 @@ export function createBillingLedger(db: Database) {
         trialPaidDebited,
         trialZeroDebited,
         allowZeroCogsTrial ? 1 : 0,
+        allowPaidTrial ? 1 : 0,
         nowMs,
         expiresAtMs
       );
@@ -531,7 +700,9 @@ export function createBillingLedger(db: Database) {
         trialPaidDebitedMicros: trialPaidDebited,
         trialZeroCogsDebitedMicros: trialZeroDebited,
         allowZeroCogsTrial,
+        allowPaidTrial,
         usedZeroCogsTrial: trialZeroDebited > 0,
+        usedPaidTrial: trialPaidDebited > 0,
         expiresAtMs,
         idempotent: false
       };
@@ -662,7 +833,8 @@ export function createBillingLedger(db: Database) {
         stmtUpdateBalances.run(nextPaid, nextTrialPaid, nextTrialZero, row.account_id);
       }
 
-      stmtMarkCommitted.run(actualMicros, nowMs, refId);
+      const trialPaidCommitted = row.trial_paid_debited_micros - trialPaidRefund;
+      stmtMarkCommitted.run(actualMicros, trialPaidCommitted, nowMs, refId);
 
       if (unusedMicros === 0) {
         const firstDebitedBucket: LedgerBucket =
@@ -782,14 +954,55 @@ export function createBillingLedger(db: Database) {
       if (typeof params.allowZeroCogsTrial !== 'boolean') {
         throw new LedgerError('INVALID_AMOUNT', 'allowZeroCogsTrial must be a boolean');
       }
+      const allowPaidTrial = params.allowPaidTrial === undefined ? true : params.allowPaidTrial;
+      if (typeof allowPaidTrial !== 'boolean') {
+        throw new LedgerError('INVALID_AMOUNT', 'allowPaidTrial must be a boolean');
+      }
+      const effectiveCapMicros =
+        params.dailyPaidTrialCapMicros === undefined
+          ? defaultDailyPaidTrialCapMicros
+          : params.dailyPaidTrialCapMicros === null
+            ? null
+            : validateNonNegativeSafeInt(params.dailyPaidTrialCapMicros, 'dailyPaidTrialCapMicros');
       return reserveFundsTxn.immediate(
         accountId,
         amountMicros,
         refId,
         params.allowZeroCogsTrial,
+        allowPaidTrial,
+        effectiveCapMicros,
         ttlMs,
         nowMs
       );
+    },
+
+    recordPaidTrialCogsLoss(params: {
+      refId: string;
+      accountId: string;
+      cogsMicros: number;
+      nowMs?: number;
+    }): void {
+      const refId = validateNonEmptyString(params.refId, 'refId');
+      const accountId = validateNonEmptyString(params.accountId, 'accountId');
+      const cogsMicros = validatePositiveSafeInt(params.cogsMicros, 'cogsMicros');
+      const nowMs = resolveNowMs(params.nowMs);
+      recordPaidTrialLossTxn.immediate(refId, accountId, cogsMicros, nowMs);
+    },
+
+    getDailyPaidTrialCogsStatus(opts?: { nowMs?: number; capMicros?: number | null }): DailyPaidTrialCogsStatus {
+      const nowMs = resolveNowMs(opts?.nowMs);
+      const capMicros =
+        opts?.capMicros === undefined
+          ? defaultDailyPaidTrialCapMicros
+          : opts.capMicros === null
+            ? null
+            : validateNonNegativeSafeInt(opts.capMicros, 'capMicros');
+      return getDailyPaidTrialStatusTxn.immediate(nowMs, capMicros);
+    },
+
+    isDailyPaidTrialCapExceeded(opts?: { nowMs?: number; capMicros?: number | null }): boolean {
+      const status = this.getDailyPaidTrialCogsStatus(opts);
+      return status.capReached;
     },
 
     extendReservation(params: ExtendLedgerReservationParams): ExtendedLedgerReservation {
