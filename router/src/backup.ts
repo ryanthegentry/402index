@@ -56,7 +56,8 @@ const SECRET_ENV_KEYS = [
   'ROUTER_STATE_KEY',
   'STRIPE_SECRET_KEY',
   'GOLEM_HTTP_API_KEY',
-  'REDIS_URL'
+  'REDIS_URL',
+  'ROUTER_RECEIPT_SIGNING_KEY'
 ] as const;
 
 const REMOTE_REPO_SCHEME = /^(?:s3|sftp|rest|b2|azure|gs|rclone|https?):/i;
@@ -313,6 +314,29 @@ function addRedisUrlRedactionTokens(redisUrl: unknown, secretValues: Set<string>
   }
 }
 
+function addPemRedactionTokens(raw: unknown, secretValues: Set<string>): void {
+  if (typeof raw !== 'string') return;
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  const normalized = trimmed.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\r\n/g, '\n');
+  addSecretToken(secretValues, normalized, 1);
+  addSecretToken(secretValues, normalized.replace(/\n/g, '\\n'), 1);
+  addSecretToken(secretValues, normalized.replace(/\n+/g, ' '), 1);
+  const bodyLines: string[] = [];
+  for (const line of normalized.split('\n')) {
+    const clean = line.trim();
+    if (!clean || clean.startsWith('-----')) continue;
+    bodyLines.push(clean);
+    if (clean.length >= 8) {
+      addSecretToken(secretValues, clean, 8);
+    }
+  }
+  const joinedBody = bodyLines.join('');
+  if (joinedBody.length >= 8) {
+    addSecretToken(secretValues, joinedBody, 8);
+  }
+}
+
 export function sanitizeBackupText(
   input: unknown,
   env: Record<string, string | undefined> = {},
@@ -330,6 +354,7 @@ export function sanitizeBackupText(
   }
   addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues);
   addRedisUrlRedactionTokens(source.REDIS_URL, secretValues);
+  addPemRedactionTokens(source.ROUTER_RECEIPT_SIGNING_KEY, secretValues);
 
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length);
   for (const secret of sortedSecrets) {
@@ -376,7 +401,8 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     ROUTER_STATE_KEY: config.stateKeyHex,
     STRIPE_SECRET_KEY: config.stripeSecretKey,
     GOLEM_HTTP_API_KEY: config.golemHttpApiKey,
-    REDIS_URL: config.redisUrl
+    REDIS_URL: config.redisUrl,
+    ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey
   };
 }
 
