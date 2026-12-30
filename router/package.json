@@ -16,10 +16,12 @@
     "@modelcontextprotocol/express": "^2.0.0",
     "@modelcontextprotocol/node": "^2.0.0",
     "@modelcontextprotocol/server": "^2.0.0",
+    "@privy-io/node": "^0.43.0",
     "better-sqlite3": "^12.10.0",
     "express": "^5.2.1",
     "light-bolt11-decoder": "^3.2.0",
     "stripe": "^18",
+    "viem": "^2.58.16",
     "zod": "^4"
   },
   "devDependencies": {

@@ -33,6 +33,15 @@ export interface BackupConfig {
   pathEnv: string;
 }
 
+export interface PrivyConfig {
+  appId: string;
+  appSecret: string;
+  authorizationKey: string;
+  baseWalletId: string;
+  tempoWalletId: string;
+  timeoutMs: number;
+}
+
 export interface RouterConfig {
   port: number;
   dataDir: string;
@@ -88,6 +97,8 @@ export interface RouterConfig {
   receiptSigningKey: string;
   // Automated restic backup + weekly verify configuration
   backup: BackupConfig;
+  // Optional Privy server-wallet signer configuration (Base + Tempo)
+  privy: PrivyConfig;
 }
 
 const DEFAULT_INDEX_API_BASE = 'https://402index.io/api/v1';
@@ -96,6 +107,8 @@ const DEFAULT_MAX_DAILY_REFUND_USD = 25;
 const DEFAULT_RESERVATION_TTL_MS = 300_000;
 const MAX_DAILY_REFUND_USD_CEILING = 2000;
 const MAX_RESERVATION_TTL_MS = 86_400_000;
+export const DEFAULT_PRIVY_SIGNER_TIMEOUT_MS = 20_000;
+export const MAX_PRIVY_SIGNER_TIMEOUT_MS = 120_000;
 
 function parseRedisUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -163,6 +176,22 @@ function parseIndexApiBase(raw: string | undefined): string {
     throw new Error(`ROUTER_INDEX_API_BASE must use http: or https: scheme (got "${parsed.protocol}")`);
   }
   return cleaned;
+}
+
+export function loadPrivyConfig(env: NodeJS.ProcessEnv = process.env): PrivyConfig {
+  return {
+    appId: (env.PRIVY_APP_ID ?? '').trim(),
+    appSecret: (env.PRIVY_APP_SECRET ?? '').trim(),
+    authorizationKey: (env.PRIVY_AUTHORIZATION_KEY ?? '').trim(),
+    baseWalletId: (env.PRIVY_BASE_WALLET_ID ?? '').trim(),
+    tempoWalletId: (env.PRIVY_TEMPO_WALLET_ID ?? '').trim(),
+    timeoutMs: parseStrictPositiveInt(
+      env.PRIVY_SIGNER_TIMEOUT_MS,
+      'PRIVY_SIGNER_TIMEOUT_MS',
+      DEFAULT_PRIVY_SIGNER_TIMEOUT_MS,
+      MAX_PRIVY_SIGNER_TIMEOUT_MS
+    )
+  };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
@@ -235,6 +264,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     pathEnv: env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
   };
 
+  const privy = loadPrivyConfig(env);
+
   return {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
     dataDir: env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data'),
@@ -280,6 +311,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     ),
     receiptsEnabled,
     receiptSigningKey,
-    backup
+    backup,
+    privy
   };
 }
