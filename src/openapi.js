@@ -605,7 +605,7 @@ export const openapiSpec = {
         operationId: 'listOpportunities',
         tags: ['Discovery'],
         parameters: [
-          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402'] }, description: 'Filter opportunities by protocol' },
+          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP'] }, description: 'Filter opportunities by protocol' },
         ],
         responses: {
           '200': {
@@ -1448,6 +1448,7 @@ export const openapiSpec = {
             properties: {
               L402: { type: 'integer' },
               x402: { type: 'integer' },
+              MPP: { type: 'integer' },
             },
           },
           provider_count: { type: 'integer' },

@@ -21,6 +21,7 @@ import { runJob } from './util/diag.js'
 import { runExclusive, isJobRunning, asPromise, abortJob } from './services/job-lock.js'
 import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
 import { startOutcomesSyncScheduler, stopOutcomesSyncScheduler } from './services/outcomes-sync.js'
+import { stopStatsCaches } from './services/stats-cache.js'
 import {
   startGraphSyncScheduler,
   stopGraphSyncScheduler,
@@ -453,6 +454,7 @@ export function shutdown(
 
   console.log(`[scheduler] ${signal} received, shutting down gracefully...`)
   resetDerivedRefresh()
+  stopStatsCaches()
   stopHealthScheduler()
   requestHealthAbort()
   requestBazaarAbort()

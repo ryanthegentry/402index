@@ -10,13 +10,14 @@ const TYPE_LABELS = {
 
 const TYPE_DESCRIPTIONS = {
   gap: 'Categories with many endpoints but few healthy ones.',
-  protocol_gap: 'Categories missing L402 or x402 coverage.',
+  protocol_gap: 'Categories missing L402, x402, or MPP coverage.',
   single_provider: 'Categories dependent on a single provider.',
   failing: 'Categories with multiple down endpoints.',
 }
 
 function opportunityCard(opp) {
-  const protoCoverage = `L402: ${opp.protocol_coverage.L402} | x402: ${opp.protocol_coverage.x402}`
+  const cov = opp.protocol_coverage || {}
+  const protoCoverage = `L402: ${cov.L402 ?? 0} | x402: ${cov.x402 ?? 0} | MPP: ${cov.MPP ?? 0}`
   return `
     <div class="opportunity-card">
       <div class="opp-category">${escapeHtml(opp.category)}</div>
@@ -57,6 +58,7 @@ export function opportunitiesPage({ opportunities, protocol }) {
             <option value="">All</option>
             <option value="L402"${protocol === 'L402' ? ' selected' : ''}>L402</option>
             <option value="x402"${protocol === 'x402' ? ' selected' : ''}>x402</option>
+            <option value="MPP"${protocol === 'MPP' ? ' selected' : ''}>MPP</option>
           </select>
         </label>
       </form>
