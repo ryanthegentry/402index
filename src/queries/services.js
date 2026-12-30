@@ -387,6 +387,16 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
 }
 
 /**
+ * Convert Euclidean L2 distance between unit-length vectors to cosine similarity.
+ * For ||a|| = ||b|| = 1: d² = 2 - 2·cos(θ) ⇒ cos(θ) = 1 - d²/2.
+ * Fails closed to -1 on non-number, non-finite, or negative inputs.
+ */
+export function l2DistanceToCosineSimilarity(d) {
+  if (typeof d !== 'number' || !Number.isFinite(d) || d < 0) return -1
+  return Math.max(-1, Math.min(1, 1 - (d * d) / 2))
+}
+
+/**
  * Build a 5-tier hybrid re-rank comparator.
  * Pure function — no DB access, no side effects.
  */
@@ -508,6 +518,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   // ─── Get cosine scores from embeddings ─────────────────────────────────
   let semanticScores = new Map() // service_id → cosine score
   let vecDegraded = null
+  let vecRowCount = 0
   const K = Math.max(50, limit) // top-K semantic window; semantic_cap = true when saturated
 
   // better-sqlite3 is synchronous. The old code raced the query against a
@@ -523,6 +534,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
         `SELECT service_id, distance FROM vec_service_embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?`
       ).all(blob, K)
       const elapsed = Date.now() - started
+      vecRowCount = rows.length
 
       if (rows.length === 0) {
         // Separate "index not populated yet" from "no neighbours for this query".
@@ -532,8 +544,10 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
       }
 
       for (const row of rows) {
-        // sqlite-vec returns distance (lower = more similar), convert to similarity
-        semanticScores.set(row.service_id, 1 - row.distance)
+        // vec0 uses default L2 distance; skip corrupt non-finite/negative rows
+        // (e.g. NaN vectors produce distance: null) before converting to cosine.
+        if (typeof row.distance !== 'number' || !Number.isFinite(row.distance) || row.distance < 0) continue
+        semanticScores.set(row.service_id, l2DistanceToCosineSimilarity(row.distance))
       }
 
       // A slow-but-complete scan still produced correct results, so it is logged
@@ -637,7 +651,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   const paged = allCandidates.slice(offset, offset + limit)
   enrichApiServiceRows(db, paged, columns, hasGraphScores)
   // semantic_cap is true only when the sqlite-vec ANN query saturated its K budget.
-  // JS-fallback never truncates (loads all embeddings), so semantic_cap is always false in that path.
-  const vecTruncated = SQLITE_VEC_AVAILABLE && semanticScores.size === K
+  // Measure against raw KNN rows returned so skipped corrupt rows don't hide saturation.
+  const vecTruncated = SQLITE_VEC_AVAILABLE && vecRowCount === K
   return { services: paged, total, limit, offset, degradedReason: null, semantic_cap: vecTruncated }
 }
