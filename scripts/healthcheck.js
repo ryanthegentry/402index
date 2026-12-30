@@ -2,8 +2,8 @@
 import { runHealthChecks } from '../src/health/checker.js'
 
 async function main() {
-  await runHealthChecks()
-  process.exit(0)
+  const result = await runHealthChecks()
+  process.exit(result?.aborted ? 1 : 0)
 }
 
 main().catch(err => {
