@@ -77,6 +77,12 @@ export interface ParsedUpstreamResponseMeta {
   url: string;
 }
 
+export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown> {
+  ttlMs: number;
+  parseDataset: (response: ParsedUpstreamResponseMeta, bodyText: string) => unknown;
+  queryDataset: (dataset: unknown, params: TParams) => TResult;
+}
+
 export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown> {
   slug: string;
   name: string;
@@ -96,7 +102,9 @@ export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown> {
   maxRedirects?: number;
   timeoutMs?: number;
   buildRequest: (params: TParams) => BuiltUpstreamRequest;
+  prepareFetch?: (req: BuiltUpstreamRequest, params?: TParams) => BuiltUpstreamRequest;
   parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string, params?: TParams) => TResult;
+  datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
 }
 
 export interface VendorRegistry {
@@ -194,8 +202,35 @@ function validateWrapperSpec(spec: unknown): asserts spec is ZeroCogsWrapperSpec
   if (typeof s.buildRequest !== 'function') {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": buildRequest must be a function`);
   }
+  if (s.prepareFetch !== undefined && typeof s.prepareFetch !== 'function') {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": prepareFetch must be a function`);
+  }
   if (typeof s.parseResponse !== 'function') {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": parseResponse must be a function`);
+  }
+  if (s.datasetCache !== undefined) {
+    if (!isPlainObject(s.datasetCache)) {
+      throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": datasetCache must be a plain object`);
+    }
+    const dc = s.datasetCache as Record<string, unknown>;
+    if (typeof dc.ttlMs !== 'number' || !Number.isFinite(dc.ttlMs) || dc.ttlMs <= 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": datasetCache.ttlMs must be a positive finite number`
+      );
+    }
+    if (typeof dc.parseDataset !== 'function') {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": datasetCache.parseDataset must be a function`
+      );
+    }
+    if (typeof dc.queryDataset !== 'function') {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": datasetCache.queryDataset must be a function`
+      );
+    }
   }
 
   if (!isPlainObject(s.rateLimit)) {
@@ -399,7 +434,6 @@ export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): Upst
             signal.addEventListener('abort', onAbort, { once: true });
           }
           const timer = setTimeout(() => finish(), waitMs);
-          timer.unref?.();
         });
       } finally {
         bucket.queued = Math.max(0, bucket.queued - 1);
@@ -439,17 +473,11 @@ export function buildCacheKey(params: {
     }
   }
 
-  if (params.params !== undefined) {
-    return JSON.stringify([
-      params.slug,
-      params.method.toUpperCase(),
-      normalizedUrl,
-      canonicalBody,
-      canonicalJson(params.params)
-    ]);
+  const tuple = [params.slug, params.method.toUpperCase(), normalizedUrl, canonicalBody];
+  if (params.params !== undefined && params.params !== null) {
+    tuple.push(canonicalJson(params.params));
   }
-
-  return JSON.stringify([params.slug, params.method.toUpperCase(), normalizedUrl, canonicalBody]);
+  return JSON.stringify(tuple);
 }
 
 interface CacheEntry {

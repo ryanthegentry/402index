@@ -42,6 +42,7 @@ export interface RedeemJob {
   credential: string;
   headers?: Record<string, string> | null;
   wrapper_params?: Record<string, unknown> | null;
+  params?: Record<string, unknown> | null;
 }
 
 export interface BuildRoutesOptions {
@@ -50,6 +51,7 @@ export interface BuildRoutesOptions {
   resolveDns?: ResolveDnsFn;
   cache?: VendorCache;
   rateLimiter?: UpstreamRateLimiter;
+  nowMs?: () => number;
 }
 
 export interface Route {
@@ -68,7 +70,8 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
       fetchImpl: opts?.fetchImpl,
       resolveDns: opts?.resolveDns,
       cache: opts?.cache,
-      rateLimiter: opts?.rateLimiter
+      rateLimiter: opts?.rateLimiter,
+      nowMs: opts?.nowMs
     })
 };
 

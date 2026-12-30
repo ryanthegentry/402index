@@ -178,7 +178,8 @@ export function createRouterApp(
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry: overrides.vendorRegistry,
       fetchImpl: overrides.fetchImpl,
-      resolveDns: overrides.resolveDns
+      resolveDns: overrides.resolveDns,
+      nowMs: overrides.nowMs
     }),
     fetchImpl: overrides.fetchImpl ?? fetch,
     btcUsd: overrides.btcUsd ?? (() => btcUsdRate()),
