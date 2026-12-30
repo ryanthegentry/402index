@@ -14,7 +14,8 @@ import { demoPage } from '../views/demo.js'
 import { feedXml } from '../views/feed.js'
 import { opportunitiesPage } from '../views/opportunities.js'
 import { verifyPage } from '../views/verify.js'
-import { findOpportunities } from '../services/opportunities.js'
+import { escapeXml } from '../views/helpers.js'
+import { findOpportunities, normalizeOpportunityProtocol } from '../services/opportunities.js'
 import { layout } from '../views/layout.js'
 import { statsPage } from '../views/stats.js'
 import { statsSimplePage } from '../views/stats-simple.js'
@@ -42,40 +43,95 @@ Sitemap: https://402index.io/sitemap.xml
 `)
 })
 
-// sitemap.xml — dynamic from database
+const SITEMAP_PAGE_RE = /^[1-9]\d*$/
+
+const STATIC_SITEMAP_PAGES = [
+  { loc: 'https://402index.io/', priority: '1.0' },
+  { loc: 'https://402index.io/directory', priority: '1.0' },
+  { loc: 'https://402index.io/stats', priority: '1.0' },
+  { loc: 'https://402index.io/about', priority: '0.8' },
+  { loc: 'https://402index.io/api-docs', priority: '0.8' },
+  { loc: 'https://402index.io/verify', priority: '0.7' },
+  { loc: 'https://402index.io/opportunities', priority: '0.7' },
+  { loc: 'https://402index.io/SKILL.md', priority: '0.7' },
+  { loc: 'https://402index.io/llms.txt', priority: '0.7' },
+  { loc: 'https://402index.io/llms-full.txt', priority: '0.7' },
+]
+
+const SITEMAP_CORE_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${STATIC_SITEMAP_PAGES.map(p =>
+  `  <url><loc>${escapeXml(p.loc)}</loc><changefreq>daily</changefreq><priority>${p.priority}</priority></url>`
+).join('\n')}
+</urlset>`
+
+// sitemap.xml — sharded sitemap index backed by background cache
 router.get('/sitemap.xml', (req, res) => {
-  const staticPages = [
-    { loc: 'https://402index.io/', priority: '1.0' },
-    { loc: 'https://402index.io/stats', priority: '1.0' },
-    { loc: 'https://402index.io/directory', priority: '1.0' },
-    { loc: 'https://402index.io/about', priority: '0.8' },
-    { loc: 'https://402index.io/api-docs', priority: '0.8' },
-    { loc: 'https://402index.io/verify', priority: '0.7' },
-  ]
-
-  const services = db.prepare(
-    `SELECT id, updated_at FROM services
-     WHERE ${LISTED}
-       AND is_template = 0 AND is_demo = 0
-     ORDER BY updated_at DESC
-     LIMIT 1000`
-  ).all()
-
-  const urls = staticPages.map(p =>
-    `  <url><loc>${p.loc}</loc><changefreq>daily</changefreq><priority>${p.priority}</priority></url>`
-  )
-
-  for (const svc of services) {
-    const lastmod = svc.updated_at ? `<lastmod>${svc.updated_at.split(' ')[0]}</lastmod>` : ''
-    urls.push(`  <url><loc>https://402index.io/service/${svc.id}</loc>${lastmod}<changefreq>daily</changefreq><priority>0.6</priority></url>`)
+  const cached = sitemapCache.get()?.value
+  if (!cached) {
+    res.set('Retry-After', '30')
+    res.set('Cache-Control', 'no-store')
+    return res.status(503).send('Sitemap is warming up, retry shortly')
   }
+
+  const sitemaps = ['  <sitemap><loc>https://402index.io/sitemap-core.xml</loc></sitemap>']
+  for (let page = 1; page <= cached.totalPages; page++) {
+    sitemaps.push(`  <sitemap><loc>https://402index.io/sitemap-services-${page}.xml</loc></sitemap>`)
+  }
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${sitemaps.join('\n')}
+</sitemapindex>`
+
+  res.set('Content-Type', 'application/xml; charset=utf-8')
+  res.set('Cache-Control', 'public, max-age=3600')
+  res.send(xml)
+})
+
+// sitemap-core.xml — static core URLs (zero DB queries)
+router.get('/sitemap-core.xml', (req, res) => {
+  res.set('Content-Type', 'application/xml; charset=utf-8')
+  res.set('Cache-Control', 'public, max-age=3600')
+  res.send(SITEMAP_CORE_XML)
+})
+
+// sitemap-services-:page.xml — sharded service URLs sliced from background cache
+router.get('/sitemap-services-:page.xml', (req, res) => {
+  const rawPage = req.params.page
+  if (typeof rawPage !== 'string' || !SITEMAP_PAGE_RE.test(rawPage)) {
+    return res.status(404).send('Not found')
+  }
+  const page = Number(rawPage)
+  if (!Number.isSafeInteger(page) || page < 1) {
+    return res.status(404).send('Not found')
+  }
+
+  const cached = sitemapCache.get()?.value
+  if (!cached) {
+    res.set('Retry-After', '30')
+    res.set('Cache-Control', 'no-store')
+    return res.status(503).send('Sitemap is warming up, retry shortly')
+  }
+
+  if (page > cached.totalPages) {
+    return res.status(404).send('Not found')
+  }
+
+  const start = (page - 1) * SITEMAP_SHARD_SIZE
+  const slice = cached.entries.slice(start, start + SITEMAP_SHARD_SIZE)
+  const urls = slice.map(svc => {
+    const loc = `https://402index.io/service/${escapeXml(encodeURIComponent(svc.id))}`
+    const lastmod = svc.lastmod ? `<lastmod>${escapeXml(svc.lastmod)}</lastmod>` : ''
+    return `  <url><loc>${loc}</loc>${lastmod}<changefreq>daily</changefreq><priority>0.6</priority></url>`
+  })
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${urls.join('\n')}
 </urlset>`
 
-  res.set('Content-Type', 'application/xml')
+  res.set('Content-Type', 'application/xml; charset=utf-8')
   res.set('Cache-Control', 'public, max-age=3600')
   res.send(xml)
 })
@@ -113,6 +169,213 @@ router.get('/SKILL.md', (req, res) => {
   }
 })
 
+const LLMS_FULL_TXT = `# 402 Index — Full Machine-Readable Reference
+
+> Protocol-agnostic directory of paid APIs (L402 + x402 + MPP) for AI agents.
+
+Base URL: https://402index.io
+Summary: https://402index.io/llms.txt
+Agent Skill: https://402index.io/SKILL.md
+API_SPEC: https://402index.io/api/v1/openapi.json
+API_DOCS_MD: https://402index.io/api/v1/docs.md
+
+## Recommended Agent Discovery Flow
+
+1. Discover ranked non-template candidates via \`GET /api/v2/discover\`.
+2. Route by capability with attached fallback alternatives via \`GET /api/v1/capabilities/:slug/routes\`.
+3. Fetch cross-host and cross-rail fallbacks for any chosen endpoint via \`GET /api/v1/services/:id/fallbacks\`.
+4. Register new L402, x402, or MPP paid endpoints via \`POST /api/v1/register\`.
+
+## GET /api/v2/discover
+
+Strict graph-backed multi-rail endpoint discovery for agents (excludes templates/demos by default).
+
+Query parameters:
+- \`q\` (string, alias: \`search\`): Case-insensitive text search across name, description, and URL
+- \`capability\` (string): Capability slug or category name (e.g. \`finance-pricing\`, \`ai\`)
+- \`protocol\` (string): Payment protocol / rail filter (\`L402\`, \`x402\`, \`MPP\`, \`both\`)
+- \`max_price_usd\` (number): Maximum price per request in USD
+- \`min_reliability\` (number): Minimum reliability score (0-100)
+- \`include_templates\` (boolean): Include template/demo/template-cluster endpoints (default \`false\`)
+- \`limit\` (integer): Maximum candidates to return (1-100, default \`20\`)
+
+Example request:
+\`\`\`
+GET https://402index.io/api/v2/discover?q=weather&protocol=MPP&max_price_usd=0.05&min_reliability=80&limit=5
+\`\`\`
+
+Example response (\`200 OK\`):
+\`\`\`json
+{
+  "candidates": [
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "name": "Weather API",
+      "url": "https://api.example.com/weather",
+      "protocol": "MPP",
+      "rails": ["MPP"],
+      "category": "data/weather",
+      "capabilities": ["data-weather"],
+      "supply_tier": "tier1_curated",
+      "health_status": "healthy",
+      "price_usd": 0.002,
+      "reliability_score": 96,
+      "verified": true,
+      "authority_score": 0.92
+    }
+  ],
+  "total": 1,
+  "limit": 5,
+  "source": "graph",
+  "degraded_reason": null
+}
+\`\`\`
+
+## GET /api/v1/capabilities/:slug/routes
+
+Get ranked non-template primary routes with attached fallback alternatives for a capability slug.
+
+Query parameters:
+- \`protocol\` (string): Filter by payment protocol / rail (\`L402\`, \`x402\`, \`MPP\`, \`both\`)
+- \`max_price_usd\` (number): Maximum price per request in USD
+- \`limit\` (integer): Maximum routes to return (1-100, default \`20\`)
+
+Example request:
+\`\`\`
+GET https://402index.io/api/v1/capabilities/finance-pricing/routes?protocol=L402&max_price_usd=0.02&limit=5
+\`\`\`
+
+Example response (\`200 OK\`):
+\`\`\`json
+{
+  "capability": "finance-pricing",
+  "routes": [
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "name": "BTC Price API",
+      "url": "https://api.example.com/btc",
+      "protocol": "L402",
+      "rails": ["L402"],
+      "health_status": "healthy",
+      "price_usd": 0.001,
+      "fallbacks": [
+        {
+          "id": "660e8400-e29b-41d4-a716-446655440001",
+          "url": "https://backup.example.com/btc",
+          "protocol": "x402",
+          "hops": 1,
+          "priority": 1,
+          "fallback_source": "capability-peer"
+        }
+      ]
+    }
+  ],
+  "total": 1,
+  "source": "graph",
+  "degraded_reason": null
+}
+\`\`\`
+
+## GET /api/v1/services/:id/fallbacks
+
+Get ranked, deduplicated cross-host and cross-rail fallback endpoints for a specific service UUID.
+
+Query parameters:
+- \`limit\` (integer): Maximum fallback candidates to return (1-50, default \`10\`)
+
+Example request:
+\`\`\`
+GET https://402index.io/api/v1/services/550e8400-e29b-41d4-a716-446655440000/fallbacks?limit=5
+\`\`\`
+
+Example response (\`200 OK\`):
+\`\`\`json
+{
+  "service_id": "550e8400-e29b-41d4-a716-446655440000",
+  "fallbacks": [
+    {
+      "id": "660e8400-e29b-41d4-a716-446655440001",
+      "name": "Backup Weather API",
+      "url": "https://backup.example.com/weather",
+      "protocol": "x402",
+      "health_status": "healthy",
+      "price_usd": 0.003,
+      "hops": 1,
+      "priority": 1,
+      "fallback_source": "capability-peer"
+    }
+  ],
+  "total": 1,
+  "source": "graph",
+  "degraded_reason": null
+}
+\`\`\`
+
+## POST /api/v1/register
+
+Register a paid API endpoint supporting \`L402\`, \`x402\`, or \`MPP\`. The endpoint is probed live to verify a valid HTTP 402 payment challenge; dual-protocol endpoints automatically create bonus listings in \`also_registered\`.
+
+Request body (JSON):
+- \`url\` (string, required): Endpoint URL (\`http\` or \`https\`)
+- \`name\` (string, required): Display name (max 200 chars)
+- \`protocol\` (string, required): One of \`L402\`, \`x402\`, or \`MPP\` (case-insensitive)
+- \`http_method\` (string, optional): \`GET\`, \`POST\`, \`PUT\`, or \`DELETE\` (default \`GET\`)
+- \`probe_body\` (string, optional): Valid JSON string sent during probes (max 4000 chars)
+- \`description\` (string, optional): Service description (max 2000 chars)
+- \`price_sats\` (integer, optional): Price per request in satoshis
+- \`price_usd\` (number, optional): Price per request in USD
+- \`payment_asset\` (string, optional): Asset symbol (e.g. \`BTC\`, \`USDC\`)
+- \`payment_network\` (string, optional): Payment network (e.g. \`Lightning\`, \`Base\`, \`Solana\`, \`Tempo\`)
+- \`category\` (string, optional): Category slug (default \`uncategorized\`)
+- \`provider\` (string, optional): Provider or organization name
+- \`contact_email\` (string, optional): Contact email (private)
+
+Example request:
+\`\`\`
+POST https://402index.io/api/v1/register
+Content-Type: application/json
+
+{
+  "url": "https://api.example.com/resource",
+  "name": "Example Paid API",
+  "protocol": "MPP",
+  "http_method": "POST",
+  "probe_body": "{\\"prompt\\":\\"hello\\"}",
+  "price_usd": 0.002,
+  "category": "ai",
+  "provider": "Example Corp"
+}
+\`\`\`
+
+Example response (\`201 Created\`):
+\`\`\`json
+{
+  "message": "Service registered and pending review. Verify your domain for instant approval.",
+  "service": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "name": "Example Paid API",
+    "url": "https://api.example.com/resource",
+    "protocol": "MPP",
+    "status": "pending"
+  },
+  "also_registered": [],
+  "verification": {
+    "protocol": "MPP",
+    "httpStatus": 402
+  }
+}
+\`\`\`
+
+## Additional v1 Endpoints
+
+- \`GET /api/v1/services\` — Paginated search & filter (\`protocol\`, \`category\`, \`health\`, \`source\`, \`q\`/\`search\`, \`verified\`, \`max_price_usd\`, \`sort\`, \`order\`, \`limit\`, \`offset\`, \`l402_format\`, \`lnget_compatible\`)
+- \`GET /api/v1/services/:id\` — Full service details, health check history, and \`related_services\`
+- \`GET /api/v1/categories\` — Category tree with per-protocol counts (\`L402\`, \`x402\`, \`MPP\`)
+- \`GET /api/v1/health\` — System health, sync status, and provider counts
+- \`GET /api/v1/opportunities\` — Ecosystem gap analysis. Query param: \`protocol\` (\`L402\`, \`x402\`, or \`MPP\`)
+- \`GET /api/v1/export.csv\` — Full directory CSV export (L402 payment required)
+`
+
 // llms.txt — machine-readable project summary for AI agents
 router.get('/llms.txt', (req, res) => {
   // Same counts as the homepage, from its background cache (four full scans per request before).
@@ -120,15 +383,16 @@ router.get('/llms.txt', (req, res) => {
   const indexing = s
     ? `${s.totalIndexed} endpoints (${s.l402.endpoints} L402, ${s.x402.endpoints} x402, ${s.mpp.endpoints} MPP)`
     : 'endpoint counts are being computed, retry in a minute'
-  if (!s) res.set('Cache-Control', 'no-store')
+  res.set('Cache-Control', s ? 'public, max-age=3600' : 'no-store')
 
-  res.set('Content-Type', 'text/plain; charset=utf-8')
+  res.set('Content-Type', 'text/markdown; charset=utf-8')
   res.send(`# 402 Index
 
 > Protocol-agnostic directory of paid APIs (L402 + x402 + MPP) for AI agents.
 
 Live at: https://402index.io
 Currently indexing: ${indexing}
+Full reference: https://402index.io/llms-full.txt
 
 ## API
 
@@ -136,16 +400,24 @@ Base URL: https://402index.io/api/v1
 API_SPEC: https://402index.io/api/v1/openapi.json
 API_DOCS_MD: https://402index.io/api/v1/docs.md
 
+### Agent Discovery & Routing
+- GET /api/v2/discover — Strict graph-backed multi-rail discovery (excludes templates by default). Params: q (alias: search), capability, protocol, max_price_usd, min_reliability, include_templates, limit
+- GET /api/v1/capabilities/:slug/routes — Ranked non-template routes with attached fallbacks for a capability. Params: protocol, max_price_usd, limit
+- GET /api/v1/services/:id/fallbacks — Ranked cross-host and cross-rail fallback candidates for a service. Params: limit
+
+### Directory, Health & Registration
 - GET /api/v1/services — Search and filter endpoints. Params: protocol, category, health, source, q, sort, limit, offset, l402_format, lnget_compatible
 - GET /api/v1/services/:id — Full service details with health check history
 - GET /api/v1/categories — Category tree with counts
 - GET /api/v1/health — System health, sync status, provider counts
-- GET /api/v1/opportunities — Ecosystem gap analysis (coverage, protocol, provider gaps)
-- POST /api/v1/register — Register an L402 endpoint (verified via probe)
+- GET /api/v1/opportunities — Ecosystem gap analysis (coverage, protocol, provider gaps). Params: protocol (L402, x402, MPP)
+- POST /api/v1/register — Register a paid API endpoint supporting L402, x402, or MPP (verified via live 402 probe). Required: url, name, protocol (L402, x402, MPP); optional metadata: http_method, probe_body, description, price_sats, price_usd, payment_asset, payment_network, category, provider, contact_email
 - GET /api/v1/export.csv — Full directory CSV export (L402 payment required)
 
 ## Distribution
 
+- GET /llms-full.txt — Full machine-readable API reference with request/response examples
+- GET /SKILL.md — Agent skill instructions for discovering and paying for APIs
 - GET /feed.xml — RSS 2.0 feed with l402:service XML namespace. Params: protocol, health, type
 - POST /api/v1/webhooks — Register for real-time notifications (HMAC-SHA256 signed)
 - GET /api/v1/webhooks/:id — Check webhook status (X-Webhook-Secret header)
@@ -164,6 +436,13 @@ Setup: See mcp-server/ directory or npm install @402index/mcp-server
 - MPP: Machine Payments Protocol (Stripe/Tempo). Returns WWW-Authenticate: Payment header with intent and method.
 
 `)
+})
+
+// llms-full.txt — full static machine-readable API reference with examples
+router.get('/llms-full.txt', (req, res) => {
+  res.set('Content-Type', 'text/markdown; charset=utf-8')
+  res.set('Cache-Control', 'public, max-age=3600')
+  res.send(LLMS_FULL_TXT)
 })
 
 // Homepage: ecosystem overview (formerly /demo)
@@ -289,9 +568,71 @@ export const statsPageCache = createStatsCache({
   ttlMs: HOMEPAGE_STATS_TTL_MS,
 })
 
-// /opportunities and /api/v1/opportunities. findOpportunities takes only three distinct shapes:
-// no protocol, 'L402', and anything else (treated as x402).
-export const opportunitiesKey = (protocol) => (!protocol ? 'all' : protocol === 'L402' ? 'L402' : 'x402')
+// /sitemap.xml & /sitemap-services-:page.xml: background-cached, sharded service URLs.
+export const SITEMAP_SHARD_SIZE = 5000
+
+function hasSourceToken(source, token) {
+  if (typeof source !== 'string' || !source) return false
+  return source.split(',').some(part => part.trim() === token)
+}
+
+function sitemapBucketIndex(row) {
+  const tierRank = row.supply_tier === 'tier1_curated'
+    ? 0
+    : (row.featured === 1 || hasSourceToken(row.source, 'exclusive') ? 1 : 2)
+  const verifiedRank = row.domain_verified === 1 ? 0 : 1
+  return tierRank * 2 + verifiedRank
+}
+
+function compareSitemapEntryId(a, b) {
+  if (a.id < b.id) return -1
+  if (a.id > b.id) return 1
+  return 0
+}
+
+/**
+ * Scan all listed non-template/non-demo services in bounded rowid chunks, bucketed by
+ * explicit priority (tier1_curated -> featured/exclusive -> other, domain_verified DESC, id ASC).
+ */
+export function* computeSitemapEntries(database = db, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
+  if (database.open === false) return { entries: [], totalPages: 0 }
+  const buckets = [[], [], [], [], [], []]
+  const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
+  const chunk = database.prepare(
+    `SELECT id, updated_at, supply_tier, featured, source, domain_verified
+     FROM services NOT INDEXED
+     WHERE rowid > ? AND rowid <= ? AND ${LISTED} AND is_template = 0 AND is_demo = 0`
+  )
+  for (let from = (bounds?.lo ?? 1) - 1; bounds?.hi != null && from < bounds.hi; from += chunkRows) {
+    if (database.open === false) return { entries: [], totalPages: 0 }
+    for (const row of chunk.all(from, from + chunkRows)) {
+      const lastmod = row.updated_at ? String(row.updated_at).split(/[ T]/)[0] : null
+      buckets[sitemapBucketIndex(row)].push({ id: row.id, lastmod })
+    }
+    yield
+  }
+
+  const entries = []
+  for (const bucket of buckets) {
+    bucket.sort(compareSitemapEntryId)
+    for (const item of bucket) entries.push(item)
+    yield
+  }
+
+  return {
+    entries,
+    totalPages: Math.ceil(entries.length / SITEMAP_SHARD_SIZE),
+  }
+}
+
+export const sitemapCache = createStatsCache({
+  name: 'sitemap',
+  compute: (database) => computeSitemapEntries(database),
+  ttlMs: HOMEPAGE_STATS_TTL_MS,
+})
+
+// /opportunities and /api/v1/opportunities. Cached for all, L402, x402, and MPP.
+export const opportunitiesKey = (protocol) => normalizeOpportunityProtocol(protocol) ?? 'all'
 export const opportunitiesCache = createStatsCache({
   name: 'opportunities',
   compute: function* (database = db) {
@@ -300,15 +641,18 @@ export const opportunitiesCache = createStatsCache({
     const L402 = findOpportunities(database, { protocol: 'L402' })
     yield
     const x402 = findOpportunities(database, { protocol: 'x402' })
-    return { all, L402, x402 }
+    yield
+    const MPP = findOpportunities(database, { protocol: 'MPP' })
+    return { all, L402, x402, MPP }
   },
   ttlMs: HOMEPAGE_STATS_TTL_MS,
 })
 
 /** Cached opportunities for a protocol filter, or null before the first refresh. */
 export function getCachedOpportunities(protocol) {
-  if (opportunitiesCache.ttlMs === 0) return findOpportunities(db, { protocol })
-  return opportunitiesCache.get()?.value?.[opportunitiesKey(protocol)] ?? null
+  const normalized = normalizeOpportunityProtocol(protocol)
+  if (opportunitiesCache.ttlMs === 0) return findOpportunities(db, { protocol: normalized })
+  return opportunitiesCache.get()?.value?.[opportunitiesKey(normalized)] ?? null
 }
 
 /**
@@ -468,9 +812,10 @@ router.get('/admin', (req, res) => {
 
 // Opportunities page
 router.get('/opportunities', (req, res) => {
-  const opportunities = getCachedOpportunities(req.query.protocol)
+  const protocol = normalizeOpportunityProtocol(req.query.protocol)
+  const opportunities = getCachedOpportunities(protocol)
   if (!opportunities) return statsLoadingPage(res, 'Opportunities')
-  res.send(opportunitiesPage({ opportunities, protocol: req.query.protocol }))
+  res.send(opportunitiesPage({ opportunities, protocol }))
 })
 
 // ─── Probe Sample Builder ─────────────────────────────────────────────────────

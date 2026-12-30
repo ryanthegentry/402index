@@ -238,7 +238,7 @@ export function apiDocsPage() {
               <tr><th scope="col">Parameter</th><th scope="col">Type</th><th scope="col">Description</th></tr>
             </thead>
             <tbody>
-              <tr><td>protocol</td><td>string</td><td>Filter opportunities by protocol: <code>L402</code> or <code>x402</code></td></tr>
+              <tr><td>protocol</td><td>string</td><td>Filter opportunities by protocol: <code>L402</code>, <code>x402</code>, or <code>MPP</code></td></tr>
             </tbody>
           </table>
           <div class="example-block"><button class="copy-btn" onclick="copyExample(this)">Copy</button>GET /api/v1/opportunities</div>

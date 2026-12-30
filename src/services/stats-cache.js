@@ -119,3 +119,10 @@ export function startStatsCaches({ baseDelayMs = 5_000, staggerMs = 5_000 } = {}
     if (cache.start({ delayMs: baseDelayMs + staggerMs * i })) i++
   }
 }
+
+/** Stop all registered stats-cache timers (called during graceful shutdown). */
+export function stopStatsCaches() {
+  for (const cache of registry) {
+    cache.stop()
+  }
+}
