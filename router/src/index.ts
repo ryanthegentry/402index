@@ -8,6 +8,7 @@ import { loadConfig, type RouterConfig } from './config.js';
 import { openRouterDb } from './db.js';
 import { createGuards } from './guards.js';
 import { createLedger } from './ledger.js';
+import { createReceiptStore, type ReceiptStore } from './receipts.js';
 import { createCredentials } from './credentials.js';
 import { createBilling } from './billing/stripe.js';
 import {
@@ -56,6 +57,41 @@ export interface RouterOverrides {
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
+  receiptsRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+}
+
+function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {
+  if (!rawIp || typeof rawIp !== 'string') return false;
+  const trimmed = rawIp.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed === '::1') return true;
+  if (/^f[cd][0-9a-f]{0,2}:/i.test(trimmed)) return true; // IPv6 ULA fc00::/7
+  if (/^fe[89ab][0-9a-f]:/i.test(trimmed)) return true; // IPv6 link-local fe80::/10
+  const ipv4 = trimmed.startsWith('::ffff:') ? trimmed.slice('::ffff:'.length) : trimmed;
+  if (/^127\./.test(ipv4)) return true;
+  if (/^10\./.test(ipv4)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ipv4)) return true;
+  if (/^192\.168\./.test(ipv4)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ipv4)) return true; // CGNAT 100.64.0.0/10
+  return false;
+}
+
+function extractProofClientIp(req: Request): string {
+  const remoteAddr = req.socket?.remoteAddress || 'unknown';
+  if (isPrivateOrLoopbackIp(remoteAddr)) {
+    const xff = req.headers['x-forwarded-for'];
+    const raw = Array.isArray(xff) ? xff.join(',') : typeof xff === 'string' ? xff : '';
+    if (raw.trim().length > 0) {
+      const parts = raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) {
+        return parts[parts.length - 1].toLowerCase().slice(0, 128);
+      }
+    }
+  }
+  return remoteAddr.toLowerCase().slice(0, 128);
 }
 
 function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterRegistry {
@@ -92,8 +128,17 @@ export function buildServer(deps: InvokeDeps): McpServer {
 export function createRouterApp(
   config: RouterConfig = loadConfig(),
   overrides: RouterOverrides = {}
-): { app: Express; shutdown: () => Promise<void>; routerDb: Database; spendCapStore: SpendCapStore } {
+): {
+  app: Express;
+  shutdown: () => Promise<void>;
+  routerDb: Database;
+  spendCapStore: SpendCapStore;
+  receiptStore: ReceiptStore | null;
+} {
   const routerDb = openRouterDb(config.dataDir);
+  const receiptStore: ReceiptStore | null = config.receiptsEnabled
+    ? createReceiptStore(routerDb, { signingKey: config.receiptSigningKey })
+    : null;
   const spendCapStoreConfig = {
     maxDailyRefundCount: config.maxDailyRefundCount,
     maxDailyRefundUsd: config.maxDailyRefundUsd,
@@ -112,7 +157,7 @@ export function createRouterApp(
     routerDb,
     spendCapStore,
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
-    ledger: createLedger(routerDb),
+    ledger: createLedger(routerDb, { receiptStore }),
     credentials: createCredentials(routerDb),
     billing:
       overrides.billing ??
@@ -451,6 +496,36 @@ export function createRouterApp(
     }
   });
 
+  app.get('/internal/receipts/root', requireInternalControlAuth, (req, res) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      if (!receiptStore) {
+        res.json({
+          ok: true,
+          enabled: false,
+          count: 0,
+          latest_seq: null,
+          tree_root: null,
+          public_key_id: null,
+          recent_receipts: []
+        });
+        return;
+      }
+      const summary = receiptStore.getRootSummary(20);
+      res.json({
+        ok: true,
+        enabled: true,
+        ...summary
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
+    }
+  });
+
   // The SDK's app-wide host validation is the DNS-rebinding/allow-list layer:
   // localhost-only by default (its own default), the ROUTER_ALLOWED_HOSTS
   // hostnames when configured. It covers /health and /setup as well as /mcp —
@@ -501,6 +576,68 @@ export function createRouterApp(
       backupStatus = { ...EMPTY_PUBLIC_BACKUP_STATUS };
     }
     res.json({ status: 'ok', uptime: process.uptime(), backup: backupStatus });
+  });
+
+  const proofRateMaxRequests = overrides.receiptsRateLimit?.maxRequests ?? 60;
+  const proofRateWindowMs = overrides.receiptsRateLimit?.windowMs ?? 60_000;
+  const proofRateMaxBuckets = overrides.receiptsRateLimit?.maxBuckets ?? 10_000;
+  const proofRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+  mcpApp.get('/receipts/:seq/proof', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    const now = currentNowMs();
+    const clientIp = extractProofClientIp(req);
+    let bucket = proofRateBuckets.get(clientIp);
+    if (!bucket || now >= bucket.resetAt) {
+      if (!bucket && proofRateBuckets.size >= proofRateMaxBuckets) {
+        for (const [k, b] of proofRateBuckets) {
+          if (now >= b.resetAt) proofRateBuckets.delete(k);
+        }
+        if (proofRateBuckets.size >= proofRateMaxBuckets) {
+          const oldest = proofRateBuckets.keys().next().value;
+          if (oldest !== undefined) proofRateBuckets.delete(oldest);
+        }
+      }
+      bucket = { count: 1, resetAt: now + proofRateWindowMs };
+      proofRateBuckets.set(clientIp, bucket);
+    } else {
+      if (bucket.count >= proofRateMaxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(429).json({ ok: false, error: 'Too many requests' });
+        return;
+      }
+      bucket.count += 1;
+    }
+
+    if (!receiptStore) {
+      res.status(503).json({ ok: false, error: 'Merkle receipts are disabled' });
+      return;
+    }
+
+    const rawSeq = req.params.seq;
+    if (typeof rawSeq !== 'string' || !/^[1-9]\d*$/.test(rawSeq)) {
+      res.status(400).json({ ok: false, error: 'Invalid receipt sequence number' });
+      return;
+    }
+    const seq = Number(rawSeq);
+    if (!Number.isSafeInteger(seq)) {
+      res.status(400).json({ ok: false, error: 'Invalid receipt sequence number' });
+      return;
+    }
+
+    try {
+      const proof = receiptStore.getProof(seq);
+      if (!proof) {
+        res.status(404).json({ ok: false, error: 'Receipt not found' });
+        return;
+      }
+      res.status(200).json(proof);
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
+    }
   });
 
   const requireAdminBackupGuard = (req: Request, res: express.Response): boolean => {
@@ -632,6 +769,7 @@ export function createRouterApp(
     app,
     routerDb,
     spendCapStore,
+    receiptStore,
     shutdown: async () => {
       backup.stop();
       recovery?.stop();

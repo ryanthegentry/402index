@@ -9,6 +9,7 @@ import {
   REQUIRED_BACKUP_ENV,
   parsePositiveIntMs
 } from './backup.js';
+import { parseEd25519PrivateKey } from './receipts.js';
 
 export interface BackupConfig {
   enabled: boolean;
@@ -81,6 +82,10 @@ export interface RouterConfig {
   maxDailyRefundUsd: number;
   // Spend reservation TTL in milliseconds (default 300_000, max 86_400_000)
   reservationTtlMs: number;
+  // Bilateral Ed25519-signed Merkle delivery receipts (default false when both env vars unset)
+  receiptsEnabled: boolean;
+  // Ed25519 PKCS8 private key (PEM, \n-escaped PEM, or base64 DER) for signing receipt STHs
+  receiptSigningKey: string;
   // Automated restic backup + weekly verify configuration
   backup: BackupConfig;
 }
@@ -182,6 +187,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   if (settlementAdapter === 'golem-http' && (!golemHttpUrl || !golemHttpApiKey)) {
     throw new Error('SETTLEMENT_ADAPTER=golem-http requires GOLEM_HTTP_URL and GOLEM_HTTP_API_KEY');
   }
+
+  const receiptSigningKey = (env.ROUTER_RECEIPT_SIGNING_KEY ?? '').trim();
+  const rawReceiptsEnabled = (env.ROUTER_RECEIPTS_ENABLED ?? '').trim();
+  let receiptsEnabled: boolean;
+  if (rawReceiptsEnabled === '') {
+    receiptsEnabled = receiptSigningKey.length > 0;
+  } else if (rawReceiptsEnabled === 'true') {
+    receiptsEnabled = true;
+  } else if (rawReceiptsEnabled === 'false') {
+    receiptsEnabled = false;
+  } else {
+    throw new Error('ROUTER_RECEIPTS_ENABLED must be "true" or "false"');
+  }
+  if (receiptsEnabled) {
+    if (receiptSigningKey.length > 0) {
+      parseEd25519PrivateKey(receiptSigningKey);
+    } else if (env.NODE_ENV === 'production') {
+      throw new Error(
+        'ROUTER_RECEIPT_SIGNING_KEY is required when ROUTER_RECEIPTS_ENABLED=true in production'
+      );
+    }
+  }
   const backupEnabled = env.BACKUP_ENABLED === 'true';
   const missingBackupEnv = REQUIRED_BACKUP_ENV.filter(
     (key) => typeof env[key] !== 'string' || env[key]!.trim() === ''
@@ -251,6 +278,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
       DEFAULT_RESERVATION_TTL_MS,
       MAX_RESERVATION_TTL_MS
     ),
+    receiptsEnabled,
+    receiptSigningKey,
     backup
   };
 }

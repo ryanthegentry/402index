@@ -13,6 +13,11 @@ import type { Route, RouteQuote } from '../routes/index.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
 import type { Registration } from '../registration.js';
+import {
+  computeToolSchemaHash,
+  deriveUpstreamPaymentProof,
+  type AppendedReceiptSummary
+} from '../receipts.js';
 
 // The MRTR state machine, multirail edition. Cold call: pick a candidate from
 // the live index, quote it over the configured routes (direct first — cheaper,
@@ -70,6 +75,16 @@ type InvokeArgs = z.infer<typeof invokeArgs>;
 // auto-append fires only for non-object structuredContent, so the text line
 // is authored deliberately. The SDK owns the era projection — nothing here
 // branches on protocol revision.
+const merkleReceiptSummarySchema = z.object({
+  receipt_seq: z.number(),
+  buyer_vk_id: z.string().nullable(),
+  tool_schema_hash: z.string().nullable(),
+  leaf_hash: z.string(),
+  tree_root: z.string(),
+  signature: z.string(),
+  public_key_id: z.string()
+});
+
 const receiptSchema = z.object({
   upstream: z.string(),
   rail: z.string(),
@@ -80,7 +95,8 @@ const receiptSchema = z.object({
   latency_ms: z.number(),
   candidates_considered: z.number(),
   mandated: z.boolean(),
-  stage_timings: z.record(z.string(), z.number())
+  stage_timings: z.record(z.string(), z.number()),
+  receipt: merkleReceiptSummarySchema.optional()
 });
 
 interface JobMaterial {
@@ -103,6 +119,7 @@ interface JobMaterial {
   stageTimings: Record<string, number>;
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
+  toolSchemaHash: string;
 }
 
 function errResult(text: string) {
@@ -373,6 +390,14 @@ async function prepareJob(
         if (err instanceof GuardError) return { ok: false, error: `${err.code}: ${err.message}` };
         throw err;
       }
+      const toolSchemaHash = computeToolSchemaHash({
+        serviceId: candidate.id,
+        upstream: candidate.url,
+        httpMethod: quote.httpMethod,
+        route: quote.route,
+        capabilities: candidate.capabilities ?? [],
+        supplyTier: candidate.supplyTier ?? null
+      });
       return {
         ok: true,
         material: {
@@ -393,7 +418,8 @@ async function prepareJob(
           candidatesConsidered: candidates.length,
           stageTimings: stages,
           candidateCapabilities: candidate.capabilities ?? [],
-          candidateSupplyTier: candidate.supplyTier ?? null
+          candidateSupplyTier: candidate.supplyTier ?? null,
+          toolSchemaHash
         }
       };
     }
@@ -538,15 +564,16 @@ async function handleColdCall(
       nonce,
       vkId: auth?.vkId ?? null,
       candidateCapabilities: m.candidateCapabilities,
-      candidateSupplyTier: m.candidateSupplyTier
+      candidateSupplyTier: m.candidateSupplyTier,
+      toolSchemaHash: m.toolSchemaHash
     };
     deps.routerDb
       .prepare(
         `INSERT INTO pending_jobs
            (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
             route, rail, network, btc_usd, stage_timings,
-            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -555,7 +582,8 @@ async function handleColdCall(
         auth?.vkId ?? null,
         m.chargedUsd,
         JSON.stringify(m.candidateCapabilities),
-        m.candidateSupplyTier
+        m.candidateSupplyTier,
+        m.toolSchemaHash
       );
     blob = mintState(deps.config.stateKeyHex, payload);
   } catch (err) {
@@ -667,7 +695,7 @@ async function handleRetry(
     .prepare(
       `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
               route, rail, network, btc_usd, stage_timings, created_at,
-              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier
+              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -678,6 +706,7 @@ async function handleRetry(
         stage_timings: string | null; created_at: string;
         vk_id: string | null; charged_usd: number | null;
         candidate_capabilities: string | null; candidate_supply_tier: string | null;
+        tool_schema_hash: string | null;
       }
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
@@ -739,13 +768,26 @@ async function handleRetry(
     delete stages.consent_start;
   }
 
+  const effectiveRoute = job.route ?? 'l402space';
+  const toolSchemaHash =
+    payload.toolSchemaHash ??
+    job.tool_schema_hash ??
+    computeToolSchemaHash({
+      serviceId: payload.serviceId,
+      upstream: payload.upstream,
+      httpMethod: job.http_method,
+      route: effectiveRoute,
+      capabilities: boundCaps ?? [],
+      supplyTier: boundTier ?? null
+    });
+
   return executeJob(
     deps,
     {
       runId,
       serviceId: payload.serviceId,
       upstream: payload.upstream,
-      route: job.route ?? 'l402space',
+      route: effectiveRoute,
       rail: job.rail ?? 'l402',
       network: job.network ?? 'lightning',
       quotedSats: payload.quotedSats,
@@ -760,7 +802,8 @@ async function handleRetry(
       paymentIntentId: payload.paymentIntentId,
       stageTimings: stages,
       candidateCapabilities: boundCaps,
-      candidateSupplyTier: boundTier
+      candidateSupplyTier: boundTier,
+      toolSchemaHash
     },
     { principal, limits, mandated: false, auth }
   );
@@ -868,7 +911,9 @@ async function executeJob(
         chargedUsd: m.chargedUsd,
         btcUsd: m.btcUsd,
         paymentIntent: m.paymentIntentId,
-        jobNonce: null
+        jobNonce: null,
+        upstreamPaymentProof: deriveUpstreamPaymentProof(settlement),
+        toolSchemaHash: m.toolSchemaHash
       });
     }
 
@@ -912,8 +957,9 @@ async function executeJob(
       deps.routerDb
         .prepare('INSERT OR REPLACE INTO degraded_candidates (service_id, route, reason) VALUES (?, ?, ?)')
         .run(m.serviceId, m.route, failure ?? 'unknown');
+      let failedReceiptSummary: AppendedReceiptSummary | null = null;
       if (ledgerId !== null) {
-        deps.ledger.recordDelivery(ledgerId, {
+        failedReceiptSummary = deps.ledger.recordDelivery(ledgerId, {
           delivered: false,
           latencyMs: Date.now() - started,
           failureReason: failure,
@@ -928,10 +974,14 @@ async function executeJob(
         nowMs: currentNowMs(deps)
       });
       reservationFinalized = true;
-      return errResult(
+      const failText =
         `UPSTREAM_FAILED (${failure}) — card hold ${m.paymentIntentId} was voided and you were charged $0. ` +
-          `The candidate was marked degraded; the paid credential is retained for retry.`
-      );
+        `The candidate was marked degraded; the paid credential is retained for retry.`;
+      return {
+        content: [{ type: 'text' as const, text: failText }],
+        isError: true,
+        ...(failedReceiptSummary ? { _meta: { 'io.402index/receipt': { receipt: failedReceiptSummary } } } : {})
+      };
     }
 
     t = Date.now();
@@ -953,8 +1003,9 @@ async function executeJob(
         .prepare('UPDATE mandates SET spent_usd = spent_usd + ? WHERE principal = ?')
         .run(m.chargedUsd, opts.principal);
     }
+    let receiptSummary: AppendedReceiptSummary | null = null;
     if (ledgerId !== null) {
-      deps.ledger.recordDelivery(ledgerId, {
+      receiptSummary = deps.ledger.recordDelivery(ledgerId, {
         delivered: true,
         latencyMs: Date.now() - started,
         stageTimings: m.stageTimings
@@ -972,7 +1023,8 @@ async function executeJob(
       latency_ms: Date.now() - started,
       candidates_considered: m.candidatesConsidered,
       mandated: opts.mandated,
-      stage_timings: m.stageTimings
+      stage_timings: m.stageTimings,
+      ...(receiptSummary ? { receipt: receiptSummary } : {})
     };
     const receiptLine =
       `Receipt: charged $${m.chargedUsd.toFixed(2)} for ${settlement.paidSats} sats to ` +

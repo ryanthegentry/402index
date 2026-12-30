@@ -30,7 +30,9 @@ const LEDGER_COLUMNS: [string, string][] = [
   ['settled_at', 'TEXT'],
   ['resolved_at', 'TEXT'],
   ['resolution_seq', 'INTEGER'],
-  ['vk_id', 'TEXT']
+  ['vk_id', 'TEXT'],
+  ['upstream_payment_proof', 'TEXT'],
+  ['tool_schema_hash', 'TEXT']
 ];
 
 export function backfillResolutionSeq(db: Database.Database): void {
@@ -78,7 +80,8 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['vk_id', 'TEXT'],
   ['charged_usd', 'REAL'],
   ['candidate_capabilities', 'TEXT'],
-  ['candidate_supply_tier', 'TEXT']
+  ['candidate_supply_tier', 'TEXT'],
+  ['tool_schema_hash', 'TEXT']
 ];
 
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table
@@ -270,6 +273,30 @@ export function openRouterDb(dataDir: string): Database.Database {
       reason TEXT,
       actor TEXT,
       updated_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS merkle_receipts (
+      seq INTEGER PRIMARY KEY,
+      ledger_id INTEGER NOT NULL,
+      buyer_vk_id TEXT,
+      service_id TEXT,
+      leaf_hash TEXT NOT NULL,
+      tree_root TEXT NOT NULL,
+      signature TEXT NOT NULL,
+      public_key_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_merkle_receipts_ledger_id ON merkle_receipts (ledger_id);
+    CREATE TABLE IF NOT EXISTS merkle_nodes (
+      level INTEGER NOT NULL,
+      node_index INTEGER NOT NULL,
+      hash TEXT NOT NULL,
+      PRIMARY KEY (level, node_index)
+    );
+    CREATE TABLE IF NOT EXISTS receipt_signing_keys (
+      public_key_id TEXT PRIMARY KEY,
+      public_key_pem TEXT NOT NULL,
+      first_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
   migrateSpendLedger(db);

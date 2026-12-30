@@ -43,6 +43,8 @@ Names only; values live in Railway. Nothing here may appear in a transcript.
 | `ROUTER_MAX_DAILY_REFUND_COUNT` | positive integer (default `10`) | Rolling-24h per-principal refund-abuse count cap |
 | `ROUTER_MAX_DAILY_REFUND_USD` | positive number `<= 2000` (default `25`) | Rolling-24h per-principal refund-abuse USD cap |
 | `ROUTER_RESERVATION_TTL_MS` | positive integer ms `<= 86400000` (default `300000`) | Spend reservation TTL before stale holds are reaped |
+| `ROUTER_RECEIPTS_ENABLED` | optional `"true"` or `"false"` (defaults to `true` when `ROUTER_RECEIPT_SIGNING_KEY` is set, `false` when both are unset) | Enables append-only Ed25519-signed bilateral Merkle delivery receipts and `GET /receipts/:seq/proof` |
+| `ROUTER_RECEIPT_SIGNING_KEY` | Ed25519 PKCS8 private key (real-newline PEM, `\n`-escaped PEM, or base64 DER) | Signs Merkle Signed Tree Heads (STHs); required in `NODE_ENV=production` whenever `ROUTER_RECEIPTS_ENABLED=true` |
 
 `PORT` is injected by Railway; the router honors it when `ROUTER_PORT` is
 unset.

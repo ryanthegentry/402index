@@ -20,6 +20,7 @@ export interface StatePayload {
   vkId?: string | null;
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
+  toolSchemaHash?: string | null;
 }
 
 export type StateErrorCode = 'INTEGRITY' | 'EXPIRED' | 'PRINCIPAL' | 'DIGEST' | 'REPLAY';
@@ -88,6 +89,13 @@ function isStatePayload(value: unknown): value is StatePayload {
     p.candidateSupplyTier !== undefined &&
     p.candidateSupplyTier !== null &&
     typeof p.candidateSupplyTier !== 'string'
+  ) {
+    return false;
+  }
+  if (
+    p.toolSchemaHash !== undefined &&
+    p.toolSchemaHash !== null &&
+    typeof p.toolSchemaHash !== 'string'
   ) {
     return false;
   }

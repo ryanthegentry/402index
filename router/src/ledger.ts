@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import type { AppendedReceiptSummary, ReceiptStore } from './receipts.js';
 
 // The loss ledger: one row per underwritten job, written twice. The first
 // write happens the instant money leaves the wallet — before the delivery
@@ -23,6 +24,8 @@ export interface SettlementRecord {
   btcUsd: number | null;
   paymentIntent: string | null;
   jobNonce: string | null;
+  upstreamPaymentProof?: string | null;
+  toolSchemaHash?: string | null;
 }
 
 export interface DeliveryOutcome {
@@ -62,17 +65,21 @@ export interface ListResolvedSinceResult {
   has_more: boolean;
 }
 
-export function createLedger(db: Database) {
+export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore | null }) {
+  const receiptStore = opts?.receiptStore ?? null;
   const insert = db.prepare(`
     INSERT INTO spend_ledger
       (sats, upstream, principal, vk_id, service_id, rail, network, route, adapter,
        quoted_sats, settled_sats, fee_sats, charged_usd, btc_usd,
-       payment_intent, job_nonce, delivered, loss_sats, settled_at)
+       payment_intent, job_nonce, upstream_payment_proof, tool_schema_hash,
+       delivered, loss_sats, settled_at)
     VALUES
       (@sats, @upstream, @principal, @vkId, @serviceId, @rail, @network, @route, @adapter,
        @quotedSats, @settledSats, @feeSats, @chargedUsd, @btcUsd,
-       @paymentIntent, @jobNonce, NULL, 0, datetime('now'))
+       @paymentIntent, @jobNonce, @upstreamPaymentProof, @toolSchemaHash,
+       NULL, 0, datetime('now'))
   `);
+  const nowStmt = db.prepare("SELECT datetime('now') AS ts");
   const resolve = db.prepare(`
     UPDATE spend_ledger
     SET delivered = @delivered,
@@ -80,9 +87,16 @@ export function createLedger(db: Database) {
         failure_reason = @failureReason,
         latency_ms = @latencyMs,
         stage_timings = @stageTimings,
-        resolved_at = datetime('now'),
+        resolved_at = @resolvedAt,
         resolution_seq = (SELECT COALESCE(MAX(resolution_seq), 0) + 1 FROM spend_ledger)
     WHERE id = @id
+  `);
+  const getResolvedRow = db.prepare(`
+    SELECT id, vk_id, service_id, upstream, rail, charged_usd, delivered,
+           loss_sats, failure_reason, latency_ms, resolved_at,
+           upstream_payment_proof, tool_schema_hash
+    FROM spend_ledger
+    WHERE id = ?
   `);
   const listResolvedStmt = db.prepare(`
     SELECT id, resolution_seq, service_id, upstream, rail, network, route,
@@ -96,20 +110,68 @@ export function createLedger(db: Database) {
     LIMIT @limitPlusOne
   `);
 
+  const recordDeliveryTx = db.transaction((id: number, outcome: DeliveryOutcome): AppendedReceiptSummary | null => {
+    const { ts: resolvedAt } = nowStmt.get() as { ts: string };
+    resolve.run({
+      id,
+      delivered: outcome.delivered ? 1 : 0,
+      failureReason: outcome.failureReason ?? null,
+      latencyMs: outcome.latencyMs ?? null,
+      stageTimings: outcome.stageTimings ? JSON.stringify(outcome.stageTimings) : null,
+      resolvedAt
+    });
+    if (!receiptStore) return null;
+
+    const row = getResolvedRow.get(id) as
+      | {
+          id: number;
+          vk_id: string | null;
+          service_id: string | null;
+          upstream: string | null;
+          rail: string | null;
+          charged_usd: number | null;
+          delivered: number | null;
+          loss_sats: number;
+          failure_reason: string | null;
+          latency_ms: number | null;
+          resolved_at: string | null;
+          upstream_payment_proof: string | null;
+          tool_schema_hash: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+
+    return receiptStore.appendInTx({
+      buyer_vk_id: row.vk_id ?? null,
+      charged_usd: row.charged_usd ?? null,
+      delivered: row.delivered === 1,
+      latency_ms: row.latency_ms ?? null,
+      ledger_id: row.id,
+      loss_sats: row.loss_sats ?? 0,
+      rail: row.rail ?? null,
+      refund_reason: row.failure_reason ?? null,
+      resolved_at: resolvedAt,
+      service_id: row.service_id ?? null,
+      tool_schema_hash: row.tool_schema_hash ?? null,
+      upstream: row.upstream ?? null,
+      upstream_payment_proof: row.upstream_payment_proof ?? null
+    });
+  });
+
   return {
     recordSettlement(rec: SettlementRecord): number {
-      const result = insert.run({ ...rec, vkId: rec.vkId ?? null, sats: rec.settledSats + rec.feeSats });
+      const result = insert.run({
+        ...rec,
+        vkId: rec.vkId ?? null,
+        upstreamPaymentProof: rec.upstreamPaymentProof ?? null,
+        toolSchemaHash: rec.toolSchemaHash ?? null,
+        sats: rec.settledSats + rec.feeSats
+      });
       return Number(result.lastInsertRowid);
     },
 
-    recordDelivery(id: number, outcome: DeliveryOutcome): void {
-      resolve.run({
-        id,
-        delivered: outcome.delivered ? 1 : 0,
-        failureReason: outcome.failureReason ?? null,
-        latencyMs: outcome.latencyMs ?? null,
-        stageTimings: outcome.stageTimings ? JSON.stringify(outcome.stageTimings) : null
-      });
+    recordDelivery(id: number, outcome: DeliveryOutcome): AppendedReceiptSummary | null {
+      return recordDeliveryTx.immediate(id, outcome);
     },
 
     unresolved(olderThanMs: number): { id: number; upstream: string; sats: number; settled_at: string }[] {
