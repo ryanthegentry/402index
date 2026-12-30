@@ -46,7 +46,7 @@ export const openapiSpec = {
         ],
         responses: {
           '200': {
-            description: 'Paginated list of services',
+            description: 'Paginated list of services. On /api/v1/services and /api/v1/services/{id}, the 7 boolean-like flag fields (featured, domain_verified, x402_payment_valid, x402_asset_known, x402_facilitator_reachable, l402_compliant, lnget_compatible) use SQLite integer 0/1/null encoding (unlike JSON booleans on /api/v2/discover and /api/v1/capabilities/{slug}/routes). l402_compliant is derived from l402_format (1=binary v2_tlv/v1_binary, 0=legacy/non-binary v0_text/json/unknown, null=non-L402 or unprobed) and reflects macaroon format only — payment-hash mismatches degrade health_status and populate l402_degrade_reason. x402_facilitator_reachable is only measured when an x402 challenge explicitly declares a facilitator URL; null means no facilitator URL was declared (unmeasured, not unreachable).',
             headers: {
               'X-402index-Search-Degraded': {
                 description: 'Present when semantic search was attempted but failed. Indicates the reason the response was served from LIKE-only fallback.',
@@ -99,7 +99,7 @@ export const openapiSpec = {
         ],
         responses: {
           '200': {
-            description: 'Service with health check history',
+            description: 'Service with health check history. On /api/v1/services and /api/v1/services/{id}, boolean-like flag fields (featured, domain_verified, x402_payment_valid, x402_asset_known, x402_facilitator_reachable, l402_compliant, lnget_compatible) use SQLite integer 0/1/null encoding; l402_compliant reflects binary macaroon format only (derived from l402_format; payment-hash mismatches degrade health_status and populate l402_degrade_reason); x402_facilitator_reachable: null means no facilitator URL was declared (unmeasured, not unreachable).',
             content: { 'application/json': { schema: {
               allOf: [
                 { $ref: '#/components/schemas/Service' },
@@ -1350,20 +1350,23 @@ export const openapiSpec = {
           supply_tier: { type: ['string', 'null'] },
           provider: { type: ['string', 'null'] },
           source: { type: 'string' },
-          featured: { type: ['integer', 'null'] },
+          featured: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=featured listing, 0=standard, null=unset).' },
           health_status: { type: ['string', 'null'], enum: ['healthy', 'degraded', 'down', 'unknown', null] },
+          probe_status: { type: ['string', 'null'], enum: ['probeable', 'unprobeable', null], description: 'Whether generic health probes can elicit an HTTP 402 payment challenge (probeable or unprobeable).' },
           uptime_30d: { type: ['number', 'null'] },
           latency_p50_ms: { type: ['integer', 'null'] },
           last_checked: { type: ['string', 'null'], format: 'date-time' },
           registered_at: { type: ['string', 'null'], format: 'date-time' },
           http_method: { type: ['string', 'null'] },
           reliability_score: { type: ['number', 'null'] },
-          x402_payment_valid: { type: ['integer', 'null'] },
-          domain_verified: { type: ['integer', 'null'], enum: [0, 1, null], description: 'Provider proved domain ownership via .well-known DNS challenge' },
-          x402_facilitator_reachable: { type: ['integer', 'null'] },
-          x402_asset_known: { type: ['integer', 'null'] },
+          x402_payment_valid: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=valid x402 payment requirements parsed, 0=invalid or missing 402 challenge, null=non-x402 or unprobed).' },
+          domain_verified: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=provider proved domain ownership via .well-known DNS challenge, 0=not verified, null=unset).' },
+          x402_facilitator_reachable: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=declared facilitator URL responded <500, 0=declared facilitator URL unreachable). Only measured when an x402 challenge explicitly declares a facilitator URL; null means no facilitator URL was declared (unmeasured, NOT unreachable).' },
+          x402_asset_known: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=recognized payment asset such as USDC or known native asset, 0=unrecognized asset, null=non-x402 or unmeasured).' },
+          l402_compliant: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} derived from l402_format (1=binary v2_tlv/v1_binary, 0=legacy/non-binary v0_text/json/unknown, null=non-L402 or unprobed). Reflects binary macaroon format only — payment-hash mismatches degrade health_status and populate l402_degrade_reason. Consumers should prefer l402_format and lnget_compatible.' },
+          l402_degrade_reason: { type: ['string', 'null'], description: 'Reason an L402 endpoint was degraded during challenge validation (for example, payment-hash mismatch between macaroon and invoice); null when not degraded for an L402 validation error.' },
           l402_format: { type: ['string', 'null'], enum: ['v2_tlv', 'v1_binary', 'v0_text', 'json', 'unknown', null], description: 'L402 macaroon token format. See github.com/lightninglabs/L402/blob/master/macaroon-spec.md' },
-          lnget_compatible: { type: ['integer', 'null'], enum: [1, 0, null], description: 'Whether this endpoint works with Lightning Labs lnget client (1=yes, 0=no, null=not L402)' },
+          lnget_compatible: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} indicating whether this endpoint works with Lightning Labs lnget client (1=v2_tlv compatible, 0=non-v2_tlv L402, null=non-L402 or unprobed).' },
           related_protocols: { type: 'array', items: { type: 'string' }, description: 'Other payment protocols this URL is also registered under (e.g. if an L402 service also has an x402 listing)' },
         },
       },

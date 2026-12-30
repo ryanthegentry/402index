@@ -19,30 +19,46 @@ function seedServices() {
     INSERT INTO services (
       id, name, url, protocol, category, source,
       health_status, status, is_template, is_demo, provider_deleted,
-      reliability_score, latency_p50_ms, x402_payment_valid
+      reliability_score, latency_p50_ms,
+      x402_payment_valid, x402_facilitator_reachable, x402_asset_known,
+      l402_format, l402_compliant, lnget_compatible, featured, domain_verified
     ) VALUES (
       @id, @name, @url, @protocol, @category, @source,
       @health_status, 'active', 0, 0, 0,
-      @reliability_score, @latency_p50_ms, @x402_payment_valid
+      @reliability_score, @latency_p50_ms,
+      @x402_payment_valid, @x402_facilitator_reachable, @x402_asset_known,
+      @l402_format, @l402_compliant, @lnget_compatible, @featured, @domain_verified
     )
   `)
 
+  const defaults = {
+    x402_facilitator_reachable: null,
+    x402_asset_known: null,
+    l402_format: null,
+    l402_compliant: null,
+    lnget_compatible: null,
+    featured: 0,
+    domain_verified: 0,
+  }
+
   const fixtures = [
     // Category "parity-gap": 3 endpoints, 1 healthy -> triggers gap + protocol_gap (skipped since gap) + failing (2 down)
-    { id: 'parity-1', name: 'Gap 1', url: 'https://alpha.example/1', protocol: 'x402', category: 'parity-gap', source: 'bazaar', health_status: 'healthy', reliability_score: 90, latency_p50_ms: 120, x402_payment_valid: 1 },
-    { id: 'parity-2', name: 'Gap 2', url: 'https://beta.example/2', protocol: 'x402', category: 'parity-gap', source: 'bazaar', health_status: 'down', reliability_score: 20, latency_p50_ms: 400, x402_payment_valid: 1 },
-    { id: 'parity-3', name: 'Gap 3', url: 'https://gamma.example/3', protocol: 'x402', category: 'parity-gap', source: 'bazaar', health_status: 'down', reliability_score: 10, latency_p50_ms: 500, x402_payment_valid: 0 },
+    { id: 'parity-1', name: 'Gap 1', url: 'https://alpha.example/1', protocol: 'x402', category: 'parity-gap', source: 'bazaar', health_status: 'healthy', reliability_score: 90, latency_p50_ms: 120, x402_payment_valid: 1, x402_facilitator_reachable: 1, x402_asset_known: 1, featured: 1, domain_verified: 1 },
+    { id: 'parity-2', name: 'Gap 2', url: 'https://beta.example/2', protocol: 'x402', category: 'parity-gap', source: 'bazaar', health_status: 'down', reliability_score: 20, latency_p50_ms: 400, x402_payment_valid: 1, x402_facilitator_reachable: null, x402_asset_known: 1 },
+    { id: 'parity-3', name: 'Gap 3', url: 'https://gamma.example/3', protocol: 'x402', category: 'parity-gap', source: 'bazaar', health_status: 'down', reliability_score: 10, latency_p50_ms: 500, x402_payment_valid: 0, x402_facilitator_reachable: null, x402_asset_known: 0 },
     // Category "parity-proto": 3 healthy x402 endpoints from 2 hosts -> triggers protocol_gap (missing L402)
-    { id: 'parity-4', name: 'Proto 1', url: 'https://delta.example/1', protocol: 'x402', category: 'parity-proto', source: 'bazaar', health_status: 'healthy', reliability_score: 95, latency_p50_ms: 110, x402_payment_valid: 1 },
-    { id: 'parity-5', name: 'Proto 2', url: 'https://epsilon.example/2', protocol: 'x402', category: 'parity-proto', source: 'bazaar', health_status: 'healthy', reliability_score: 92, latency_p50_ms: 140, x402_payment_valid: 1 },
-    { id: 'parity-6', name: 'Proto 3', url: 'https://epsilon.example/3', protocol: 'x402', category: 'parity-proto', source: 'bazaar', health_status: 'healthy', reliability_score: 88, latency_p50_ms: 160, x402_payment_valid: 1 },
+    { id: 'parity-4', name: 'Proto 1', url: 'https://delta.example/1', protocol: 'x402', category: 'parity-proto', source: 'bazaar', health_status: 'healthy', reliability_score: 95, latency_p50_ms: 110, x402_payment_valid: 1, x402_facilitator_reachable: null, x402_asset_known: 1 },
+    { id: 'parity-5', name: 'Proto 2', url: 'https://epsilon.example/2', protocol: 'x402', category: 'parity-proto', source: 'bazaar', health_status: 'healthy', reliability_score: 92, latency_p50_ms: 140, x402_payment_valid: 1, x402_facilitator_reachable: 1, x402_asset_known: 1 },
+    { id: 'parity-6', name: 'Proto 3', url: 'https://epsilon.example/3', protocol: 'x402', category: 'parity-proto', source: 'bazaar', health_status: 'healthy', reliability_score: 88, latency_p50_ms: 160, x402_payment_valid: 1, x402_facilitator_reachable: null, x402_asset_known: 1 },
     // Category "parity-single": 3 healthy endpoints all on one host (both L402 & x402) -> triggers single_provider
-    { id: 'parity-7', name: 'Single 1', url: 'https://solo.example/1', protocol: 'L402', category: 'parity-single', source: 'satring', health_status: 'healthy', reliability_score: 96, latency_p50_ms: 95, x402_payment_valid: null },
-    { id: 'parity-8', name: 'Single 2', url: 'https://solo.example/2', protocol: 'x402', category: 'parity-single', source: 'bazaar', health_status: 'healthy', reliability_score: 94, latency_p50_ms: 105, x402_payment_valid: 1 },
+    { id: 'parity-7', name: 'Single 1', url: 'https://solo.example/1', protocol: 'L402', category: 'parity-single', source: 'satring', health_status: 'healthy', reliability_score: 96, latency_p50_ms: 95, x402_payment_valid: null, l402_format: 'v2_tlv', l402_compliant: 1, lnget_compatible: 1 },
+    { id: 'parity-8', name: 'Single 2', url: 'https://solo.example/2', protocol: 'x402', category: 'parity-single', source: 'bazaar', health_status: 'healthy', reliability_score: 94, latency_p50_ms: 105, x402_payment_valid: 1, x402_facilitator_reachable: null, x402_asset_known: 1 },
     { id: 'parity-9', name: 'Single 3', url: 'https://solo.example/3', protocol: 'MPP', category: 'parity-single', source: 'mpp', health_status: 'healthy', reliability_score: 91, latency_p50_ms: 130, x402_payment_valid: null },
+    // Legacy JSON-format L402 fixture for ?l402_compliant=false parity
+    { id: 'parity-10', name: 'L402 Legacy JSON', url: 'https://legacy-l402.example/1', protocol: 'L402', category: 'parity-l402', source: 'satring', health_status: 'healthy', reliability_score: 85, latency_p50_ms: 150, x402_payment_valid: null, l402_format: 'json', l402_compliant: 0, lnget_compatible: 0 },
   ]
 
-  for (const row of fixtures) insert.run(row)
+  for (const row of fixtures) insert.run({ ...defaults, ...row })
 }
 
 function startBrokenGatewayStub() {
@@ -376,5 +392,67 @@ describe('OpenAPI runtime schema parity', () => {
       sortedKeys(schema400.properties),
       '/api/v1/services 400 runtime keys drifted from OpenAPI schema',
     )
+  })
+
+  it('GET /api/v1/services runtime payload has exact 32-key parity with OpenAPI Service schema and SQLite 0/1/null flag encoding (#335)', async () => {
+    const res = await fetch(`${API}/api/v1/services?limit=50`)
+    assert.equal(res.status, 200)
+    const body = await res.json()
+
+    const serviceSchema = spec.components.schemas.Service
+    const declaredKeys = sortedKeys(serviceSchema.properties)
+    assert.equal(declaredKeys.length, 32, `Expected 32 declared Service properties, got ${declaredKeys.length}`)
+    assert.ok(body.services.length >= 10, `Expected seeded services, got ${body.services.length}`)
+
+    const FLAG_COLUMNS = [
+      'featured',
+      'domain_verified',
+      'x402_payment_valid',
+      'x402_asset_known',
+      'x402_facilitator_reachable',
+      'l402_compliant',
+      'lnget_compatible',
+    ]
+
+    for (const svc of body.services) {
+      assert.deepEqual(
+        sortedKeys(svc),
+        declaredKeys,
+        `Service (${svc.id}) runtime keys drifted from OpenAPI Service schema`,
+      )
+      for (const col of FLAG_COLUMNS) {
+        const val = svc[col]
+        assert.notEqual(typeof val, 'boolean', `${col} on /api/v1/services must serialize as SQLite 0/1/null, never boolean`)
+        assert.ok(
+          val === null || val === 0 || val === 1,
+          `Expected ${col} to be 0, 1, or null, got ${JSON.stringify(val)} on ${svc.id}`,
+        )
+      }
+    }
+
+    // Verify x402 facilitator reachable supports both measured (1) and unmeasured (null)
+    const facReachable = body.services.find(s => s.id === 'parity-1')
+    const facUnmeasured = body.services.find(s => s.id === 'parity-4')
+    assert.equal(facReachable.x402_facilitator_reachable, 1)
+    assert.equal(facUnmeasured.x402_facilitator_reachable, null)
+
+    // Verify ?l402_compliant=true and ?l402_compliant=false return matching l402_compliant integer values
+    const trueRes = await fetch(`${API}/api/v1/services?l402_compliant=true`)
+    assert.equal(trueRes.status, 200)
+    const trueBody = await trueRes.json()
+    assert.ok(trueBody.services.length >= 1, 'Expected at least 1 l402_compliant=true service')
+    for (const svc of trueBody.services) {
+      assert.equal(svc.l402_compliant, 1)
+      assert.ok(['v2_tlv', 'v1_binary'].includes(svc.l402_format))
+    }
+
+    const falseRes = await fetch(`${API}/api/v1/services?l402_compliant=false`)
+    assert.equal(falseRes.status, 200)
+    const falseBody = await falseRes.json()
+    assert.ok(falseBody.services.length >= 1, 'Expected at least 1 l402_compliant=false service')
+    for (const svc of falseBody.services) {
+      assert.equal(svc.l402_compliant, 0)
+      assert.ok(['v0_text', 'json', 'unknown'].includes(svc.l402_format))
+    }
   })
 })
