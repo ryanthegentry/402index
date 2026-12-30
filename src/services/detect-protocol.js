@@ -10,6 +10,8 @@ const MPP_REQUIRED_FIELDS = ['id', 'realm', 'method', 'intent', 'request']
 
 const MPP_KNOWN_CURRENCIES = {
   '0x20c000000000000000000000b9537d11c60e8b50': { asset: 'USDC', decimals: 6, usdPegged: true },
+  '0x20c0000000000000000000006a37da5c996874be': { asset: 'OUSD', decimals: 6, usdPegged: true },
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913': { asset: 'USDC', decimals: 6, usdPegged: true },
   usd: { asset: 'USD', decimals: 2, usdPegged: true },
   usdc: { asset: 'USDC', decimals: 6, usdPegged: true },
   usdt: { asset: 'USDT', decimals: 6, usdPegged: true },

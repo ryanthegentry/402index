@@ -5,6 +5,7 @@ import { normalizeServices } from './l402directory-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { writeInBatches } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const L402DIR_URL = 'https://l402.directory/api/services'
 
@@ -54,11 +55,13 @@ export async function pollL402Directory() {
     const res = await fetch(L402DIR_URL, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
       console.error(`[l402directory] HTTP ${res.status} fetching ${L402DIR_URL}`)
+      recordAggregatorFailure('l402directory', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0 }
     }
     data = await res.json()
   } catch (err) {
     console.error(`[l402directory] Fetch error: ${err.message}`)
+    recordAggregatorFailure('l402directory', { error: err })
     return { new: 0, updated: 0, errors: 0 }
   }
 
@@ -113,6 +116,7 @@ export async function pollL402Directory() {
   }, { label: 'l402directory' })
 
   const totalSynced = newCount + updatedCount
+  recordAggregatorSuccess('l402directory', { apiCount: endpoints.length, dbCount: totalSynced })
   console.log(`[l402directory] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
   return { new: newCount, updated: updatedCount, errors: errorCount }
 }

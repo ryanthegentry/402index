@@ -4,6 +4,7 @@ import { normalizeRawService } from './satring-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { writeChunk } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const SATRING_URL = 'https://satring.com/api/v1/services'
 
@@ -64,17 +65,17 @@ async function fetchPage(page) {
     const retry = await fetch(`${SATRING_URL}?page=${page}&page_size=${PAGE_SIZE}`, { headers: FETCH_HEADERS, signal: AbortSignal.timeout(30_000) })
     if (!retry.ok) {
       console.error(`[satring] Retry failed with ${retry.status} at page ${page}`)
-      return null
+      return { ok: false, httpStatus: retry.status, error: `HTTP ${retry.status}` }
     }
-    return retry.json()
+    return { ok: true, data: await retry.json() }
   }
 
   if (!res.ok) {
     console.error(`[satring] API returned ${res.status} at page ${page}`)
-    return null
+    return { ok: false, httpStatus: res.status, error: `HTTP ${res.status}` }
   }
 
-  return res.json()
+  return { ok: true, data: await res.json() }
 }
 
 export async function pollSatring() {
@@ -90,20 +91,34 @@ export async function pollSatring() {
 
   let page = 1
   let totalPages = null
+  let totalReported = null
   let newCount = 0
   let updatedCount = 0
   let errorCount = 0
+  let pagesFetched = 0
+  let lastHttpStatus = null
+  let lastFetchError = null
+  let stoppedOnFetchFailure = false
 
   while (totalPages === null || page <= totalPages) {
-    const data = await fetchPage(page).catch(err => {
+    const pageResult = await fetchPage(page).catch(err => {
       console.error(`[satring] Fetch error at page ${page}:`, err.message)
-      return null
+      return { ok: false, httpStatus: null, error: err }
     })
 
-    if (!data) break
+    if (!pageResult.ok) {
+      stoppedOnFetchFailure = true
+      lastHttpStatus = pageResult.httpStatus
+      lastFetchError = pageResult.error
+      break
+    }
+
+    pagesFetched++
+    const data = pageResult.data
 
     if (totalPages === null) {
       const total = data.total || 0
+      totalReported = total
       totalPages = Math.ceil(total / PAGE_SIZE)
       console.log(`[satring] Total services: ${total} (${totalPages} pages)`)
     }
@@ -164,6 +179,12 @@ export async function pollSatring() {
   }
 
   const totalSynced = newCount + updatedCount
+  if (pagesFetched === 0 && stoppedOnFetchFailure) {
+    recordAggregatorFailure('satring', { httpStatus: lastHttpStatus, error: lastFetchError || 'Fetch failed' })
+  } else {
+    recordAggregatorSuccess('satring', { apiCount: totalReported, dbCount: totalSynced })
+  }
+
   console.log(`[satring] Synced ${totalSynced} services from Satring (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
   return { new: newCount, updated: updatedCount, errors: errorCount }
 }

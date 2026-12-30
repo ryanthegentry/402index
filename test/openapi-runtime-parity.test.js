@@ -311,4 +311,55 @@ describe('OpenAPI runtime schema parity', () => {
       'FallbackCandidate runtime keys drifted from OpenAPI schema',
     )
   })
+
+  it('GET /api/v1/digest runtime payload matches OpenAPI 200 and AggregatorHealth schemas', async () => {
+    const digestKey = process.env.DIGEST_API_KEY || 'test-digest-key'
+    process.env.DIGEST_API_KEY = digestKey
+
+    // Seed one aggregator_health row so aggregators.sources[0] is populated for strict key parity
+    db.prepare(`
+      INSERT INTO aggregator_health (source, last_run_at, last_success_at, consecutive_failures, last_api_count, last_db_count, last_drift_pct, updated_at)
+      VALUES ('mpp', '2026-12-29T12:00:00.000Z', '2026-12-29T12:00:00.000Z', 0, 10, 10, 0, '2026-12-29T12:00:00.000Z')
+      ON CONFLICT(source) DO UPDATE SET last_run_at = excluded.last_run_at
+    `).run()
+
+    const res = await fetch(`${API}/api/v1/digest`, {
+      headers: { Authorization: `Bearer ${digestKey}` },
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+
+    assert.ok(spec.components?.securitySchemes?.bearerAuth, 'OpenAPI spec must declare components.securitySchemes.bearerAuth')
+    const digestPath = spec.paths['/api/v1/digest']?.get
+    assert.ok(digestPath, 'OpenAPI spec must document GET /api/v1/digest')
+    assert.deepEqual(digestPath.security, [{ bearerAuth: [] }])
+    assert.ok(digestPath.responses['401'], 'GET /api/v1/digest must document 401')
+    assert.ok(digestPath.responses['429'], 'GET /api/v1/digest must document 429')
+    assert.ok(digestPath.responses['503'], 'GET /api/v1/digest must document 503')
+
+    const digestProps = digestPath.responses['200'].content['application/json'].schema.properties
+    assert.deepEqual(
+      sortedKeys(body),
+      sortedKeys(digestProps),
+      '/api/v1/digest top-level keys drifted from OpenAPI schema',
+    )
+    assert.equal(Object.keys(body).length, 12, 'Expected 12 top-level keys on /api/v1/digest')
+
+    const aggSummarySchema = spec.components?.schemas?.AggregatorHealthSummary
+    assert.ok(aggSummarySchema, 'OpenAPI spec must declare AggregatorHealthSummary schema')
+    assert.deepEqual(
+      sortedKeys(body.aggregators),
+      sortedKeys(aggSummarySchema.properties),
+      '/api/v1/digest aggregators wrapper keys drifted from OpenAPI schema',
+    )
+
+    assert.ok(body.aggregators.sources.length >= 1, 'Expected at least 1 aggregator source row')
+    const aggItemSchema = spec.components?.schemas?.AggregatorHealth
+    assert.ok(aggItemSchema, 'OpenAPI spec must declare AggregatorHealth schema')
+    assert.deepEqual(
+      sortedKeys(body.aggregators.sources[0]),
+      sortedKeys(aggItemSchema.properties),
+      '/api/v1/digest aggregators.sources[0] keys drifted from OpenAPI schema',
+    )
+  })
 })

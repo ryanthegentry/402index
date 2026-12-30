@@ -4,6 +4,7 @@ import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { writeChunk } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const SPONGE_API = 'https://api.catalog.paysponge.com/api/services'
 
@@ -50,11 +51,13 @@ export async function pollSponge() {
     const res = await fetch(SPONGE_API, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
       console.error(`[sponge] HTTP ${res.status} fetching listing`)
+      recordAggregatorFailure('sponge', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0 }
     }
     listing = await res.json()
   } catch (err) {
     console.error(`[sponge] Fetch error: ${err.message}`)
+    recordAggregatorFailure('sponge', { error: err })
     return { new: 0, updated: 0, errors: 0 }
   }
 
@@ -133,6 +136,7 @@ export async function pollSponge() {
   }
 
   const totalSynced = newCount + updatedCount
+  recordAggregatorSuccess('sponge', { apiCount: services.length, dbCount: totalSynced })
   console.log(`[sponge] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
   return { new: newCount, updated: updatedCount, errors: errorCount }
 }

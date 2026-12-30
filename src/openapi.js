@@ -850,6 +850,43 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/digest': {
+      get: {
+        summary: 'Operational daily digest of directory health, traffic, backups, and aggregators',
+        operationId: 'getDigest',
+        tags: ['System'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'fresh', in: 'query', schema: { type: 'string', enum: ['1'] }, description: 'Set to 1 to bypass the digest stats cache' },
+        ],
+        responses: {
+          '200': {
+            description: 'Operational digest payload',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                generated_at: { type: 'string', format: 'date-time' },
+                health_runs: { type: 'object' },
+                quarantine: { type: 'object' },
+                bazaar: { type: 'object' },
+                totals: { type: 'object' },
+                registrations: { type: 'object' },
+                traffic: { type: 'object' },
+                search_intelligence: { type: 'object' },
+                health_changes: { type: 'object' },
+                payments: { type: 'object' },
+                backup: { type: 'object' },
+                aggregators: { $ref: '#/components/schemas/AggregatorHealthSummary' },
+              },
+            } } },
+          },
+          '401': { description: 'Missing or invalid digest bearer token' },
+          '429': { description: 'Rate limited (10 requests per hour per IP)' },
+          '503': { description: 'Digest API not configured or digest stats unavailable' },
+        },
+      },
+    },
+
     '/api/v1/claim/verify': {
       post: {
         summary: 'Verify a pending domain claim',
@@ -964,6 +1001,12 @@ export const openapiSpec = {
   },
 
   components: {
+    securitySchemes: {
+      bearerAuth: {
+        type: 'http',
+        scheme: 'bearer',
+      },
+    },
     schemas: {
       Service: {
         type: 'object',
@@ -1172,6 +1215,35 @@ export const openapiSpec = {
           outcomes_count: { type: 'integer' },
           loss_sats: { type: 'integer' },
           fallbacks: { type: 'array', items: { $ref: '#/components/schemas/FallbackCandidate' } },
+        },
+      },
+      AggregatorHealth: {
+        type: 'object',
+        properties: {
+          source: { type: 'string' },
+          status: { type: 'string', enum: ['disabled', 'backed_off', 'failing', 'ok', 'unknown'] },
+          last_run_at: { type: ['string', 'null'], format: 'date-time' },
+          last_success_at: { type: ['string', 'null'], format: 'date-time' },
+          last_error: { type: ['string', 'null'] },
+          last_http_status: { type: ['integer', 'null'] },
+          consecutive_failures: { type: 'integer' },
+          backoff_until: { type: ['string', 'null'], format: 'date-time' },
+          in_backoff: { type: 'boolean' },
+          last_api_count: { type: ['integer', 'null'] },
+          last_db_count: { type: ['integer', 'null'] },
+          last_drift_pct: { type: ['number', 'null'] },
+          updated_at: { type: ['string', 'null'], format: 'date-time' },
+        },
+      },
+      AggregatorHealthSummary: {
+        type: 'object',
+        properties: {
+          total: { type: 'integer' },
+          ok: { type: 'integer' },
+          failing: { type: 'integer' },
+          backed_off: { type: 'integer' },
+          sources: { type: 'array', items: { $ref: '#/components/schemas/AggregatorHealth' } },
+          error: { type: ['string', 'null'] },
         },
       },
     },
