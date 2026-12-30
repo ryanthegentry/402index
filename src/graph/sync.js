@@ -16,6 +16,7 @@ import {
   deriveFallbackEdgesAsync,
   computeAuthorityScoresAsync,
 } from './rank.js'
+import { clearDiscoveryCache } from '../queries/discovery-cache.js'
 
 export const GRAPH_SYNC_JOB_NAME = 'graph.sync'
 export const FULL_RECONCILE_INTERVAL_MS = 6 * 60 * 60 * 1000 // 6 hours
@@ -228,6 +229,7 @@ export async function closeManagedGraphStore() {
   managedStore = null
   managedStorePath = null
   telemetry.ready = false
+  clearDiscoveryCache()
   if (store) {
     storeBaselines.delete(store)
     if (!store.closed) {
@@ -2021,6 +2023,7 @@ export async function syncGraphOnce({
         telemetry.hosts = result.hosts
         telemetry.outcomes = result.outcomes
         telemetry.fallback_edges = result.fallback_edges
+        clearDiscoveryCache()
 
         console.log(
           `[graph-sync] Done duration_ms=${durationMs} noop=${Boolean(result.noop)} full=${Boolean(result.full)} upserted=${result.upserted ?? 0} fallbacks_checked=${result.fallbacks_checked ?? 0}`

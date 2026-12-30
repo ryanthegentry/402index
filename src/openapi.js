@@ -294,9 +294,14 @@ export const openapiSpec = {
           required: true,
           content: { 'application/json': { schema: {
             type: 'object',
-            required: ['ids', 'domain', 'verification_token'],
+            required: ['domain', 'verification_token'],
+            anyOf: [
+              { required: ['service_ids'] },
+              { required: ['ids'] },
+            ],
             properties: {
-              ids: { type: 'array', items: { type: 'integer' }, maxItems: 25, description: 'Service IDs to delete (max 25)' },
+              service_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 25, description: 'Service UUIDs to delete (max 25; primary field)' },
+              ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 25, description: 'Accepted alias for service_ids (service_ids takes precedence when both are provided)' },
               domain: { type: 'string', description: 'Verified domain' },
               verification_token: { type: 'string', description: 'Token from domain claim' },
             },
@@ -308,13 +313,13 @@ export const openapiSpec = {
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
-                deleted: { type: 'array', items: { type: 'integer' }, description: 'IDs successfully deleted' },
-                skipped: { type: 'array', items: { type: 'integer' }, description: 'IDs skipped (wrong domain, not found, already deleted)' },
+                deleted: { type: 'array', items: { type: 'string' }, description: 'Service IDs successfully deleted' },
+                skipped: { type: 'array', items: { type: 'string' }, description: 'Service IDs skipped (wrong domain, not found, malformed URL)' },
                 reasons: { type: 'object', additionalProperties: { type: 'string' }, description: 'Reason each skipped ID was skipped' },
               },
             } } },
           },
-          '400': { description: 'Missing fields, ids not an array, empty ids, or exceeds 25 limit' },
+          '400': { description: 'Missing fields, service_ids/ids not a non-empty array of non-empty strings, or exceeds 25 limit' },
           '403': { description: 'Invalid token or unverified domain' },
         },
       },
