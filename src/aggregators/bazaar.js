@@ -4,6 +4,7 @@ import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { completePass, currentPassId } from './bazaar-presence.js'
 import { writeChunk } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const BAZAAR_URL = 'https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources'
 const PAGE_SIZE = 100
@@ -113,6 +114,10 @@ export async function pollBazaar() {
   let suppressedCount = 0
   let errorCount = 0
   let normalizedCount = 0
+  let pagesFetched = 0
+  let lastHttpStatus = null
+  let lastFetchError = null
+  let stoppedOnFetchFailure = false
 
   // Track which URLs we've seen this poll to handle dupes within a single poll
   const seen = new Set()
@@ -126,24 +131,34 @@ export async function pollBazaar() {
       try {
         const res = await fetch(url, { signal: AbortSignal.timeout(30_000) })
         if (res.status === 429) {
+          lastHttpStatus = 429
+          lastFetchError = 'HTTP 429'
           const backoff = Math.pow(2, attempt + 1) * 1000
           console.warn(`[bazaar] Rate limited at offset ${offset}, retrying in ${backoff / 1000}s...`)
           await sleep(backoff)
           continue
         }
         if (!res.ok) {
+          lastHttpStatus = res.status
+          lastFetchError = `HTTP ${res.status}`
           console.error(`[bazaar] API returned ${res.status} at offset ${offset}`)
           break
         }
         data = await res.json()
         fetched = true
+        pagesFetched++
+        lastHttpStatus = null
+        lastFetchError = null
         break
       } catch (err) {
+        lastHttpStatus = null
+        lastFetchError = err
         console.error(`[bazaar] Fetch error at offset ${offset} (attempt ${attempt + 1}):`, err.message)
         if (attempt < MAX_RETRIES - 1) await sleep(2000)
       }
     }
     if (!fetched) {
+      stoppedOnFetchFailure = true
       console.warn(`[bazaar] Stopping at offset ${offset} after failed retries. Will resume next poll.`)
       break
     }
@@ -237,6 +252,12 @@ export async function pollBazaar() {
   // Alert if >50% of items failed normalization — API format may have changed
   if (totalProcessed > 0 && errorCount > 0.5 * totalProcessed) {
     console.error(`[bazaar] ALERT: >50% of Bazaar items failed to normalize (${errorCount}/${totalProcessed}). API format may have changed!`)
+  }
+
+  if (pagesFetched === 0 && stoppedOnFetchFailure) {
+    recordAggregatorFailure('bazaar', { httpStatus: lastHttpStatus, error: lastFetchError || 'Fetch failed' })
+  } else {
+    recordAggregatorSuccess('bazaar', { apiCount: total, dbCount: newCount + updatedCount })
   }
 
   console.log(`[bazaar] Synced ${newCount + updatedCount} services from Bazaar (${newCount} new, ${updatedCount} updated${suppressedCount > 0 ? `, ${suppressedCount} suppressed` : ''}${errorCount > 0 ? `, ${errorCount} errors` : ''}) upstream_total=${total ?? 'unknown'}`)

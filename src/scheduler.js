@@ -6,6 +6,7 @@ import { pollSponge } from './aggregators/sponge.js'
 import { pollL402Directory } from './aggregators/l402directory.js'
 import { pollMPP } from './aggregators/mpp.js'
 import { pollMppscan } from './aggregators/mppscan.js'
+import { shouldSkipAggregator } from './aggregators/watchdog.js'
 import { runHealthChecks } from './health/checker.js'
 import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
@@ -143,42 +144,65 @@ export function startBackupScheduler({
   }
 }
 
+function hasPollerDataChanges(result) {
+  return Boolean(result && !result.skipped && ((result.new || 0) + (result.updated || 0) + (result.swept || 0) > 0))
+}
+
+/**
+ * Run a scheduled aggregator poll through the watchdog backoff gate and in-flight mutex.
+ * Only schedules a derived-state refresh when the poll actually wrote or swept rows.
+ */
+export async function runScheduledPoller(
+  source,
+  pollFn,
+  { database = db, now = Date.now, graceMs = 60_000, onDataChanged = scheduleDerivedRefresh } = {},
+) {
+  if (shouldSkipAggregator(source, database, now(), { graceMs })) {
+    console.log(`[scheduler] poll.${source} skipped: in watchdog backoff`)
+    return { skipped: true, reason: 'backoff' }
+  }
+  const result = await runExclusive(`poll.${source}`, pollFn, { database })
+  if (hasPollerDataChanges(result)) {
+    onDataChanged?.()
+  }
+  return result
+}
+
 function runPolls() {
   return Promise.all([
-    runExclusive('poll.bazaar', pollBazaar).catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
-    runExclusive('poll.satring', pollSatring).catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
+    runScheduledPoller('bazaar', pollBazaar, { onDataChanged: null })
+      .catch(err => { console.error('[scheduler] Bazaar poll failed:', err.message); return null }),
+    runScheduledPoller('satring', pollSatring, { onDataChanged: null })
+      .catch(err => { console.error('[scheduler] Satring poll failed:', err.message); return null }),
   ])
-    .then(() => scheduleDerivedRefresh())
+    .then((results) => {
+      if (results.some(hasPollerDataChanges)) scheduleDerivedRefresh()
+    })
     .catch(err => console.error('[scheduler] Bazaar/Satring cycle failed:', err.message))
 }
 
 function runL402AppsPoll() {
-  return runExclusive('poll.l402apps', pollL402Apps)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('l402apps', pollL402Apps)
     .catch(err => console.error('[scheduler] l402apps poll failed:', err.message))
 }
 
 function runSpongePoll() {
-  return runExclusive('poll.sponge', pollSponge)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('sponge', pollSponge)
     .catch(err => console.error('[scheduler] sponge poll failed:', err.message))
 }
 
 function runL402DirectoryPoll() {
-  return runExclusive('poll.l402directory', pollL402Directory)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('l402directory', pollL402Directory)
     .catch(err => console.error('[scheduler] l402directory poll failed:', err.message))
 }
 
 function runMPPPoll() {
-  return runExclusive('poll.mpp', pollMPP)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('mpp', pollMPP)
     .catch(err => console.error('[scheduler] MPP poll failed:', err.message))
 }
 
 function runMppscanPoll() {
-  return runExclusive('poll.mppscan', pollMppscan)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('mppscan', pollMppscan)
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
 

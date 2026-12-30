@@ -1146,6 +1146,24 @@ export function ensureGraphTablesSchema(database = db) {
   `)
 }
 
+export function ensureAggregatorHealthSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS aggregator_health (
+      source TEXT PRIMARY KEY,
+      last_run_at TEXT,
+      last_success_at TEXT,
+      last_error TEXT,
+      last_http_status INTEGER,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      backoff_until TEXT,
+      last_api_count INTEGER,
+      last_db_count INTEGER,
+      last_drift_pct REAL,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+  `)
+}
+
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
@@ -1153,6 +1171,7 @@ syncVerifiedDomainFlags(db)
 ensureSchedulerEvents(db)
 ensureRouterOutcomesSchema(db)
 ensureGraphTablesSchema(db)
+ensureAggregatorHealthSchema(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
 try {

@@ -4,6 +4,7 @@ import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { writeInBatches } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const MPPSCAN_API = 'https://mppscan.com/api/trpc/servers.list'
 
@@ -110,11 +111,13 @@ export async function pollMppscan() {
     })
     if (!res.ok) {
       console.error(`[mppscan] HTTP ${res.status} fetching API`)
+      recordAggregatorFailure('mppscan', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0, swept: 0 }
     }
     data = await res.json()
   } catch (err) {
     console.error(`[mppscan] Fetch error: ${err.message}`)
+    recordAggregatorFailure('mppscan', { error: err })
     return { new: 0, updated: 0, errors: 0, swept: 0 }
   }
 
@@ -123,6 +126,7 @@ export async function pollMppscan() {
 
   if (servers.length === 0) {
     console.warn('[mppscan] Empty servers array — skipping sweep')
+    recordAggregatorFailure('mppscan', { error: 'Empty servers array' })
     return { new: 0, updated: 0, errors: 0, swept: 0 }
   }
 
@@ -168,6 +172,7 @@ export async function pollMppscan() {
   if (seenUrls.size < servers.length * 0.1) {
     console.warn(`[mppscan] Normalization anomaly: only ${seenUrls.size} URLs from ${servers.length} servers — skipping sweep`)
     const totalSynced = newCount + updatedCount
+    recordAggregatorSuccess('mppscan', { apiCount: pairs.length, dbCount: totalSynced })
     console.log(`[mppscan] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
     return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0 }
   }
@@ -198,6 +203,7 @@ export async function pollMppscan() {
   }
 
   const totalSynced = newCount + updatedCount
+  recordAggregatorSuccess('mppscan', { apiCount: pairs.length, dbCount: totalSynced })
   console.log(`[mppscan] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''}${swept > 0 ? `, ${swept} swept` : ''})`)
   return { new: newCount, updated: updatedCount, errors: errorCount, swept }
 }

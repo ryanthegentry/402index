@@ -1,8 +1,9 @@
 import db, { deleteVecEmbedding } from '../db.js'
 import { normalizeMppEndpoint } from './mpp-utils.js'
-import { extractHostname } from '../services/url-normalize.js'
+import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { writeInBatches } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const MPP_API = 'https://mpp.dev/api/services'
 
@@ -64,11 +65,13 @@ export async function pollMPP() {
     const res = await fetch(MPP_API, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
       console.error(`[mpp] HTTP ${res.status} fetching API`)
+      recordAggregatorFailure('mpp', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
     }
     data = await res.json()
   } catch (err) {
     console.error(`[mpp] Fetch error: ${err.message}`)
+    recordAggregatorFailure('mpp', { error: err })
     return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
   }
 
@@ -78,6 +81,7 @@ export async function pollMPP() {
   // Empty-response guard: skip sweep to prevent mass-delete footgun
   if (services.length === 0) {
     console.warn('[mpp] Empty services array — skipping sweep')
+    recordAggregatorFailure('mpp', { error: 'Empty services array' })
     return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
   }
 
@@ -85,14 +89,29 @@ export async function pollMPP() {
   let updatedCount = 0
   let errorCount = 0
   const seenUrls = new Set()
+  const multiSourceUrls = new Set()
 
   // Chunks of WRITE_BATCH_SIZE endpoints per transaction, yielding between chunks: the boot poll
   // was 4,259 autocommits in one 169s event-loop block (2026-12-01). Per-endpoint errors are
   // still caught and skipped; see src/util/batch-writes.js.
   const pairs = []
+  const paidApiUrls = new Set()
+  let invalidPaidCount = 0
   for (const svc of services) {
-    for (const ep of svc.endpoints || []) pairs.push([svc, ep])
+    for (const ep of svc.endpoints || []) {
+      pairs.push([svc, ep])
+      if (ep?.payment != null) {
+        if (!svc.url) {
+          invalidPaidCount++
+        } else {
+          const normalized = normalizeUrl(`${svc.serviceUrl || svc.url}${ep.path}`)
+          if (normalized) paidApiUrls.add(normalized)
+          else invalidPaidCount++
+        }
+      }
+    }
   }
+  const apiEndpointCount = paidApiUrls.size + invalidPaidCount
 
   await writeInBatches(db, pairs, ([svc, ep]) => {
     try {
@@ -103,6 +122,9 @@ export async function pollMPP() {
       seenUrls.add(record.url)
       const existing = findExisting().get(record.url)
       const row = upsertEndpoint().get(record)
+      if (row && row.source !== 'mpp') {
+        multiSourceUrls.add(record.url)
+      }
       if (existing) updatedCount++
       else {
         newCount++
@@ -116,50 +138,65 @@ export async function pollMPP() {
     }
   }, { label: 'mpp' })
 
-  // Normalization-failure amplification guard: if most endpoints failed to normalize,
+  // Normalization-failure amplification guard: if most paid endpoints failed to normalize,
   // seenUrls will be much smaller than the API response, causing an overly broad sweep.
-  // Skip sweep if <10% of services produced valid URLs.
+  // Skip sweep if <10% of paid endpoints produced valid URLs.
   let swept = 0
-  if (seenUrls.size < services.length * 0.1) {
-    console.warn(`[mpp] Normalization anomaly: only ${seenUrls.size} URLs from ${services.length} services — skipping sweep`)
+  if (apiEndpointCount > 0 && seenUrls.size < apiEndpointCount * 0.1) {
+    console.warn(`[mpp] Normalization anomaly: only ${seenUrls.size} URLs from ${apiEndpointCount} paid endpoints — skipping sweep`)
+    const dbCount = db.prepare("SELECT COUNT(*) as c FROM services WHERE source = 'mpp' AND (provider_deleted = 0 OR provider_deleted IS NULL)").get().c
+    const actualCount = dbCount + multiSourceUrls.size
+    const delta = Math.abs(actualCount - apiEndpointCount) / apiEndpointCount
+    const driftPct = Number((delta * 100).toFixed(1))
+    recordAggregatorSuccess('mpp', { apiCount: apiEndpointCount, dbCount: actualCount, driftPct })
     const totalSynced = newCount + updatedCount
     console.log(`[mpp] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
-    return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0, apiEndpointCount: services.length }
+    return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0, apiEndpointCount }
   }
 
-  // (b) Sweep stale rows via temp table
-  try {
-    createSeenTable().run()
-    clearSeenTable().run()
+  // (b) Sweep stale rows via temp table (only when paid endpoints were present)
+  if (apiEndpointCount > 0) {
+    try {
+      createSeenTable().run()
+      clearSeenTable().run()
 
-    const insertSeenStmt = insertSeen()
-    db.transaction(() => {
-      for (const url of seenUrls) {
-        insertSeenStmt.run(url)
+      const insertSeenStmt = insertSeen()
+      db.transaction(() => {
+        for (const url of seenUrls) {
+          insertSeenStmt.run(url)
+        }
+      })()
+
+      const sweptRows = sweepStale().all()
+      swept = sweptRows.length
+      if (swept > 0) {
+        for (const r of sweptRows) deleteVecEmbedding(r.id)
+        console.log(`[mpp] Swept ${swept} stale rows`)
       }
-    })()
 
-    const sweptRows = sweepStale().all()
-    swept = sweptRows.length
-    if (swept > 0) {
-      for (const r of sweptRows) deleteVecEmbedding(r.id)
-      console.log(`[mpp] Swept ${swept} stale rows`)
+      dropSeenTable().run()
+    } catch (err) {
+      console.error(`[mpp] Sweep error: ${err.message}`)
+      try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
     }
-
-    dropSeenTable().run()
-  } catch (err) {
-    console.error(`[mpp] Sweep error: ${err.message}`)
-    try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
   }
 
-  // Reconciliation: compare DB row count with API response count
+  // Reconciliation: compare active MPP DB endpoint rows (including merged multi-source rows)
+  // against distinct paid upstream endpoints (+ un-normalizable paid endpoints).
   const dbCount = db.prepare("SELECT COUNT(*) as c FROM services WHERE source = 'mpp' AND (provider_deleted = 0 OR provider_deleted IS NULL)").get().c
-  const delta = Math.abs(dbCount - services.length) / services.length
-  if (delta > 0.05) {
-    console.warn('[mpp] WARN: row/api drift detected: DB=' + dbCount + ', API=' + services.length + ', delta=' + (delta * 100).toFixed(1) + '%')
+  const actualCount = dbCount + multiSourceUrls.size
+  let driftPct = null
+  if (apiEndpointCount > 0) {
+    const delta = Math.abs(actualCount - apiEndpointCount) / apiEndpointCount
+    driftPct = Number((delta * 100).toFixed(1))
+    if (delta > 0.05) {
+      console.warn(`[mpp] WARN: row/api drift detected: DB=${actualCount}, API=${apiEndpointCount}, delta=${driftPct.toFixed(1)}%`)
+    }
   }
+
+  recordAggregatorSuccess('mpp', { apiCount: apiEndpointCount, dbCount: actualCount, driftPct })
 
   const totalSynced = newCount + updatedCount
   console.log(`[mpp] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''}${swept > 0 ? `, ${swept} swept` : ''})`)
-  return { new: newCount, updated: updatedCount, errors: errorCount, swept, apiEndpointCount: services.length }
+  return { new: newCount, updated: updatedCount, errors: errorCount, swept, apiEndpointCount }
 }

@@ -42,6 +42,10 @@ export function parseMppCurrency(currencyAddress) {
   const lower = trimmed.toLowerCase()
   // Known: 0x20c000000000000000000000b9537d11c60e8b50 = USDC on Tempo
   if (lower === '0x20c000000000000000000000b9537d11c60e8b50') return 'USDC'
+  // Known: 0x20c0000000000000000000006a37da5c996874be = OUSD (Open USD) on Tempo
+  if (lower === '0x20c0000000000000000000006a37da5c996874be') return 'OUSD'
+  // Known: 0x833589fcd6edb6e08f4c7c32d4f71b54bda02913 = USDC on Base
+  if (lower === '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913') return 'USDC'
   // Stripe services use 'usd' string instead of contract address
   if (lower === 'usd') return 'USD'
   if (lower === 'kas') return 'KAS'

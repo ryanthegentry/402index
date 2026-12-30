@@ -7,6 +7,7 @@ import { bazaarPassMeta } from '../../aggregators/bazaar-presence.js'
 import { getProvider } from '../../services/l402-provider.js'
 import { createStatsCache, runStepsAsync, ttlFromEnv } from '../../services/stats-cache.js'
 import { getPublicBackupStatus } from '../../services/backup.js'
+import { getAggregatorsHealth } from '../../aggregators/watchdog.js'
 
 const router = Router()
 
@@ -386,6 +387,7 @@ router.get('/digest', async (req, res) => {
       ...snapshot,
       payments,
       backup: getPublicBackupStatus(),
+      aggregators: getAggregatorsHealth(db),
     })
   } catch (err) {
     console.error('GET /api/v1/digest error:', err)

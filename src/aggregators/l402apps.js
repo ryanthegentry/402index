@@ -4,6 +4,7 @@ import { parseL402AppsHtml, normalizeApi } from './l402apps-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { writeInBatches } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const L402APPS_URL = 'https://www.l402apps.com'
 
@@ -47,11 +48,13 @@ export async function pollL402Apps() {
     const res = await fetch(L402APPS_URL, { signal: AbortSignal.timeout(10000) })
     if (!res.ok) {
       console.error(`[l402apps] HTTP ${res.status} fetching ${L402APPS_URL}`)
+      recordAggregatorFailure('l402apps', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0 }
     }
     html = await res.text()
   } catch (err) {
     console.error(`[l402apps] Fetch error: ${err.message}`)
+    recordAggregatorFailure('l402apps', { error: err })
     return { new: 0, updated: 0, errors: 0 }
   }
 
@@ -90,6 +93,7 @@ export async function pollL402Apps() {
   }, { label: 'l402apps' })
 
   const totalSynced = newCount + updatedCount
+  recordAggregatorSuccess('l402apps', { apiCount: apis.length, dbCount: totalSynced })
   console.log(`[l402apps] Synced ${totalSynced} services (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
   return { new: newCount, updated: updatedCount, errors: errorCount }
 }
