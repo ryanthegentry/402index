@@ -101,7 +101,11 @@ export interface RouterConfig {
   privy: PrivyConfig;
   // Tempo Mainnet JSON-RPC endpoint (default https://rpc.tempo.xyz)
   tempoRpcUrl: string;
+  // Opt-in Track 2 commercial wholesale vendor keys loaded from VENDOR_KEY_[A-Z0-9_]+
+  vendorKeys: Record<string, string>;
 }
+
+const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
 
 const DEFAULT_INDEX_API_BASE = 'https://402index.io/api/v1';
 export const DEFAULT_TEMPO_RPC_URL = 'https://rpc.tempo.xyz';
@@ -276,6 +280,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   };
 
   const privy = loadPrivyConfig(env);
+  const vendorKeys: Record<string, string> = {};
+  for (const [key, rawVal] of Object.entries(env)) {
+    if (!VENDOR_KEY_ENV_RE.test(key)) continue;
+    if (typeof rawVal !== 'string') continue;
+    const trimmed = rawVal.trim();
+    if (trimmed.length > 0) {
+      vendorKeys[key] = trimmed;
+    }
+  }
 
   return {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
@@ -324,6 +337,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     receiptSigningKey,
     backup,
     privy,
-    tempoRpcUrl: parseTempoRpcUrl(env.TEMPO_RPC_URL)
+    tempoRpcUrl: parseTempoRpcUrl(env.TEMPO_RPC_URL),
+    vendorKeys
   };
 }

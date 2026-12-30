@@ -5,7 +5,7 @@ import { createMockSettlement } from './mock.js';
 import { createMppTempoSettlement, type TempoClientInput } from './mpp-tempo.js';
 import type { SignerProvider } from './signer.js';
 import { createX402Settlement, createX402Stub } from './x402.js';
-import { createZeroCogsSettlement } from './zero-cogs.js';
+import { createWholesaleResellerSettlement, createZeroCogsSettlement } from './zero-cogs.js';
 
 // Rail-agnostic settlement. The adapter answers "how do I pay this"; the
 // route (routes/) answers "who quotes and where do I redeem". Adapter names
@@ -134,6 +134,7 @@ export function buildRegistry(config: {
   tempoRpcUrl?: string;
   tempoClient?: TempoClientInput;
   tempoRpcTimeoutMs?: number;
+  vendorKeys?: Record<string, string>;
 }): AdapterRegistry {
   const registry = createAdapterRegistry({
     pinned:
@@ -172,6 +173,9 @@ export function buildRegistry(config: {
   }
 
   registry.register(createZeroCogsSettlement());
+  if (config.vendorKeys && Object.keys(config.vendorKeys).length > 0) {
+    registry.register(createWholesaleResellerSettlement());
+  }
   return registry;
 }
 

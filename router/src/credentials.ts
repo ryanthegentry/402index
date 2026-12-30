@@ -81,6 +81,11 @@ export function createCredentials(db: Database) {
     markRedeemed(id: number): void {
       db.prepare("UPDATE paid_credentials SET redeemed = 1, redeemed_at = datetime('now') WHERE id = ?").run(id);
     },
+    markSuperseded(id: number, reason = 'superseded_by_failover'): void {
+      db.prepare(
+        "UPDATE paid_credentials SET ledger_id = NULL, last_error = ?, last_attempt_at = datetime('now') WHERE id = ?"
+      ).run(reason, id);
+    },
     recordAttempt(id: number, error: string): void {
       db.prepare(
         "UPDATE paid_credentials SET attempts = attempts + 1, last_error = ?, last_attempt_at = datetime('now') WHERE id = ?"

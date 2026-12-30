@@ -45,6 +45,7 @@ export interface RouteQuote {
   params?: Record<string, unknown>;
   inputSchema?: Record<string, unknown>;
   wrapperParams?: Record<string, unknown>;
+  cogsUsd?: number;
   credentialKind: 'macaroon' | 'token';
 }
 
@@ -60,6 +61,7 @@ export interface RedeemJob {
 
 export interface BuildRoutesOptions {
   vendorRegistry?: VendorRegistry;
+  vendorKeys?: Record<string, string>;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   cache?: VendorCache;
@@ -71,6 +73,7 @@ export interface RouteQuoteContext {
   fetchImpl: typeof fetch;
   directProbe?: () => Promise<DirectProbeResult>;
   nowMs?: () => number;
+  timeoutMs?: number;
 }
 
 export interface Route {
@@ -92,6 +95,7 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
   'saas-reseller': (opts) =>
     createSaasResellerRoute({
       registry: opts?.vendorRegistry ?? createVendorRegistry(),
+      vendorKeys: opts?.vendorKeys,
       fetchImpl: opts?.fetchImpl,
       resolveDns: opts?.resolveDns,
       cache: opts?.cache,

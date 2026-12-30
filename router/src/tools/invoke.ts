@@ -4,19 +4,20 @@ import { inputRequired, type McpServer } from '@modelcontextprotocol/server';
 import type { Database } from 'better-sqlite3';
 import type { RouterConfig } from '../config.js';
 import { canonicalArgsDigest, mintState, verifyState, StateError, type StatePayload } from '../state.js';
-import { fetchCandidates, toCapabilitySlug, type Candidate } from '../quote.js';
+import { fetchCandidates, QuoteError, toCapabilitySlug, type Candidate } from '../quote.js';
 import { GuardError, type createGuards, type PrincipalLimits } from '../guards.js';
 import { authContext, isCredentialRevoked, type AuthPrincipal } from '../auth.js';
 import { SqliteSpendCapStore, type SpendCapStore } from '../spend-caps.js';
 import { SettlementError, type AdapterRegistry, type PaymentRequest, type Settlement } from '../settlement/index.js';
 import type { Route, RouteQuote, UpstreamRequest } from '../routes/index.js';
 import { probeDirect402, type DirectProbeResult } from '../routes/safe-direct-fetch.js';
-import { extractX402SettlementTxHash } from '../challenge-x402.js';
-import { extractMppReceiptTxHash } from '../challenge.js';
+import { extractX402SettlementTxHash, X402ParseError } from '../challenge-x402.js';
+import { ChallengeError, extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
 import type { Registration } from '../registration.js';
-import { clearDegradedCandidate, recordDegradedCandidate } from '../db.js';
+import { clearDegradedCandidate, formatSqliteUtc, recordDegradedCandidate } from '../db.js';
+import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
 import {
   computeToolSchemaHash,
   deriveUpstreamPaymentProof,
@@ -30,17 +31,21 @@ import { VendorError, type ResolveDnsFn } from '../vendors/safe-fetch.js';
 // the live index, quote it over the configured routes (direct first — cheaper,
 // and the delivery record stays ours), authorize the card hold, ask consent —
 // or skip consent entirely under a standing budget the agent granted earlier.
-// Execution settles over the selected adapter, redeems patiently, captures,
-// and writes the loss ledger twice: at settlement (the cap counts in-flight
-// money) and at resolution. Every failure after authorization voids the hold.
+// Execution settles over the selected adapter, redeems patiently, fails over
+// across server-persisted LadybugDB FALLBACK_FOR chains when paid hops fail,
+// captures once, and writes the loss ledger twice. Every unrecovered failure
+// after authorization voids the hold and charges the agent $0.
 
 const MIN_CHARGE_USD = 0.5; // Stripe's PaymentIntent floor; the binding inbound constraint
 const MAX_DEAD_CANDIDATES = 3;
+const MAX_FAILOVER_HOPS = 2; // up to 2 fallback hops => at most 3 total attempts
+const MAX_STORED_FAILOVER_CANDIDATES = 5;
 const DEFAULT_REDEEM_TIMEOUT_MS = 300_000; // an impatient redeem burns the credit (see NOTES.md)
+const URL_SHAPED_CAPABILITY_RE = /(?:^[a-z][a-z0-9+.-]*:\/\/)|:\/\//i;
 
 interface BillingLike {
   authorize(quotedUsd: number, opts?: { paymentMethod?: string; customer?: string }): Promise<{ paymentIntentId: string; chargedUsd: number }>;
-  capture(paymentIntentId: string): Promise<{ status: string }>;
+  capture(paymentIntentId: string, opts?: { amountToCaptureUsd?: number }): Promise<{ status: string }>;
   void(paymentIntentId: string): Promise<{ status: string }>;
 }
 
@@ -56,6 +61,7 @@ export interface InvokeDeps {
   fetchImpl: typeof fetch;
   btcUsd: () => Promise<number>;
   redeemTimeoutMs?: number;
+  failoverBudgetMs?: number;
   registration?: Registration;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
@@ -70,12 +76,14 @@ interface McpReqSurface {
   envelope?: Record<string, unknown>;
 }
 
-const invokeArgs = z.object({
-  capability: z.string(),
-  input: z.string().optional(),
-  params: z.record(z.string(), z.unknown()).optional(),
-  max_price_usd: z.number().positive()
-});
+const invokeArgs = z
+  .object({
+    capability: z.string(),
+    input: z.string().optional(),
+    params: z.record(z.string(), z.unknown()).optional(),
+    max_price_usd: z.number().positive()
+  })
+  .strict();
 type InvokeArgs = z.infer<typeof invokeArgs>;
 
 // The receipt is the product's trust surface and it ships on three surfaces
@@ -108,6 +116,20 @@ const receiptSchema = z.object({
   receipt: merkleReceiptSummarySchema.optional()
 });
 
+interface FailoverCandidateDescriptor {
+  id: string;
+  name: string;
+  url: string;
+  httpMethod: string;
+  protocol?: string;
+  rails?: string[];
+  capabilities?: string[];
+  supplyTier?: string | null;
+  resaleTier?: string | null;
+  wrapperSlug?: string | null;
+  inputSchema?: Record<string, unknown> | null;
+}
+
 interface JobMaterial {
   runId: string;
   serviceId: string;
@@ -119,6 +141,7 @@ interface JobMaterial {
   amount: string;
   amountSats: number | null;
   amountUsd: number | null;
+  cogsUsd: number;
   payTo: string | null;
   expiresAt: number | null;
   maxUsd: number;
@@ -138,6 +161,8 @@ interface JobMaterial {
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
   toolSchemaHash: string;
+  failoverCandidates?: FailoverCandidateDescriptor[];
+  args: InvokeArgs;
 }
 
 function errResult(text: string) {
@@ -256,6 +281,176 @@ function parseStoredWrapperParams(raw: string | null | undefined): Record<string
   return null;
 }
 
+function isResellerCandidate(candidate: { resaleTier?: string | null }): boolean {
+  const tier = candidate.resaleTier?.toLowerCase();
+  return tier === 'zero_cogs_public' || tier === 'commercial_wholesale';
+}
+
+function toFailoverDescriptors(primaryId: string, fallbacks: Candidate[] | undefined): FailoverCandidateDescriptor[] {
+  if (!Array.isArray(fallbacks) || fallbacks.length === 0) return [];
+  const seen = new Set<string>([primaryId]);
+  const out: FailoverCandidateDescriptor[] = [];
+  for (const fb of fallbacks) {
+    if (out.length >= MAX_STORED_FAILOVER_CANDIDATES) break;
+    if (!fb || typeof fb.id !== 'string' || !fb.id || typeof fb.url !== 'string' || !fb.url) continue;
+    if (seen.has(fb.id)) continue;
+    seen.add(fb.id);
+    out.push({
+      id: fb.id,
+      name: fb.name ?? fb.url,
+      url: fb.url,
+      httpMethod: fb.httpMethod || 'GET',
+      ...(fb.protocol ? { protocol: fb.protocol } : {}),
+      ...(Array.isArray(fb.rails) && fb.rails.length > 0 ? { rails: fb.rails } : {}),
+      ...(Array.isArray(fb.capabilities) && fb.capabilities.length > 0 ? { capabilities: fb.capabilities } : {}),
+      ...(fb.supplyTier !== undefined ? { supplyTier: fb.supplyTier } : {}),
+      ...(fb.resaleTier !== undefined ? { resaleTier: fb.resaleTier } : {}),
+      ...(fb.wrapperSlug !== undefined ? { wrapperSlug: fb.wrapperSlug } : {}),
+      ...(fb.inputSchema !== undefined ? { inputSchema: fb.inputSchema } : {})
+    });
+  }
+  return out;
+}
+
+function parseStoredFailoverChain(raw: string | null | undefined): FailoverCandidateDescriptor[] {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: FailoverCandidateDescriptor[] = [];
+    for (const item of parsed) {
+      if (out.length >= MAX_STORED_FAILOVER_CANDIDATES) break;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const d = item as Record<string, unknown>;
+      if (typeof d.id !== 'string' || !d.id || typeof d.url !== 'string' || !d.url) continue;
+      out.push({
+        id: d.id,
+        name: typeof d.name === 'string' && d.name ? d.name : d.url,
+        url: d.url,
+        httpMethod: typeof d.httpMethod === 'string' && d.httpMethod ? d.httpMethod : 'GET',
+        ...(typeof d.protocol === 'string' ? { protocol: d.protocol } : {}),
+        ...(Array.isArray(d.rails) && d.rails.every((r) => typeof r === 'string') ? { rails: d.rails as string[] } : {}),
+        ...(Array.isArray(d.capabilities) && d.capabilities.every((c) => typeof c === 'string')
+          ? { capabilities: d.capabilities as string[] }
+          : {}),
+        ...(typeof d.supplyTier === 'string' || d.supplyTier === null ? { supplyTier: d.supplyTier as string | null } : {}),
+        ...(typeof d.resaleTier === 'string' || d.resaleTier === null ? { resaleTier: d.resaleTier as string | null } : {}),
+        ...(typeof d.wrapperSlug === 'string' || d.wrapperSlug === null ? { wrapperSlug: d.wrapperSlug as string | null } : {}),
+        ...(d.inputSchema && typeof d.inputSchema === 'object' && !Array.isArray(d.inputSchema)
+          ? { inputSchema: d.inputSchema as Record<string, unknown> }
+          : {})
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function loadActiveDegradedRoutesForService(db: Database, serviceId: string, nowMs: number): Set<string> {
+  const nowUtc = formatSqliteUtc(nowMs);
+  const rows = db
+    .prepare(
+      `SELECT route FROM degraded_candidates
+       WHERE service_id = ?
+         AND ((expires_at IS NOT NULL AND expires_at > ?)
+           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
+    )
+    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
+  return new Set(rows.map((r) => r.route));
+}
+
+function shouldDegradeOnQuoteError(err: unknown): boolean {
+  if (err instanceof RequestBuildError) return false;
+  if (err instanceof VendorError) {
+    if (
+      err.code === 'VALIDATION_ERROR' ||
+      err.code === 'RATE_LIMITED' ||
+      err.code === 'UNKNOWN_WRAPPER' ||
+      err.code === 'SSRF_BLOCKED'
+    ) {
+      return false;
+    }
+    if (err.code === 'UPSTREAM_HTTP_ERROR') {
+      return typeof err.status === 'number' && err.status >= 500;
+    }
+    return true; // UPSTREAM_TIMEOUT, PARSE_ERROR, RESPONSE_TOO_LARGE
+  }
+  if (err instanceof ChallengeError) {
+    return err.code !== 'BAD_SCHEME';
+  }
+  if (err instanceof X402ParseError) {
+    if (err.code === 'NO_SETTLEABLE_NETWORK') return false;
+    if (/no x402 Payment-Required header/i.test(err.message)) return false;
+    return true;
+  }
+  if (err instanceof QuoteError) {
+    if (err.code === 'INVALID_CHALLENGE') return true;
+    const statusMatch = /\bgot\s+(\d{3})\b/i.exec(err.message);
+    if (statusMatch) return Number(statusMatch[1]) >= 500;
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : '';
+  if (/no valid Tempo mainnet USDC\.e MPP charge challenge/i.test(msg)) return false;
+  const answeredMatch = /\b(?:upstream answered|got)\s+(\d{3})\b/i.exec(msg);
+  if (answeredMatch) {
+    return Number(answeredMatch[1]) >= 500;
+  }
+  if (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    /\b(?:timeout|timed?\s*out|abort(?:ed)?|fetch\s+failed|econnrefused|econnreset|enotfound|ehostunreach|eai_again|etimedout|socket)\b/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isCallerInputRedeemError(err: unknown): boolean {
+  if (err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR') return true;
+  if (err instanceof VendorError) {
+    if (err.code === 'VALIDATION_ERROR') return true;
+    if (
+      err.code === 'UPSTREAM_HTTP_ERROR' &&
+      typeof err.status === 'number' &&
+      err.status >= 400 &&
+      err.status < 500 &&
+      err.status !== 429
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function computeHopCogsUsd(params: {
+  rail: string;
+  cogsUsd?: number | null;
+  amountUsd?: number | null;
+  settledSats: number;
+  feeSats: number;
+  btcUsd: number;
+}): number {
+  if (params.rail === 'reseller') {
+    return typeof params.cogsUsd === 'number' && Number.isFinite(params.cogsUsd) && params.cogsUsd >= 0
+      ? params.cogsUsd
+      : 0;
+  }
+  if (params.rail === 'x402' || params.rail === 'mpp') {
+    return typeof params.amountUsd === 'number' && Number.isFinite(params.amountUsd) && params.amountUsd >= 0
+      ? params.amountUsd
+      : 0;
+  }
+  if (params.rail === 'l402') {
+    const totalSats = Math.max(0, (params.settledSats || 0) + (params.feeSats || 0));
+    return params.btcUsd > 0 ? Math.round(((totalSats / 1e8) * params.btcUsd) * 1_000_000) / 1_000_000 : 0;
+  }
+  return 0;
+}
+
 function shouldDegradeOnRedeemError(err: unknown): boolean {
   if (!(err instanceof VendorError)) return true;
   if (err.code === 'VALIDATION_ERROR' || err.code === 'RATE_LIMITED') {
@@ -326,6 +521,9 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
       if (isTokenExpired(auth, currentNowMs(effectiveDeps))) {
         return errResult('TOKEN_EXPIRED: delegated token has expired');
       }
+      if (URL_SHAPED_CAPABILITY_RE.test(args.capability)) {
+        return errResult('VALIDATION_ERROR: capability must be a capability slug, not a URL');
+      }
       if (args.input !== undefined && args.params !== undefined) {
         return errResult('VALIDATION_ERROR: provide either "input" or "params", not both');
       }
@@ -348,7 +546,18 @@ async function prepareJob(
   limits: PrincipalLimits,
   card: { payment_method: string; customer?: string | null },
   auth?: AuthPrincipal
-): Promise<{ ok: true; material: Omit<JobMaterial, 'runId' | 'paymentIntentId' | 'chargedUsd'> & { quoteUsd: number; chargedUsd: number; candidateCapabilities: string[]; candidateSupplyTier: string | null } } | { ok: false; error: string }> {
+): Promise<
+  | {
+      ok: true;
+      material: Omit<JobMaterial, 'runId' | 'paymentIntentId' | 'chargedUsd' | 'args'> & {
+        quoteUsd: number;
+        chargedUsd: number;
+        candidateCapabilities: string[];
+        candidateSupplyTier: string | null;
+      };
+    }
+  | { ok: false; error: string }
+> {
   if (auth?.allowedCapabilities !== null && auth?.allowedCapabilities !== undefined && auth.allowedCapabilities.length === 0) {
     return { ok: false, error: 'CAPABILITY_DENIED: delegated token allows no capabilities' };
   }
@@ -356,6 +565,7 @@ async function prepareJob(
     return { ok: false, error: 'TIER_DENIED: delegated token allows no supply tiers' };
   }
 
+  const secretEnv = secretEnvFromConfig(deps.config);
   const stages: Record<string, number> = {};
   let t = Date.now();
   const btcUsd = await deps.btcUsd();
@@ -412,8 +622,8 @@ async function prepareJob(
   }
   for (const candidate of routableCandidates.slice(0, MAX_DEAD_CANDIDATES)) {
     let upstream: UpstreamRequest;
-    const isZeroCogs = candidate.resaleTier?.toLowerCase() === 'zero_cogs_public';
-    if (isZeroCogs) {
+    const isReseller = isResellerCandidate(candidate);
+    if (isReseller) {
       upstream = {
         url: candidate.url,
         method: (candidate.httpMethod || 'GET').toUpperCase(),
@@ -433,7 +643,7 @@ async function prepareJob(
         );
       } catch (err) {
         if (err instanceof RequestBuildError) {
-          failures.push(`${candidate.url}: ${err.code}: ${err.message}`);
+          failures.push(`${candidate.url}: ${err.code}: ${sanitizeBackupText(err.message, secretEnv)}`);
           continue;
         }
         throw err;
@@ -463,7 +673,16 @@ async function prepareJob(
           nowMs: () => currentNowMs(deps)
         });
       } catch (err) {
-        failures.push(`${candidate.url} via ${route.name}: ${(err as Error).message}`);
+        const safeMsg = sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv);
+        if (shouldDegradeOnQuoteError(err)) {
+          recordDegradedCandidate(deps.routerDb, {
+            serviceId: candidate.id,
+            route: route.name,
+            reason: safeMsg,
+            nowMs: currentNowMs(deps)
+          });
+        }
+        failures.push(`${candidate.url} via ${route.name}: ${safeMsg}`);
         continue; // a dead or drifted route is stale data, not a bug — next route
       }
       stages.quote_ms = (stages.quote_ms ?? 0) + (Date.now() - t);
@@ -488,7 +707,7 @@ async function prepareJob(
           : pr.amountSats !== null
             ? Math.round((pr.amountSats / 1e8) * btcUsd * 100) / 100
             : NaN;
-      const chargedUsd = Math.max(quoteUsd, MIN_CHARGE_USD);
+      const chargedUsd = Math.max(Math.round(quoteUsd * 100), Math.round(MIN_CHARGE_USD * 100)) / 100;
       if (!(chargedUsd <= args.max_price_usd)) {
         failures.push(`${candidate.url} via ${route.name}: firm quote $${chargedUsd} exceeds budget $${args.max_price_usd}`);
         continue;
@@ -515,8 +734,9 @@ async function prepareJob(
         capabilities: candidate.capabilities ?? [],
         supplyTier: candidate.supplyTier ?? null,
         inputSchema: quote.inputSchema ?? candidate.inputSchema ?? null,
-        requestShape: !isZeroCogs && isStructuredParamsMode ? 'schema_params_v1' : undefined
+        requestShape: !isReseller && isStructuredParamsMode ? 'schema_params_v1' : undefined
       });
+      const failoverCandidates = toFailoverDescriptors(candidate.id, candidate.fallbacks);
       return {
         ok: true,
         material: {
@@ -529,6 +749,7 @@ async function prepareJob(
           amount: pr.amount,
           amountSats: pr.amountSats,
           amountUsd: pr.amountUsd ?? null,
+          cogsUsd: typeof quote.cogsUsd === 'number' && Number.isFinite(quote.cogsUsd) ? quote.cogsUsd : 0,
           payTo: pr.payTo ?? null,
           expiresAt: pr.expiresAt ?? null,
           maxUsd: effectiveMaxPriceUsd,
@@ -547,7 +768,8 @@ async function prepareJob(
           stageTimings: stages,
           candidateCapabilities: candidate.capabilities ?? [],
           candidateSupplyTier: candidate.supplyTier ?? null,
-          toolSchemaHash
+          toolSchemaHash,
+          ...(failoverCandidates.length > 0 ? { failoverCandidates } : {})
         }
       };
     }
@@ -628,9 +850,10 @@ async function handleColdCall(
   const mandate = getMandate(deps.routerDb, principal);
   const willMandate = Boolean(mandate && mandate.budgetUsd - mandate.spentUsd >= m.chargedUsd);
   const redeemTimeoutMs = deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS;
+  const failoverBudgetMs = deps.failoverBudgetMs ?? redeemTimeoutMs;
   const baseTtlMs = deps.config.reservationTtlMs ?? 300_000;
   const reserveTtlMs = willMandate
-    ? Math.max(baseTtlMs, redeemTimeoutMs + 60_000)
+    ? Math.max(baseTtlMs, failoverBudgetMs + 60_000, redeemTimeoutMs + 60_000)
     : Math.max(baseTtlMs, deps.config.stateTtlSeconds * 1000);
   const runId = randomBytes(16).toString('hex');
 
@@ -670,7 +893,7 @@ async function handleColdCall(
   if (willMandate) {
     return executeJob(
       deps,
-      { ...m, runId, paymentIntentId: billingAuth.paymentIntentId },
+      { ...m, runId, paymentIntentId: billingAuth.paymentIntentId, args },
       { principal, limits, mandated: true, auth }
     );
   }
@@ -701,8 +924,9 @@ async function handleColdCall(
            (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
             route, rail, network, btc_usd, stage_timings,
             vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
-            asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
+            cogs_usd, failover_chain_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -719,7 +943,9 @@ async function handleColdCall(
         m.payTo,
         m.expiresAt,
         m.headers ? JSON.stringify(m.headers) : null,
-        m.wrapperParams ? JSON.stringify(m.wrapperParams) : null
+        m.wrapperParams ? JSON.stringify(m.wrapperParams) : null,
+        m.cogsUsd,
+        m.failoverCandidates && m.failoverCandidates.length > 0 ? JSON.stringify(m.failoverCandidates) : null
       );
     blob = mintState(deps.config.stateKeyHex, payload);
   } catch (err) {
@@ -832,7 +1058,8 @@ async function handleRetry(
       `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
               route, rail, network, btc_usd, stage_timings, created_at,
               vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
-              asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json
+              asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
+              cogs_usd, failover_chain_json
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -847,6 +1074,7 @@ async function handleRetry(
         asset: string | null; amount: string | null; amount_usd: number | null;
         pay_to: string | null; expires_at: number | null;
         headers_json: string | null; wrapper_params_json: string | null;
+        cogs_usd: number | null; failover_chain_json: string | null;
       }
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
@@ -869,6 +1097,7 @@ async function handleRetry(
   }
 
   const redeemTimeoutMs = deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS;
+  const failoverBudgetMs = deps.failoverBudgetMs ?? redeemTimeoutMs;
   const baseTtlMs = deps.config.reservationTtlMs ?? 300_000;
   try {
     await deps.spendCapStore.extendReservation({
@@ -879,7 +1108,7 @@ async function handleRetry(
       maxPerRunUsd: limits.maxUsdPerRun ?? null,
       maxDailyUsd: limits.maxUsdDaily ?? null,
       nowMs: currentNowMs(deps),
-      ttlMs: Math.max(baseTtlMs, redeemTimeoutMs + 60_000)
+      ttlMs: Math.max(baseTtlMs, failoverBudgetMs + 60_000, redeemTimeoutMs + 60_000)
     });
   } catch (err) {
     if (err instanceof GuardError) {
@@ -927,6 +1156,8 @@ async function handleRetry(
       ? Math.min(args.max_price_usd, limits.maxUsdPerRun)
       : args.max_price_usd;
 
+  const failoverCandidates = parseStoredFailoverChain(job.failover_chain_json);
+
   return executeJob(
     deps,
     {
@@ -940,6 +1171,7 @@ async function handleRetry(
       amount: job.amount ?? String(payload.quotedSats),
       amountSats: effectiveRail === 'x402' || effectiveRail === 'mpp' ? null : payload.quotedSats,
       amountUsd: job.amount_usd ?? null,
+      cogsUsd: typeof job.cogs_usd === 'number' && Number.isFinite(job.cogs_usd) ? job.cogs_usd : 0,
       payTo: job.pay_to ?? null,
       expiresAt: typeof job.expires_at === 'number' && Number.isFinite(job.expires_at) ? job.expires_at : null,
       maxUsd: effectiveMaxPriceUsd,
@@ -958,27 +1190,168 @@ async function handleRetry(
       stageTimings: stages,
       candidateCapabilities: boundCaps,
       candidateSupplyTier: boundTier,
-      toolSchemaHash
+      toolSchemaHash,
+      ...(failoverCandidates.length > 0 ? { failoverCandidates } : {}),
+      args
     },
     { principal, limits, mandated: false, auth }
   );
 }
 
-// Settlement → redemption → capture, with the two-phase ledger write and the
-// guarantee: any failure past this point voids the hold and the agent pays $0.
+interface HopExecutionTarget {
+  serviceId: string;
+  upstream: string;
+  route: string;
+  rail: string;
+  network: string;
+  asset: string;
+  amount: string;
+  amountSats: number | null;
+  amountUsd: number | null;
+  cogsUsd: number;
+  payTo: string | null;
+  expiresAt: number | null;
+  quotedSats: number;
+  chargedUsd: number;
+  invoiceRaw: string;
+  credential: string;
+  redeemUrl: string;
+  httpMethod: string;
+  body: string | null;
+  headers: Record<string, string> | null;
+  wrapperParams?: Record<string, unknown> | null;
+  toolSchemaHash: string;
+}
+
+interface HopRedeemOutcome {
+  ok: boolean;
+  text?: string;
+  failure?: string;
+  degradeCandidate: boolean;
+  isCallerInputError: boolean;
+  postRedeemProof: string | null;
+  redeemMs: number;
+}
+
+async function redeemAndValidateHop(
+  deps: EffectiveInvokeDeps,
+  hop: HopExecutionTarget,
+  settlement: Settlement,
+  timeoutMs: number,
+  secretEnv: Record<string, string | undefined>
+): Promise<HopRedeemOutcome> {
+  const route = deps.routes.find((r) => r.name === hop.route);
+  let text: string | undefined;
+  let failure: string | undefined;
+  let degradeCandidate = true;
+  let isCallerInputError = false;
+  let postRedeemProof: string | null = null;
+  const t = Date.now();
+
+  if (!route) {
+    failure = `route "${hop.route}" is not configured`;
+  } else if (timeoutMs <= 0) {
+    failure = 'upstream_timeout';
+  } else {
+    try {
+      const upstreamRes = await route.redeem(
+        {
+          redeem_url: hop.redeemUrl,
+          http_method: hop.httpMethod,
+          body: hop.body,
+          credential: hop.credential,
+          headers: hop.headers,
+          wrapper_params: hop.wrapperParams ?? null
+        },
+        { proof: settlement.proof },
+        { timeoutMs, fetchImpl: deps.fetchImpl }
+      );
+      if (hop.rail === 'x402') {
+        const txHash = extractX402SettlementTxHash(upstreamRes.headers);
+        if (txHash) {
+          postRedeemProof = deriveUpstreamPaymentProof({ proof: txHash, proofKind: 'txhash' });
+        }
+      } else if (hop.rail === 'mpp') {
+        const txHash = extractMppReceiptTxHash(upstreamRes.headers);
+        if (txHash) {
+          postRedeemProof = deriveUpstreamPaymentProof({ proof: txHash, proofKind: 'txhash' });
+        }
+      }
+      if (!upstreamRes.ok) {
+        failure = `upstream returned ${upstreamRes.status}`;
+        if (
+          upstreamRes.status >= 400 &&
+          upstreamRes.status < 500 &&
+          upstreamRes.status !== 402 &&
+          upstreamRes.status !== 429
+        ) {
+          isCallerInputError = true;
+          degradeCandidate = false;
+        } else if (upstreamRes.status === 429) {
+          degradeCandidate = false;
+        }
+      } else {
+        const validated = await readAndValidateResponse(upstreamRes);
+        if (!validated.ok) {
+          failure = validated.code;
+          isCallerInputError = validated.isClientInputError;
+          degradeCandidate = !validated.isClientInputError;
+        } else {
+          text = validated.text;
+        }
+      }
+    } catch (err) {
+      isCallerInputError = isCallerInputRedeemError(err);
+      degradeCandidate = !isCallerInputError && shouldDegradeOnRedeemError(err);
+      const rawMsg = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
+      failure = sanitizeBackupText(rawMsg, secretEnv);
+    }
+  }
+
+  return {
+    ok: !failure && text !== undefined,
+    text,
+    failure: failure ? sanitizeBackupText(failure, secretEnv) : undefined,
+    degradeCandidate,
+    isCallerInputError,
+    postRedeemProof,
+    redeemMs: Date.now() - t
+  };
+}
+
+// Settlement → redemption → optional bounded failover → capture, with two-phase
+// ledger writes and the guarantee: any unrecovered failure past authorization
+// voids the hold once, releases 100% of the reservation once, and charges $0.
 async function executeJob(
   deps: EffectiveInvokeDeps,
   m: JobMaterial,
   opts: { principal: string; limits: PrincipalLimits; mandated: boolean; auth?: AuthPrincipal }
 ) {
+  const secretEnv = secretEnvFromConfig(deps.config);
+  const reservedUsd = m.chargedUsd;
+  const effectiveMaxPriceUsd = m.maxUsd;
+  const perHopTimeoutMs = deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS;
+  const failoverBudgetMs = deps.failoverBudgetMs ?? perHopTimeoutMs;
+  const runStartMs = currentNowMs(deps);
+  const deadlineMs = runStartMs + failoverBudgetMs;
+  const overallStartedWall = Date.now();
+
+  let billingFinalized = false;
   let reservationFinalized = false;
+
   const abortBeforeSettlement = async (reasonText: string) => {
-    await safeVoid(deps.billing, m.paymentIntentId);
-    await deps.spendCapStore
-      .release({ runId: m.runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
-      .catch(() => {});
-    reservationFinalized = true;
-    return errResult(reasonText);
+    const safeReason = sanitizeBackupText(reasonText, secretEnv);
+    if (!billingFinalized) {
+      await safeVoid(deps.billing, m.paymentIntentId);
+      billingFinalized = true;
+    }
+    if (!reservationFinalized) {
+      await deps.spendCapStore
+        .release({ runId: m.runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
+        .catch(() => {});
+      reservationFinalized = true;
+    }
+    return errResult(safeReason);
   };
 
   try {
@@ -1005,7 +1378,7 @@ async function executeJob(
       throw err;
     }
 
-    const pr: PaymentRequest = {
+    const primaryPr: PaymentRequest = {
       rail: m.rail as PaymentRequest['rail'],
       network: m.network,
       asset: m.asset || 'BTC',
@@ -1017,8 +1390,8 @@ async function executeJob(
       raw: m.invoiceRaw,
       expiresAt: m.expiresAt
     };
-    const adapter = deps.registry.select(pr);
-    if (!adapter) {
+    const primaryAdapter = deps.registry.select(primaryPr);
+    if (!primaryAdapter) {
       return await abortBeforeSettlement(
         'NO_ADAPTER: no settlement adapter can pay this job — hold voided, you were charged $0.'
       );
@@ -1038,134 +1411,211 @@ async function executeJob(
       return await abortBeforeSettlement(`${killSwitchMessage(immediateKs)} — hold voided, you were charged $0.`);
     }
 
-    const started = Date.now();
-    let settlement: Settlement;
-    let t = Date.now();
-    try {
-      settlement = await adapter.pay(pr, {
-        maxSats: deps.config.maxSatsPerJob,
-        maxUsd: m.maxUsd,
+    const finalizeWin = async (win: {
+      hop: HopExecutionTarget;
+      settlement: Settlement;
+      text: string;
+      ledgerId: number | null;
+      credentialId: number | null;
+      priorL402CredentialIds: number[];
+      postRedeemProof: string | null;
+      hopStartedWall: number;
+    }) => {
+      const capStart = Date.now();
+      if (win.hop.chargedUsd < reservedUsd) {
+        await deps.billing.capture(m.paymentIntentId, { amountToCaptureUsd: win.hop.chargedUsd });
+      } else {
+        await deps.billing.capture(m.paymentIntentId);
+      }
+      billingFinalized = true;
+      m.stageTimings.capture_ms = Date.now() - capStart;
+
+      await deps.spendCapStore.commit({
+        runId: m.runId,
+        actualUsd: win.hop.chargedUsd,
         nowMs: currentNowMs(deps)
       });
-    } catch (err) {
-      const detail = err instanceof SettlementError ? `${err.code}: ${err.message}` : (err as Error).message;
-      return await abortBeforeSettlement(`SETTLEMENT_FAILED (${detail}) — hold voided, you were charged $0.`);
-    }
-    m.stageTimings.settle_ms = Date.now() - t;
+      reservationFinalized = true;
 
-    // first ledger write: the money has left the wallet (or a zero-COGS reseller
-    // delivery is underway and must emit a #439 Merkle receipt), outcome unknown.
-    // Never write raw x402/MPP signed authorization credentials into upstream_payment_proof;
-    // only validated on-chain tx hashes (push-mode settlement.txHash or post-redeem receipt headers).
-    const initialPaymentProof =
-      m.rail === 'x402' || m.rail === 'mpp'
-        ? settlement.txHash
-          ? deriveUpstreamPaymentProof({ proof: settlement.txHash, proofKind: 'txhash' })
-          : null
-        : deriveUpstreamPaymentProof(settlement);
+      m.stageTimings.total_ms = Object.entries(m.stageTimings)
+        .filter(([k]) => k !== 'consent_wait_ms' && k !== 'total_ms')
+        .reduce((sum, [, v]) => sum + v, 0);
 
-    let ledgerId: number | null = null;
-    if (adapter.movesRealFunds || pr.rail === 'reseller') {
-      ledgerId = deps.ledger.recordSettlement({
-        principal: opts.principal,
-        vkId: opts.limits.vkId ?? null,
-        serviceId: m.serviceId,
-        upstream: m.upstream,
-        rail: m.rail,
-        network: m.network,
-        route: m.route,
-        adapter: adapter.name,
-        quotedSats: m.quotedSats,
+      if (opts.mandated || getMandate(deps.routerDb, opts.principal)) {
+        deps.routerDb
+          .prepare('UPDATE mandates SET spent_usd = spent_usd + ? WHERE principal = ?')
+          .run(win.hop.chargedUsd, opts.principal);
+      }
+
+      let receiptSummary: AppendedReceiptSummary | null = null;
+      if (win.ledgerId !== null) {
+        receiptSummary = deps.ledger.recordDelivery(win.ledgerId, {
+          delivered: true,
+          chargedUsd: win.hop.chargedUsd,
+          latencyMs: Date.now() - win.hopStartedWall,
+          stageTimings: m.stageTimings,
+          upstreamPaymentProof: win.postRedeemProof
+        });
+      }
+      if (win.credentialId !== null) {
+        deps.credentials.markRedeemed(win.credentialId);
+      }
+      for (const prevCredId of win.priorL402CredentialIds) {
+        deps.credentials.markSuperseded(prevCredId);
+      }
+      clearDegradedCandidate(deps.routerDb, win.hop.serviceId, win.hop.route);
+
+      const totalLatencyMs = Date.now() - overallStartedWall;
+      const receipt = {
+        upstream: win.hop.upstream,
+        rail: win.hop.rail,
+        route: win.hop.route,
+        paid_sats: win.settlement.paidSats,
+        charged_usd: win.hop.chargedUsd,
+        payment_intent: m.paymentIntentId,
+        latency_ms: totalLatencyMs,
+        candidates_considered: m.candidatesConsidered,
+        mandated: opts.mandated,
+        stage_timings: m.stageTimings,
+        ...(receiptSummary ? { receipt: receiptSummary } : {})
+      };
+      const receiptLine =
+        `Receipt: charged $${win.hop.chargedUsd.toFixed(2)} for ${win.settlement.paidSats} sats to ` +
+        `${new URL(win.hop.upstream).host} via ${win.hop.route}` +
+        `${opts.mandated ? ' under your standing budget' : ''} — delivered in ${(receipt.latency_ms / 1000).toFixed(1)}s.`;
+      return {
+        content: [
+          { type: 'text' as const, text: win.text },
+          { type: 'text' as const, text: receiptLine }
+        ],
+        structuredContent: receipt,
+        _meta: { 'io.402index/receipt': receipt }
+      };
+    };
+
+    const executeSingleSettledHop = async (
+      hop: HopExecutionTarget,
+      pr: PaymentRequest,
+      adapter: NonNullable<ReturnType<AdapterRegistry['select']>>,
+      payMaxUsd: number
+    ): Promise<
+      | { settled: false; error: string }
+      | {
+          settled: true;
+          ok: true;
+          settlement: Settlement;
+          text: string;
+          ledgerId: number | null;
+          credentialId: number | null;
+          postRedeemProof: string | null;
+          hopStartedWall: number;
+        }
+      | {
+          settled: true;
+          ok: false;
+          failure: string;
+          degradeCandidate: boolean;
+          isCallerInputError: boolean;
+          failedReceiptSummary: AppendedReceiptSummary | null;
+          credentialId: number | null;
+        }
+    > => {
+      const hopStartedWall = Date.now();
+      let settlement: Settlement;
+      const settleStart = Date.now();
+      try {
+        settlement = await adapter.pay(pr, {
+          maxSats: deps.config.maxSatsPerJob,
+          maxUsd: payMaxUsd,
+          nowMs: currentNowMs(deps)
+        });
+      } catch (err) {
+        const rawDetail = err instanceof SettlementError ? `${err.code}: ${err.message}` : (err as Error).message;
+        return { settled: false, error: sanitizeBackupText(rawDetail, secretEnv) };
+      }
+      m.stageTimings.settle_ms = (m.stageTimings.settle_ms ?? 0) + (Date.now() - settleStart);
+
+      const initialPaymentProof =
+        hop.rail === 'x402' || hop.rail === 'mpp'
+          ? settlement.txHash
+            ? deriveUpstreamPaymentProof({ proof: settlement.txHash, proofKind: 'txhash' })
+            : null
+          : deriveUpstreamPaymentProof(settlement);
+
+      const hopCogsUsd = computeHopCogsUsd({
+        rail: hop.rail,
+        cogsUsd: hop.cogsUsd,
+        amountUsd: hop.amountUsd,
         settledSats: settlement.paidSats,
         feeSats: settlement.feeSats,
-        chargedUsd: m.chargedUsd,
-        btcUsd: m.btcUsd,
-        paymentIntent: m.paymentIntentId,
-        jobNonce: null,
-        upstreamPaymentProof: initialPaymentProof,
-        toolSchemaHash: m.toolSchemaHash
+        btcUsd: m.btcUsd
       });
-    }
 
-    // Paid L402 credentials are bearer assets — persist BEFORE redeeming so a
-    // failed delivery never destroys an asset we bought. Restrict strictly to
-    // m.rail === 'l402' so recovery.ts never replays x402/MPP authorizations or
-    // zero-COGS reseller slugs after voiding Stripe holds.
-    let credentialId: number | null = null;
-    if (m.rail === 'l402') {
-      credentialId = deps.credentials.record({
-        ledgerId,
-        serviceId: m.serviceId,
-        upstream: m.upstream,
-        route: m.route,
-        redeemUrl: m.redeemUrl,
-        httpMethod: m.httpMethod,
-        body: m.body,
-        headers: m.headers,
-        credential: m.credential,
-        proof: settlement.proof,
-        settledSats: settlement.paidSats + settlement.feeSats
-      });
-    }
-
-    const route = deps.routes.find((r) => r.name === m.route);
-    let text: string | undefined;
-    let failure: string | undefined;
-    let degradeCandidate = true;
-    let postRedeemProof: string | null = null;
-    t = Date.now();
-    if (!route) {
-      failure = `route "${m.route}" is not configured`;
-    } else {
-      try {
-        const upstreamRes = await route.redeem(
-          {
-            redeem_url: m.redeemUrl,
-            http_method: m.httpMethod,
-            body: m.body,
-            credential: m.credential,
-            headers: m.headers,
-            wrapper_params: m.wrapperParams ?? null
-          },
-          { proof: settlement.proof },
-          { timeoutMs: deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS, fetchImpl: deps.fetchImpl }
-        );
-        if (m.rail === 'x402') {
-          const txHash = extractX402SettlementTxHash(upstreamRes.headers);
-          if (txHash) {
-            postRedeemProof = deriveUpstreamPaymentProof({ proof: txHash, proofKind: 'txhash' });
-          }
-        } else if (m.rail === 'mpp') {
-          const txHash = extractMppReceiptTxHash(upstreamRes.headers);
-          if (txHash) {
-            postRedeemProof = deriveUpstreamPaymentProof({ proof: txHash, proofKind: 'txhash' });
-          }
-        }
-        if (!upstreamRes.ok) {
-          failure = `upstream returned ${upstreamRes.status}`;
-        } else {
-          const validated = await readAndValidateResponse(upstreamRes);
-          if (!validated.ok) {
-            failure = validated.code;
-            degradeCandidate = !validated.isClientInputError;
-          } else {
-            text = validated.text;
-          }
-        }
-      } catch (err) {
-        degradeCandidate = shouldDegradeOnRedeemError(err);
-        failure = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
+      let ledgerId: number | null = null;
+      if (adapter.movesRealFunds || pr.rail === 'reseller') {
+        ledgerId = deps.ledger.recordSettlement({
+          principal: opts.principal,
+          vkId: opts.limits.vkId ?? null,
+          serviceId: hop.serviceId,
+          upstream: hop.upstream,
+          rail: hop.rail,
+          network: hop.network,
+          route: hop.route,
+          adapter: adapter.name,
+          quotedSats: hop.quotedSats,
+          settledSats: settlement.paidSats,
+          feeSats: settlement.feeSats,
+          chargedUsd: hop.chargedUsd,
+          cogsUsd: hopCogsUsd,
+          btcUsd: m.btcUsd,
+          paymentIntent: m.paymentIntentId,
+          jobNonce: null,
+          upstreamPaymentProof: initialPaymentProof,
+          toolSchemaHash: hop.toolSchemaHash
+        });
       }
-    }
-    m.stageTimings.redeem_ms = Date.now() - t;
 
-    if (failure || text === undefined) {
-      await safeVoid(deps.billing, m.paymentIntentId);
-      if (degradeCandidate) {
+      let credentialId: number | null = null;
+      if (hop.rail === 'l402') {
+        credentialId = deps.credentials.record({
+          ledgerId,
+          serviceId: hop.serviceId,
+          upstream: hop.upstream,
+          route: hop.route,
+          redeemUrl: hop.redeemUrl,
+          httpMethod: hop.httpMethod,
+          body: hop.body,
+          headers: hop.headers,
+          credential: hop.credential,
+          proof: settlement.proof,
+          settledSats: settlement.paidSats + settlement.feeSats
+        });
+      }
+
+      const remainingMs = deadlineMs - currentNowMs(deps);
+      const hopTimeoutMs = remainingMs > 0 ? Math.min(remainingMs, perHopTimeoutMs) : 0;
+      const redeemOut = await redeemAndValidateHop(deps, hop, settlement, hopTimeoutMs, secretEnv);
+      m.stageTimings.redeem_ms = (m.stageTimings.redeem_ms ?? 0) + redeemOut.redeemMs;
+
+      if (redeemOut.ok && redeemOut.text !== undefined) {
+        return {
+          settled: true,
+          ok: true,
+          settlement,
+          text: redeemOut.text,
+          ledgerId,
+          credentialId,
+          postRedeemProof: redeemOut.postRedeemProof,
+          hopStartedWall
+        };
+      }
+
+      const safeFailure = redeemOut.failure ?? 'unknown';
+      if (redeemOut.degradeCandidate) {
         recordDegradedCandidate(deps.routerDb, {
-          serviceId: m.serviceId,
-          route: m.route,
-          reason: failure ?? 'unknown',
+          serviceId: hop.serviceId,
+          route: hop.route,
+          reason: safeFailure,
           nowMs: currentNowMs(deps)
         });
       }
@@ -1173,99 +1623,361 @@ async function executeJob(
       if (ledgerId !== null) {
         failedReceiptSummary = deps.ledger.recordDelivery(ledgerId, {
           delivered: false,
-          latencyMs: Date.now() - started,
-          failureReason: failure,
+          latencyMs: Date.now() - hopStartedWall,
+          failureReason: safeFailure,
           stageTimings: m.stageTimings,
-          upstreamPaymentProof: postRedeemProof
+          upstreamPaymentProof: redeemOut.postRedeemProof
         });
       }
       if (credentialId !== null) {
-        deps.credentials.recordAttempt(credentialId, failure ?? 'unknown');
+        deps.credentials.recordAttempt(credentialId, safeFailure);
       }
-      await deps.spendCapStore.release({
-        runId: m.runId,
-        refundReason: failure ?? 'upstream_failed',
-        refundedUsd: m.chargedUsd,
-        nowMs: currentNowMs(deps)
-      });
-      reservationFinalized = true;
-      const failText =
-        `UPSTREAM_FAILED (${failure}) — card hold ${m.paymentIntentId} was voided and you were charged $0.` +
-        (degradeCandidate
-          ? credentialId !== null
-            ? ' The candidate was marked degraded; the paid credential is retained for retry.'
-            : ' The candidate was marked degraded.'
-          : '');
+
       return {
-        content: [{ type: 'text' as const, text: failText }],
-        isError: true,
-        ...(failedReceiptSummary ? { _meta: { 'io.402index/receipt': { receipt: failedReceiptSummary } } } : {})
+        settled: true,
+        ok: false,
+        failure: safeFailure,
+        degradeCandidate: redeemOut.degradeCandidate,
+        isCallerInputError: redeemOut.isCallerInputError,
+        failedReceiptSummary,
+        credentialId
       };
+    };
+
+    // Hop 0: Primary candidate
+    const primaryHop: HopExecutionTarget = {
+      serviceId: m.serviceId,
+      upstream: m.upstream,
+      route: m.route,
+      rail: m.rail,
+      network: m.network,
+      asset: m.asset,
+      amount: m.amount,
+      amountSats: m.amountSats,
+      amountUsd: m.amountUsd,
+      cogsUsd: m.cogsUsd,
+      payTo: m.payTo,
+      expiresAt: m.expiresAt,
+      quotedSats: m.quotedSats,
+      chargedUsd: m.chargedUsd,
+      invoiceRaw: m.invoiceRaw,
+      credential: m.credential,
+      redeemUrl: m.redeemUrl,
+      httpMethod: m.httpMethod,
+      body: m.body,
+      headers: m.headers,
+      wrapperParams: m.wrapperParams,
+      toolSchemaHash: m.toolSchemaHash
+    };
+
+    const primaryRes = await executeSingleSettledHop(primaryHop, primaryPr, primaryAdapter, effectiveMaxPriceUsd);
+    if (!primaryRes.settled) {
+      return await abortBeforeSettlement(`SETTLEMENT_FAILED (${primaryRes.error}) — hold voided, you were charged $0.`);
+    }
+    if (primaryRes.ok) {
+      return await finalizeWin({
+        hop: primaryHop,
+        settlement: primaryRes.settlement,
+        text: primaryRes.text,
+        ledgerId: primaryRes.ledgerId,
+        credentialId: primaryRes.credentialId,
+        priorL402CredentialIds: [],
+        postRedeemProof: primaryRes.postRedeemProof,
+        hopStartedWall: primaryRes.hopStartedWall
+      });
     }
 
-    t = Date.now();
-    await deps.billing.capture(m.paymentIntentId);
-    m.stageTimings.capture_ms = Date.now() - t;
-    await deps.spendCapStore.commit({
+    // Primary paid hop failed: record absorbed loss and attempt bounded LadybugDB failover
+    const visitedServiceIds = new Set<string>([m.serviceId]);
+    const priorL402CredentialIds: number[] = [];
+    if (primaryRes.credentialId !== null) priorL402CredentialIds.push(primaryRes.credentialId);
+
+    let lastFailure = primaryRes.failure;
+    let lastFailedReceiptSummary = primaryRes.failedReceiptSummary;
+    let lastDegradeCandidate = primaryRes.degradeCandidate;
+    let lastCredentialId = primaryRes.credentialId;
+
+    const failoverChain = m.failoverCandidates ?? [];
+    let fallbackAttempts = 0;
+    const isStructuredParamsMode = m.args.input === undefined;
+
+    if (!primaryRes.isCallerInputError && failoverChain.length > 0) {
+      for (const fb of failoverChain) {
+        if (fallbackAttempts >= MAX_FAILOVER_HOPS) break;
+        const remainingBeforeFb = deadlineMs - currentNowMs(deps);
+        if (remainingBeforeFb <= 0) break;
+        if (visitedServiceIds.has(fb.id)) continue;
+
+        if (isTokenExpired(opts.auth, currentNowMs(deps))) {
+          lastFailure = 'TOKEN_EXPIRED';
+          break;
+        }
+        if (isCredentialRevoked(deps.routerDb, opts.auth)) {
+          lastFailure = 'TOKEN_REVOKED';
+          break;
+        }
+        const fbKs = await deps.spendCapStore.isKilled({
+          principal: opts.principal,
+          vkId: opts.auth?.vkId ?? null
+        });
+        if (fbKs.killed) {
+          lastFailure = killSwitchMessage(fbKs);
+          break;
+        }
+
+        const fbCaveat = checkCandidateCaveats(opts.auth, fb.capabilities, fb.supplyTier);
+        if (!fbCaveat.ok) continue;
+
+        const activeDegraded = loadActiveDegradedRoutesForService(deps.routerDb, fb.id, currentNowMs(deps));
+        if (activeDegraded.has('*')) continue;
+
+        const fbCandidate: Candidate = {
+          id: fb.id,
+          name: fb.name,
+          url: fb.url,
+          priceSats: 0,
+          latencyMs: null,
+          httpMethod: fb.httpMethod || 'GET',
+          score: 0,
+          fallback: true,
+          degradedRoutes: [...activeDegraded],
+          belowCatalogFloor: false,
+          protocol: fb.protocol,
+          rails: fb.rails,
+          capabilities: fb.capabilities,
+          supplyTier: fb.supplyTier ?? null,
+          resaleTier: fb.resaleTier ?? null,
+          wrapperSlug: fb.wrapperSlug ?? null,
+          inputSchema: fb.inputSchema ?? null
+        };
+
+        const supportingRoutes = deps.routes.filter(
+          (r) => r.supports(fbCandidate) && !activeDegraded.has(r.name)
+        );
+        if (supportingRoutes.length === 0) continue;
+
+        const fbIsReseller = isResellerCandidate(fbCandidate);
+        let fbUpstream: UpstreamRequest;
+        if (fbIsReseller) {
+          fbUpstream = {
+            url: fbCandidate.url,
+            method: (fbCandidate.httpMethod || 'GET').toUpperCase(),
+            ...(m.args.input !== undefined ? { rawInput: m.args.input } : {}),
+            ...(m.args.params !== undefined
+              ? { params: m.args.params }
+              : m.args.input === undefined
+                ? { params: {} }
+                : {})
+          };
+        } else {
+          try {
+            fbUpstream = await buildUpstreamRequest(
+              fbCandidate,
+              m.args.input !== undefined ? { input: m.args.input } : { params: m.args.params ?? {} },
+              { resolveDns: deps.resolveDns }
+            );
+          } catch (err) {
+            if (err instanceof RequestBuildError) continue;
+            throw err;
+          }
+        }
+
+        let fbDirectProbePromise: Promise<DirectProbeResult> | null = null;
+        const fbDirectProbe = (): Promise<DirectProbeResult> => {
+          if (!fbDirectProbePromise) {
+            const rem = deadlineMs - currentNowMs(deps);
+            fbDirectProbePromise = probeDirect402(fbUpstream, {
+              fetchImpl: deps.fetchImpl,
+              resolveDns: deps.resolveDns,
+              timeoutMs: Math.max(1, Math.min(rem, perHopTimeoutMs))
+            });
+          }
+          return fbDirectProbePromise;
+        };
+
+        let quotedHop: {
+          hop: HopExecutionTarget;
+          pr: PaymentRequest;
+          adapter: NonNullable<ReturnType<AdapterRegistry['select']>>;
+        } | null = null;
+
+        for (const route of supportingRoutes) {
+          const remForQuote = deadlineMs - currentNowMs(deps);
+          if (remForQuote <= 0) break;
+          let fbQuote: RouteQuote;
+          try {
+            fbQuote = await route.quote(fbCandidate, fbUpstream, {
+              fetchImpl: deps.fetchImpl,
+              directProbe: fbDirectProbe,
+              nowMs: () => currentNowMs(deps),
+              timeoutMs: Math.min(remForQuote, perHopTimeoutMs)
+            });
+          } catch (err) {
+            if (shouldDegradeOnQuoteError(err)) {
+              recordDegradedCandidate(deps.routerDb, {
+                serviceId: fbCandidate.id,
+                route: route.name,
+                reason: sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv),
+                nowMs: currentNowMs(deps)
+              });
+            }
+            continue;
+          }
+
+          const fbPr = fbQuote.paymentRequest;
+          const fbAdapter = deps.registry.select(fbPr);
+          if (!fbAdapter) continue;
+          if (!fbAdapter.movesRealFunds && fbPr.rail !== 'reseller' && fbAdapter.name !== 'mock') continue;
+
+          const fbQuoteUsd =
+            typeof fbPr.amountUsd === 'number' && Number.isFinite(fbPr.amountUsd)
+              ? fbPr.amountUsd
+              : fbPr.amountSats !== null
+                ? Math.round((fbPr.amountSats / 1e8) * m.btcUsd * 100) / 100
+                : NaN;
+          const fbChargedUsd = Math.max(Math.round(fbQuoteUsd * 100), Math.round(MIN_CHARGE_USD * 100)) / 100;
+          if (!(fbChargedUsd <= reservedUsd && fbChargedUsd <= effectiveMaxPriceUsd)) {
+            continue;
+          }
+
+          try {
+            deps.guards.checkJob(fbPr.amountSats ?? 0, opts.limits);
+          } catch (err) {
+            if (err instanceof GuardError) continue;
+            throw err;
+          }
+
+          const fbToolSchemaHash = computeToolSchemaHash({
+            serviceId: fbCandidate.id,
+            upstream: fbCandidate.url,
+            httpMethod: fbQuote.httpMethod,
+            route: fbQuote.route,
+            capabilities: fbCandidate.capabilities ?? [],
+            supplyTier: fbCandidate.supplyTier ?? null,
+            inputSchema: fbQuote.inputSchema ?? fbCandidate.inputSchema ?? null,
+            requestShape: !fbIsReseller && isStructuredParamsMode ? 'schema_params_v1' : undefined
+          });
+
+          quotedHop = {
+            pr: fbPr,
+            adapter: fbAdapter,
+            hop: {
+              serviceId: fbCandidate.id,
+              upstream: fbCandidate.url,
+              route: fbQuote.route,
+              rail: fbPr.rail,
+              network: fbPr.network,
+              asset: fbPr.asset,
+              amount: fbPr.amount,
+              amountSats: fbPr.amountSats,
+              amountUsd: fbPr.amountUsd ?? null,
+              cogsUsd: typeof fbQuote.cogsUsd === 'number' && Number.isFinite(fbQuote.cogsUsd) ? fbQuote.cogsUsd : 0,
+              payTo: fbPr.payTo ?? null,
+              expiresAt: fbPr.expiresAt ?? null,
+              quotedSats: fbPr.amountSats ?? 0,
+              chargedUsd: fbChargedUsd,
+              invoiceRaw: fbPr.raw,
+              credential: fbPr.credential,
+              redeemUrl: fbQuote.redeemUrl,
+              httpMethod: fbQuote.httpMethod,
+              body: fbQuote.body ?? null,
+              headers: fbQuote.headers ?? null,
+              wrapperParams: fbQuote.wrapperParams ?? fbQuote.params ?? null,
+              toolSchemaHash: fbToolSchemaHash
+            }
+          };
+          break;
+        }
+
+        if (!quotedHop) continue;
+
+        // Final security + deadline gate immediately before settling fallback hop
+        if (deadlineMs - currentNowMs(deps) <= 0) break;
+        if (isTokenExpired(opts.auth, currentNowMs(deps))) {
+          lastFailure = 'TOKEN_EXPIRED';
+          break;
+        }
+        if (isCredentialRevoked(deps.routerDb, opts.auth)) {
+          lastFailure = 'TOKEN_REVOKED';
+          break;
+        }
+        const preFbPayKs = await deps.spendCapStore.isKilled({
+          principal: opts.principal,
+          vkId: opts.auth?.vkId ?? null
+        });
+        if (preFbPayKs.killed) {
+          lastFailure = killSwitchMessage(preFbPayKs);
+          break;
+        }
+
+        visitedServiceIds.add(fb.id);
+        fallbackAttempts += 1;
+
+        const fbRes = await executeSingleSettledHop(
+          quotedHop.hop,
+          quotedHop.pr,
+          quotedHop.adapter,
+          Math.min(reservedUsd, effectiveMaxPriceUsd)
+        );
+        if (!fbRes.settled) {
+          lastFailure = `SETTLEMENT_FAILED (${fbRes.error})`;
+          continue;
+        }
+        if (fbRes.ok) {
+          return await finalizeWin({
+            hop: quotedHop.hop,
+            settlement: fbRes.settlement,
+            text: fbRes.text,
+            ledgerId: fbRes.ledgerId,
+            credentialId: fbRes.credentialId,
+            priorL402CredentialIds,
+            postRedeemProof: fbRes.postRedeemProof,
+            hopStartedWall: fbRes.hopStartedWall
+          });
+        }
+
+        lastFailure = fbRes.failure;
+        lastFailedReceiptSummary = fbRes.failedReceiptSummary;
+        lastDegradeCandidate = fbRes.degradeCandidate;
+        lastCredentialId = fbRes.credentialId;
+        if (fbRes.credentialId !== null) priorL402CredentialIds.push(fbRes.credentialId);
+        if (fbRes.isCallerInputError) break;
+      }
+    }
+
+    // All hops failed (or failover aborted): void once and release 100% of reservation once
+    await safeVoid(deps.billing, m.paymentIntentId);
+    billingFinalized = true;
+    await deps.spendCapStore.release({
       runId: m.runId,
-      actualUsd: m.chargedUsd,
+      refundReason: lastFailure || 'upstream_failed',
+      refundedUsd: reservedUsd,
       nowMs: currentNowMs(deps)
     });
     reservationFinalized = true;
 
-    m.stageTimings.total_ms = Object.entries(m.stageTimings)
-      .filter(([k]) => k !== 'consent_wait_ms' && k !== 'total_ms')
-      .reduce((sum, [, v]) => sum + v, 0);
-
-    if (opts.mandated || getMandate(deps.routerDb, opts.principal)) {
-      deps.routerDb
-        .prepare('UPDATE mandates SET spent_usd = spent_usd + ? WHERE principal = ?')
-        .run(m.chargedUsd, opts.principal);
-    }
-    let receiptSummary: AppendedReceiptSummary | null = null;
-    if (ledgerId !== null) {
-      receiptSummary = deps.ledger.recordDelivery(ledgerId, {
-        delivered: true,
-        latencyMs: Date.now() - started,
-        stageTimings: m.stageTimings,
-        upstreamPaymentProof: postRedeemProof
-      });
-    }
-    if (credentialId !== null) {
-      deps.credentials.markRedeemed(credentialId);
-    }
-    clearDegradedCandidate(deps.routerDb, m.serviceId, m.route);
-
-    const receipt = {
-      upstream: m.upstream,
-      rail: m.rail,
-      route: m.route,
-      paid_sats: settlement.paidSats,
-      charged_usd: m.chargedUsd,
-      payment_intent: m.paymentIntentId,
-      latency_ms: Date.now() - started,
-      candidates_considered: m.candidatesConsidered,
-      mandated: opts.mandated,
-      stage_timings: m.stageTimings,
-      ...(receiptSummary ? { receipt: receiptSummary } : {})
-    };
-    const receiptLine =
-      `Receipt: charged $${m.chargedUsd.toFixed(2)} for ${settlement.paidSats} sats to ` +
-      `${new URL(m.upstream).host} via ${m.route}` +
-      `${opts.mandated ? ' under your standing budget' : ''} — delivered in ${(receipt.latency_ms / 1000).toFixed(1)}s.`;
+    const failText =
+      `UPSTREAM_FAILED (${sanitizeBackupText(lastFailure, secretEnv)}) — card hold ${m.paymentIntentId} was voided and you were charged $0.` +
+      (lastDegradeCandidate
+        ? lastCredentialId !== null
+          ? ' The candidate was marked degraded; the paid credential is retained for retry.'
+          : ' The candidate was marked degraded.'
+        : '');
     return {
-      content: [
-        { type: 'text' as const, text },
-        { type: 'text' as const, text: receiptLine }
-      ],
-      structuredContent: receipt,
-      _meta: { 'io.402index/receipt': receipt }
+      content: [{ type: 'text' as const, text: failText }],
+      isError: true,
+      ...(lastFailedReceiptSummary ? { _meta: { 'io.402index/receipt': { receipt: lastFailedReceiptSummary } } } : {})
     };
   } finally {
+    if (!billingFinalized) {
+      await safeVoid(deps.billing, m.paymentIntentId);
+      billingFinalized = true;
+    }
     if (!reservationFinalized) {
       await deps.spendCapStore
         .release({ runId: m.runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
         .catch(() => {});
+      reservationFinalized = true;
     }
   }
 }

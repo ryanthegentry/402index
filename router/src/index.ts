@@ -58,6 +58,7 @@ export interface RouterOverrides {
   fetchImpl?: typeof fetch;
   btcUsd?: () => Promise<number>;
   redeemTimeoutMs?: number;
+  failoverBudgetMs?: number;
   registration?: Registration;
   registrationStripeImpl?: Parameters<typeof createRegistration>[1]['stripeImpl'];
   checkoutUrlFactory?: (principal: string) => Promise<string>; // legacy test seam
@@ -199,6 +200,7 @@ export function createRouterApp(
     registry: registryFor(config, overrides),
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry,
+      vendorKeys: config.vendorKeys,
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs
@@ -206,6 +208,7 @@ export function createRouterApp(
     fetchImpl: overrides.fetchImpl ?? fetch,
     btcUsd: overrides.btcUsd ?? (() => btcUsdRate()),
     redeemTimeoutMs: overrides.redeemTimeoutMs,
+    failoverBudgetMs: overrides.failoverBudgetMs,
     nowMs: overrides.nowMs,
     resolveDns: overrides.resolveDns,
     registration:

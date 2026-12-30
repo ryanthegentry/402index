@@ -77,10 +77,11 @@ export function serializeZeroCogsCatalog(
   registry: VendorRegistry,
   opts?: { capability?: string }
 ): ZeroCogsCatalogResponse {
-  const specs =
+  const specs = (
     typeof opts?.capability === 'string' && opts.capability.length > 0
       ? registry.findByCapability(opts.capability)
-      : registry.list();
+      : registry.list()
+  ).filter((s): s is ZeroCogsWrapperSpec => s.resaleTier === 'zero_cogs_public');
 
   const wrappers = specs.map(serializeCatalogEntry);
   const capabilities = [...new Set(wrappers.map((w) => w.capability))].sort();
