@@ -192,6 +192,7 @@ export function createRedisClient(redisUrl: string, opts: RedisClientOptions = {
       : DEFAULT_CONNECT_TIMEOUT_MS;
 
   let socket: net.Socket | tls.TLSSocket | null = null;
+  let connectingSocket: net.Socket | tls.TLSSocket | null = null;
   let connectPromise: Promise<net.Socket | tls.TLSSocket> | null = null;
   let closed = false;
   let readBuf: Buffer = Buffer.alloc(0);
@@ -204,10 +205,14 @@ export function createRedisClient(redisUrl: string, opts: RedisClientOptions = {
       clearTimeout(entry.timer);
       entry.reject(safeErr);
     }
-    const sock = targetSocket ?? socket;
+    const sock = targetSocket ?? socket ?? connectingSocket;
     if (sock) {
       if (sock === socket) {
         socket = null;
+        readBuf = Buffer.alloc(0);
+      }
+      if (sock === connectingSocket) {
+        connectingSocket = null;
         readBuf = Buffer.alloc(0);
       }
       try {
@@ -319,7 +324,9 @@ export function createRedisClient(redisUrl: string, opts: RedisClientOptions = {
         throw new Error('Redis client is closed');
       }
 
-      socket = sock;
+      // Keep socket unpublished until AUTH and SELECT finish so concurrent callers
+      // await connectPromise instead of pipelining commands onto the wrong DB.
+      connectingSocket = sock;
       readBuf = Buffer.alloc(0);
 
       sock.on('data', (chunk: Buffer) => {
@@ -349,7 +356,7 @@ export function createRedisClient(redisUrl: string, opts: RedisClientOptions = {
       });
 
       sock.on('close', () => {
-        if (socket === sock) {
+        if (socket === sock || connectingSocket === sock) {
           failAll(new Error('Redis connection closed'), sock);
         }
       });
@@ -370,6 +377,14 @@ export function createRedisClient(redisUrl: string, opts: RedisClientOptions = {
         throw err;
       }
 
+      if (closed || sock.destroyed) {
+        failAll(new Error('Redis client is closed'), sock);
+        throw new Error('Redis client is closed');
+      }
+
+      connectingSocket = null;
+      socket = sock;
+      if (queue.length === 0) sock.unref();
       return sock;
     })();
 

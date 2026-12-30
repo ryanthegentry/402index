@@ -1082,6 +1082,7 @@ redis.call('HSET', resKey,
   'created_at_ms', tostring(nowMs),
   'expires_at_ms', tostring(expiresAtMs)
 )
+redis.call('PEXPIRE', resKey, math.max(${RES_TTL_MS}, (expiresAtMs - nowMs) + ${RES_TTL_MS}))
 redis.call('SADD', principalsKey, principal)
 redis.call('ZADD', pPendingKey, expiresAtMs, runId)
 redis.call('HSET', pPendingAmtKey, runId, tostring(amountMicros))
@@ -1143,6 +1144,7 @@ end
 local expiresAtMs = tonumber(redis.call('HGET', resKey, 'expires_at_ms') or '0')
 if expiresAtMs <= nowMs then
   redis.call('HSET', resKey, 'status', 'expired')
+  redis.call('PEXPIRE', resKey, ${RES_TTL_MS})
   redis.call('ZREM', pPendingKey, runId)
   redis.call('HDEL', pPendingAmtKey, runId)
   if vkId ~= '' then
@@ -1208,6 +1210,7 @@ if vkId ~= '' and vkLimit >= 0 then
 end
 
 redis.call('HSET', resKey, 'expires_at_ms', tostring(newExpiresAtMs), 'reserved_micros', tostring(amountMicros))
+redis.call('PEXPIRE', resKey, math.max(${RES_TTL_MS}, (newExpiresAtMs - nowMs) + ${RES_TTL_MS}))
 redis.call('ZADD', pPendingKey, newExpiresAtMs, runId)
 redis.call('HSET', pPendingAmtKey, runId, tostring(amountMicros))
 if vkId ~= '' then
