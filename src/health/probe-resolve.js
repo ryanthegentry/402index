@@ -36,13 +36,13 @@ export function resolveProbeUrl(url, inputSchema) {
 
     if (hasPathParams && (parsedUrl.pathname.includes(':') || parsedUrl.pathname.includes('{') || /%7[Bb]/.test(parsedUrl.pathname))) {
       const replacedPath = parsedUrl.pathname
-        .replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (match, name) => {
+        .replace(/:([A-Za-z_][A-Za-z0-9_-]*)/g, (match, name) => {
           const val = pathParams[name]
           if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
           if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
           return match
         })
-        .replace(/(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_]*)(?:\}|%7[Dd])/g, (match, name) => {
+        .replace(/(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_-]*)(?:\}|%7[Dd])/g, (match, name) => {
           const val = pathParams[name]
           if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
           if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))

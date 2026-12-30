@@ -1,0 +1,31 @@
+slug: judge0-execute-code
+name: Judge0 Code Execution Sandbox (MPP)
+description: Execute untrusted source code synchronously in isolated containers across 60+ programming languages over Locus MPP.
+url: https://judge0.mpp.paywithlocus.com/judge0/execute-code
+protocol: MPP
+http_method: POST
+provider: Judge0
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.006
+payment_asset: USDC
+payment_network: Tempo
+category: code-sandbox
+capabilities:
+  - code-sandbox
+probe_body: "{\"source_code\":\"print(2+2)\",\"language_id\":71}"
+input_schema:
+  type: object
+  properties:
+    source_code:
+      type: string
+    language_id:
+      type: integer
+    stdin:
+      type: string
+    cpu_time_limit:
+      type: number
+  required:
+    - source_code
+    - language_id

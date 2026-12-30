@@ -370,6 +370,28 @@ describe('resolveProbeUrl for Bazaar template rows', () => {
     )
   })
 
+  it('substitutes hyphenated {param-name}, %7Bparam-name%7D, and :param-name path parameters', () => {
+    const schema = JSON.stringify({
+      method: 'GET',
+      pathParams: {
+        'ip-address': '8.8.8.8',
+        'cik-number': '0000320193',
+      },
+    })
+    assert.equal(
+      resolveProbeUrl('https://ipinfo.mpp.paywithlocus.com/v1/{ip-address}', schema),
+      'https://ipinfo.mpp.paywithlocus.com/v1/8.8.8.8',
+    )
+    assert.equal(
+      resolveProbeUrl('https://ipinfo.mpp.paywithlocus.com/v1/%7Bip-address%7D', schema),
+      'https://ipinfo.mpp.paywithlocus.com/v1/8.8.8.8',
+    )
+    assert.equal(
+      resolveProbeUrl('https://edgar.mpp.paywithlocus.com/v1/submissions/:cik-number', schema),
+      'https://edgar.mpp.paywithlocus.com/v1/submissions/0000320193',
+    )
+  })
+
   it('appends scalar input_schema.queryParams without mutating existing URL params or adding JSON-Schema descriptors', () => {
     const braveSchema = JSON.stringify({
       type: 'object',

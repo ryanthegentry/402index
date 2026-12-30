@@ -1,0 +1,31 @@
+slug: openweather-forecast
+name: OpenWeather 5-Day Forecast (MPP)
+description: Five-day weather forecast in 3-hour increments with precipitation probability, wind, and cloud cover over Locus MPP.
+url: https://openweather.mpp.paywithlocus.com/openweather/forecast-5day
+protocol: MPP
+http_method: POST
+provider: OpenWeather
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.008
+payment_asset: USDC
+payment_network: Tempo
+category: weather-geo
+capabilities:
+  - weather-geo
+probe_body: "{\"lat\":40.7128,\"lon\":-74.006,\"units\":\"metric\",\"cnt\":8}"
+input_schema:
+  type: object
+  properties:
+    lat:
+      type: number
+    lon:
+      type: number
+    cnt:
+      type: integer
+    units:
+      type: string
+  required:
+    - lat
+    - lon

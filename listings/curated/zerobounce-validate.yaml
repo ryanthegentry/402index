@@ -1,0 +1,36 @@
+slug: zerobounce-validate
+name: ZeroBounce Email Validation (MPP)
+description: Validate email addresses for bounce risk, catch-all domains, spam traps, and abuse flags via ZeroBounce over Locus MPP.
+url: https://zerobounce.mpp.paywithlocus.com/zerobounce/validate-email
+protocol: MPP
+http_method: POST
+provider: ZeroBounce
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.0225
+payment_asset: USDC
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+probe_body: "{\"email\":\"test@example.com\"}"
+input_schema:
+  type: object
+  properties:
+    email:
+      type: string
+    ip_address:
+      type: string
+  required:
+    - email
+fallback_for:
+  - target: millionverifier-email
+    capability: enrichment
+    priority: 40
+  - target: stableenrich-hunter
+    capability: enrichment
+    priority: 40
+  - target: hunter-email-verifier
+    capability: enrichment
+    priority: 10

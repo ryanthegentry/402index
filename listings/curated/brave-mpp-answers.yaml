@@ -1,0 +1,45 @@
+slug: brave-mpp-answers
+name: Brave AI Answers (MPP)
+description: Citation-backed AI answers grounded in Brave Search live web index over Locus MPP.
+url: https://brave.mpp.paywithlocus.com/brave/answers
+protocol: MPP
+http_method: POST
+provider: Brave
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.085
+payment_asset: USDC
+payment_network: Tempo
+category: web-search
+capabilities:
+  - web-search
+  - fact-verification
+probe_body: "{\"messages\":[{\"role\":\"user\",\"content\":\"What is bitcoin?\"}],\"model\":\"brave\"}"
+input_schema:
+  type: object
+  properties:
+    messages:
+      type: array
+    model:
+      type: string
+    max_completion_tokens:
+      type: integer
+  required:
+    - messages
+fallback_for:
+  - target: brave-search
+    capability: web-search
+    priority: 60
+  - target: exa
+    capability: web-search
+    priority: 70
+  - target: parallel
+    capability: web-search
+    priority: 60
+  - target: perplexity-chat
+    capability: fact-verification
+    priority: 10
+  - target: wolframalpha-short-answer
+    capability: fact-verification
+    priority: 20

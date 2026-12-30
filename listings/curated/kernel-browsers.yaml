@@ -24,3 +24,6 @@ fallback_for:
   - target: browserbase
     capability: cloud-browser
     priority: 10
+  - target: screenshotone-take
+    capability: cloud-browser
+    priority: 10
