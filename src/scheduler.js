@@ -7,7 +7,12 @@ import { pollL402Directory } from './aggregators/l402directory.js'
 import { pollMPP } from './aggregators/mpp.js'
 import { pollMppscan } from './aggregators/mppscan.js'
 import { shouldSkipAggregator } from './aggregators/watchdog.js'
-import { runHealthChecks } from './health/checker.js'
+import {
+  runHealthChecks,
+  parsePositiveMs,
+  resolveHealthHardTimeoutMs,
+  requestHealthCheckShutdown,
+} from './health/checker.js'
 import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
 import db, { runPaymentBackfill, pruneAll } from './db.js'
@@ -39,10 +44,32 @@ import {
 export { runExclusive, isJobRunning }
 
 let healthCheckRunning = false
+let activeHealthRunToken = 0
 let lastSnapshotDate = null
+let healthInitialTimer = null
+let healthIntervalTimer = null
 
 export function isHealthCheckRunning() {
   return healthCheckRunning
+}
+
+export function stopHealthScheduler() {
+  if (healthInitialTimer) {
+    clearTimeout(healthInitialTimer)
+    healthInitialTimer = null
+  }
+  if (healthIntervalTimer) {
+    clearInterval(healthIntervalTimer)
+    healthIntervalTimer = null
+  }
+}
+
+/** Test-only: reset health scheduler timers, run token, running flag, and snapshot date. */
+export function resetHealthCheckState() {
+  stopHealthScheduler()
+  activeHealthRunToken++
+  healthCheckRunning = false
+  lastSnapshotDate = null
 }
 
 /**
@@ -218,17 +245,79 @@ function runMppscanPoll() {
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
 
-function runHealthCheckGuarded() {
+export function runHealthCheckGuarded({
+  runChecks = runHealthChecks,
+  runSnapshot = runDailySnapshot,
+  database = db,
+  safetyTimeoutMs = resolveHealthHardTimeoutMs() + 60_000,
+} = {}) {
   if (healthCheckRunning) {
     // A sweep longer than the interval swallows ticks; record each one so the digest shows it.
-    recordSchedulerEvent(db, { job: 'health', event: 'skipped', reason: 'previous-run-active' })
-    return
+    recordSchedulerEvent(database, { job: 'health', event: 'skipped', reason: 'previous-run-active' })
+    return Promise.resolve({ skipped: true, reason: 'previous-run-active' })
   }
   healthCheckRunning = true
-  runJob('health.sweep', runHealthChecks)
-    .then(() => runJob('daily-snapshot', runDailySnapshot))
-    .catch(err => console.error('[scheduler] Health check failed:', err.message))
-    .finally(() => { healthCheckRunning = false })
+  const token = ++activeHealthRunToken
+  const startedAt = Date.now()
+  const effectiveSafetyMs = parsePositiveMs(safetyTimeoutMs) ?? (resolveHealthHardTimeoutMs() + 60_000)
+
+  let safetyTimer = null
+  let resolveSafety
+  const safetyPromise = new Promise((resolve) => {
+    resolveSafety = resolve
+  })
+
+  safetyTimer = setTimeout(() => {
+    if (activeHealthRunToken !== token) return
+    activeHealthRunToken++
+    healthCheckRunning = false
+    const elapsed_ms = Date.now() - startedAt
+    console.error(`[scheduler] Health check safety watchdog fired after ${elapsed_ms}ms (limit ${effectiveSafetyMs}ms)`)
+    recordSchedulerEvent(database, {
+      job: 'health',
+      event: 'aborted',
+      reason: 'scheduler-watchdog',
+      detail: JSON.stringify({ elapsed_ms, safety_timeout_ms: effectiveSafetyMs }),
+    })
+    resolveSafety({ __safetyTimeout: true, elapsed_ms })
+  }, effectiveSafetyMs)
+  safetyTimer.unref?.()
+
+  const sweepPromise = asPromise(() => runJob('health.sweep', () => runChecks()))
+  const guardedSweep = sweepPromise.then(
+    (result) => ({ __outcome: 'fulfilled', result }),
+    (err) => ({ __outcome: 'rejected', err }),
+  )
+
+  return Promise.race([guardedSweep, safetyPromise])
+    .then((raceResult) => {
+      if (raceResult.__safetyTimeout) {
+        return { aborted: true, reason: 'scheduler-watchdog', elapsed_ms: raceResult.elapsed_ms }
+      }
+      if (raceResult.__outcome === 'rejected') {
+        console.error('[scheduler] Health check failed:', raceResult.err?.message || raceResult.err)
+        return { aborted: true, reason: 'error', error: raceResult.err?.message || String(raceResult.err) }
+      }
+      const result = raceResult.result
+      if (result?.aborted || activeHealthRunToken !== token) {
+        return result
+      }
+      return asPromise(() => runJob('daily-snapshot', () => runSnapshot()))
+        .then(() => result)
+        .catch((err) => {
+          console.error('[scheduler] Daily snapshot failed:', err?.message || err)
+          return result
+        })
+    })
+    .finally(() => {
+      if (safetyTimer) {
+        clearTimeout(safetyTimer)
+        safetyTimer = null
+      }
+      if (activeHealthRunToken === token) {
+        healthCheckRunning = false
+      }
+    })
 }
 
 function runDailySnapshot() {
@@ -293,9 +382,17 @@ export function startScheduler() {
   }, bootPruneDelay).unref?.()
 
   // Delay health checks 30s to let polls finish first
-  setTimeout(runHealthCheckGuarded, 30000)
+  stopHealthScheduler()
+  healthInitialTimer = setTimeout(() => {
+    healthInitialTimer = null
+    runHealthCheckGuarded()
+  }, 30000)
+  healthInitialTimer.unref?.()
   const healthInterval = parseInt(process.env.HEALTH_CHECK_INTERVAL_MS) || 3600000
-  setInterval(runHealthCheckGuarded, healthInterval)
+  healthIntervalTimer = setInterval(() => {
+    runHealthCheckGuarded()
+  }, healthInterval)
+  healthIntervalTimer.unref?.()
 
   // Opt-in persisted-timestamp restic backup & weekly verify scheduler (never runs at boot)
   startBackupScheduler()
@@ -328,6 +425,7 @@ export function shutdown(
     timeoutMs = 30_000,
     pollIntervalMs = 200,
     isHealthRunning = isHealthCheckRunning,
+    requestHealthAbort = requestHealthCheckShutdown,
     isGraphSyncRunning = () => isJobRunning(GRAPH_SYNC_JOB_NAME),
     requestGraphAbort = requestGraphSyncShutdown,
     closeGraphStore = closeManagedGraphStore,
@@ -344,6 +442,8 @@ export function shutdown(
 
   console.log(`[scheduler] ${signal} received, shutting down gracefully...`)
   resetDerivedRefresh()
+  stopHealthScheduler()
+  requestHealthAbort()
   stopBackupScheduler()
   stopOutcomesSyncScheduler()
   stopGraphSyncScheduler()

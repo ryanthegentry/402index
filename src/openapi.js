@@ -1156,7 +1156,19 @@ export const openapiSpec = {
               type: 'object',
               properties: {
                 generated_at: { type: 'string', format: 'date-time' },
-                health_runs: { type: 'object' },
+                health_runs: {
+                  type: 'object',
+                  properties: {
+                    skipped_24h: { type: 'integer' },
+                    skip_reasons: { type: 'object', additionalProperties: { type: 'integer' } },
+                    completed_24h: { type: 'integer' },
+                    last_completed_at: { type: ['string', 'null'] },
+                    last_completed: { type: ['string', 'null'] },
+                    aborted_24h: { type: 'integer' },
+                    last_aborted_at: { type: ['string', 'null'] },
+                    last_aborted: { type: ['string', 'null'] },
+                  },
+                },
                 quarantine: { type: 'object' },
                 bazaar: { type: 'object' },
                 totals: { type: 'object' },

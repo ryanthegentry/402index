@@ -36,11 +36,22 @@ export function healthRuns24h(database) {
     WHERE job = 'health' AND at > datetime('now', '-1 day') GROUP BY event, reason
   `).all()
   const skipReasons = {}
-  let skipped = 0, completed = 0
+  let skipped = 0, completed = 0, aborted = 0
   for (const r of rows) {
     if (r.event === 'skipped') { skipped += r.n; skipReasons[r.reason || 'unknown'] = r.n }
     if (r.event === 'completed') completed += r.n
+    if (r.event === 'aborted') aborted += r.n
   }
   const last = database.prepare("SELECT at, detail FROM scheduler_events WHERE job = 'health' AND event = 'completed' ORDER BY id DESC LIMIT 1").get()
-  return { skipped_24h: skipped, skip_reasons: skipReasons, completed_24h: completed, last_completed_at: last?.at ?? null, last_completed: last?.detail ?? null }
+  const lastAborted = database.prepare("SELECT at, detail FROM scheduler_events WHERE job = 'health' AND event = 'aborted' ORDER BY id DESC LIMIT 1").get()
+  return {
+    skipped_24h: skipped,
+    skip_reasons: skipReasons,
+    completed_24h: completed,
+    last_completed_at: last?.at ?? null,
+    last_completed: last?.detail ?? null,
+    aborted_24h: aborted,
+    last_aborted_at: lastAborted?.at ?? null,
+    last_aborted: lastAborted?.detail ?? null,
+  }
 }

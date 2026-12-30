@@ -26,8 +26,37 @@ const TIMEOUT_MS = 5000
 // (the sweep's SQL time doubled from 48s to 97s over the run, worst single stall 15.3s) that
 // starved HTTP. HEALTH_SWEEP_CONCURRENCY still overrides it.
 export const CONCURRENCY = parseInt(process.env.HEALTH_SWEEP_CONCURRENCY) || 8
-const SWEEP_BUDGET_MS = parseInt(process.env.HEALTH_SWEEP_BUDGET_MS) || 50 * 60 * 1000
+const DEFAULT_SWEEP_BUDGET_MS = 50 * 60 * 1000
+const HARD_TIMEOUT_GRACE_MS = 5 * 60 * 1000
 const HEALTH_CHECK_RETENTION_DAYS = 3
+const MAX_IN_FLIGHT_ENTRIES = 20
+const MAX_IN_FLIGHT_URL_LEN = 200
+
+/**
+ * Parse a strictly positive finite millisecond value.
+ * Returns null for undefined, null, empty strings, booleans, zero, negative, or non-finite values.
+ */
+export function parsePositiveMs(value) {
+  if (value === undefined || value === null || value === '') return null
+  if (typeof value === 'boolean') return null
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+function resolveSweepBudgetMs({ budgetMs, env = process.env } = {}) {
+  return parsePositiveMs(budgetMs) ?? parsePositiveMs(env?.HEALTH_SWEEP_BUDGET_MS) ?? DEFAULT_SWEEP_BUDGET_MS
+}
+
+/**
+ * Resolve the hard wall-clock watchdog deadline for a health sweep.
+ * Evaluated dynamically per call so env changes and injected overrides take effect cleanly.
+ */
+export function resolveHealthHardTimeoutMs({ budgetMs, hardTimeoutMs, env = process.env } = {}) {
+  const effectiveBudgetMs = resolveSweepBudgetMs({ budgetMs, env })
+  return parsePositiveMs(hardTimeoutMs)
+    ?? parsePositiveMs(env?.HEALTH_SWEEP_HARD_TIMEOUT_MS)
+    ?? (effectiveBudgetMs + HARD_TIMEOUT_GRACE_MS)
+}
 
 /**
  * Parse an IPv6 literal into 8 uint16 segments (handling %zone, :: compression,
@@ -516,15 +545,34 @@ export function shuffleArray(arr) {
   return shuffled
 }
 
-async function waitForHost(hostname) {
-  const lastProbe = hostLastProbe.get(hostname)
+async function waitForHost(hostname, { signal = null, hostLastProbeMap = hostLastProbe } = {}) {
+  if (signal?.aborted) return
+  const lastProbe = hostLastProbeMap.get(hostname)
   if (lastProbe) {
     const elapsed = Date.now() - lastProbe
     if (elapsed < PER_HOST_MIN_INTERVAL_MS) {
-      await new Promise(r => setTimeout(r, PER_HOST_MIN_INTERVAL_MS - elapsed))
+      const delay = PER_HOST_MIN_INTERVAL_MS - elapsed
+      await new Promise((resolve) => {
+        if (signal?.aborted) {
+          resolve()
+          return
+        }
+        let timer = null
+        const finish = () => {
+          if (timer) {
+            clearTimeout(timer)
+            timer = null
+          }
+          signal?.removeEventListener('abort', finish)
+          resolve()
+        }
+        timer = setTimeout(finish, delay)
+        signal?.addEventListener('abort', finish, { once: true })
+      })
     }
   }
-  hostLastProbe.set(hostname, Date.now())
+  if (signal?.aborted) return
+  hostLastProbeMap.set(hostname, Date.now())
 }
 
 // Facilitator reachability cache (15-minute TTL)
@@ -534,9 +582,11 @@ const FACILITATOR_CACHE_TTL_MS = 15 * 60 * 1000
 /**
  * Check if a facilitator URL is reachable (cached).
  * @param {string} url
+ * @param {{ signal?: AbortSignal|null }} [opts]
  * @returns {Promise<boolean>}
  */
-async function checkFacilitatorReachable(url) {
+async function checkFacilitatorReachable(url, { signal = null } = {}) {
+  if (signal?.aborted) return false
   const cached = facilitatorCache.get(url)
   if (cached && Date.now() - cached.ts < FACILITATOR_CACHE_TTL_MS) {
     return cached.reachable
@@ -545,19 +595,25 @@ async function checkFacilitatorReachable(url) {
   let reachable = false
   try {
     const blockReason = await resolveAndCheck(url)
+    if (signal?.aborted) return false
     if (!blockReason) {
+      const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS)
+      const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
       const res = await fetch(url, {
         method: 'HEAD',
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: fetchSignal,
         redirect: 'follow',
       })
+      if (signal?.aborted) return false
       // Any non-error response means the facilitator is up
       reachable = res.status < 500
     }
   } catch {
+    if (signal?.aborted) return false
     reachable = false
   }
 
+  if (signal?.aborted) return false
   facilitatorCache.set(url, { reachable, ts: Date.now() })
   return reachable
 }
@@ -656,11 +712,24 @@ function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, r
  * @param {object} service - Service row (needs x402_payment_valid, http_method)
  * @returns {Promise<{x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Format, lngetCompatible, l402DegradeReason, l402Compliant}>}
  */
-async function buildProtocolFields(protocol, detection, result, service) {
+async function buildProtocolFields(protocol, detection, result, service, { signal = null } = {}) {
   let x402PaymentValid = null
   let x402FacilitatorReachable = null
   let x402AssetKnown = null
   let l402Format = null
+
+  if (signal?.aborted) {
+    return {
+      x402PaymentValid,
+      x402FacilitatorReachable,
+      x402AssetKnown,
+      l402Format,
+      lngetCompatible: null,
+      l402Compliant: null,
+      mppPaymentAsset: null,
+      mppPaymentNetwork: null,
+    }
+  }
 
   if (protocol === 'x402' && result.httpStatus === 402 && !result.errorMessage) {
     const currentPaymentValid = service.x402_payment_valid
@@ -672,25 +741,42 @@ async function buildProtocolFields(protocol, detection, result, service) {
 
       // x402 GET retry — some servers only include payment headers on content-bearing responses
       if (!paymentRequiredHeader && !v1BodyText && (service.http_method || 'GET') !== 'POST') {
-        try {
-          const getRes = await fetch(service.url || result.finalUrl, {
-            method: 'GET',
-            signal: AbortSignal.timeout(TIMEOUT_MS),
-            redirect: 'manual',
-          })
-          if (getRes.status === 402) {
-            paymentRequiredHeader = getRes.headers.get('payment-required')
-            if (!paymentRequiredHeader) {
-              try {
-                v1BodyText = await getRes.text()
-                if (v1BodyText.length > 65536) v1BodyText = null
-              } catch {
-                v1BodyText = null
+        if (!signal?.aborted) {
+          try {
+            const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS)
+            const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
+            const getRes = await fetch(service.url || result.finalUrl, {
+              method: 'GET',
+              signal: fetchSignal,
+              redirect: 'manual',
+            })
+            if (!signal?.aborted && getRes.status === 402) {
+              paymentRequiredHeader = getRes.headers.get('payment-required')
+              if (!paymentRequiredHeader) {
+                try {
+                  v1BodyText = await getRes.text()
+                  if (v1BodyText.length > 65536) v1BodyText = null
+                } catch {
+                  v1BodyText = null
+                }
               }
             }
+          } catch {
+            // GET retry failed
           }
-        } catch {
-          // GET retry failed
+        }
+      }
+
+      if (signal?.aborted) {
+        return {
+          x402PaymentValid: null,
+          x402FacilitatorReachable: null,
+          x402AssetKnown: null,
+          l402Format: null,
+          lngetCompatible: null,
+          l402Compliant: null,
+          mppPaymentAsset: null,
+          mppPaymentNetwork: null,
         }
       }
 
@@ -713,8 +799,20 @@ async function buildProtocolFields(protocol, detection, result, service) {
 
         if (validation.facilitatorUrls.length > 0) {
           const reachResults = await Promise.all(
-            validation.facilitatorUrls.map(u => checkFacilitatorReachable(u))
+            validation.facilitatorUrls.map(u => checkFacilitatorReachable(u, { signal }))
           )
+          if (signal?.aborted) {
+            return {
+              x402PaymentValid: null,
+              x402FacilitatorReachable: null,
+              x402AssetKnown: null,
+              l402Format: null,
+              lngetCompatible: null,
+              l402Compliant: null,
+              mppPaymentAsset: null,
+              mppPaymentNetwork: null,
+            }
+          }
           x402FacilitatorReachable = reachResults.some(r => r) ? 1 : 0
         } else {
           x402FacilitatorReachable = null
@@ -864,18 +962,23 @@ export function sweepCandidates() {
 }
 
 /** Check a single service: HTTP probe, classify result, persist. */
-export async function checkService(service) {
+export async function checkService(service, { signal = null, cycleState = null } = {}) {
   const { id, url, protocol, http_method, probe_body, latency_p50_ms: historicalP50, consecutive_failures: prevFailures, consecutive_latency_spikes: prevLatencySpikes, x402_payment_valid: currentPaymentValid } = service
+  const hostLastProbeMap = cycleState?.hostLastProbe ?? hostLastProbe
+  const checkedSet = cycleState?.checkedThisCycle ?? checkedThisCycle
+
+  if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
 
   // Skip unprobeable services — their health_status is managed via admin endpoint
   if (service.probe_status === 'unprobeable') return { id, healthStatus: 'skipped', httpStatus: null }
 
   // Dedup guard: skip if already checked by a sibling in this cycle
-  if (checkedThisCycle.has(id)) return { id, healthStatus: 'skipped', httpStatus: null }
-  checkedThisCycle.add(id)
+  if (checkedSet.has(id)) return { id, healthStatus: 'skipped', httpStatus: null }
+  checkedSet.add(id)
 
   // Per-host rate limiting: wait if we probed this host recently
-  await waitForHost(getHostname(url))
+  await waitForHost(getHostname(url), { signal, hostLastProbeMap })
+  if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
 
   const probeUrl = resolveProbeUrl(url, service.input_schema)
   const probeBody = resolveProbeBody(probe_body, service.input_schema)
@@ -885,7 +988,9 @@ export async function checkService(service) {
     body: probeBody,
     followRedirects: true,
     postFallback: (!http_method || http_method === 'GET'),
+    signal,
   })
+  if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
 
   const classification = classifyHealthStatus(
     result.httpStatus, result.errorMessage, prevFailures, historicalP50, result.responseTimeMs, prevLatencySpikes
@@ -919,12 +1024,15 @@ export async function checkService(service) {
         classification.checkStatus = 'healthy'
         classification.consecutiveFailures = 0
       }
-      persistHttpMethod().run({ id, http_method: 'POST' })
+      if (!signal?.aborted) {
+        persistHttpMethod().run({ id, http_method: 'POST' })
+      }
     }
   }
 
   // Build protocol-specific fields via extracted helper
-  const protoFields = await buildProtocolFields(protocol, getPrimaryDetection(result.detection, protocol), result, { ...service, url: probeUrl })
+  const protoFields = await buildProtocolFields(protocol, getPrimaryDetection(result.detection, protocol), result, { ...service, url: probeUrl }, { signal })
+  if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
 
   persistHealthResult(id, {
     ...classification,
@@ -943,11 +1051,13 @@ export async function checkService(service) {
   const siblings = getSiblings().all(url, id)
 
   for (const sibling of siblings) {
+    if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
+
     // Skip unprobeable siblings — do not overwrite their health_status
     if (sibling.probe_status === 'unprobeable') continue
 
     // Mark sibling as checked synchronously (before any await) to prevent race conditions
-    checkedThisCycle.add(sibling.id)
+    checkedSet.add(sibling.id)
 
     const siblingDetection = getPrimaryDetection(result.detection, sibling.protocol)
     // Also check POST fallback detection for siblings
@@ -999,7 +1109,8 @@ export async function checkService(service) {
         }
       }
 
-      const sibProtoFields = await buildProtocolFields(sibling.protocol, siblingDetection, result, sibling)
+      const sibProtoFields = await buildProtocolFields(sibling.protocol, siblingDetection, result, sibling, { signal })
+      if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
       persistHealthResult(sibling.id, {
         ...sibClassification,
         httpStatus: result.httpStatus,
@@ -1034,6 +1145,8 @@ export async function checkService(service) {
       })
     }
   }
+
+  if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
 
   // ─── Protocol change detection ───────────────────────────────────────────
   // Detect new/removed protocols after sibling loop, using already-collected detection data.
@@ -1125,102 +1238,243 @@ export async function checkDiskSpace({ statfsFn = statfs, database = db } = {}) 
   }
 }
 
+const activeHealthControllers = new Set()
+
+/**
+ * Cooperatively cancel any active runHealthChecks() sweep during SIGTERM/SIGINT shutdown.
+ * Shutdown cancellation resolves the sweep promptly without recording a hard-timeout abort event.
+ */
+export function requestHealthCheckShutdown() {
+  for (const entry of activeHealthControllers) {
+    entry.abortForShutdown()
+  }
+}
+
 /**
  * Run health checks for all services (prunes old records first).
- * @returns {Promise<{healthy: number, degraded: number, down: number, unknown: number, error: number}>} Counts by status
+ * Protected by a single-clock soft budget and hard wall-clock watchdog so a hung await
+ * in any phase (disk-check, prune, quarantine, sweep) never wedges the scheduler.
+ * @returns {Promise<{healthy: number, degraded: number, down: number, unknown: number, error: number, skipped?: number, aborted: boolean}>} Counts by status
  */
-export async function runHealthChecks({ checkDisk = checkDiskSpace, evaluate = evaluateQuarantine, check = checkService, budgetMs = SWEEP_BUDGET_MS, concurrency = CONCURRENCY } = {}) {
-  // Check disk space — skip run if volume is too full
-  const diskCheck = await checkDisk()
-  if (diskCheck === 'skip') {
-    return { healthy: 0, degraded: 0, down: 0, unknown: 0, error: 0 }
-  }
-
-  // Prune old records before running new checks
-  pruneOldHealthChecks()
-
-  // Host-level quarantine before the sweep, so a host that enters quarantine this run is
-  // already out of the list below. Never lets a quarantine bug stop health checks.
-  try {
-    await evaluate(db)
-  } catch (err) {
-    console.warn(`[quarantine] evaluation failed: ${err.message}`)
-  }
-
-  // Reset per-cycle state
-  hostLastProbe.clear()
-  checkedThisCycle.clear()
-
-  const services = orderForSweep(getServices().all())
-  console.log(`[health] Checking ${services.length} services (budget ${Math.round(budgetMs / 60000)} min, ${concurrency} workers)...`)
-
-  const results = { healthy: 0, degraded: 0, down: 0, unknown: 0, error: 0, skipped: 0 }
-  const byProtocol = {}
-  const errors = []
-  let checked = 0
-  let next = 0
+export async function runHealthChecks({
+  checkDisk = checkDiskSpace,
+  evaluate = evaluateQuarantine,
+  check = checkService,
+  budgetMs,
+  hardTimeoutMs,
+  concurrency = CONCURRENCY,
+} = {}) {
   const startTime = Date.now()
+  const effectiveBudgetMs = resolveSweepBudgetMs({ budgetMs })
+  const effectiveHardTimeoutMs = resolveHealthHardTimeoutMs({ budgetMs: effectiveBudgetMs, hardTimeoutMs })
 
-  function tally(service, outcome) {
-    checked++
-    const proto = service.protocol || 'unknown'
-    if (!byProtocol[proto]) byProtocol[proto] = { healthy: 0, degraded: 0, down: 0, unknown: 0, error: 0 }
-    if (outcome.status === 'fulfilled') {
-      const status = outcome.value.healthStatus
-      if (status === 'skipped') {
-        results.skipped++
+  const controller = new AbortController()
+  const { signal } = controller
+  const cycleState = { hostLastProbe: new Map(), checkedThisCycle: new Set() }
+
+  let phase = 'disk-check'
+  let total = 0
+  let checked = 0
+  const results = { healthy: 0, degraded: 0, down: 0, unknown: 0, error: 0, skipped: 0 }
+  const inFlight = new Map()
+  let abortReason = null
+  let settled = false
+
+  function snapshotInFlight(now = Date.now()) {
+    return [...inFlight.values()]
+      .map(({ url, startedAt }) => ({
+        url: String(url ?? '').slice(0, MAX_IN_FLIGHT_URL_LEN),
+        elapsed_ms: Math.max(0, now - startedAt),
+      }))
+      .sort((a, b) => b.elapsed_ms - a.elapsed_ms)
+      .slice(0, MAX_IN_FLIGHT_ENTRIES)
+  }
+
+  let resolveAbort
+  const abortPromise = new Promise((resolve) => {
+    resolveAbort = resolve
+  })
+
+  const triggerAbort = (reason) => {
+    if (settled) return
+    settled = true
+    abortReason = reason
+    resolveAbort({ __aborted: true, reason })
+    if (!controller.signal.aborted) {
+      controller.abort(reason)
+    }
+  }
+
+  const controllerEntry = {
+    abortForShutdown: () => triggerAbort('shutdown'),
+  }
+  activeHealthControllers.add(controllerEntry)
+
+  const watchdogTimer = setTimeout(() => {
+    triggerAbort('hard-timeout')
+  }, effectiveHardTimeoutMs)
+  watchdogTimer.unref?.()
+
+  const runInner = async () => {
+    // Check disk space — skip run if volume is too full
+    phase = 'disk-check'
+    const diskCheck = await checkDisk()
+    if (signal.aborted) return null
+    if (diskCheck === 'skip') {
+      phase = 'done'
+      return { healthy: 0, degraded: 0, down: 0, unknown: 0, error: 0, aborted: false }
+    }
+
+    // Prune old records before running new checks
+    phase = 'prune'
+    pruneOldHealthChecks()
+    if (signal.aborted) return null
+
+    // Host-level quarantine before the sweep, so a host that enters quarantine this run is
+    // already out of the list below. Never lets a quarantine bug stop health checks.
+    phase = 'quarantine'
+    try {
+      await evaluate(db, {
+        signal,
+        onProbeStart: (key, url) => {
+          if (!signal.aborted) {
+            inFlight.set(key, { url, startedAt: Date.now() })
+          }
+        },
+        onProbeEnd: (key) => {
+          inFlight.delete(key)
+        },
+      })
+    } catch (err) {
+      if (!signal.aborted) {
+        console.warn(`[quarantine] evaluation failed: ${err.message}`)
+      }
+    }
+    if (signal.aborted) return null
+
+    phase = 'sweep'
+    const services = orderForSweep(getServices().all())
+    total = services.length
+    console.log(`[health] Checking ${services.length} services (budget ${Math.round(effectiveBudgetMs / 60000)} min, ${concurrency} workers)...`)
+
+    const byProtocol = {}
+    const errors = []
+    let next = 0
+
+    function tally(service, outcome) {
+      checked++
+      const proto = service.protocol || 'unknown'
+      if (!byProtocol[proto]) byProtocol[proto] = { healthy: 0, degraded: 0, down: 0, unknown: 0, error: 0 }
+      if (outcome.status === 'fulfilled') {
+        const status = outcome.value.healthStatus
+        if (status === 'skipped') {
+          results.skipped++
+        } else {
+          results[status] = (results[status] || 0) + 1
+          byProtocol[proto][status] = (byProtocol[proto][status] || 0) + 1
+        }
       } else {
-        results[status] = (results[status] || 0) + 1
-        byProtocol[proto][status] = (byProtocol[proto][status] || 0) + 1
+        results.error++
+        byProtocol[proto].error++
+        if (errors.length < 10) errors.push({ url: service.url, protocol: proto, error: outcome.reason?.message || 'unknown' })
       }
-    } else {
-      results.error++
-      byProtocol[proto].error++
-      if (errors.length < 10) errors.push({ url: service.url, protocol: proto, error: outcome.reason?.message || 'unknown' })
+      if (checked % 500 === 0) console.log(`[health] Progress: ${checked}/${services.length}`)
     }
-    if (checked % 500 === 0) console.log(`[health] Progress: ${checked}/${services.length}`)
-  }
 
-  await Promise.all(Array.from({ length: Math.min(concurrency, services.length) }, async () => {
-    while (next < services.length && Date.now() - startTime < budgetMs) {
-      const service = services[next++]
-      // Re-read mutable probe config right before probing so a re-registration or PATCH
-      // that landed while this sweep was in-flight is not probed with a stale snapshot.
-      const fresh = getFreshProbeConfig().get(service.id)
-      const target = fresh ? { ...service, ...fresh } : service
-      try {
-        tally(target, { status: 'fulfilled', value: await check(target) })
-      } catch (reason) {
-        tally(target, { status: 'rejected', reason })
+    await Promise.all(Array.from({ length: Math.min(concurrency, services.length) }, async () => {
+      while (!signal.aborted && next < services.length && Date.now() - startTime < effectiveBudgetMs) {
+        const service = services[next++]
+        // Re-read mutable probe config right before probing so a re-registration or PATCH
+        // that landed while this sweep was in-flight is not probed with a stale snapshot.
+        const fresh = getFreshProbeConfig().get(service.id)
+        const target = fresh ? { ...service, ...fresh } : service
+        const flightKey = `sweep:${target.id}`
+        inFlight.set(flightKey, { url: target.url, startedAt: Date.now() })
+        let outcome
+        try {
+          outcome = { status: 'fulfilled', value: await check(target, { signal, cycleState }) }
+        } catch (reason) {
+          outcome = { status: 'rejected', reason }
+        } finally {
+          inFlight.delete(flightKey)
+        }
+        if (signal.aborted) return
+        tally(target, outcome)
+      }
+    }))
+
+    if (signal.aborted) return null
+    phase = 'done'
+
+    const skippedBudget = services.length - next
+    if (skippedBudget > 0) {
+      const firstSkipped = services[next]
+      console.log(`[health] Budget: checked ${checked} of ${services.length} in ${((Date.now() - startTime) / 1000).toFixed(0)}s, skipped ${skippedBudget} (budget ${Math.round(effectiveBudgetMs / 1000)}s reached); next up last_checked=${firstSkipped.last_checked ?? 'never'}`)
+    }
+
+    const durationSec = ((Date.now() - startTime) / 1000).toFixed(1)
+    // File size and freelist on every run: the trend that would have warned before the disk guard tripped.
+    const dbBytes = db.pragma('page_count', { simple: true }) * db.pragma('page_size', { simple: true })
+    const freelist = db.pragma('freelist_count', { simple: true })
+    console.log(`[health] Done in ${durationSec}s. healthy=${results.healthy} degraded=${results.degraded} down=${results.down} unknown=${results.unknown} db_bytes=${dbBytes} freelist=${freelist}`)
+    recordSchedulerEvent(db, { job: 'health', event: 'completed', detail: JSON.stringify({ duration_s: Number(durationSec), checked, skipped_budget: skippedBudget, total: services.length, ...results, db_bytes: dbBytes, freelist }) })
+
+    // Per-protocol breakdown
+    for (const [proto, counts] of Object.entries(byProtocol)) {
+      console.log(`[health] ${proto}: healthy=${counts.healthy} degraded=${counts.degraded} down=${counts.down}`)
+    }
+
+    // First N errors for debugging
+    if (errors.length > 0) {
+      console.log(`[health] Errors (${results.error} total, first ${errors.length}):`)
+      for (const e of errors) {
+        console.log(`[health]   ${e.protocol} ${e.url}: ${e.error}`)
       }
     }
-  }))
 
-  const skippedBudget = services.length - next
-  if (skippedBudget > 0) {
-    const firstSkipped = services[next]
-    console.log(`[health] Budget: checked ${checked} of ${services.length} in ${((Date.now() - startTime) / 1000).toFixed(0)}s, skipped ${skippedBudget} (budget ${Math.round(budgetMs / 1000)}s reached); next up last_checked=${firstSkipped.last_checked ?? 'never'}`)
+    return { ...results, aborted: false }
   }
 
-  const durationSec = ((Date.now() - startTime) / 1000).toFixed(1)
-  // File size and freelist on every run: the trend that would have warned before the disk guard tripped.
-  const dbBytes = db.pragma('page_count', { simple: true }) * db.pragma('page_size', { simple: true })
-  const freelist = db.pragma('freelist_count', { simple: true })
-  console.log(`[health] Done in ${durationSec}s. healthy=${results.healthy} degraded=${results.degraded} down=${results.down} unknown=${results.unknown} db_bytes=${dbBytes} freelist=${freelist}`)
-  recordSchedulerEvent(db, { job: 'health', event: 'completed', detail: JSON.stringify({ duration_s: Number(durationSec), checked, skipped_budget: skippedBudget, total: services.length, ...results, db_bytes: dbBytes, freelist }) })
+  // Attach rejection handler on inner sweep immediately so late rejection after abort
+  // can never surface as an unhandledRejection while pre-abort errors still propagate.
+  const guardedSweep = runInner().then(
+    (value) => ({ __outcome: 'fulfilled', value }),
+    (error) => ({ __outcome: 'rejected', error }),
+  )
 
-  // Per-protocol breakdown
-  for (const [proto, counts] of Object.entries(byProtocol)) {
-    console.log(`[health] ${proto}: healthy=${counts.healthy} degraded=${counts.degraded} down=${counts.down}`)
-  }
+  try {
+    const raceResult = await Promise.race([guardedSweep, abortPromise])
+    settled = true
 
-  // First N errors for debugging
-  if (errors.length > 0) {
-    console.log(`[health] Errors (${results.error} total, first ${errors.length}):`)
-    for (const e of errors) {
-      console.log(`[health]   ${e.protocol} ${e.url}: ${e.error}`)
+    if (raceResult.__aborted || signal.aborted) {
+      const reason = raceResult.reason || abortReason || 'hard-timeout'
+      const elapsed_ms = Date.now() - startTime
+      const in_flight = snapshotInFlight()
+
+      if (reason === 'shutdown') {
+        console.log(`[health] Stopped for shutdown phase=${phase} elapsed_ms=${elapsed_ms} checked=${checked}/${total}`)
+        return { ...results, aborted: true, reason: 'shutdown', phase, elapsed_ms, in_flight }
+      }
+
+      const inFlightSummary = in_flight.map(e => `${e.url} (${e.elapsed_ms}ms)`).join(', ') || 'none'
+      console.error(`[health] ABORTED (${reason}) phase=${phase} elapsed_ms=${elapsed_ms} checked=${checked}/${total} in_flight=[${inFlightSummary}]`)
+      recordSchedulerEvent(db, {
+        job: 'health',
+        event: 'aborted',
+        reason,
+        detail: JSON.stringify({ elapsed_ms, checked, total, phase, in_flight }),
+      })
+      return { ...results, aborted: true, reason, phase, elapsed_ms, in_flight }
     }
-  }
 
-  return results
+    if (raceResult.__outcome === 'rejected') {
+      throw raceResult.error
+    }
+
+    return raceResult.value
+  } finally {
+    settled = true
+    clearTimeout(watchdogTimer)
+    activeHealthControllers.delete(controllerEntry)
+  }
 }
