@@ -1180,6 +1180,45 @@ export function ensureEndpointVerificationsSchema(database = db) {
   `)
 }
 
+export function ensureJanitorSchema(database = db) {
+  const hasTable = Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+  ).get())
+  const cols = database.prepare('PRAGMA table_info(services)').all()
+  const needsCol = cols.length > 0 && !cols.some(c => c.name === 'janitor_flagged_template')
+  if (hasTable && !needsCol) return
+
+  database.transaction(() => {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS janitor_proposals (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        service_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        reason TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        reviewed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_janitor_proposals_status_created
+        ON janitor_proposals(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_janitor_proposals_service_id
+        ON janitor_proposals(service_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_janitor_proposals_pending_dedup
+        ON janitor_proposals(service_id, action) WHERE status = 'pending';
+    `)
+    if (needsCol) {
+      database.exec('ALTER TABLE services ADD COLUMN janitor_flagged_template INTEGER DEFAULT 0')
+    }
+  })()
+}
+
+export function ensureJanitorCursorIndex(database = db) {
+  database.exec('CREATE INDEX IF NOT EXISTS idx_services_janitor_tree ON services(hostname, url, id)')
+}
+
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
@@ -1189,6 +1228,7 @@ ensureRouterOutcomesSchema(db)
 ensureGraphTablesSchema(db)
 ensureAggregatorHealthSchema(db)
 ensureEndpointVerificationsSchema(db)
+ensureJanitorSchema(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
 try {
@@ -1274,6 +1314,9 @@ export function purgeSoftDeleted(database = db, retentionDays = 30) {
       const hasVerifications = Boolean(database.prepare(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'endpoint_verifications'"
       ).get())
+      const hasJanitorProposals = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+      ).get())
       const vecExists = hasVecIndex(database)
       const CHUNK_SIZE = 900
       for (let i = 0; i < doomed.length; i += CHUNK_SIZE) {
@@ -1289,6 +1332,9 @@ export function purgeSoftDeleted(database = db, retentionDays = 30) {
         }
         if (hasVerifications) {
           database.prepare(`DELETE FROM endpoint_verifications WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        if (hasJanitorProposals) {
+          database.prepare(`DELETE FROM janitor_proposals WHERE service_id IN (${placeholders})`).run(...chunk)
         }
         database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...chunk)
       }
@@ -1352,8 +1398,7 @@ try {
   console.warn(`[db] Disk diagnostics failed: ${err.message}`)
 }
 
-// Graceful shutdown
-process.on('SIGTERM', () => { db.close(); process.exit(0) })
-process.on('SIGINT', () => { db.close(); process.exit(0) })
+// SQLite closure is coordinated by src/scheduler.js shutdown() so SIGTERM/SIGINT
+// drains HTTP and in-flight jobs before closing the database.
 
 export default db

@@ -105,6 +105,10 @@ const EXPECTED_ROUTES = [
   'POST /admin/vacuum',
   'POST /admin/backup',
   'POST /admin/backup/verify',
+  'POST /admin/janitor/rollback/:batchId',
+  'GET /admin/janitor/proposals',
+  'POST /admin/janitor/proposals/:id/approve',
+  'POST /admin/janitor/proposals/:id/reject',
   // opportunities
   'GET /opportunities',
   // webhooks
@@ -135,12 +139,12 @@ describe('API route composer — actual mount coverage', () => {
     )
   })
 
-  it('exposes exactly 44 distinct (method, path) pairs', () => {
+  it('exposes exactly 48 distinct (method, path) pairs', () => {
     // Pin the total. If this changes, either a route was added (update
     // EXPECTED_ROUTES + this count) or a route was dropped (find out why
     // before bumping the number).
-    assert.equal(mountedSet.size, 44,
-      `expected 44 mounted routes, found ${mountedSet.size}. ` +
+    assert.equal(mountedSet.size, 48,
+      `expected 48 mounted routes, found ${mountedSet.size}. ` +
       `Mounted: [${[...mountedSet].sort().join(', ')}]`)
   })
 })

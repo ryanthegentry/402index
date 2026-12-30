@@ -23,6 +23,12 @@ import {
   closeManagedGraphStore,
   GRAPH_SYNC_JOB_NAME,
 } from './graph/sync.js'
+import {
+  startJanitorScheduler,
+  stopJanitorScheduler,
+  requestJanitorShutdown,
+  JANITOR_JOB_NAME,
+} from './ops/janitor.js'
 
 export { runExclusive, isJobRunning }
 
@@ -293,6 +299,9 @@ export function startScheduler() {
 
   // Trigger-free SQLite-to-LadybugDB projection sync (runs after listen, yields between chunks)
   startGraphSyncScheduler()
+
+  // Opt-in deterministic tree-order cursor janitor (JANITOR_MODE=off by default)
+  startJanitorScheduler({ env: process.env, database: db, runExclusiveFn: runExclusive })
 }
 
 let shutdownPromise = null
@@ -313,6 +322,9 @@ export function shutdown(
     isGraphSyncRunning = () => isJobRunning(GRAPH_SYNC_JOB_NAME),
     requestGraphAbort = requestGraphSyncShutdown,
     closeGraphStore = closeManagedGraphStore,
+    isJanitorRunning = () => isJobRunning(JANITOR_JOB_NAME),
+    requestJanitorAbort = requestJanitorShutdown,
+    closeDatabase = exit === process.exit ? () => { if (db?.open) db.close() } : null,
   } = {}
 ) {
   if (shutdownPromise) {
@@ -325,6 +337,8 @@ export function shutdown(
   stopOutcomesSyncScheduler()
   stopGraphSyncScheduler()
   requestGraphAbort()
+  stopJanitorScheduler()
+  requestJanitorAbort()
 
   let exited = false
   let pollTimer = null
@@ -376,11 +390,11 @@ export function shutdown(
   })
 
   const waitForJobs = () => new Promise((resolve) => {
-    if (!isHealthRunning() && !isGraphSyncRunning()) {
+    if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning()) {
       resolve()
       return
     }
-    console.log('[scheduler] Waiting for in-flight health/graph jobs to finish...')
+    console.log('[scheduler] Waiting for in-flight health/graph/janitor jobs to finish...')
     pollTimer = setInterval(() => {
       if (exited) {
         clearInterval(pollTimer)
@@ -388,7 +402,7 @@ export function shutdown(
         resolve()
         return
       }
-      if (!isHealthRunning() && !isGraphSyncRunning()) {
+      if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning()) {
         clearInterval(pollTimer)
         pollTimer = null
         resolve()
@@ -404,6 +418,13 @@ export function shutdown(
         await closeGraphStore()
       } catch (err) {
         console.error('[scheduler] Failed to close graph store:', err?.message || err)
+      }
+      if (typeof closeDatabase === 'function') {
+        try {
+          closeDatabase()
+        } catch (err) {
+          console.error('[scheduler] Failed to close SQLite database:', err?.message || err)
+        }
       }
       finish(0)
     })
