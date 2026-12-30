@@ -1164,6 +1164,22 @@ export function ensureAggregatorHealthSchema(database = db) {
   `)
 }
 
+export function ensureEndpointVerificationsSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS endpoint_verifications (
+      service_id TEXT PRIMARY KEY,
+      checked_at TEXT NOT NULL,
+      claims_json TEXT NOT NULL,
+      checks_json TEXT NOT NULL,
+      pass_score REAL NOT NULL,
+      evidence_hash TEXT NOT NULL,
+      error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_endpoint_verifications_checked_at
+      ON endpoint_verifications(checked_at);
+  `)
+}
+
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
@@ -1172,6 +1188,7 @@ ensureSchedulerEvents(db)
 ensureRouterOutcomesSchema(db)
 ensureGraphTablesSchema(db)
 ensureAggregatorHealthSchema(db)
+ensureEndpointVerificationsSchema(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
 try {
@@ -1254,16 +1271,27 @@ export function purgeSoftDeleted(database = db, retentionDays = 30) {
       ).all(cutoff).map(r => r.id)
       if (doomed.length === 0) return 0
 
-      const placeholders = doomed.map(() => '?').join(', ')
-      database.prepare(`DELETE FROM health_checks WHERE service_id IN (${placeholders})`).run(...doomed)
-      database.prepare(`DELETE FROM service_embeddings WHERE service_id IN (${placeholders})`).run(...doomed)
-      // vec_service_embeddings is a virtual table and cannot carry a foreign key, so
-      // its rows would otherwise outlive the services they describe and keep scoring
-      // in KNN results. Same id list, same transaction as the blob store.
-      if (hasVecIndex(database)) {
-        database.prepare(`DELETE FROM vec_service_embeddings WHERE service_id IN (${placeholders})`).run(...doomed)
+      const hasVerifications = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'endpoint_verifications'"
+      ).get())
+      const vecExists = hasVecIndex(database)
+      const CHUNK_SIZE = 900
+      for (let i = 0; i < doomed.length; i += CHUNK_SIZE) {
+        const chunk = doomed.slice(i, i + CHUNK_SIZE)
+        const placeholders = chunk.map(() => '?').join(', ')
+        database.prepare(`DELETE FROM health_checks WHERE service_id IN (${placeholders})`).run(...chunk)
+        database.prepare(`DELETE FROM service_embeddings WHERE service_id IN (${placeholders})`).run(...chunk)
+        // vec_service_embeddings is a virtual table and cannot carry a foreign key, so
+        // its rows would otherwise outlive the services they describe and keep scoring
+        // in KNN results. Same id list, same transaction as the blob store.
+        if (vecExists) {
+          database.prepare(`DELETE FROM vec_service_embeddings WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        if (hasVerifications) {
+          database.prepare(`DELETE FROM endpoint_verifications WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...chunk)
       }
-      database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...doomed)
       return doomed.length
     })
 
