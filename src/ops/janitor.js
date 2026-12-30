@@ -102,8 +102,27 @@ const ELIGIBLE_PREDICATE_SQL = `
   AND COALESCE(provider_deleted, 0) = 0
   AND COALESCE(domain_verified, 0) = 0
   AND COALESCE(featured, 0) = 0
-  AND COALESCE(source, '') != 'exclusive'
+  AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0
 `.trim()
+
+function buildEligiblePredicateSql(hasSupplyTier = false) {
+  return hasSupplyTier
+    ? `${ELIGIBLE_PREDICATE_SQL}\n  AND COALESCE(supply_tier, '') != 'tier1_curated'`
+    : ELIGIBLE_PREDICATE_SQL
+}
+
+function hasSupplyTierColumn(database) {
+  try {
+    return database.prepare('PRAGMA table_info(services)').all().some(col => col.name === 'supply_tier')
+  } catch {
+    return false
+  }
+}
+
+function hasSourceToken(source, token) {
+  if (typeof source !== 'string' || !source) return false
+  return source.split(',').some(part => part.trim() === token)
+}
 
 const UNCLAIMED_DOMAIN_PREDICATE_SQL =
   "NOT EXISTS (SELECT 1 FROM domain_claims dc WHERE dc.domain = services.hostname AND dc.status = 'verified')"
@@ -181,7 +200,8 @@ export function ensureJanitorCursorIndex(database) {
   database.exec('CREATE INDEX IF NOT EXISTS idx_services_janitor_tree ON services(hostname, url, id)')
 }
 
-export function buildCursorQuery(phase, hasSeek) {
+export function buildCursorQuery(phase, hasSeek, { hasSupplyTier = false } = {}) {
+  const eligibleSql = buildEligiblePredicateSql(hasSupplyTier)
   if (phase === 1) {
     const seekClause = hasSeek ? 'AND (url, id) > (?, ?)' : ''
     return {
@@ -192,7 +212,7 @@ export function buildCursorQuery(phase, hasSeek) {
         FROM services
         WHERE hostname IS NULL
           ${seekClause}
-          AND ${ELIGIBLE_PREDICATE_SQL}
+          AND ${eligibleSql}
         ORDER BY url, id
         LIMIT ?
       `.trim(),
@@ -208,7 +228,7 @@ export function buildCursorQuery(phase, hasSeek) {
         FROM services
         WHERE hostname IS NOT NULL
           ${seekClause}
-          AND ${ELIGIBLE_PREDICATE_SQL}
+          AND ${eligibleSql}
           AND ${UNCLAIMED_DOMAIN_PREDICATE_SQL}
         ORDER BY hostname, url, id
         LIMIT ?
@@ -276,10 +296,12 @@ function persistCursor(database, cursor) {
   `).run(JANITOR_CURSOR_KEY, JSON.stringify(cursor))
 }
 
-function checkServiceImmutability(database, serviceId, hasDomainClaims) {
+function checkServiceImmutability(database, serviceId, hasDomainClaims, hasSupplyTier = hasSupplyTierColumn(database)) {
+  const selectCols = hasSupplyTier
+    ? 'id, hostname, status, approval_reason, is_template, janitor_flagged_template, domain_verified, featured, source, supply_tier, provider_deleted'
+    : 'id, hostname, status, approval_reason, is_template, janitor_flagged_template, domain_verified, featured, source, provider_deleted'
   const row = database.prepare(`
-    SELECT id, hostname, status, approval_reason, is_template, janitor_flagged_template,
-           domain_verified, featured, source, provider_deleted
+    SELECT ${selectCols}
     FROM services
     WHERE id = ?
   `).get(serviceId)
@@ -287,7 +309,8 @@ function checkServiceImmutability(database, serviceId, hasDomainClaims) {
   if (Number(row.provider_deleted || 0) === 1) return { eligible: false, reason: 'provider_deleted', row }
   if (Number(row.domain_verified || 0) === 1) return { eligible: false, reason: 'domain_verified', row }
   if (Number(row.featured || 0) === 1) return { eligible: false, reason: 'featured', row }
-  if (String(row.source || '') === 'exclusive') return { eligible: false, reason: 'exclusive', row }
+  if (hasSupplyTier && String(row.supply_tier || '') === 'tier1_curated') return { eligible: false, reason: 'tier1_curated', row }
+  if (hasSourceToken(row.source, 'exclusive')) return { eligible: false, reason: 'exclusive', row }
   if (hasDomainClaims && row.hostname) {
     const claimed = database.prepare(
       "SELECT 1 FROM domain_claims WHERE domain = ? AND status = 'verified' LIMIT 1"
@@ -303,11 +326,11 @@ function checkServiceImmutability(database, serviceId, hasDomainClaims) {
  *   Phase 2: hostname IS NOT NULL, ordered by (hostname, url, id)
  * Wraps around to Phase 1 start at most once per tick and never rescans any row in the same tick.
  */
-function fetchCursorBatch(database, batchSize, initialCursor) {
-  const p1Start = database.prepare(buildCursorQuery(1, false).sql)
-  const p1Seek = database.prepare(buildCursorQuery(1, true).sql)
-  const p2Start = database.prepare(buildCursorQuery(2, false).sql)
-  const p2Seek = database.prepare(buildCursorQuery(2, true).sql)
+function fetchCursorBatch(database, batchSize, initialCursor, { hasSupplyTier = hasSupplyTierColumn(database) } = {}) {
+  const p1Start = database.prepare(buildCursorQuery(1, false, { hasSupplyTier }).sql)
+  const p1Seek = database.prepare(buildCursorQuery(1, true, { hasSupplyTier }).sql)
+  const p2Start = database.prepare(buildCursorQuery(2, false, { hasSupplyTier }).sql)
+  const p2Seek = database.prepare(buildCursorQuery(2, true, { hasSupplyTier }).sql)
 
   const batch = []
   const seenIds = new Set()
@@ -626,9 +649,10 @@ export async function runJanitorTick({
     controller.abort(new Error('Janitor shutdown requested'))
   }
 
+  const hasSupplyTier = hasSupplyTierColumn(database)
   const effectiveSubChunkSize = Math.max(1, Math.min(config.batchSize, Math.trunc(subChunkSize) || JANITOR_SUBCHUNK_SIZE))
   const initialCursor = readStoredCursor(database)
-  const { rows: allRows, wrapped } = fetchCursorBatch(database, config.batchSize, initialCursor)
+  const { rows: allRows, wrapped } = fetchCursorBatch(database, config.batchSize, initialCursor, { hasSupplyTier })
 
   const summary = {
     ok: true,
@@ -953,7 +977,7 @@ export async function runJanitorTick({
         const eligibleCache = new Map()
         const getGuard = (serviceId) => {
           if (!eligibleCache.has(serviceId)) {
-            eligibleCache.set(serviceId, checkServiceImmutability(database, serviceId, hasDomainClaims))
+            eligibleCache.set(serviceId, checkServiceImmutability(database, serviceId, hasDomainClaims, hasSupplyTier))
           }
           return eligibleCache.get(serviceId)
         }
@@ -997,6 +1021,7 @@ export async function runJanitorTick({
             continue
           }
           const existing = selectCapStmt.get(cw.service_id, cw.capability_slug) || null
+          if (existing?.source === 'curated') continue
           capMutations.push({
             service_id: cw.service_id,
             capability_slug: cw.capability_slug,
@@ -1021,6 +1046,7 @@ export async function runJanitorTick({
             continue
           }
           const existing = selectEdgeStmt.get(fw.from_service_id, fw.to_service_id, fw.capability_slug) || null
+          if (existing?.source === 'curated') continue
           edgeMutations.push({
             from_service_id: fw.from_service_id,
             to_service_id: fw.to_service_id,
@@ -1079,7 +1105,7 @@ export async function runJanitorTick({
           for (const m of edgeMutations) targetIds.add(m.from_service_id)
 
           for (const sid of targetIds) {
-            const txGuard = checkServiceImmutability(database, sid, hasDomainClaims)
+            const txGuard = checkServiceImmutability(database, sid, hasDomainClaims, hasSupplyTier)
             if (!txGuard.eligible) {
               throw new JanitorError(
                 'TOCTOU_PROTECTED',
@@ -1089,6 +1115,7 @@ export async function runJanitorTick({
             }
           }
 
+          const supplyTierGuardSql = hasSupplyTier ? "\n                AND COALESCE(supply_tier, '') != 'tier1_curated'" : ''
           const updateServiceSql = hasDomainClaims
             ? `
               UPDATE services
@@ -1100,7 +1127,7 @@ export async function runJanitorTick({
               WHERE id = @id
                 AND COALESCE(domain_verified, 0) = 0
                 AND COALESCE(featured, 0) = 0
-                AND COALESCE(source, '') != 'exclusive'
+                AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
                 AND COALESCE(provider_deleted, 0) = 0
                 AND (hostname IS NULL OR NOT EXISTS (
                   SELECT 1 FROM domain_claims dc WHERE dc.domain = services.hostname AND dc.status = 'verified'
@@ -1116,7 +1143,7 @@ export async function runJanitorTick({
               WHERE id = @id
                 AND COALESCE(domain_verified, 0) = 0
                 AND COALESCE(featured, 0) = 0
-                AND COALESCE(source, '') != 'exclusive'
+                AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
                 AND COALESCE(provider_deleted, 0) = 0
             `
           const updateServiceStmt = database.prepare(updateServiceSql)
@@ -1145,6 +1172,7 @@ export async function runJanitorTick({
               confidence = excluded.confidence,
               source = excluded.source,
               updated_at = excluded.updated_at
+            WHERE endpoint_capabilities.source != 'curated'
           `)
           for (const m of capMutations) {
             upsertCapStmt.run(m.after)
@@ -1157,6 +1185,7 @@ export async function runJanitorTick({
               priority = excluded.priority,
               source = excluded.source,
               updated_at = excluded.updated_at
+            WHERE fallback_edges.source != 'curated'
           `)
           for (const m of edgeMutations) {
             upsertEdgeStmt.run(m.after)
@@ -1409,7 +1438,8 @@ export function approveProposal(database, proposalId, options = {}) {
 
   const normalized = validateAndNormalizeProposalPayload(proposal, database)
   const hasDomainClaims = tableExists(database, 'domain_claims')
-  const guard = checkServiceImmutability(database, proposal.service_id, hasDomainClaims)
+  const hasSupplyTier = hasSupplyTierColumn(database)
+  const guard = checkServiceImmutability(database, proposal.service_id, hasDomainClaims, hasSupplyTier)
   if (!guard.eligible) {
     throw new JanitorError(
       'TARGET_PROTECTED_OR_DELETED',
@@ -1454,6 +1484,7 @@ export function approveProposal(database, proposalId, options = {}) {
     )
     for (const c of normalized.capabilities) {
       const existing = selectCap.get(proposal.service_id, c.slug) || null
+      if (existing?.source === 'curated') continue
       capMutations.push({
         service_id: proposal.service_id,
         capability_slug: c.slug,
@@ -1471,20 +1502,22 @@ export function approveProposal(database, proposalId, options = {}) {
     const existing = database.prepare(
       'SELECT from_service_id, to_service_id, capability_slug, priority, source, updated_at FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = ?'
     ).get(proposal.service_id, normalized.to_service_id, normalized.capability_slug) || null
-    edgeMutations.push({
-      from_service_id: proposal.service_id,
-      to_service_id: normalized.to_service_id,
-      capability_slug: normalized.capability_slug,
-      before: existing,
-      after: {
+    if (existing?.source !== 'curated') {
+      edgeMutations.push({
         from_service_id: proposal.service_id,
         to_service_id: normalized.to_service_id,
         capability_slug: normalized.capability_slug,
-        priority: normalized.priority,
-        source: 'janitor',
-        updated_at: nowIso,
-      },
-    })
+        before: existing,
+        after: {
+          from_service_id: proposal.service_id,
+          to_service_id: normalized.to_service_id,
+          capability_slug: normalized.capability_slug,
+          priority: normalized.priority,
+          source: 'janitor',
+          updated_at: nowIso,
+        },
+      })
+    }
   }
 
   writePendingUndoLog(
@@ -1502,7 +1535,7 @@ export function approveProposal(database, proposalId, options = {}) {
   )
 
   const approveTxn = database.transaction(() => {
-    const txGuard = checkServiceImmutability(database, proposal.service_id, hasDomainClaims)
+    const txGuard = checkServiceImmutability(database, proposal.service_id, hasDomainClaims, hasSupplyTier)
     if (!txGuard.eligible) {
       throw new JanitorError(
         'TARGET_PROTECTED_OR_DELETED',
@@ -1528,6 +1561,7 @@ export function approveProposal(database, proposalId, options = {}) {
     }
 
     if (serviceMutations.length > 0) {
+      const supplyTierGuardSql = hasSupplyTier ? "\n            AND COALESCE(supply_tier, '') != 'tier1_curated'" : ''
       const updateServiceSql = hasDomainClaims
         ? `
           UPDATE services
@@ -1539,7 +1573,7 @@ export function approveProposal(database, proposalId, options = {}) {
           WHERE id = @id
             AND COALESCE(domain_verified, 0) = 0
             AND COALESCE(featured, 0) = 0
-            AND COALESCE(source, '') != 'exclusive'
+            AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
             AND COALESCE(provider_deleted, 0) = 0
             AND (hostname IS NULL OR NOT EXISTS (
               SELECT 1 FROM domain_claims dc WHERE dc.domain = services.hostname AND dc.status = 'verified'
@@ -1555,7 +1589,7 @@ export function approveProposal(database, proposalId, options = {}) {
           WHERE id = @id
             AND COALESCE(domain_verified, 0) = 0
             AND COALESCE(featured, 0) = 0
-            AND COALESCE(source, '') != 'exclusive'
+            AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
             AND COALESCE(provider_deleted, 0) = 0
         `
       const stmt = database.prepare(updateServiceSql)
@@ -1581,6 +1615,7 @@ export function approveProposal(database, proposalId, options = {}) {
           confidence = excluded.confidence,
           source = excluded.source,
           updated_at = excluded.updated_at
+        WHERE endpoint_capabilities.source != 'curated'
       `)
       for (const m of capMutations) {
         upsertCap.run(m.after)
@@ -1595,6 +1630,7 @@ export function approveProposal(database, proposalId, options = {}) {
           priority = excluded.priority,
           source = excluded.source,
           updated_at = excluded.updated_at
+        WHERE fallback_edges.source != 'curated'
       `)
       for (const m of edgeMutations) {
         upsertEdge.run(m.after)

@@ -1,0 +1,23 @@
+slug: dune
+name: "Dune SQL Execute"
+description: "Execute on-chain SQL analytics queries across decoded blockchain datasets via MPP."
+url: "https://api.dune.com/api/v1/sql/execute"
+protocol: "MPP"
+http_method: "POST"
+provider: "Dune"
+supply_tier: "tier1_curated"
+resale_tier: "open_mpp"
+probe_status: "probeable"
+payment_asset: "USDC"
+payment_network: "Tempo"
+category: "onchain-data"
+capabilities:
+  - onchain-data
+probe_body: '{"sql":"SELECT 1"}'
+input_schema:
+  type: object
+  properties:
+    sql:
+      type: string
+  required:
+    - sql

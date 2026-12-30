@@ -194,7 +194,9 @@ export function getAggregatorsHealth(database = db, { now = Date.now(), env = pr
     let backedOff = 0
 
     const sources = rows.map((row) => {
-      const isDisabled = row.source === 'satring' && env?.SATRING_ENABLED !== 'true'
+      const isDisabled =
+        (row.source === 'satring' && env?.SATRING_ENABLED !== 'true') ||
+        (row.source === 'curated_top10' && env?.CURATED_CLAIM_CHECK_ENABLED !== 'true')
       const untilMs = row.backoff_until ? Date.parse(row.backoff_until) : NaN
       const inBackoff = isDisabled ? false : (Number.isFinite(untilMs) && untilMs > nowMs)
 

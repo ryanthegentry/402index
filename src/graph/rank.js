@@ -94,8 +94,17 @@ function isFeatured(ep) {
   return ep?.featured === 1 || ep?.featured === true
 }
 
+function hasSourceToken(source, token) {
+  if (typeof source !== 'string' || !source) return false
+  return source.split(',').some((part) => part.trim() === token)
+}
+
+function isTier1Curated(ep) {
+  return ep?.supply_tier === 'tier1_curated'
+}
+
 function isCurated(ep) {
-  return isFeatured(ep) || ep?.source === 'exclusive'
+  return isTier1Curated(ep) || isFeatured(ep) || hasSourceToken(ep?.source, 'exclusive')
 }
 
 /**
@@ -132,13 +141,18 @@ function* computeHostFanoutSteps(endpoints, quarantinedSet = new Set()) {
           endpoint_count: 0,
           template_count: 0,
           verified_count: 0,
+          curated_count: 0,
           nonRootPaths: [],
         }
         hostStats.set(hostname, entry)
       }
 
       entry.endpoint_count += 1
-      if (isTemplateOrDemo(ep)) entry.template_count += 1
+      if (isTier1Curated(ep)) {
+        entry.curated_count += 1
+      } else if (isTemplateOrDemo(ep)) {
+        entry.template_count += 1
+      }
       if (isDomainVerified(ep)) entry.verified_count += 1
 
       const pathname = getNonRootPathname(ep.url)
@@ -185,8 +199,8 @@ function* computeHostFanoutSteps(endpoints, quarantinedSet = new Set()) {
 
     let score = 0.55 * templateRatio + 0.25 * sharedPathRatio + 0.20 * countSignal
 
-    // Protect legitimate domain_verified multi-endpoint gateways from count-driven false positives
-    if (entry.verified_count > 0 && templateRatio === 0 && !isQuarantined) {
+    // Protect legitimate domain_verified multi-endpoint gateways and tier1_curated hosts from false template flags
+    if ((entry.verified_count > 0 || entry.curated_count > 0) && templateRatio === 0 && !isQuarantined) {
       score = Math.min(score, VERIFIED_GATEWAY_FANOUT_CAP)
     }
 
@@ -292,7 +306,7 @@ function* deriveFallbackEdgesSteps(
     quarantinedById.set(ep.id, Boolean(host && quarantined.has(host)))
     const scoreInfo = getBaseScoreEntry(baseScoresByServiceId, ep.id)
     scoreById.set(ep.id, scoreInfo.authority_score)
-    templateById.set(ep.id, isTemplateOrDemo(ep) || scoreInfo.is_template_cluster)
+    templateById.set(ep.id, isTier1Curated(ep) ? false : (isTemplateOrDemo(ep) || scoreInfo.is_template_cluster))
     capsById.set(ep.id, getCapsForService(capabilitiesByServiceId, ep.id))
     if ((i + 1) % YIELD_ITEM_STRIDE === 0) {
       yield
@@ -569,9 +583,10 @@ function* computeAuthorityScoresSteps(
     const hostInfo = hostname && hostFanoutMap instanceof Map ? hostFanoutMap.get(hostname) : null
     const hostFanoutScore = clamp01(hostInfo?.host_fanout_score ?? 0)
     const quarantined = Boolean(hostInfo?.quarantined)
-    const isTemplateCluster = Boolean(
-      isTemplateOrDemo(ep) || hostFanoutScore >= TEMPLATE_CLUSTER_THRESHOLD
-    )
+    const curated = isTier1Curated(ep)
+    const isTemplateCluster = curated
+      ? false
+      : Boolean(isTemplateOrDemo(ep) || hostFanoutScore >= TEMPLATE_CLUSTER_THRESHOLD)
 
     let score = healthPrior(ep.health_status)
     if (isDomainVerified(ep)) score += 0.08
@@ -595,8 +610,8 @@ function* computeAuthorityScoresSteps(
       }
     }
 
-    // Mild host fanout pressure for non-template hosts
-    if (!isTemplateCluster && !quarantined && hostFanoutScore > 0.35) {
+    // Mild host fanout pressure for non-template, non-curated hosts
+    if (!isTemplateCluster && !quarantined && !curated && hostFanoutScore > 0.35) {
       score -= (hostFanoutScore - 0.35) * 0.15
     }
 

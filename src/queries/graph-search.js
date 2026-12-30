@@ -801,7 +801,7 @@ export async function discoverServicesV2({
 
 // ─── 3. getCapabilityRoutes ──────────────────────────────────────────────────
 
-async function fetchGraphFallbacksForPrimaries(store, primaryIds, maxPerPrimary = 5) {
+async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, maxPerPrimary = 5) {
   const byPrimary = new Map()
   if (!primaryIds || primaryIds.length === 0) return byPrimary
 
@@ -818,16 +818,17 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, maxPerPrimary 
     }
   }
 
-  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p)
+  // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p), scoped to requested capability (or exact_url)
   const hopLimit = Math.min(2000, Math.max(primaryIds.length * 10, 100))
   const hop1 = await store.query(
     `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint)
      WHERE p.id IN $ids AND fb.id <> p.id
+       AND (r.capability = $capability OR r.source = 'exact_url')
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
      RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS src
      LIMIT ${hopLimit}`,
-    { ids: primaryIds }
+    { ids: primaryIds, capability }
   )
   for (const r of hop1) {
     addEntry(
@@ -840,15 +841,17 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, maxPerPrimary 
     )
   }
 
-  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p)
+  // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p), scoped to requested capability (or exact_url)
   const hop2 = await store.query(
     `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint)
      WHERE p.id IN $ids AND fb.id <> p.id AND mid.id <> p.id
+       AND (r1.capability = $capability OR r1.source = 'exact_url')
+       AND (r2.capability = $capability OR r2.source = 'exact_url')
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
      RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS src
      LIMIT ${hopLimit}`,
-    { ids: primaryIds }
+    { ids: primaryIds, capability }
   )
   for (const r of hop2) {
     const p1 = Number.isFinite(Number(r.p1)) ? Number(r.p1) : 100
@@ -887,7 +890,7 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
   }
 
   const primaryIds = disc.candidates.map((c) => c.id)
-  const rawFallbacksByPrimary = await fetchGraphFallbacksForPrimaries(store, primaryIds, 5)
+  const rawFallbacksByPrimary = await fetchGraphFallbacksForPrimaries(store, primaryIds, slug, 5)
 
   const allFbIds = new Set()
   for (const list of rawFallbacksByPrimary.values()) {
@@ -918,7 +921,7 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
         })
       )
     }
-    fallbacks.sort((a, b) => a.hops - b.hops || compareRankedCandidates(a, b))
+    fallbacks.sort((a, b) => a.hops - b.hops || (a.priority ?? 100) - (b.priority ?? 100) || compareRankedCandidates(a, b))
     return { ...cand, fallbacks: fallbacks.slice(0, 5) }
   })
 
@@ -968,9 +971,10 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
         SELECT from_service_id, to_service_id, priority, source
         FROM fallback_edges
         WHERE from_service_id IN (${placeholders})
+          AND (capability_slug = ? OR source = 'exact_url')
         ORDER BY priority ASC
       `)
-      .all(...primaryIds)
+      .all(...primaryIds, slug)
     for (const e of edges) {
       if (e.from_service_id === e.to_service_id) continue
       let list = fbByPrimary.get(e.from_service_id)
@@ -1034,7 +1038,7 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
       }
     }
 
-    fallbacks.sort((a, b) => a.hops - b.hops || compareRankedCandidates(a, b))
+    fallbacks.sort((a, b) => a.hops - b.hops || (a.priority ?? 100) - (b.priority ?? 100) || compareRankedCandidates(a, b))
     return { ...cand, fallbacks: fallbacks.slice(0, 5) }
   })
 

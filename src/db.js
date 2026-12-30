@@ -1215,6 +1215,19 @@ export function ensureJanitorSchema(database = db) {
   })()
 }
 
+export function ensureCuratedColumnsSchema(database = db) {
+  const cols = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+  if (cols.size === 0) return
+  if (!cols.has('supply_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+    console.log('[db] Added column: supply_tier')
+  }
+  if (!cols.has('resale_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN resale_tier TEXT')
+    console.log('[db] Added column: resale_tier')
+  }
+}
+
 export function ensureJanitorCursorIndex(database = db) {
   database.exec('CREATE INDEX IF NOT EXISTS idx_services_janitor_tree ON services(hostname, url, id)')
 }
@@ -1222,6 +1235,7 @@ export function ensureJanitorCursorIndex(database = db) {
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
+ensureCuratedColumnsSchema(db)
 syncVerifiedDomainFlags(db)
 ensureSchedulerEvents(db)
 ensureRouterOutcomesSchema(db)

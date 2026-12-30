@@ -48,6 +48,25 @@ const ELIGIBLE_SERVICES_WHERE =
 const ELIGIBLE_SERVICE_COLUMNS =
   'id, url, protocol, hostname, category, provider, source, status, health_status, featured, domain_verified, verified, is_template, is_demo, updated_at'
 
+function hasServiceColumn(database, columnName) {
+  try {
+    return database.prepare('PRAGMA table_info(services)').all().some((c) => c.name === columnName)
+  } catch {
+    return false
+  }
+}
+
+function getEligibleServiceColumns(database) {
+  return hasServiceColumn(database, 'supply_tier')
+    ? `${ELIGIBLE_SERVICE_COLUMNS}, supply_tier`
+    : ELIGIBLE_SERVICE_COLUMNS
+}
+
+function hasSourceToken(source, token) {
+  if (typeof source !== 'string' || !source) return false
+  return source.split(',').some((part) => part.trim() === token)
+}
+
 const LOCK_CONTENTION_ERROR_PATTERN =
   /could not set lock on file|lock is held by pid|resource temporarily unavailable|eagain|ewouldblock/i
 
@@ -277,8 +296,9 @@ function mapProtocolToRails(protocol) {
 
 function computeSupplyTier(ep, isTemplateCluster, isQuarantined) {
   if (isQuarantined) return 'quarantined'
+  if (ep.supply_tier === 'tier1_curated') return 'tier1_curated'
   if (ep.is_template === 1 || ep.is_demo === 1 || isTemplateCluster) return 'template'
-  if (ep.featured === 1 || ep.source === 'exclusive') return 'curated'
+  if (ep.featured === 1 || hasSourceToken(ep.source, 'exclusive')) return 'curated'
   if (ep.domain_verified === 1 || ep.verified === 1) return 'verified'
   if (ep.status === 'pending') return 'pending'
   return 'standard'
@@ -353,15 +373,16 @@ function hashField(v) {
 async function computeSourceFingerprint(database, chunkSize) {
   // (a) Chunked rowid streaming SHA-256 over eligible services rows
   const servicesHash = createHash('sha256')
+  const eligibleColumns = getEligibleServiceColumns(database)
   await readChunkedRows(
     database,
     'services',
-    ELIGIBLE_SERVICE_COLUMNS,
+    eligibleColumns,
     ELIGIBLE_SERVICES_WHERE,
     chunkSize,
     (r) => {
       servicesHash.update(
-        `${hashField(r.id)}\0${hashField(r.url)}\0${hashField(r.protocol)}\0${hashField(r.hostname)}\0${hashField(r.category)}\0${hashField(r.provider)}\0${hashField(r.source)}\0${hashField(r.status)}\0${hashField(r.health_status)}\0${hashField(r.featured)}\0${hashField(r.domain_verified)}\0${hashField(r.verified)}\0${hashField(r.is_template)}\0${hashField(r.is_demo)}\0${hashField(r.updated_at)}\n`
+        `${hashField(r.id)}\0${hashField(r.url)}\0${hashField(r.protocol)}\0${hashField(r.hostname)}\0${hashField(r.category)}\0${hashField(r.provider)}\0${hashField(r.source)}\0${hashField(r.status)}\0${hashField(r.health_status)}\0${hashField(r.featured)}\0${hashField(r.domain_verified)}\0${hashField(r.verified)}\0${hashField(r.is_template)}\0${hashField(r.is_demo)}\0${hashField(r.supply_tier)}\0${hashField(r.updated_at)}\n`
       )
     }
   )
@@ -601,11 +622,12 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   const eligibleEndpoints = []
   const eligibleById = new Map()
   let maxServiceUpdatedAt = ''
+  const eligibleColumns = getEligibleServiceColumns(database)
 
   await readChunkedRows(
     database,
     'services',
-    ELIGIBLE_SERVICE_COLUMNS,
+    eligibleColumns,
     ELIGIBLE_SERVICES_WHERE,
     chunkSize,
     (row) => {
