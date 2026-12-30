@@ -3,6 +3,14 @@ import db from '../db.js'
 export const BACKOFF_HOURS = [1, 2, 4, 12, 24]
 const BACKOFF_MS = BACKOFF_HOURS.map(h => h * 3_600_000)
 
+/**
+ * Opt-out helper for pollers enabled by default (MPPSCAN_ENABLED, L402DIRECTORY_ENABLED).
+ * Returns true strictly when explicitly set to 'false' (case-insensitive, trimmed).
+ */
+export function isEnvDisabled(val) {
+  return String(val ?? '').trim().toLowerCase() === 'false'
+}
+
 const stmtCache = new WeakMap()
 
 function getStmts(database) {
@@ -196,7 +204,9 @@ export function getAggregatorsHealth(database = db, { now = Date.now(), env = pr
     const sources = rows.map((row) => {
       const isDisabled =
         (row.source === 'satring' && env?.SATRING_ENABLED !== 'true') ||
-        (row.source === 'curated_top10' && env?.CURATED_CLAIM_CHECK_ENABLED !== 'true')
+        (row.source === 'curated_top10' && env?.CURATED_CLAIM_CHECK_ENABLED !== 'true') ||
+        (row.source === 'mppscan' && isEnvDisabled(env?.MPPSCAN_ENABLED)) ||
+        (row.source === 'l402directory' && isEnvDisabled(env?.L402DIRECTORY_ENABLED))
       const untilMs = row.backoff_until ? Date.parse(row.backoff_until) : NaN
       const inBackoff = isDisabled ? false : (Number.isFinite(untilMs) && untilMs > nowMs)
 

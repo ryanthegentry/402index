@@ -190,6 +190,26 @@ describe('OpenAPI runtime schema parity', () => {
       '/api/v1/health query_embedding_cache keys drifted from OpenAPI schema',
     )
 
+    assert.ok(body.vec_circuit && typeof body.vec_circuit === 'object', 'Expected /api/v1/health to include vec_circuit object')
+    assert.ok(healthSchema.properties.vec_circuit, 'Expected OpenAPI /api/v1/health schema to declare vec_circuit')
+    assert.deepEqual(
+      sortedKeys(body.vec_circuit),
+      sortedKeys(healthSchema.properties.vec_circuit.properties),
+      '/api/v1/health vec_circuit keys drifted from OpenAPI schema',
+    )
+
+    assert.ok(body.vec_knn_cache && typeof body.vec_knn_cache === 'object', 'Expected /api/v1/health to include vec_knn_cache object')
+    assert.ok(healthSchema.properties.vec_knn_cache, 'Expected OpenAPI /api/v1/health schema to declare vec_knn_cache')
+    assert.deepEqual(
+      sortedKeys(body.vec_knn_cache),
+      sortedKeys(healthSchema.properties.vec_knn_cache.properties),
+      '/api/v1/health vec_knn_cache keys drifted from OpenAPI schema',
+    )
+
+    const degradedEnum = spec.paths['/api/v1/services'].get.responses['200'].headers['X-402index-Search-Degraded'].schema.enum
+    assert.ok(degradedEnum.includes('vec-slow-circuit'), 'OpenAPI X-402index-Search-Degraded enum must include vec-slow-circuit')
+    assert.ok(apiDocsPage().includes('vec-slow-circuit'), 'api-docs page must document vec-slow-circuit degraded reason')
+
     assert.ok(body.backup && typeof body.backup === 'object', 'Expected /api/v1/health to include backup object')
     assert.ok(healthSchema.properties.backup, 'Expected OpenAPI /api/v1/health schema to declare backup')
     assert.deepEqual(

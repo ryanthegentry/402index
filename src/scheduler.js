@@ -6,7 +6,7 @@ import { pollSponge } from './aggregators/sponge.js'
 import { pollL402Directory } from './aggregators/l402directory.js'
 import { pollMPP } from './aggregators/mpp.js'
 import { pollMppscan } from './aggregators/mppscan.js'
-import { shouldSkipAggregator } from './aggregators/watchdog.js'
+import { shouldSkipAggregator, isEnvDisabled } from './aggregators/watchdog.js'
 import {
   runHealthChecks,
   parsePositiveMs,
@@ -241,7 +241,12 @@ function runSpongePoll() {
     .catch(err => console.error('[scheduler] sponge poll failed:', err.message))
 }
 
+const DEFAULT_MPPSCAN_STALL_TIMEOUT_MS = 5 * 60_000
+
 function runL402DirectoryPoll() {
+  if (isEnvDisabled(process.env.L402DIRECTORY_ENABLED)) {
+    return Promise.resolve({ new: 0, updated: 0, errors: 0, skipped: true })
+  }
   return runScheduledPoller('l402directory', pollL402Directory)
     .catch(err => console.error('[scheduler] l402directory poll failed:', err.message))
 }
@@ -252,7 +257,12 @@ function runMPPPoll() {
 }
 
 function runMppscanPoll() {
-  return runScheduledPoller('mppscan', pollMppscan)
+  if (isEnvDisabled(process.env.MPPSCAN_ENABLED)) {
+    return Promise.resolve({ new: 0, updated: 0, errors: 0, swept: 0, skipped: true })
+  }
+  return runScheduledPoller('mppscan', pollMppscan, {
+    maxStallMs: DEFAULT_MPPSCAN_STALL_TIMEOUT_MS,
+  })
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
 
@@ -438,6 +448,7 @@ export function shutdown(
     isHealthRunning = isHealthCheckRunning,
     requestHealthAbort = requestHealthCheckShutdown,
     requestBazaarAbort = () => abortJob('poll.bazaar', 'shutdown'),
+    requestMppscanAbort = () => abortJob('poll.mppscan', 'shutdown'),
     isGraphSyncRunning = () => isJobRunning(GRAPH_SYNC_JOB_NAME),
     requestGraphAbort = requestGraphSyncShutdown,
     closeGraphStore = closeManagedGraphStore,
@@ -458,6 +469,7 @@ export function shutdown(
   stopHealthScheduler()
   requestHealthAbort()
   requestBazaarAbort()
+  requestMppscanAbort()
   stopBackupScheduler()
   stopOutcomesSyncScheduler()
   stopGraphSyncScheduler()

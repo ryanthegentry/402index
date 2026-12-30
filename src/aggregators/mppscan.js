@@ -3,10 +3,12 @@ import db, { deleteVecEmbedding } from '../db.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
-import { writeInBatches } from '../util/batch-writes.js'
-import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
+import { writeInBatches, yieldToEventLoop } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure, isEnvDisabled } from './watchdog.js'
 
 const MPPSCAN_API = 'https://mppscan.com/api/trpc/servers.list'
+const MAX_PAGES = 50
+const PAGE_TIMEOUT_MS = 15_000
 
 const stmts = {}
 function stmt(key, sql) {
@@ -26,33 +28,109 @@ const CATEGORY_MAP = {
   storage: 'storage',
 }
 
-function normalizeMppscanEndpoint(server, endpoint) {
-  const baseUrl = server.url || ''
-  const path = endpoint?.path || ''
-  const fullUrl = normalizeUrl(`${baseUrl}${path}`)
+export function buildMppscanUrl(input = {}) {
+  return `${MPPSCAN_API}?input=${encodeURIComponent(JSON.stringify({ json: input }))}`
+}
+
+function makePageSignal(parentSignal, timeoutMs = PAGE_TIMEOUT_MS) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  return parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal
+}
+
+function parseReportedTotal(val) {
+  return (typeof val === 'number' && Number.isInteger(val) && val >= 0) ? val : null
+}
+
+function getOriginKey(origin) {
+  if ((typeof origin.id === 'string' || typeof origin.id === 'number') && String(origin.id).trim() !== '') {
+    return `id:${String(origin.id).trim()}`
+  }
+  const rawBase = typeof origin.url === 'string' && origin.url.trim()
+    ? origin.url.trim()
+    : (typeof origin.origin === 'string' && origin.origin.trim() ? origin.origin.trim() : '')
+  if (rawBase) return `url:${rawBase.toLowerCase()}`
+  try {
+    return `json:${JSON.stringify(origin)}`
+  } catch {
+    return `obj:${String(origin)}`
+  }
+}
+
+function parsePriceUsd(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? raw : null
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw.trim())
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null
+  }
+  return null
+}
+
+export function normalizeMppscanEndpoint(server, endpoint) {
+  if (!server || typeof server !== 'object') return null
+
+  const rawBase = typeof server.url === 'string' && server.url.trim()
+    ? server.url.trim()
+    : (typeof server.origin === 'string' && server.origin.trim() ? server.origin.trim() : '')
+  if (!rawBase) return null
+
+  const rawPath = typeof endpoint?.path === 'string' ? endpoint.path.trim() : ''
+
+  let joinedUrl
+  try {
+    const baseParsed = new URL(rawBase)
+    if (baseParsed.protocol !== 'http:' && baseParsed.protocol !== 'https:') return null
+    const resolved = rawPath ? new URL(rawPath, baseParsed) : baseParsed
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return null
+    joinedUrl = resolved.toString()
+  } catch {
+    return null
+  }
+
+  const fullUrl = normalizeUrl(joinedUrl)
   if (!fullUrl) return null
 
-  const category = CATEGORY_MAP[server.category] || server.category || 'uncategorized'
+  const hostname = extractHostname(fullUrl)
+  if (!hostname) return null
+
+  const rawCategory = typeof server.category === 'string' ? server.category.trim() : ''
+  const category = CATEGORY_MAP[rawCategory.toLowerCase()] || rawCategory || 'uncategorized'
+  const serverDesc = typeof server.description === 'string' && server.description.trim()
+    ? server.description.trim()
+    : null
+  const epDesc = typeof endpoint?.description === 'string' && endpoint.description.trim()
+    ? endpoint.description.trim()
+    : null
   const finalCategory = category === 'uncategorized'
-    ? categorize({ description: server.description || endpoint?.description || '' })
+    ? categorize({ description: serverDesc || epDesc || '' })
     : category
+
+  const serverName = typeof server.name === 'string' && server.name.trim()
+    ? server.name.trim()
+    : (hostname || fullUrl)
+  const serverId = (typeof server.id === 'string' || typeof server.id === 'number') && String(server.id).trim() !== ''
+    ? String(server.id).trim()
+    : (hostname || fullUrl)
+
+  const httpMethod = typeof endpoint?.method === 'string' && endpoint.method.trim()
+    ? endpoint.method.trim().toUpperCase()
+    : 'GET'
 
   return {
     id: randomUUID(),
-    name: endpoint?.description
-      ? `${server.name}: ${endpoint.description}`
-      : server.name,
-    description: endpoint?.description || server.description || null,
+    name: epDesc ? `${serverName}: ${epDesc}` : serverName,
+    description: epDesc || serverDesc || null,
     url: fullUrl,
-    price_usd: endpoint?.price ?? null,
+    price_usd: parsePriceUsd(endpoint?.price),
     payment_asset: 'USDC',
     payment_network: 'Tempo',
     category: finalCategory,
-    provider: server.name,
-    source_id: `${server.id}:${path}`,
-    http_method: endpoint?.method || 'GET',
-    probe_body: (endpoint?.method === 'POST') ? '{}' : null,
-    hostname: extractHostname(fullUrl),
+    provider: serverName,
+    source_id: `${serverId}:${rawPath}`,
+    http_method: httpMethod,
+    probe_body: httpMethod === 'POST' ? '{}' : null,
+    hostname,
   }
 }
 
@@ -98,30 +176,168 @@ const sweepStale = () => stmt('mppscanSweep', `
 `)
 const dropSeenTable = () => stmt('mppscanDropSeen', 'DROP TABLE IF EXISTS mppscan_seen_urls')
 
-export async function pollMppscan() {
+async function fetchMppscanPage(input, signal) {
+  const res = await fetch(buildMppscanUrl(input), {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: makePageSignal(signal),
+  })
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: `HTTP ${res.status}` }
+  }
+  const data = await res.json()
+  return { ok: true, data }
+}
+
+export async function pollMppscan(ctx = {}) {
+  if (isEnvDisabled(process.env.MPPSCAN_ENABLED)) {
+    console.log('[mppscan] Skipping poll (MPPSCAN_ENABLED=false)')
+    return { new: 0, updated: 0, errors: 0, swept: 0, skipped: true }
+  }
+
+  const signal = ctx?.signal || null
+  const heartbeat = typeof ctx?.heartbeat === 'function' ? ctx.heartbeat : null
+  if (signal?.aborted) {
+    return { new: 0, updated: 0, errors: 0, swept: 0 }
+  }
+
   console.log('[mppscan] Starting poll...')
 
-  let data
+  let page1Data
   try {
-    const res = await fetch(MPPSCAN_API, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ json: {} }),
-      signal: AbortSignal.timeout(15000),
-    })
-    if (!res.ok) {
-      console.error(`[mppscan] HTTP ${res.status} fetching API`)
-      recordAggregatorFailure('mppscan', { httpStatus: res.status, error: `HTTP ${res.status}` })
+    const page1Res = await fetchMppscanPage({}, signal)
+    if (!page1Res.ok) {
+      if (signal?.aborted) return { new: 0, updated: 0, errors: 0, swept: 0 }
+      console.error(`[mppscan] HTTP ${page1Res.status} fetching API`)
+      recordAggregatorFailure('mppscan', { httpStatus: page1Res.status, error: page1Res.error })
       return { new: 0, updated: 0, errors: 0, swept: 0 }
     }
-    data = await res.json()
+    page1Data = page1Res.data
   } catch (err) {
+    if (signal?.aborted) return { new: 0, updated: 0, errors: 0, swept: 0 }
     console.error(`[mppscan] Fetch error: ${err.message}`)
     recordAggregatorFailure('mppscan', { error: err })
     return { new: 0, updated: 0, errors: 0, swept: 0 }
   }
 
-  const servers = data?.result?.data?.json || []
+  const payload = page1Data?.result?.data?.json
+  let servers = []
+  let completePass = false
+  let reportedTotal = null
+
+  if (Array.isArray(payload)) {
+    // Legacy flat array response shape — single-page complete catalog pass
+    servers = payload
+    completePass = true
+  } else if (payload && typeof payload === 'object' && Array.isArray(payload.origins)) {
+    // Paginated { origins: [...], total: N, nextCursor?: ... } shape
+    const page1Origins = payload.origins
+    if (page1Origins.length === 0) {
+      console.warn('[mppscan] Empty origins array — skipping sweep')
+      recordAggregatorFailure('mppscan', { error: 'Empty servers array' })
+      return { new: 0, updated: 0, errors: 0, swept: 0 }
+    }
+
+    reportedTotal = parseReportedTotal(payload.total)
+    let nextCursor = payload.nextCursor ?? null
+    const seenOriginKeys = new Set()
+
+    for (const origin of page1Origins) {
+      if (!origin || typeof origin !== 'object') continue
+      const key = getOriginKey(origin)
+      if (!seenOriginKeys.has(key)) {
+        seenOriginKeys.add(key)
+        servers.push(origin)
+      }
+    }
+
+    let paginationStoppedIncomplete = false
+    let page = 1
+
+    while (
+      page < MAX_PAGES &&
+      (nextCursor != null || (reportedTotal !== null && seenOriginKeys.size < reportedTotal && page1Origins.length > 0))
+    ) {
+      if (signal?.aborted) {
+        paginationStoppedIncomplete = true
+        break
+      }
+
+      heartbeat?.()
+      await yieldToEventLoop()
+
+      if (signal?.aborted) {
+        paginationStoppedIncomplete = true
+        break
+      }
+
+      page += 1
+      const pageInput = nextCursor != null
+        ? { cursor: nextCursor }
+        : { page, limit: page1Origins.length }
+
+      let nextData
+      try {
+        const nextRes = await fetchMppscanPage(pageInput, signal)
+        if (!nextRes.ok) {
+          console.warn(`[mppscan] HTTP ${nextRes.status} on page ${page} — stopping pagination and skipping sweep`)
+          paginationStoppedIncomplete = true
+          break
+        }
+        nextData = nextRes.data
+      } catch (err) {
+        console.warn(`[mppscan] Fetch error on page ${page}: ${err.message} — stopping pagination and skipping sweep`)
+        paginationStoppedIncomplete = true
+        break
+      }
+
+      const nextPayload = nextData?.result?.data?.json
+      if (!nextPayload || typeof nextPayload !== 'object' || !Array.isArray(nextPayload.origins)) {
+        console.warn(`[mppscan] Malformed page ${page} payload — stopping pagination and skipping sweep`)
+        paginationStoppedIncomplete = true
+        break
+      }
+
+      const nextOrigins = nextPayload.origins
+      if (nextOrigins.length === 0) {
+        console.warn(`[mppscan] Empty page ${page} — stopping pagination and skipping sweep`)
+        paginationStoppedIncomplete = true
+        break
+      }
+
+      const pageTotal = parseReportedTotal(nextPayload.total)
+      if (pageTotal !== null) reportedTotal = pageTotal
+
+      let addedOnPage = 0
+      for (const origin of nextOrigins) {
+        if (!origin || typeof origin !== 'object') continue
+        const key = getOriginKey(origin)
+        if (!seenOriginKeys.has(key)) {
+          seenOriginKeys.add(key)
+          servers.push(origin)
+          addedOnPage++
+        }
+      }
+
+      if (addedOnPage === 0) {
+        console.warn(`[mppscan] Duplicate page ${page} (0 unseen origins) — stopping pagination and skipping sweep`)
+        paginationStoppedIncomplete = true
+        break
+      }
+
+      nextCursor = nextPayload.nextCursor ?? null
+    }
+
+    completePass = !paginationStoppedIncomplete
+      && !signal?.aborted
+      && nextCursor == null
+      && reportedTotal !== null
+      && reportedTotal > 0
+      && seenOriginKeys.size >= reportedTotal
+  } else {
+    servers = []
+  }
+
   console.log(`[mppscan] Found ${servers.length} servers`)
 
   if (servers.length === 0) {
@@ -140,8 +356,15 @@ export async function pollMppscan() {
   // src/util/batch-writes.js.
   const pairs = []
   for (const server of servers) {
-    const endpoints = server.endpoints || [{ method: 'GET', path: '', description: server.description }]
-    for (const ep of endpoints) pairs.push([server, ep])
+    if (!server || typeof server !== 'object') continue
+    const endpoints = (Array.isArray(server.endpoints) && server.endpoints.length > 0)
+      ? server.endpoints
+      : [{ method: 'GET', path: '', description: typeof server.description === 'string' ? server.description : null }]
+    for (const ep of endpoints) {
+      if (ep && typeof ep === 'object') {
+        pairs.push([server, ep])
+      }
+    }
   }
 
   await writeInBatches(db, pairs, ([server, ep]) => {
@@ -161,9 +384,19 @@ export async function pollMppscan() {
       }
     } catch (err) {
       errorCount++
-      if (errorCount <= 5) console.error(`[mppscan] Error processing ${server.name}:`, err.message)
+      if (errorCount <= 5) console.error(`[mppscan] Error processing ${server?.name || server?.url || server?.origin || 'unknown'}:`, err.message)
     }
   }, { label: 'mppscan' })
+
+  if (!completePass) {
+    console.warn(
+      `[mppscan] Incomplete catalog pass (${servers.length} origins collected${reportedTotal !== null ? ` of ${reportedTotal}` : ''}) — skipping sweep`
+    )
+    const totalSynced = newCount + updatedCount
+    recordAggregatorSuccess('mppscan', { apiCount: pairs.length, dbCount: totalSynced })
+    console.log(`[mppscan] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
+    return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0 }
+  }
 
   // Normalization-failure amplification guard: if most servers failed to normalize,
   // seenUrls will be much smaller than the API response, causing an overly broad sweep.

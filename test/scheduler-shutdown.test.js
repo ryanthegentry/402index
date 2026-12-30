@@ -121,4 +121,30 @@ describe('scheduler cooperative graceful shutdown (#465)', () => {
 
     assert.deepEqual(exitCodes, [1])
   })
+
+  it('aborts in-flight poll.mppscan job during shutdown', async () => {
+    let mppscanSignal = null
+    let releaseMppscan
+    const mppscanDone = new Promise((r) => { releaseMppscan = r })
+
+    const runningMppscan = runExclusive('poll.mppscan', async (ctx) => {
+      mppscanSignal = ctx.signal
+      await mppscanDone
+    })
+
+    const mockServer = { close(cb) { cb() } }
+    const exitCodes = []
+    await shutdown(mockServer, 'SIGTERM', {
+      exit: (code) => exitCodes.push(code),
+      timeoutMs: 2000,
+      pollIntervalMs: 10,
+      closeGraphStore: async () => {},
+    })
+    releaseMppscan()
+    await runningMppscan
+
+    assert.ok(mppscanSignal, 'poll.mppscan should receive an AbortSignal')
+    assert.equal(mppscanSignal.aborted, true, 'shutdown() must abort poll.mppscan')
+    assert.deepEqual(exitCodes, [0])
+  })
 })

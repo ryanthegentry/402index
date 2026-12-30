@@ -50,7 +50,7 @@ export const openapiSpec = {
             headers: {
               'X-402index-Search-Degraded': {
                 description: 'Present when semantic search was attempted but failed. Indicates the reason the response was served from LIKE-only fallback.',
-                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable'] },
+                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable', 'vec-slow-circuit'] },
               },
               'X-402index-Semantic-Cap': {
                 description: "'true' when semantic neighbors were truncated at the top-K boundary. Consumers should treat pagination beyond this window as unreliable. Always present on every /api/v1/services response.",
@@ -380,6 +380,26 @@ export const openapiSpec = {
                 embedding_circuit_opened_at: { type: ['string', 'null'], format: 'date-time' },
                 embedding_half_open_trial: { type: 'boolean' },
                 query_embedding_cache: {
+                  type: 'object',
+                  properties: {
+                    size: { type: 'integer' },
+                    hits: { type: 'integer' },
+                    misses: { type: 'integer' },
+                  },
+                },
+                vec_circuit: {
+                  type: 'object',
+                  properties: {
+                    state: { type: 'string', enum: ['closed', 'open'] },
+                    opened_at: { type: ['string', 'null'], format: 'date-time' },
+                    cooldown_until: { type: ['string', 'null'], format: 'date-time' },
+                    last_slow_ms: { type: ['integer', 'null'] },
+                    trips: { type: 'integer' },
+                    trip_ms: { type: 'integer' },
+                    cooldown_ms: { type: 'integer' },
+                  },
+                },
+                vec_knn_cache: {
                   type: 'object',
                   properties: {
                     size: { type: 'integer' },
