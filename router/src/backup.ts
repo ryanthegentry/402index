@@ -57,7 +57,9 @@ const SECRET_ENV_KEYS = [
   'STRIPE_SECRET_KEY',
   'GOLEM_HTTP_API_KEY',
   'REDIS_URL',
-  'ROUTER_RECEIPT_SIGNING_KEY'
+  'ROUTER_RECEIPT_SIGNING_KEY',
+  'PRIVY_APP_SECRET',
+  'PRIVY_AUTHORIZATION_KEY'
 ] as const;
 
 const REMOTE_REPO_SCHEME = /^(?:s3|sftp|rest|b2|azure|gs|rclone|https?):/i;
@@ -337,6 +339,45 @@ function addPemRedactionTokens(raw: unknown, secretValues: Set<string>): void {
   }
 }
 
+function addPrivyRedactionTokens(
+  source: Record<string, string | undefined>,
+  secretValues: Set<string>
+): void {
+  const rawAuthKey = source.PRIVY_AUTHORIZATION_KEY;
+  if (typeof rawAuthKey === 'string' && rawAuthKey.trim().length > 0) {
+    addPemRedactionTokens(rawAuthKey, secretValues);
+    const trimmed = rawAuthKey.trim();
+    if (/^(?:wallet-auth|wallet-api):/i.test(trimmed)) {
+      const stripped = trimmed.replace(/^(?:wallet-auth|wallet-api):/i, '').trim();
+      if (stripped.length > 0) {
+        addSecretToken(secretValues, stripped, 1);
+        addPemRedactionTokens(stripped, secretValues);
+      }
+    }
+  }
+
+  const rawAppId = source.PRIVY_APP_ID;
+  const rawAppSecret = source.PRIVY_APP_SECRET;
+  if (typeof rawAppId === 'string' && typeof rawAppSecret === 'string') {
+    const appId = rawAppId.trim();
+    const appSecret = rawAppSecret.trim();
+    if (appId.length > 0 && appSecret.length > 0) {
+      addSecretToken(
+        secretValues,
+        Buffer.from(`${appId}:${appSecret}`, 'utf8').toString('base64'),
+        4
+      );
+      if (rawAppId !== appId || rawAppSecret !== appSecret) {
+        addSecretToken(
+          secretValues,
+          Buffer.from(`${rawAppId}:${rawAppSecret}`, 'utf8').toString('base64'),
+          4
+        );
+      }
+    }
+  }
+}
+
 export function sanitizeBackupText(
   input: unknown,
   env: Record<string, string | undefined> = {},
@@ -355,6 +396,7 @@ export function sanitizeBackupText(
   addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues);
   addRedisUrlRedactionTokens(source.REDIS_URL, secretValues);
   addPemRedactionTokens(source.ROUTER_RECEIPT_SIGNING_KEY, secretValues);
+  addPrivyRedactionTokens(source, secretValues);
 
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length);
   for (const secret of sortedSecrets) {
@@ -366,8 +408,12 @@ export function sanitizeBackupText(
   // Redact URL userinfo (user:pass@ or user@ after ://)
   text = text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1[REDACTED]@');
 
-  // Redact Authorization headers and AWS4-HMAC-SHA256 signatures
+  // Redact Authorization headers, Privy authorization signatures, and AWS4-HMAC-SHA256 signatures
   text = text.replace(/(authorization\s*[:=]\s*)([^\r\n;]+)/gi, '$1[REDACTED]');
+  text = text.replace(
+    /(["']?privy-authorization-signature["']?\s*[:=]\s*["']?)([^\r\n;,}"']+)/gi,
+    '$1[REDACTED]'
+  );
   text = text.replace(/(AWS4-HMAC-SHA256\s+)[^\r\n]+/gi, '$1[REDACTED]');
 
   // Redact AWS/S3 pre-signed URL query params (X-Amz-*, Signature, AWSAccessKeyId)
@@ -402,7 +448,10 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     STRIPE_SECRET_KEY: config.stripeSecretKey,
     GOLEM_HTTP_API_KEY: config.golemHttpApiKey,
     REDIS_URL: config.redisUrl,
-    ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey
+    ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey,
+    PRIVY_APP_ID: config.privy.appId,
+    PRIVY_APP_SECRET: config.privy.appSecret,
+    PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey
   };
 }
 
