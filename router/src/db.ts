@@ -89,27 +89,122 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['wrapper_params_json', 'TEXT']
 ];
 
+// Canonical SQLite UTC format (`YYYY-MM-DD HH:MM:SS`) matching SQLite datetime('now').
+export function formatSqliteUtc(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ` +
+    `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+  );
+}
+
+export const DEGRADED_BACKOFF_MS = [
+  5 * 60 * 1000,
+  15 * 60 * 1000,
+  60 * 60 * 1000,
+  6 * 60 * 60 * 1000
+] as const;
+
+export function recordDegradedCandidate(
+  db: Database.Database,
+  opts: { serviceId: string; route: string; reason: string; nowMs?: number }
+): { failureCount: number; degradedAt: string; expiresAt: string } {
+  const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const nowUtc = formatSqliteUtc(nowMs);
+  const exp1 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[0]);
+  const exp2 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[1]);
+  const exp3 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[2]);
+  const exp4 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[3]);
+
+  db.prepare(`
+    INSERT INTO degraded_candidates (service_id, route, reason, degraded_at, failure_count, expires_at)
+    VALUES (@serviceId, @route, @reason, @nowUtc, 1, @exp1)
+    ON CONFLICT(service_id, route) DO UPDATE SET
+      reason = excluded.reason,
+      degraded_at = @nowUtc,
+      failure_count = degraded_candidates.failure_count + 1,
+      expires_at = CASE
+        WHEN degraded_candidates.failure_count + 1 = 2 THEN @exp2
+        WHEN degraded_candidates.failure_count + 1 = 3 THEN @exp3
+        ELSE @exp4
+      END
+  `).run({
+    serviceId: opts.serviceId,
+    route: opts.route,
+    reason: opts.reason,
+    nowUtc,
+    exp1,
+    exp2,
+    exp3,
+    exp4
+  });
+
+  const row = db
+    .prepare('SELECT failure_count, degraded_at, expires_at FROM degraded_candidates WHERE service_id = ? AND route = ?')
+    .get(opts.serviceId, opts.route) as { failure_count: number; degraded_at: string; expires_at: string };
+  return {
+    failureCount: row.failure_count,
+    degradedAt: row.degraded_at,
+    expiresAt: row.expires_at
+  };
+}
+
+export function clearDegradedCandidate(db: Database.Database, serviceId: string, route: string): void {
+  db.prepare('DELETE FROM degraded_candidates WHERE service_id = ? AND route = ?').run(serviceId, route);
+}
+
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table
 // (D5): failures are per endpoint AND per route, and one shared row blinded
 // the router to a working direct route. SQLite cannot alter a primary key, so
 // v1 tables are rebuilt; v1 rows become route='*' — they blocked every route
 // before, and they keep doing exactly that.
 function migrateDegradedCandidates(db: Database.Database): void {
-  const cols = db.prepare('PRAGMA table_info(degraded_candidates)').all() as { name: string }[];
-  if (cols.length === 0 || cols.some((c) => c.name === 'route')) return;
-  db.exec(`
-    ALTER TABLE degraded_candidates RENAME TO degraded_candidates_v1;
-    CREATE TABLE degraded_candidates (
-      service_id TEXT NOT NULL,
-      route TEXT NOT NULL DEFAULT '*',
-      reason TEXT,
-      degraded_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (service_id, route)
-    );
-    INSERT INTO degraded_candidates (service_id, route, reason, degraded_at)
-      SELECT service_id, '*', reason, degraded_at FROM degraded_candidates_v1;
-    DROP TABLE degraded_candidates_v1;
-  `);
+  let cols = db.prepare('PRAGMA table_info(degraded_candidates)').all() as { name: string }[];
+  if (cols.length === 0) return;
+
+  let rebuiltV1 = false;
+  if (!cols.some((c) => c.name === 'route')) {
+    db.exec(`
+      ALTER TABLE degraded_candidates RENAME TO degraded_candidates_v1;
+      CREATE TABLE degraded_candidates (
+        service_id TEXT NOT NULL,
+        route TEXT NOT NULL DEFAULT '*',
+        reason TEXT,
+        degraded_at TEXT NOT NULL DEFAULT (datetime('now')),
+        failure_count INTEGER NOT NULL DEFAULT 1,
+        expires_at TEXT,
+        PRIMARY KEY (service_id, route)
+      );
+      INSERT INTO degraded_candidates (service_id, route, reason, degraded_at, failure_count, expires_at)
+        SELECT service_id, '*', reason, degraded_at, 1, datetime(degraded_at, '+5 minutes') FROM degraded_candidates_v1;
+      DROP TABLE degraded_candidates_v1;
+    `);
+    rebuiltV1 = true;
+    cols = db.prepare('PRAGMA table_info(degraded_candidates)').all() as { name: string }[];
+  }
+
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has('failure_count')) {
+    db.exec('ALTER TABLE degraded_candidates ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 1');
+  }
+  let addedExpiresAt = false;
+  if (!colNames.has('expires_at')) {
+    db.exec('ALTER TABLE degraded_candidates ADD COLUMN expires_at TEXT');
+    addedExpiresAt = true;
+  }
+  if (rebuiltV1 || addedExpiresAt) {
+    db.exec("UPDATE degraded_candidates SET expires_at = datetime(degraded_at, '+5 minutes') WHERE expires_at IS NULL");
+  }
+}
+
+function migratePaidCredentials(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(paid_credentials)').all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!existing.has('headers_json')) {
+    db.exec('ALTER TABLE paid_credentials ADD COLUMN headers_json TEXT');
+  }
 }
 
 // A saved PaymentMethod is only chargeable later when attached to a Stripe
@@ -157,6 +252,8 @@ export function openRouterDb(dataDir: string): Database.Database {
       route TEXT NOT NULL DEFAULT '*',
       reason TEXT,
       degraded_at TEXT NOT NULL DEFAULT (datetime('now')),
+      failure_count INTEGER NOT NULL DEFAULT 1,
+      expires_at TEXT,
       PRIMARY KEY (service_id, route)
     );
     CREATE TABLE IF NOT EXISTS cards (
@@ -183,6 +280,7 @@ export function openRouterDb(dataDir: string): Database.Database {
       redeem_url TEXT NOT NULL,
       http_method TEXT NOT NULL,
       body TEXT,
+      headers_json TEXT,
       credential TEXT NOT NULL,
       proof TEXT NOT NULL,
       settled_sats INTEGER NOT NULL,
@@ -307,6 +405,7 @@ export function openRouterDb(dataDir: string): Database.Database {
   migrateSpendLedger(db);
   migratePendingJobs(db);
   migrateDegradedCandidates(db);
+  migratePaidCredentials(db);
   migrateCards(db);
   return db;
 }

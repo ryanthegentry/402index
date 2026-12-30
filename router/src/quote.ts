@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { formatSqliteUtc } from './db.js';
 
 // Candidate selection from the LIVE 402index.io API plus the firm quote from
 // l402.space. The catalog price is only a pre-filter; the 402 challenge from
@@ -17,6 +18,7 @@ const PAGE_SIZE = 200;
 const V2_LIMIT = 100;
 const DEFAULT_V2_TIMEOUT_MS = 5000;
 const MAX_CAPABILITY_SLUG_LENGTH = 64;
+const MAX_INPUT_SCHEMA_BYTES = 32 * 1024;
 
 export class QuoteError extends Error {
   code: 'NO_CHALLENGE' | 'INVALID_CHALLENGE' | 'NO_CANDIDATES';
@@ -53,6 +55,7 @@ export interface Candidate {
   supplyTier?: string | null;
   resaleTier?: string | null;
   wrapperSlug?: string | null;
+  inputSchema?: Record<string, unknown> | null;
 }
 
 interface LiveServiceRow {
@@ -69,6 +72,7 @@ interface LiveServiceRow {
   supply_tier?: string | null;
   resale_tier?: string | null;
   wrapper_slug?: string | null;
+  input_schema?: unknown;
 }
 
 interface V2CandidateRow {
@@ -81,6 +85,7 @@ interface V2CandidateRow {
   supply_tier?: string | null;
   resale_tier?: string | null;
   wrapper_slug?: string | null;
+  input_schema?: unknown;
   health_status?: string;
   http_method?: string | null;
   price_usd?: number | null;
@@ -112,6 +117,8 @@ export interface FetchCandidatesOptions {
   protocols?: string[];
   // Per-request timeout for v2 discovery endpoints before degrading to /services.
   v2TimeoutMs?: number;
+  // Optional clock override (epoch ms) for deterministic degraded_candidates TTL checks.
+  nowMs?: number;
 }
 
 // Matches src/graph/rank.js:normalizeCapabilitySlug (returns '' instead of null).
@@ -216,9 +223,44 @@ function normalizeSupplyTier(raw: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function loadDegradedByService(routerDb: Database): Map<string, Set<string>> {
+function parseCandidateInputSchema(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > MAX_INPUT_SCHEMA_BYTES) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    try {
+      return Buffer.byteLength(JSON.stringify(raw), 'utf8') <= MAX_INPUT_SCHEMA_BYTES
+        ? (raw as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function loadDegradedByService(routerDb: Database, nowMs?: number): Map<string, Set<string>> {
   const degradedBy = new Map<string, Set<string>>();
-  for (const r of routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all() as {
+  const nowUtc = formatSqliteUtc(
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
+  );
+  for (const r of routerDb
+    .prepare(
+      `SELECT service_id, route FROM degraded_candidates
+       WHERE (expires_at IS NOT NULL AND expires_at > ?)
+          OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?)`
+    )
+    .all(nowUtc, nowUtc) as {
     service_id: string;
     route: string;
   }[]) {
@@ -335,6 +377,7 @@ function filterAndRankV2Rows(
         deliveryVerified,
         capabilities: normalizeCandidateCapabilities(row.capabilities),
         supplyTier: normalizeSupplyTier(row.supply_tier),
+        inputSchema: parseCandidateInputSchema(row.input_schema),
         ...(resaleTier ? { resaleTier } : {}),
         ...(wrapperSlug ? { wrapperSlug } : {})
       },
@@ -476,6 +519,7 @@ async function fetchCandidatesLegacy(
       belowCatalogFloor: priceSats < opts.minSats,
       capabilities: normalizeCandidateCapabilities(row.capabilities),
       supplyTier: normalizeSupplyTier(row.supply_tier),
+      inputSchema: parseCandidateInputSchema(row.input_schema),
       ...(normalizeSupplyTier(row.resale_tier) ? { resaleTier: normalizeSupplyTier(row.resale_tier) } : {}),
       ...(typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
         ? { wrapperSlug: row.wrapper_slug.trim() }
@@ -504,7 +548,7 @@ export async function fetchCandidates(
     typeof opts.v2TimeoutMs === 'number' && Number.isFinite(opts.v2TimeoutMs) && opts.v2TimeoutMs > 0
       ? opts.v2TimeoutMs
       : DEFAULT_V2_TIMEOUT_MS;
-  const degradedBy = loadDegradedByService(routerDb);
+  const degradedBy = loadDegradedByService(routerDb, opts.nowMs);
 
   const slug = toCapabilitySlug(opts.capability);
   let shouldTryDiscover = slug === '';
@@ -552,13 +596,27 @@ export interface Quote {
 
 export async function fetchQuote(
   upstreamUrl: string,
-  opts: { method?: string; body?: string; fetchImpl?: typeof fetch } = {}
+  opts: { method?: string; body?: string; headers?: Record<string, string>; fetchImpl?: typeof fetch } = {}
 ): Promise<Quote> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const wrappedUrl = wrapForGateway(upstreamUrl);
+  const headers: Record<string, string> = {};
+  if (opts.headers) {
+    for (const [k, v] of Object.entries(opts.headers)) {
+      if (typeof v !== 'string') continue;
+      const lower = k.toLowerCase();
+      if (lower === 'authorization' || lower === 'idempotency-key') continue;
+      if (opts.body && lower === 'content-type') continue;
+      headers[k] = v;
+    }
+  }
+  if (opts.body) {
+    headers['content-type'] = 'application/json';
+  }
   const res = await fetchImpl(wrappedUrl, {
     method: opts.method ?? 'GET',
-    ...(opts.body ? { body: opts.body, headers: { 'content-type': 'application/json' } } : {})
+    ...(opts.body ? { body: opts.body } : {}),
+    ...(Object.keys(headers).length > 0 ? { headers } : {})
   });
   if (res.status !== 402) {
     throw new QuoteError('NO_CHALLENGE', `expected 402 from gateway, got ${res.status}`);

@@ -19,6 +19,8 @@ export interface UpstreamRequest {
   url: string;
   method: string;
   body?: string;
+  headers?: Record<string, string>;
+  idempotencyKey?: string;
   rawInput?: string;
   params?: Record<string, unknown>;
 }
@@ -63,7 +65,7 @@ export interface Route {
 }
 
 const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
-  'direct-l402': () => createDirectL402Route(),
+  'direct-l402': (opts) => createDirectL402Route({ resolveDns: opts?.resolveDns }),
   'l402space': () => createL402SpaceRoute(),
   'saas-reseller': (opts) =>
     createSaasResellerRoute({
@@ -88,5 +90,66 @@ export function redeemHeaders(credential: string, proof: string, hasBody: boolea
   return {
     Authorization: `L402 ${credential}:${proof}`,
     ...(hasBody ? { 'content-type': 'application/json' } : {})
+  };
+}
+
+export function mergeQuoteHeaders(
+  reqHeaders: Record<string, string> | undefined,
+  hasBody: boolean
+): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  if (reqHeaders) {
+    for (const [k, v] of Object.entries(reqHeaders)) {
+      if (typeof v !== 'string') continue;
+      const lower = k.toLowerCase();
+      if (lower === 'authorization' || lower === 'idempotency-key') continue;
+      if (hasBody && lower === 'content-type') continue;
+      out[k] = v;
+    }
+  }
+  if (hasBody) {
+    out['content-type'] = 'application/json';
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function buildRedeemQuoteHeaders(
+  reqHeaders: Record<string, string> | undefined,
+  idempotencyKey: string | undefined
+): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  if (reqHeaders) {
+    for (const [k, v] of Object.entries(reqHeaders)) {
+      if (typeof v !== 'string') continue;
+      const lower = k.toLowerCase();
+      if (lower === 'authorization' || lower === 'idempotency-key') continue;
+      out[k] = v;
+    }
+  }
+  if (typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0) {
+    out['Idempotency-Key'] = idempotencyKey.trim();
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function mergeRedeemHeaders(
+  jobHeaders: Record<string, string> | null | undefined,
+  credential: string,
+  proof: string,
+  hasBody: boolean
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (jobHeaders) {
+    for (const [k, v] of Object.entries(jobHeaders)) {
+      if (typeof v !== 'string') continue;
+      const lower = k.toLowerCase();
+      if (lower === 'authorization') continue;
+      if (hasBody && lower === 'content-type') continue;
+      out[k] = v;
+    }
+  }
+  return {
+    ...out,
+    ...redeemHeaders(credential, proof, hasBody)
   };
 }
