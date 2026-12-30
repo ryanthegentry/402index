@@ -33,3 +33,9 @@ fallback_for:
   - target: alchemy-rpc-base
     capability: onchain-data
     priority: 10
+  - target: quicknode-mpp
+    capability: onchain-data
+    priority: 40
+  - target: alchemy-mpp-rpc
+    capability: onchain-data
+    priority: 50

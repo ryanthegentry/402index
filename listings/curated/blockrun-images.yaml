@@ -25,3 +25,10 @@ input_schema:
   required:
     - model
     - prompt
+fallback_for:
+  - target: fal-mpp-flux
+    capability: media-gen
+    priority: 30
+  - target: openai-mpp-images
+    capability: media-gen
+    priority: 30

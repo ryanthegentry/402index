@@ -1,0 +1,31 @@
+slug: firecrawl-v2-scrape
+name: Firecrawl v2 Scrape
+description: Firecrawl v2 single-page scraping returning LLM-ready markdown and metadata over Tempo MPP.
+url: https://firecrawl.mpp.tempo.xyz/v2/scrape
+protocol: MPP
+http_method: POST
+provider: Firecrawl
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.002
+payment_asset: OUSD
+payment_network: Tempo
+category: web-scraping
+capabilities:
+  - web-scraping
+probe_body: "{\"url\":\"https://example.com\"}"
+input_schema:
+  type: object
+  properties:
+    url:
+      type: string
+  required:
+    - url
+fallback_for:
+  - target: brightdata-unlock
+    capability: web-scraping
+    priority: 20
+  - target: apify
+    capability: web-scraping
+    priority: 30

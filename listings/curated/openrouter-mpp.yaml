@@ -1,0 +1,39 @@
+slug: openrouter-mpp
+name: OpenRouter Multi-Model Chat (MPP)
+description: Unified OpenAI-compatible router across frontier LLM providers paid per request over Tempo MPP.
+url: https://openrouter.mpp.tempo.xyz/v1/chat/completions
+protocol: MPP
+http_method: POST
+provider: OpenRouter
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"openai/gpt-4o-mini\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    max_tokens:
+      type: integer
+    messages:
+      type: array
+  required:
+    - model
+    - max_tokens
+    - messages
+fallback_for:
+  - target: openai-mpp-chat
+    capability: ai-inference
+    priority: 20
+  - target: anthropic-mpp
+    capability: ai-inference
+    priority: 20
+  - target: blockrun-chat
+    capability: ai-inference
+    priority: 30

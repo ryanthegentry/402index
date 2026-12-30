@@ -23,3 +23,7 @@ input_schema:
       type: string
   required:
     - text
+fallback_for:
+  - target: elevenlabs-mpp-tts
+    capability: voice-speech
+    priority: 40

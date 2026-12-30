@@ -1,0 +1,20 @@
+slug: kicksdb-stockx
+name: KicksDB StockX Market Search (MPP)
+description: Search secondary-market sneaker and streetwear catalog pricing on StockX via Tempo MPP.
+url: https://kicksdb.mpp.tempo.xyz/v3/stockx/products
+protocol: MPP
+http_method: GET
+provider: KicksDB
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.0005
+payment_asset: OUSD
+payment_network: Tempo
+category: data-api
+capabilities:
+  - data-api
+  - finance-pricing
+input_schema:
+  queryParams:
+    query: jordan

@@ -1,0 +1,45 @@
+slug: openrouter-mpp-videos
+name: OpenRouter Video Generation (MPP)
+description: Submit multi-provider generative video jobs priced per duration and resolution over Tempo MPP.
+url: https://openrouter.mpp.tempo.xyz/v1/videos
+protocol: MPP
+http_method: POST
+provider: OpenRouter
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"model\":\"heygen/heygen-video-1\",\"prompt\":\"ocean waves\",\"duration\":5,\"resolution\":\"480p\",\"aspect_ratio\":\"16:9\",\"generate_audio\":false}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    prompt:
+      type: string
+    duration:
+      type: integer
+    resolution:
+      type: string
+    aspect_ratio:
+      type: string
+    generate_audio:
+      type: boolean
+  required:
+    - model
+    - prompt
+    - duration
+    - resolution
+    - aspect_ratio
+    - generate_audio
+fallback_for:
+  - target: heygen-mpp-videos
+    capability: media-gen
+    priority: 10
+  - target: blockrun-videos
+    capability: media-gen
+    priority: 20

@@ -63,6 +63,26 @@ describe('parseMppChallenge', () => {
     const parsed = parseMppChallenge('Payment id="x", realm="r", method="tempo", intent="charge", request="dGVzdA", description="path\\\\to\\\\file"')
     assert.equal(parsed.description, 'path\\to\\file')
   })
+
+  it('parses Payment challenge preceded by another scheme in multi-scheme WWW-Authenticate', () => {
+    const parsed = parseMppChallenge('Bearer realm="api.example.com", Payment id="ch-2", realm="api.example.com", method="tempo", intent="charge", request="eyJ0ZXN0IjoxfQ"')
+    assert.ok(parsed, 'should extract Payment challenge after Bearer')
+    assert.equal(parsed.id, 'ch-2')
+    assert.equal(parsed.realm, 'api.example.com')
+    assert.equal(parsed.method, 'tempo')
+    assert.equal(parsed.intent, 'charge')
+    assert.equal(parsed.request, 'eyJ0ZXN0IjoxfQ')
+  })
+
+  it('parses case-insensitive payment scheme and unquoted auth-param tokens', () => {
+    const parsed = parseMppChallenge('payment id=ch-3, realm=api.example.com, method=tempo, intent=charge, request=eyJ0ZXN0IjoxfQ')
+    assert.ok(parsed, 'should parse lowercase payment scheme with unquoted params')
+    assert.equal(parsed.id, 'ch-3')
+    assert.equal(parsed.realm, 'api.example.com')
+    assert.equal(parsed.method, 'tempo')
+    assert.equal(parsed.intent, 'charge')
+    assert.equal(parsed.request, 'eyJ0ZXN0IjoxfQ')
+  })
 })
 
 describe('decodeMppRequest', () => {

@@ -1,0 +1,40 @@
+slug: openai-mpp-images
+name: OpenAI Image Generation (MPP)
+description: Generate high-resolution images with GPT Image 2 priced per image over Tempo MPP.
+url: https://openai.mpp.tempo.xyz/v1/images/generations
+protocol: MPP
+http_method: POST
+provider: OpenAI
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"model\":\"gpt-image-2\",\"prompt\":\"a red circle\",\"n\":1,\"size\":\"1024x1024\"}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    prompt:
+      type: string
+    "n":
+      type: integer
+    size:
+      type: string
+  required:
+    - model
+    - prompt
+fallback_for:
+  - target: fal-mpp-flux
+    capability: media-gen
+    priority: 10
+  - target: fal-mpp-recraft
+    capability: media-gen
+    priority: 10
+  - target: blockrun-images
+    capability: media-gen
+    priority: 20

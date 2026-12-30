@@ -24,3 +24,10 @@ input_schema:
       type: string
   required:
     - prompt
+fallback_for:
+  - target: heygen-mpp-videos
+    capability: media-gen
+    priority: 20
+  - target: openrouter-mpp-videos
+    capability: media-gen
+    priority: 20

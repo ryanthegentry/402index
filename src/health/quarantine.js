@@ -115,8 +115,9 @@ export async function evaluateQuarantine(database, { probe = defaultProbe, minGa
     const statuses = []
     for (const t of targets) {
       const resolvedUrl = resolveProbeUrl(t.url, t.input_schema)
-      const isPost = (t.http_method || '').toUpperCase() === 'POST'
-      const resolvedBody = isPost ? resolveProbeBody(t.probe_body, t.input_schema) : t.probe_body
+      const upperMethod = (t.http_method || '').toUpperCase()
+      const hasBodyMethod = upperMethod === 'POST' || upperMethod === 'PUT'
+      const resolvedBody = hasBodyMethod ? resolveProbeBody(t.probe_body, t.input_schema) : t.probe_body
       try { statuses.push(await probe(resolvedUrl, t.http_method, resolvedBody)) } catch { statuses.push(null) }
     }
     summary.evaluated++

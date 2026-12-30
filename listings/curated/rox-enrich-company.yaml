@@ -1,0 +1,31 @@
+slug: rox-enrich-company
+name: ROX Company Enrichment (MPP)
+description: Enrich firmographic and B2B account intelligence by company domain over Tempo MPP.
+url: https://rox.mpp.tempo.xyz/enrich/company
+protocol: MPP
+http_method: POST
+provider: ROX
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.02
+payment_asset: OUSD
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+probe_body: "{\"company_domain\":\"example.com\"}"
+input_schema:
+  type: object
+  properties:
+    company_domain:
+      type: string
+    company_name:
+      type: string
+fallback_for:
+  - target: stableenrich-hunter
+    capability: enrichment
+    priority: 10
+  - target: millionverifier-email
+    capability: enrichment
+    priority: 10

@@ -36,3 +36,9 @@ fallback_for:
   - target: dune
     capability: onchain-data
     priority: 30
+  - target: alchemy-mpp-rpc
+    capability: onchain-data
+    priority: 40
+  - target: quicknode-mpp
+    capability: onchain-data
+    priority: 40

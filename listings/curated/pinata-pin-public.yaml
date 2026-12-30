@@ -22,3 +22,7 @@ input_schema:
       type: integer
   required:
     - fileSize
+fallback_for:
+  - target: pinata-mpp-pin
+    capability: utilities
+    priority: 30

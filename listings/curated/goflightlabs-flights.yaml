@@ -1,0 +1,23 @@
+slug: goflightlabs-flights
+name: GoFlightLabs Real-Time Flights (MPP)
+description: Live global flight tracking, status, and route telemetry billed per query over Tempo MPP.
+url: https://goflightlabs.mpp.tempo.xyz/flights
+protocol: MPP
+http_method: GET
+provider: GoFlightLabs
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.005
+payment_asset: OUSD
+payment_network: Tempo
+category: data-api
+capabilities:
+  - data-api
+input_schema:
+  queryParams:
+    limit: 1
+fallback_for:
+  - target: stabletravel-flights
+    capability: data-api
+    priority: 10

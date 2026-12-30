@@ -51,13 +51,14 @@ export async function probeEndpoint(url, {
   maxRedirects = 3,
   postFallback = false,
 } = {}) {
+  const normalizedMethod = String(method || 'GET').trim().toUpperCase()
   const empty = {
     httpStatus: null,
     responseTimeMs: null,
     errorMessage: null,
     finalUrl: url,
     redirectCount: 0,
-    methodUsed: method,
+    methodUsed: normalizedMethod,
     wwwAuthenticate: null,
     paymentRequired: null,
     responseBody: null,
@@ -77,7 +78,7 @@ export async function probeEndpoint(url, {
   }
 
   // ─── Primary probe ────────────────────────────────────────────────────
-  const primaryResult = await fetchWithRedirects(url, method, body, timeoutMs, followRedirects, maxRedirects)
+  const primaryResult = await fetchWithRedirects(url, normalizedMethod, body, timeoutMs, followRedirects, maxRedirects)
 
   if (primaryResult.errorMessage) {
     return {
@@ -103,7 +104,7 @@ export async function probeEndpoint(url, {
     errorMessage: null,
     finalUrl: primaryResult.finalUrl,
     redirectCount: primaryResult.redirectCount,
-    methodUsed: method,
+    methodUsed: normalizedMethod,
     wwwAuthenticate: primaryResult.wwwAuthenticate,
     paymentRequired: primaryResult.paymentRequired,
     responseBody: primaryResult.responseBody,
@@ -115,7 +116,7 @@ export async function probeEndpoint(url, {
   // Only try POST if: postFallback enabled, original method is GET,
   // and status is 405/400/200 (not 402, not 5xx)
   const shouldTryPost = postFallback &&
-    method === 'GET' &&
+    normalizedMethod === 'GET' &&
     [405, 400, 200].includes(primaryResult.httpStatus)
 
   if (shouldTryPost) {
@@ -250,19 +251,40 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
  */
 async function doFetch(url, method, body, timeoutMs) {
   const baseHeaders = { 'ngrok-skip-browser-warning': 'true' }
+  const upperMethod = String(method || 'GET').trim().toUpperCase()
 
-  if (method === 'POST') {
+  if (upperMethod === 'POST' || upperMethod === 'PUT') {
+    const start = Date.now()
+    const headers = {
+      ...baseHeaders,
+      'Content-Type': 'application/json',
+    }
+    if (upperMethod === 'POST') {
+      // Fresh per-attempt idempotency key for unpaid POST probes (required by Stripe-backed
+      // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
+      headers['Idempotency-Key'] = `402index-probe-${randomUUID()}`
+    }
+    const res = await fetch(url, {
+      method: upperMethod,
+      headers,
+      body: body ?? '{}',
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'manual',
+    })
+    return {
+      httpStatus: res.status,
+      responseTimeMs: Date.now() - start,
+      headers: res.headers,
+      text: () => res.text(),
+      hasBody: true,
+    }
+  }
+
+  if (upperMethod === 'DELETE') {
     const start = Date.now()
     const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        ...baseHeaders,
-        'Content-Type': 'application/json',
-        // Fresh per-attempt idempotency key for unpaid POST probes (required by Stripe-backed
-        // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
-        'Idempotency-Key': `402index-probe-${randomUUID()}`,
-      },
-      body,
+      method: 'DELETE',
+      headers: baseHeaders,
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'manual',
     })
