@@ -3,29 +3,31 @@ import { createGolemSettlement } from './golem.js';
 import { createGolemHttpSettlement } from './golem-http.js';
 import { createMockSettlement } from './mock.js';
 import { createX402Stub } from './x402.js';
+import { createZeroCogsSettlement } from './zero-cogs.js';
 
 // Rail-agnostic settlement. The adapter answers "how do I pay this"; the
 // route (routes/) answers "who quotes and where do I redeem". Adapter names
 // are open strings — real-money accounting keys off movesRealFunds, never
 // off a name.
 
-export type Rail = 'l402' | 'x402';
+export type Rail = 'l402' | 'x402' | 'reseller';
 
 export interface PaymentRequest {
   rail: Rail;
-  network: string;           // 'lightning' | 'eip155:8453' | …
-  asset: string;             // 'BTC' | ERC-20 contract address
+  network: string;           // 'lightning' | 'eip155:8453' | 'zero-cogs' | …
+  asset: string;             // 'BTC' | 'USD' | ERC-20 contract address
   amount: string;            // exact, smallest native unit, decimal string
   amountSats: number | null; // null on non-sat rails; every caller must decide
+  amountUsd?: number | null; // optional USD quote amount for non-sat / reseller rails
   payTo: string | null;
-  credential: string;        // macaroon | token — echoed on redemption
-  raw: string;               // bolt11 for l402; base64 accepts-entry for x402
+  credential: string;        // macaroon | token | wrapper slug — echoed on redemption
+  raw: string;               // bolt11 for l402; base64 accepts-entry for x402; canonical request JSON for reseller
   expiresAt: number | null;
 }
 
 export interface Settlement {
   proof: string;
-  proofKind: 'preimage' | 'txhash';
+  proofKind: 'preimage' | 'txhash' | 'zero-cogs';
   paidSats: number;          // 0 on a non-sat rail
   paidAmount: string;        // exact native smallest unit
   feeSats: number;
@@ -135,6 +137,7 @@ export function buildRegistry(config: {
   // the mock is a test double: reachable only by explicit pin, never by fallback
   registry.register(createMockSettlement(), { onlyWhenPinned: true });
   registry.register(createX402Stub());
+  registry.register(createZeroCogsSettlement());
   return registry;
 }
 

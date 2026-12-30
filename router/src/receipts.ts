@@ -16,7 +16,7 @@ import { toCapabilitySlug } from './quote.js';
 const HEX64_LOWER_RE = /^[0-9a-f]{64}$/;
 const HEX64_ANY_RE = /^[0-9a-fA-F]{64}$/;
 const SAFE_HEX_TXHASH_RE = /^0x[0-9a-fA-F]{64}$/;
-const SAFE_PUBLIC_REF_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const SAFE_PUBLIC_REF_RE = /^[A-Za-z0-9_.:-]{1,140}$/;
 const SECRET_REF_PREFIX_RE =
   /^(?:402r_|sk_live_|sk_test_|rk_live_|rk_test_|whsec_|lnbc|lntb|lnbcrt|preimage[:_-]|secret[:_-]|macaroon[:_-]|bearer[:_-])/i;
 const PRESERVED_REASON_RE = /^[a-z0-9_]{1,48}$/;
@@ -244,6 +244,7 @@ export function computeToolSchemaHash(params: {
   route: string | null | undefined;
   capabilities?: string[] | null;
   supplyTier?: string | null;
+  inputSchema?: Record<string, unknown> | null;
 }): string {
   const upperMethod = String(params.httpMethod || 'GET').trim().toUpperCase();
   const slugSet = new Set<string>();
@@ -262,7 +263,7 @@ export function computeToolSchemaHash(params: {
   const route =
     typeof params.route === 'string' && params.route.trim().length > 0 ? params.route.trim() : null;
 
-  const schemaDoc = {
+  const schemaDoc: Record<string, unknown> = {
     capabilities: sortedUniqueSlugs,
     http_method: upperMethod,
     request_shape: upperMethod === 'POST' ? 'openai_chat_completions_v1' : 'query_prompt_v1',
@@ -271,6 +272,9 @@ export function computeToolSchemaHash(params: {
     supply_tier: supplyTier,
     upstream: normalizeReceiptUpstream(params.upstream)
   };
+  if (params.inputSchema && typeof params.inputSchema === 'object' && !Array.isArray(params.inputSchema)) {
+    schemaDoc.input_schema = params.inputSchema;
+  }
   return createHash('sha256').update(canonicalJson(schemaDoc), 'utf8').digest('hex');
 }
 

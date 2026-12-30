@@ -1,7 +1,15 @@
 import type { PaymentRequest } from '../settlement/index.js';
 import type { Candidate } from '../quote.js';
+import type { ResolveDnsFn } from '../vendors/safe-fetch.js';
+import {
+  createVendorRegistry,
+  type UpstreamRateLimiter,
+  type VendorCache,
+  type VendorRegistry
+} from '../vendors/registry.js';
 import { createDirectL402Route } from './direct-l402.js';
 import { createL402SpaceRoute } from './l402space.js';
+import { createSaasResellerRoute } from './saas-reseller.js';
 
 // The route answers "who quotes the price, and where do I redeem"; the
 // adapter answers "how do I pay". Direct-L402 and gateway-L402 are two routes
@@ -11,6 +19,8 @@ export interface UpstreamRequest {
   url: string;
   method: string;
   body?: string;
+  rawInput?: string;
+  params?: Record<string, unknown>;
 }
 
 export interface RouteQuote {
@@ -19,6 +29,8 @@ export interface RouteQuote {
   redeemUrl: string;
   httpMethod: string;
   body?: string;
+  headers?: Record<string, string>;
+  inputSchema?: Record<string, unknown>;
   credentialKind: 'macaroon' | 'token';
 }
 
@@ -27,6 +39,15 @@ export interface RedeemJob {
   http_method: string;
   body: string | null;
   credential: string;
+  headers?: Record<string, string> | null;
+}
+
+export interface BuildRoutesOptions {
+  vendorRegistry?: VendorRegistry;
+  fetchImpl?: typeof fetch;
+  resolveDns?: ResolveDnsFn;
+  cache?: VendorCache;
+  rateLimiter?: UpstreamRateLimiter;
 }
 
 export interface Route {
@@ -36,16 +57,24 @@ export interface Route {
   redeem(job: RedeemJob, settlement: { proof: string }, opts: { timeoutMs: number; fetchImpl: typeof fetch }): Promise<Response>;
 }
 
-const FACTORIES: Record<string, () => Route> = {
-  'direct-l402': createDirectL402Route,
-  'l402space': createL402SpaceRoute
+const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
+  'direct-l402': () => createDirectL402Route(),
+  'l402space': () => createL402SpaceRoute(),
+  'saas-reseller': (opts) =>
+    createSaasResellerRoute({
+      registry: opts?.vendorRegistry ?? createVendorRegistry(),
+      fetchImpl: opts?.fetchImpl,
+      resolveDns: opts?.resolveDns,
+      cache: opts?.cache,
+      rateLimiter: opts?.rateLimiter
+    })
 };
 
-export function buildRoutes(order: string[]): Route[] {
+export function buildRoutes(order: string[], opts?: BuildRoutesOptions): Route[] {
   return order.map((name) => {
     const factory = FACTORIES[name];
     if (!factory) throw new Error(`unknown route "${name}" in ROUTER_ROUTE_ORDER`);
-    return factory();
+    return factory(opts);
   });
 }
 

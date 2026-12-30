@@ -10,7 +10,7 @@ import { fetchQuote } from '../quote.js';
 export function createL402SpaceRoute(): Route {
   return {
     name: 'l402space',
-    supports: () => true,
+    supports: (candidate: Candidate) => candidate.resaleTier?.toLowerCase() !== 'zero_cogs_public',
 
     async quote(candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
       const q = await fetchQuote(req.url, { method: req.method, body: req.body, fetchImpl: ctx.fetchImpl });

@@ -1231,6 +1231,62 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
     }
   })
 
+  it('validates, syncs, and skips claim-check for a curated manifest with resale_tier: zero_cogs_public and probe_status: unprobeable', async () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-curated-zero-cogs-')
+    writeFileSync(join(dir, 'sec-edgar-public.yaml'), [
+      'slug: sec-edgar-public',
+      'name: "SEC EDGAR Public Filings"',
+      'provider: "SEC EDGAR"',
+      'url: "https://data.sec.gov/api/xbrl/companyfacts/{cik}.json"',
+      'protocol: L402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: zero_cogs_public',
+      'probe_status: unprobeable',
+      'price_usd: 0.02',
+      'capabilities:',
+      '  - financial-filings',
+    ].join('\n'), 'utf8')
+
+    try {
+      const manifests = loadCuratedManifests(dir)
+      assert.equal(manifests.length, 1)
+      assert.equal(manifests[0].resale_tier, 'zero_cogs_public')
+      assert.equal(manifests[0].probe_status, 'unprobeable')
+
+      const syncRes = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      assert.equal(syncRes.synced, 1)
+
+      const serviceId = syncRes.servicesBySlug['sec-edgar-public']
+      assert.ok(serviceId)
+      const row = testDb.prepare('SELECT supply_tier, resale_tier, probe_status, price_usd FROM services WHERE id = ?').get(serviceId)
+      assert.equal(row.supply_tier, 'tier1_curated')
+      assert.equal(row.resale_tier, 'zero_cogs_public')
+      assert.equal(row.probe_status, 'unprobeable')
+      assert.equal(row.price_usd, 0.02)
+
+      let verifyCalls = 0
+      const verifyFn = async () => {
+        verifyCalls += 1
+        return { pass_score: 1, error: null }
+      }
+      const top10Res = await syncCuratedTop10({
+        database: testDb,
+        manifestsDir: dir,
+        runClaimCheck: true,
+        verifyFn,
+        perHostDelayMs: 0,
+      })
+      assert.equal(top10Res.claimChecks.ran, true)
+      assert.equal(top10Res.claimChecks.checked, 0)
+      assert.equal(top10Res.claimChecks.skippedUnprobeable, 1)
+      assert.equal(verifyCalls, 0)
+    } finally {
+      testDb.close()
+    }
+  })
+
   it('protects tier1_curated rows against sponge, l402directory, l402apps, and satring ON CONFLICT overwrites and uses exact token matching', async () => {
     db.exec('DELETE FROM fallback_edges; DELETE FROM endpoint_capabilities; DELETE FROM services;')
     const dir = makeTempDir('402index-curated-agg-guards-')

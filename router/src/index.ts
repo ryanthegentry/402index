@@ -18,6 +18,8 @@ import {
   type AdapterRegistry
 } from './settlement/index.js';
 import { buildRoutes } from './routes/index.js';
+import type { VendorRegistry } from './vendors/registry.js';
+import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
 import { createRegistration, type Registration } from './registration.js';
 import { registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
@@ -58,6 +60,8 @@ export interface RouterOverrides {
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
   receiptsRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  vendorRegistry?: VendorRegistry;
+  resolveDns?: ResolveDnsFn;
 }
 
 function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {
@@ -171,7 +175,11 @@ export function createRouterApp(
             void: async () => ({ status: 'unavailable' })
           }),
     registry: registryFor(config, overrides),
-    routes: buildRoutes(config.routeOrder),
+    routes: buildRoutes(config.routeOrder, {
+      vendorRegistry: overrides.vendorRegistry,
+      fetchImpl: overrides.fetchImpl,
+      resolveDns: overrides.resolveDns
+    }),
     fetchImpl: overrides.fetchImpl ?? fetch,
     btcUsd: overrides.btcUsd ?? (() => btcUsdRate()),
     redeemTimeoutMs: overrides.redeemTimeoutMs,
