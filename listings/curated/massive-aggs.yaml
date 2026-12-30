@@ -1,0 +1,27 @@
+slug: massive-aggs
+name: Massive Aggregate Price Bars
+description: Historical OHLCV aggregate bars for US equities across custom date ranges over x402.
+url: https://agent.massive.com/v2/aggs/ticker/AAPL/range/1/day/2025-01-01/2025-01-10
+protocol: x402
+http_method: GET
+provider: Massive
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.01
+payment_asset: USDC
+payment_network: Base
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    adjusted:
+      type: boolean
+    sort:
+      type: string
+fallback_for:
+  - target: financial-datasets-prices
+    capability: finance-pricing
+    priority: 10

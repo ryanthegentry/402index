@@ -22,6 +22,7 @@
 // still watching them.
 import { probeEndpoint } from '../services/probe-endpoint.js'
 import { ACTIVE, QUARANTINE_ENABLED, recordQuarantineEvent } from '../services/visibility.js'
+import { resolveProbeUrl, resolveProbeBody } from './probe-resolve.js'
 
 export const SAMPLE = 5
 export const ENTER = 3
@@ -73,8 +74,13 @@ export async function evaluateQuarantine(database, { probe = defaultProbe, minGa
     HAVING COUNT(*) >= ${MIN_ROWS} AND SUM(health_status = 'healthy') = 0 AND SUM(health_status = 'down') * 2 >= COUNT(*)
   `).all().map(r => r.hostname).filter(h => !known.has(h))
 
+  const serviceCols = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+  const hasInputSchema = serviceCols.has('input_schema')
+  const hasProbeStatus = serviceCols.has('probe_status')
+  const sampleCols = hasInputSchema ? 'url, http_method, probe_body, input_schema' : 'url, http_method, probe_body'
+  const probeStatusFilter = hasProbeStatus ? " AND (probe_status = 'probeable' OR probe_status IS NULL)" : ''
   const sampleRows = database.prepare(
-    `SELECT url, http_method, probe_body FROM services WHERE hostname = ? AND ${ACTIVE} ORDER BY random() LIMIT ${SAMPLE}`
+    `SELECT ${sampleCols} FROM services WHERE hostname = ? AND ${ACTIVE}${probeStatusFilter} ORDER BY random() LIMIT ${SAMPLE}`
   )
   const activeRows = database.prepare(`SELECT COUNT(*) AS c FROM services WHERE hostname = ? AND ${ACTIVE}`)
   const write = database.prepare(`
@@ -105,10 +111,13 @@ export async function evaluateQuarantine(database, { probe = defaultProbe, minGa
   // first run found 386 candidate hosts, and probing them one by one held the sweep ~20 min.
   // A host's own probes stay sequential. State writes are synchronous, so workers never interleave.
   async function evaluateHost(host) {
-    const targets = [{ url: `https://${host.hostname}/`, http_method: 'GET', probe_body: null }, ...sampleRows.all(host.hostname)]
+    const targets = [{ url: `https://${host.hostname}/`, http_method: 'GET', probe_body: null, input_schema: null }, ...sampleRows.all(host.hostname)]
     const statuses = []
     for (const t of targets) {
-      try { statuses.push(await probe(t.url, t.http_method, t.probe_body)) } catch { statuses.push(null) }
+      const resolvedUrl = resolveProbeUrl(t.url, t.input_schema)
+      const isPost = (t.http_method || '').toUpperCase() === 'POST'
+      const resolvedBody = isPost ? resolveProbeBody(t.probe_body, t.input_schema) : t.probe_body
+      try { statuses.push(await probe(resolvedUrl, t.http_method, resolvedBody)) } catch { statuses.push(null) }
     }
     summary.evaluated++
     const fails = !statuses.some(ok)

@@ -1,0 +1,21 @@
+slug: blockrun-polymarket
+name: BlockRun Polymarket Markets
+description: Live Polymarket prediction market listings, odds, liquidity, and metadata over x402.
+url: https://blockrun.ai/api/v1/pm/polymarket/markets
+protocol: x402
+http_method: GET
+provider: BlockRun
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.0085
+payment_asset: USDC
+payment_network: Base
+category: prediction-markets
+capabilities:
+  - prediction-markets
+input_schema:
+  type: object
+  properties:
+    limit:
+      type: integer

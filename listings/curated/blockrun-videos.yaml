@@ -1,0 +1,26 @@
+slug: blockrun-videos
+name: BlockRun Video Generation
+description: Pay-per-clip AI video synthesis API for autonomous agents over x402.
+url: https://blockrun.ai/api/v1/videos/generations
+protocol: x402
+http_method: POST
+provider: BlockRun
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.402
+payment_asset: USDC
+payment_network: Base
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"prompt\":\"ocean waves\"}"
+input_schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+    model:
+      type: string
+  required:
+    - prompt

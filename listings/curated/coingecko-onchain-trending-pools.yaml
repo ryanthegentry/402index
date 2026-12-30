@@ -1,0 +1,28 @@
+slug: coingecko-onchain-trending-pools
+name: CoinGecko Onchain Trending Pools
+description: Trending DEX liquidity pools by volume and transaction activity on Ethereum via CoinGecko x402.
+url: https://pro-api.coingecko.com/api/v3/x402/onchain/networks/eth/trending_pools
+protocol: x402
+http_method: GET
+provider: CoinGecko
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.005
+payment_asset: USDC
+payment_network: Base
+category: onchain-data
+capabilities:
+  - onchain-data
+input_schema:
+  type: object
+  properties:
+    duration:
+      type: string
+fallback_for:
+  - target: nansen-smart-money-netflow
+    capability: onchain-data
+    priority: 10
+  - target: nansen-smart-money-dex-trades
+    capability: onchain-data
+    priority: 20

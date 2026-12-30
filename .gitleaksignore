@@ -10,3 +10,6 @@ f2a040e64d6482a6643975f761d22fc8460e525e:reports/l402-discovery-2026-03-05.json:
 # the endpoint). Neutralized in the following commit; this fingerprint covers the
 # original capture in branch history.
 594424e642a94f74e9bf799d99c5146b237abb69:router/test/fixtures/direct-l402-token.json:generic-api-key:13
+# 2026-12-30 Wave 2A curated manifest: public Ethereum WETH ERC-20 contract address
+# (0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2) in Nansen probe_body, not a credential.
+c08428085c3f2a62d733744557665cd007eb2ce7:listings/curated/nansen-tgm-flows.yaml:generic-api-key:18

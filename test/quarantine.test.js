@@ -73,6 +73,99 @@ describe('evaluateQuarantine state machine', () => {
     const r = await evaluateQuarantine(db, { minGapMinutes: 0, probe: always(530) })
     assert.equal(r.evaluated, 0)
   })
+
+  it('skips probe_status=unprobeable rows and resolves input_schema pathParams, queryParams, and POST body before probing', async () => {
+    const richDb = new Database(':memory:')
+    richDb.exec(`CREATE TABLE services (
+      id TEXT PRIMARY KEY,
+      url TEXT,
+      hostname TEXT,
+      http_method TEXT,
+      probe_body TEXT,
+      input_schema TEXT,
+      probe_status TEXT DEFAULT 'probeable',
+      status TEXT DEFAULT 'active',
+      provider_deleted INTEGER DEFAULT 0,
+      health_status TEXT DEFAULT 'unknown'
+    )`)
+    ensureQuarantineSchema(richDb)
+
+    const host = 'curated-multi.example'
+    const ins = richDb.prepare(`
+      INSERT INTO services (id, url, hostname, http_method, probe_body, input_schema, probe_status, health_status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'down')
+    `)
+    // 1 unprobeable + 4 probeable = 5 active rows (>= MIN_ROWS = 5), SAMPLE = 5 -> all 4 probeable rows sampled deterministically
+    ins.run('m-unprobe', `https://${host}/v1/unprobeable`, host, 'POST', null, null, 'unprobeable')
+    ins.run(
+      'm-path-query',
+      `https://${host}/v1/tickers/{ticker}`,
+      host,
+      'GET',
+      null,
+      JSON.stringify({ pathParams: { ticker: 'AAPL' }, queryParams: { limit: 5 } }),
+      'probeable'
+    )
+    ins.run(
+      'm-query',
+      `https://${host}/v1/search`,
+      host,
+      'GET',
+      null,
+      JSON.stringify({ queryParams: { q: 'bitcoin' } }),
+      null
+    )
+    ins.run(
+      'm-post-schema',
+      `https://${host}/v1/analyze`,
+      host,
+      'POST',
+      null,
+      JSON.stringify({ bodyType: 'json', body: { symbol: 'BTC' } }),
+      'probeable'
+    )
+    ins.run(
+      'm-post-explicit',
+      `https://${host}/v1/explicit`,
+      host,
+      'POST',
+      '{"explicit":true}',
+      JSON.stringify({ bodyType: 'json', body: { ignored: true } }),
+      'probeable'
+    )
+
+    const calls = []
+    try {
+      await evaluateQuarantine(richDb, {
+        minGapMinutes: 0,
+        probe: async (url, method, body) => {
+          calls.push({ url, method, body })
+          return 402
+        },
+      })
+    } finally {
+      richDb.close()
+    }
+
+    assert.equal(calls.length, 5, `Expected apex + 4 probeable rows (skipping unprobeable), got ${calls.length}`)
+    assert.ok(!calls.some(c => c.url.includes('/v1/unprobeable')), 'unprobeable row must be skipped')
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/tickers/AAPL?limit=5` && c.method === 'GET'),
+      `Expected resolved pathParams+queryParams URL, got: ${JSON.stringify(calls)}`
+    )
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/search?q=bitcoin` && c.method === 'GET'),
+      `Expected resolved queryParams URL, got: ${JSON.stringify(calls)}`
+    )
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/analyze` && c.method === 'POST' && c.body === '{"symbol":"BTC"}'),
+      `Expected resolved input_schema.body for POST, got: ${JSON.stringify(calls)}`
+    )
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/explicit` && c.method === 'POST' && c.body === '{"explicit":true}'),
+      `Expected explicit probe_body precedence for POST, got: ${JSON.stringify(calls)}`
+    )
+  })
 })
 
 describe('quarantined rows leave counts and lists but keep their page', () => {
