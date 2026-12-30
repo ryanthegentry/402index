@@ -794,6 +794,155 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/admin/backup/status': {
+      get: {
+        summary: 'Get sanitized restic backup status (admin only)',
+        operationId: 'adminGetBackupStatus',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          '200': {
+            description: 'Current backup telemetry summary',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                backup: { $ref: '#/components/schemas/PublicBackupStatus' },
+              },
+            } } },
+          },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '503': { description: 'Admin auth not configured' },
+        },
+      },
+    },
+
+    '/api/v1/admin/loss-ledger': {
+      get: {
+        summary: 'Get mirrored router_outcomes loss ledger aggregates and signed Merkle receipt root (admin only)',
+        operationId: 'adminGetLossLedger',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'days', in: 'query', schema: { type: 'string' }, description: 'Lookback window in days (1..365) or "all" (default: all-time)' },
+        ],
+        responses: {
+          '200': {
+            description: 'Aggregated loss ledger and Merkle receipt status',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                window_days: { type: ['integer', 'null'] },
+                summary: { $ref: '#/components/schemas/LossLedgerSummary' },
+                sync: { $ref: '#/components/schemas/LossLedgerSync' },
+                by_route: { type: 'array', items: { $ref: '#/components/schemas/LossLedgerRouteRow' } },
+                by_service: { type: 'array', items: { $ref: '#/components/schemas/LossLedgerServiceRow' } },
+                receipts: { $ref: '#/components/schemas/MerkleReceiptsSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid days parameter' },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '503': { description: 'Admin auth not configured' },
+        },
+      },
+    },
+
+    '/api/v1/admin/kill-switch': {
+      get: {
+        summary: 'List instant router kill switches via private mesh (admin only)',
+        operationId: 'adminListKillSwitches',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'include_inactive', in: 'query', schema: { type: 'string', enum: ['true', 'false'] }, description: 'Include inactive kill switch records' },
+        ],
+        responses: {
+          '200': {
+            description: 'Kill switches currently recorded by router',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                kill_switches: { type: 'array', items: { $ref: '#/components/schemas/KillSwitchRecord' } },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid include_inactive query parameter' },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '502': { description: 'Upstream router error or invalid response' },
+          '503': { description: 'Admin auth or router internal mesh not configured' },
+          '504': { description: 'Router request timed out' },
+        },
+      },
+      post: {
+        summary: 'Activate or deactivate an instant router kill switch (admin only)',
+        operationId: 'adminSetKillSwitch',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['scope', 'active'],
+            properties: {
+              scope: { type: 'string', description: 'Kill switch scope: "*", "principal:<p>", or "vk:<id>"' },
+              active: { type: 'boolean', description: 'Whether the kill switch is active' },
+              reason: { type: ['string', 'null'], maxLength: 500, description: 'Optional operator reason (<= 500 chars)' },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Kill switch state updated',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                kill_switch: { $ref: '#/components/schemas/KillSwitchRecord' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid kill switch payload' },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '502': { description: 'Upstream router error or invalid response' },
+          '503': { description: 'Admin auth or router internal mesh not configured' },
+          '504': { description: 'Router request timed out' },
+        },
+      },
+    },
+
+    '/api/v1/admin/janitor/batches': {
+      get: {
+        summary: 'List read-only janitor undo log batch metadata summaries (admin only)',
+        operationId: 'adminListJanitorBatches',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Maximum batches to return (clamped to [1, 200])' },
+        ],
+        responses: {
+          '200': {
+            description: 'Recent janitor undo batch metadata summaries',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                batches: { type: 'array', items: { $ref: '#/components/schemas/JanitorUndoBatch' } },
+                total: { type: 'integer' },
+                limit: { type: 'integer' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid limit parameter or symlinked undo directory' },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '500': { description: 'Failed to inspect undo log directory' },
+          '503': { description: 'Admin auth not configured' },
+        },
+      },
+    },
+
     '/api/v1/admin/backup': {
       post: {
         summary: 'Trigger an immediate SQLite restic backup (admin only)',
@@ -1391,6 +1540,113 @@ export const openapiSpec = {
           backed_off: { type: 'integer' },
           sources: { type: 'array', items: { $ref: '#/components/schemas/AggregatorHealth' } },
           error: { type: ['string', 'null'] },
+        },
+      },
+      PublicBackupStatus: {
+        type: 'object',
+        properties: {
+          enabled: { type: 'boolean' },
+          in_progress: { type: 'boolean' },
+          last_success_at: { type: ['string', 'null'], format: 'date-time' },
+          age_hours: { type: ['number', 'null'] },
+          stale: { type: 'boolean' },
+          last_lock_ms: { type: ['integer', 'null'] },
+          last_bytes: { type: ['integer', 'null'] },
+          last_snapshot_id: { type: ['string', 'null'] },
+          last_error: { type: ['string', 'null'] },
+          consecutive_failures: { type: 'integer' },
+          last_verify_at: { type: ['string', 'null'], format: 'date-time' },
+          last_verify_ok: { type: ['boolean', 'null'] },
+        },
+      },
+      LossLedgerSummary: {
+        type: 'object',
+        properties: {
+          total_outcomes: { type: 'integer' },
+          delivered_count: { type: 'integer' },
+          failed_count: { type: 'integer' },
+          settled_usd: { type: 'number' },
+          settled_sats: { type: 'integer' },
+          absorbed_loss_sats: { type: 'integer' },
+          loss_rate: { type: 'number' },
+        },
+      },
+      LossLedgerSync: {
+        type: 'object',
+        properties: {
+          since_seq: { type: 'integer' },
+          last_synced_at: { type: ['string', 'null'] },
+        },
+      },
+      LossLedgerRouteRow: {
+        type: 'object',
+        properties: {
+          route: { type: 'string' },
+          total: { type: 'integer' },
+          delivered: { type: 'integer' },
+          failed: { type: 'integer' },
+          loss_sats: { type: 'integer' },
+          settled_sats: { type: 'integer' },
+          settled_usd: { type: 'number' },
+        },
+      },
+      LossLedgerServiceRow: {
+        type: 'object',
+        properties: {
+          service_id: { type: 'string' },
+          service_name: { type: ['string', 'null'] },
+          total: { type: 'integer' },
+          delivered: { type: 'integer' },
+          failed: { type: 'integer' },
+          loss_sats: { type: 'integer' },
+          settled_sats: { type: 'integer' },
+          settled_usd: { type: 'number' },
+        },
+      },
+      MerkleReceiptsSummary: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', enum: ['active', 'disabled', 'unconfigured', 'degraded'] },
+          enabled: { type: 'boolean' },
+          degraded: { type: 'boolean' },
+          error: { type: ['string', 'null'] },
+          count: { type: 'integer' },
+          latest_seq: { type: ['integer', 'null'] },
+          tree_root: { type: ['string', 'null'] },
+          public_key_id: { type: ['string', 'null'] },
+          recent_receipts: { type: 'array', items: { type: 'object' } },
+        },
+      },
+      KillSwitchRecord: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string' },
+          active: { type: 'boolean' },
+          reason: { type: ['string', 'null'] },
+          actor: { type: ['string', 'null'] },
+          updated_at_ms: { type: 'integer' },
+        },
+      },
+      JanitorUndoBatch: {
+        type: 'object',
+        properties: {
+          batch_id: { type: 'string' },
+          state: { type: 'string' },
+          kind: { type: ['string', 'null'] },
+          mode: { type: ['string', 'null'] },
+          created_at: { type: ['string', 'null'] },
+          committed_at: { type: ['string', 'null'] },
+          rolled_back_at: { type: ['string', 'null'] },
+          aborted_at: { type: ['string', 'null'] },
+          abort_reason: { type: ['string', 'null'] },
+          mutation_counts: {
+            type: 'object',
+            properties: {
+              services: { type: 'integer' },
+              endpoint_capabilities: { type: 'integer' },
+              fallback_edges: { type: 'integer' },
+            },
+          },
         },
       },
       JanitorProposal: {
