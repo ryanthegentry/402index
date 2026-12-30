@@ -31,6 +31,7 @@ export interface RouteQuote {
   body?: string;
   headers?: Record<string, string>;
   inputSchema?: Record<string, unknown>;
+  wrapperParams?: Record<string, unknown>;
   credentialKind: 'macaroon' | 'token';
 }
 
@@ -40,6 +41,7 @@ export interface RedeemJob {
   body: string | null;
   credential: string;
   headers?: Record<string, string> | null;
+  wrapper_params?: Record<string, unknown> | null;
 }
 
 export interface BuildRoutesOptions {

@@ -119,6 +119,7 @@ interface JobMaterial {
   httpMethod: string;
   body: string | null;
   headers: Record<string, string> | null;
+  wrapperParams?: Record<string, unknown> | null;
   candidatesConsidered: number;
   paymentIntentId: string;
   stageTimings: Record<string, number>;
@@ -228,6 +229,36 @@ function parseStoredHeaders(raw: string | null | undefined): Record<string, stri
     return null;
   }
   return null;
+}
+
+function parseStoredWrapperParams(raw: string | null | undefined): Record<string, unknown> | null {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function shouldDegradeOnRedeemError(err: unknown): boolean {
+  if (!(err instanceof VendorError)) return true;
+  if (err.code === 'VALIDATION_ERROR' || err.code === 'RATE_LIMITED') {
+    return false;
+  }
+  if (
+    err.code === 'UPSTREAM_HTTP_ERROR' &&
+    typeof err.status === 'number' &&
+    err.status >= 400 &&
+    err.status < 500 &&
+    err.status !== 429
+  ) {
+    return false;
+  }
+  return true;
 }
 
 // clientInfo-derived identity is a dev-mode convenience only. It is
@@ -451,6 +482,7 @@ async function prepareJob(
           httpMethod: quote.httpMethod,
           body: quote.body ?? null,
           headers: quote.headers ?? null,
+          wrapperParams: quote.wrapperParams ?? null,
           candidatesConsidered: candidates.length,
           stageTimings: stages,
           candidateCapabilities: candidate.capabilities ?? [],
@@ -609,8 +641,8 @@ async function handleColdCall(
            (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
             route, rail, network, btc_usd, stage_timings,
             vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
-            asset, amount, amount_usd, headers_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            asset, amount, amount_usd, headers_json, wrapper_params_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -624,7 +656,8 @@ async function handleColdCall(
         m.asset,
         m.amount,
         m.amountUsd,
-        m.headers ? JSON.stringify(m.headers) : null
+        m.headers ? JSON.stringify(m.headers) : null,
+        m.wrapperParams ? JSON.stringify(m.wrapperParams) : null
       );
     blob = mintState(deps.config.stateKeyHex, payload);
   } catch (err) {
@@ -737,7 +770,7 @@ async function handleRetry(
       `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
               route, rail, network, btc_usd, stage_timings, created_at,
               vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
-              asset, amount, amount_usd, headers_json
+              asset, amount, amount_usd, headers_json, wrapper_params_json
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -750,7 +783,7 @@ async function handleRetry(
         candidate_capabilities: string | null; candidate_supply_tier: string | null;
         tool_schema_hash: string | null;
         asset: string | null; amount: string | null; amount_usd: number | null;
-        headers_json: string | null;
+        headers_json: string | null; wrapper_params_json: string | null;
       }
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
@@ -846,6 +879,7 @@ async function handleRetry(
       httpMethod: job.http_method,
       body: job.body,
       headers: parseStoredHeaders(job.headers_json),
+      wrapperParams: parseStoredWrapperParams(job.wrapper_params_json),
       candidatesConsidered: job.candidates_considered,
       paymentIntentId: payload.paymentIntentId,
       stageTimings: stages,
@@ -989,6 +1023,7 @@ async function executeJob(
     const route = deps.routes.find((r) => r.name === m.route);
     let text: string | undefined;
     let failure: string | undefined;
+    let degradeCandidate = true;
     t = Date.now();
     if (!route) {
       failure = `route "${m.route}" is not configured`;
@@ -1000,7 +1035,8 @@ async function executeJob(
             http_method: m.httpMethod,
             body: m.body,
             credential: m.credential,
-            headers: m.headers
+            headers: m.headers,
+            wrapper_params: m.wrapperParams ?? null
           },
           { proof: settlement.proof },
           { timeoutMs: deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS, fetchImpl: deps.fetchImpl }
@@ -1011,6 +1047,7 @@ async function executeJob(
           text = await upstreamRes.text();
         }
       } catch (err) {
+        degradeCandidate = shouldDegradeOnRedeemError(err);
         failure = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
       }
     }
@@ -1018,9 +1055,11 @@ async function executeJob(
 
     if (failure || text === undefined) {
       await safeVoid(deps.billing, m.paymentIntentId);
-      deps.routerDb
-        .prepare('INSERT OR REPLACE INTO degraded_candidates (service_id, route, reason) VALUES (?, ?, ?)')
-        .run(m.serviceId, m.route, failure ?? 'unknown');
+      if (degradeCandidate) {
+        deps.routerDb
+          .prepare('INSERT OR REPLACE INTO degraded_candidates (service_id, route, reason) VALUES (?, ?, ?)')
+          .run(m.serviceId, m.route, failure ?? 'unknown');
+      }
       let failedReceiptSummary: AppendedReceiptSummary | null = null;
       if (ledgerId !== null) {
         failedReceiptSummary = deps.ledger.recordDelivery(ledgerId, {
@@ -1041,10 +1080,12 @@ async function executeJob(
       });
       reservationFinalized = true;
       const failText =
-        `UPSTREAM_FAILED (${failure}) — card hold ${m.paymentIntentId} was voided and you were charged $0. ` +
-        (credentialId !== null
-          ? 'The candidate was marked degraded; the paid credential is retained for retry.'
-          : 'The candidate was marked degraded.');
+        `UPSTREAM_FAILED (${failure}) — card hold ${m.paymentIntentId} was voided and you were charged $0.` +
+        (degradeCandidate
+          ? credentialId !== null
+            ? ' The candidate was marked degraded; the paid credential is retained for retry.'
+            : ' The candidate was marked degraded.'
+          : '');
       return {
         content: [{ type: 'text' as const, text: failText }],
         isError: true,

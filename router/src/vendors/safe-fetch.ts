@@ -243,15 +243,23 @@ const defaultResolveDns: ResolveDnsFn = async (hostname: string) => {
 };
 
 /**
- * Validates a constructed or redirected upstream URL against the registered base URL's
- * exact origin, scheme, userinfo, hostname, and live DNS resolution.
+ * Validates a constructed or redirected upstream URL against one or more registered
+ * base URLs' exact origin, scheme, userinfo, hostname, and live DNS resolution.
  */
 export async function validateUpstreamUrl(
   rawUrl: string,
-  baseUrl: string | URL,
+  baseUrl: string | URL | readonly (string | URL)[],
   opts?: { resolveDns?: ResolveDnsFn }
 ): Promise<URL> {
-  const base = baseUrl instanceof URL ? validateBaseUrl(baseUrl.toString()) : validateBaseUrl(baseUrl);
+  const baseList = Array.isArray(baseUrl) ? baseUrl : [baseUrl];
+  if (baseList.length === 0) {
+    throw new VendorError('SSRF_BLOCKED', 'Upstream base URL allowlist must not be empty');
+  }
+  const allowedOrigins = new Set<string>();
+  for (const entry of baseList) {
+    const validatedBase = entry instanceof URL ? validateBaseUrl(entry.toString()) : validateBaseUrl(entry);
+    allowedOrigins.add(validatedBase.origin);
+  }
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new VendorError('SSRF_BLOCKED', 'Upstream request URL must be a non-empty string');
   }
@@ -267,7 +275,7 @@ export async function validateUpstreamUrl(
   if (parsed.username || parsed.password) {
     throw new VendorError('SSRF_BLOCKED', 'Upstream request URL must not contain userinfo');
   }
-  if (parsed.origin !== base.origin) {
+  if (!allowedOrigins.has(parsed.origin)) {
     throw new VendorError('SSRF_BLOCKED', 'Upstream request URL origin does not match registered base URL');
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '');

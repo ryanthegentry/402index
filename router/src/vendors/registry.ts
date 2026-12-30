@@ -83,6 +83,7 @@ export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown> {
   description?: string;
   capability: CanonicalCapability;
   upstreamBaseUrl: string;
+  allowedBaseUrls?: readonly string[];
   httpMethod: 'GET' | 'POST' | 'PUT' | 'DELETE';
   paramsSchema: z.ZodType<TParams>;
   inputSchema: Record<string, unknown>;
@@ -95,7 +96,7 @@ export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown> {
   maxRedirects?: number;
   timeoutMs?: number;
   buildRequest: (params: TParams) => BuiltUpstreamRequest;
-  parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string) => TResult;
+  parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string, params?: TParams) => TResult;
 }
 
 export interface VendorRegistry {
@@ -159,6 +160,24 @@ function validateWrapperSpec(spec: unknown): asserts spec is ZeroCogsWrapperSpec
 
   // Validates https:, no userinfo, non-empty non-local/internal host, no private/reserved IP literals
   validateBaseUrl(String(s.upstreamBaseUrl ?? ''));
+
+  if (s.allowedBaseUrls !== undefined) {
+    if (!Array.isArray(s.allowedBaseUrls) || s.allowedBaseUrls.length === 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": allowedBaseUrls must be a non-empty array of strings`
+      );
+    }
+    for (const entry of s.allowedBaseUrls) {
+      if (typeof entry !== 'string' || entry.trim().length === 0) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": every allowedBaseUrls entry must be a non-empty string`
+        );
+      }
+      validateBaseUrl(entry);
+    }
+  }
 
   if (!s.paramsSchema || typeof (s.paramsSchema as { safeParse?: unknown }).safeParse !== 'function') {
     throw new VendorError(
@@ -398,6 +417,7 @@ export function buildCacheKey(params: {
   method: string;
   url: string;
   body?: string | null;
+  params?: unknown;
 }): string {
   const parsed = new URL(params.url);
   parsed.hash = '';
@@ -417,6 +437,16 @@ export function buildCacheKey(params: {
     } catch {
       canonicalBody = params.body;
     }
+  }
+
+  if (params.params !== undefined) {
+    return JSON.stringify([
+      params.slug,
+      params.method.toUpperCase(),
+      normalizedUrl,
+      canonicalBody,
+      canonicalJson(params.params)
+    ]);
   }
 
   return JSON.stringify([params.slug, params.method.toUpperCase(), normalizedUrl, canonicalBody]);
