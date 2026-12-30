@@ -123,7 +123,7 @@ describe('src/ops/decide.js — module isolation & taxonomy constants', () => {
         }
       )
       const parsed = JSON.parse(out.trim())
-      assert.equal(parsed.caps, 16)
+      assert.equal(parsed.caps, 30)
       assert.equal(parsed.model, 'gemini-2.5-flash-lite')
       assert.equal(existsSync(sentinelDbPath), false, 'importing decide.js must not open/create DB_PATH')
     } finally {
@@ -133,7 +133,44 @@ describe('src/ops/decide.js — module isolation & taxonomy constants', () => {
 
   it('exports frozen taxonomy and pricing constants aligned with normalizeCapabilitySlug', () => {
     assert.equal(Object.isFrozen(CANONICAL_CAPABILITIES), true)
-    assert.equal(CANONICAL_CAPABILITIES.length, 16)
+    assert.equal(CANONICAL_CAPABILITIES.length, 30)
+    assert.equal(new Set(CANONICAL_CAPABILITIES).size, 30)
+    const expectedOriginal16 = [
+      'web-search',
+      'web-scraping',
+      'cloud-browser',
+      'financial-filings',
+      'onchain-data',
+      'agent-email',
+      'voice-speech',
+      'media-gen',
+      'code-sandbox',
+      'enrichment',
+      'doc-parse',
+      'compliance-kyb',
+      'ai-inference',
+      'finance-pricing',
+      'data-api',
+      'utilities',
+    ]
+    const expectedNew14 = [
+      'weather-geo',
+      'protocol-tooling',
+      'token-security',
+      'compliance-payments',
+      'domain-intel',
+      'fact-verification',
+      'web-seo-audit',
+      'ai-security',
+      'compliance-sanctions',
+      'social-news',
+      'web-monitoring',
+      'text-nlp',
+      'sms-phone',
+      'prediction-markets',
+    ]
+    assert.deepEqual(CANONICAL_CAPABILITIES.slice(0, 16), expectedOriginal16)
+    assert.deepEqual(CANONICAL_CAPABILITIES.slice(16), expectedNew14)
     assert.equal(CANONICAL_CAPABILITIES.includes('web-scraping'), true)
     assert.equal(CANONICAL_CAPABILITIES.includes('web-scrape'), false)
     for (const slug of CANONICAL_CAPABILITIES) {

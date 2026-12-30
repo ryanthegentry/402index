@@ -179,4 +179,52 @@ describe('Group RL5 — hourly query rate limit returns 429 at configured thresh
     )
     assert.equal(res.headers.get('retry-after'), '3600', 'Retry-After header should be 3600')
   })
+
+  it('RL6: ?search= alias triggers hourly and per-minute query rate limits, ?q=*&search=foo bypasses, and array params do not crash', async () => {
+    const searchIp = '10.10.5.2'
+    const opts = { headers: { 'x-forwarded-for': searchIp } }
+
+    for (let i = 1; i <= 3; i++) {
+      const res = await fetch(`${rl5Base}/?search=foo`, opts)
+      assert.notEqual(res.status, 429, `search request ${i} should not be rate-limited`)
+    }
+    const blocked = await fetch(`${rl5Base}/?search=foo`, opts)
+    assert.equal(blocked.status, 429, '4th ?search=foo request must trigger 429')
+
+    // Canonical q=* takes precedence over search=foo and bypasses rate limiters
+    const starIp = '10.10.5.3'
+    for (let i = 1; i <= 5; i++) {
+      const res = await fetch(`${rl5Base}/?q=*&search=foo`, { headers: { 'x-forwarded-for': starIp } })
+      assert.equal(res.status, 200, `?q=*&search=foo request ${i} must bypass query limiters`)
+    }
+
+    // Repeated Express 5 array params (?search=a&search=b) do not crash and still count toward limit
+    const arrIp = '10.10.5.4'
+    for (let i = 1; i <= 3; i++) {
+      const res = await fetch(`${rl5Base}/?search=a&search=b`, { headers: { 'x-forwarded-for': arrIp } })
+      assert.equal(res.status, 200, `array search request ${i} should succeed`)
+    }
+    const arrBlocked = await fetch(`${rl5Base}/?search=a&search=b`, { headers: { 'x-forwarded-for': arrIp } })
+    assert.equal(arrBlocked.status, 429, '4th ?search=a&search=b request must trigger 429')
+  })
+
+  it('RL7: ?search= alias triggers per-minute query rate limiter', async () => {
+    const prevMin = process.env.QUERY_RATE_LIMIT_PER_MIN
+    const prevHour = process.env.QUERY_RATE_LIMIT_PER_HOUR
+    process.env.QUERY_RATE_LIMIT_PER_MIN = '2'
+    process.env.QUERY_RATE_LIMIT_PER_HOUR = '100'
+    try {
+      const ip = '10.10.5.5'
+      const opts = { headers: { 'x-forwarded-for': ip } }
+      assert.equal((await fetch(`${rl5Base}/?search=bar`, opts)).status, 200)
+      assert.equal((await fetch(`${rl5Base}/?search=bar`, opts)).status, 200)
+      const res = await fetch(`${rl5Base}/?search=bar`, opts)
+      assert.equal(res.status, 429, '3rd ?search=bar within minute must trigger per-minute 429')
+      const body = await res.json()
+      assert.equal(body.retry_after, 60)
+    } finally {
+      process.env.QUERY_RATE_LIMIT_PER_MIN = prevMin
+      process.env.QUERY_RATE_LIMIT_PER_HOUR = prevHour
+    }
+  })
 })

@@ -10,9 +10,14 @@ const v2Routes = Router()
 
 v2Routes.get('/discover', async (req, res) => {
   try {
+    const rawQ = scalarParam(req.query.q)
+    const rawSearch = scalarParam(req.query.search)
+    const q = (rawQ !== undefined && rawQ.trim() !== '')
+      ? rawQ
+      : (rawSearch !== undefined && rawSearch.trim() !== '' ? rawSearch : undefined)
     const result = await discoverServicesV2({
       db,
-      q: scalarParam(req.query.q),
+      q,
       capability: scalarParam(req.query.capability),
       protocol: scalarParam(req.query.protocol),
       maxPriceUsd: scalarParam(req.query.max_price_usd),

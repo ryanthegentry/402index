@@ -25,6 +25,20 @@ export const CANONICAL_CAPABILITIES = Object.freeze([
   'finance-pricing',
   'data-api',
   'utilities',
+  'weather-geo',
+  'protocol-tooling',
+  'token-security',
+  'compliance-payments',
+  'domain-intel',
+  'fact-verification',
+  'web-seo-audit',
+  'ai-security',
+  'compliance-sanctions',
+  'social-news',
+  'web-monitoring',
+  'text-nlp',
+  'sms-phone',
+  'prediction-markets',
 ])
 
 export const MAX_CAPABILITIES_PER_ENDPOINT = 3

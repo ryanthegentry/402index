@@ -269,6 +269,7 @@ describe('health checker service filter (regression guard)', () => {
         probe_status TEXT DEFAULT 'probeable',
         source TEXT DEFAULT 'test',
         domain_verified INTEGER DEFAULT 0,
+        supply_tier TEXT,
         last_checked TEXT
       )
     `)

@@ -28,6 +28,11 @@ import { runJanitorTick, approveProposal, resetJanitorShutdown } from '../src/op
 import { pollMPP } from '../src/aggregators/mpp.js'
 import { pollMppscan } from '../src/aggregators/mppscan.js'
 import { pollBazaar } from '../src/aggregators/bazaar.js'
+import { pollSponge } from '../src/aggregators/sponge.js'
+import { pollL402Directory } from '../src/aggregators/l402directory.js'
+import { pollL402Apps } from '../src/aggregators/l402apps.js'
+import { pollSatring } from '../src/aggregators/satring.js'
+import { resolveProbeUrl } from '../src/health/checker.js'
 import { getAggregatorsHealth, recordAggregatorFailure, shouldSkipAggregator } from '../src/aggregators/watchdog.js'
 import { getVerification } from '../src/services/claim-check.js'
 import { loadCuratedListings } from '../src/listings.js'
@@ -145,11 +150,12 @@ describe('Curated Group A YAML manifests validation', () => {
 
     for (const m of manifests) {
       assert.equal(m.supply_tier, 'tier1_curated')
-      assert.ok(['open_mpp', 'open_x402', 'commercial_self_serve'].includes(m.resale_tier))
+      assert.ok(['open_mpp', 'open_x402', 'open_l402', 'commercial_self_serve'].includes(m.resale_tier))
       assert.ok(['L402', 'x402', 'both', 'MPP'].includes(m.protocol))
       assert.ok(['GET', 'POST', 'PUT', 'DELETE'].includes(m.http_method))
       assert.ok(['probeable', 'unprobeable'].includes(m.probe_status))
       assert.ok(m.url.startsWith('https://'), `Expected https URL for ${m.slug}: ${m.url}`)
+      assert.equal(new URL(m.url).search, '', `Canonical URL for ${m.slug} must not embed probe query params`)
       assert.ok(m.capabilities.length >= 1, `Expected capabilities for ${m.slug}`)
       for (const cap of m.capabilities) {
         assert.ok(CANONICAL_SET.has(cap), `Non-canonical capability ${cap} in ${m.slug}`)
@@ -169,10 +175,18 @@ describe('Curated Group A YAML manifests validation', () => {
     assert.equal(bySlug.get('exa').url, 'https://api.exa.ai/search')
     assert.equal(bySlug.get('parallel').url, 'https://parallelmpp.dev/v1beta/search')
     assert.equal(bySlug.get('brave-search').url, 'https://search.agent.s.brave.app/res/v1/web/search')
+    assert.equal(
+      resolveProbeUrl(bySlug.get('brave-search').url, bySlug.get('brave-search').input_schema),
+      'https://search.agent.s.brave.app/res/v1/web/search?q=bitcoin'
+    )
     assert.equal(bySlug.get('firecrawl').url, 'https://firecrawl.mpp.tempo.xyz/v1/scrape')
     assert.equal(bySlug.get('apify').url, 'https://agi.apify.com/v2/acts')
     assert.equal(bySlug.get('browserbase').url, 'https://mpp.browserbase.com/v1/sessions')
     assert.equal(bySlug.get('financial-datasets').url, 'https://api.financialdatasets.ai/financials/income-statements')
+    assert.equal(
+      resolveProbeUrl(bySlug.get('financial-datasets').url, bySlug.get('financial-datasets').input_schema),
+      'https://api.financialdatasets.ai/financials/income-statements?ticker=AAPL'
+    )
     assert.equal(bySlug.get('financial-datasets').price_usd, 0.02)
     assert.equal(bySlug.get('financial-datasets').resale_tier, 'commercial_self_serve')
     assert.equal(bySlug.get('agentmail').url, 'https://mpp.api.agentmail.to/v0/inboxes')
@@ -542,6 +556,383 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
       assert.equal(fdAfter.resale_tier, 'commercial_self_serve')
     } finally {
       globalThis.fetch = origFetch
+      db.exec('DELETE FROM fallback_edges; DELETE FROM endpoint_capabilities; DELETE FROM services;')
+    }
+  })
+
+  it('reactivates retired rows cleanly on a bare createTestDb(), clears retirement columns, and preserves rejected and provider_deleted rows', () => {
+    // Use bare createTestDb() WITHOUT pre-calling ensureBazaarPresenceSchema()
+    const testDb = createTestDb()
+    const dir = makeTempDir('402index-curated-reactivate-')
+    const writeManifest = (name, url, protocol = 'x402', resaleTier = 'open_x402') => {
+      writeFileSync(join(dir, `${name}.yaml`), [
+        `slug: ${name}`,
+        `name: "Curated ${name}"`,
+        `provider: "${name}"`,
+        `url: "${url}"`,
+        `protocol: "${protocol}"`,
+        'http_method: GET',
+        'supply_tier: tier1_curated',
+        `resale_tier: ${resaleTier}`,
+        'probe_status: probeable',
+        'capabilities:',
+        '  - web-search',
+      ].join('\n'), 'utf8')
+    }
+
+    writeManifest('retired-svc', 'https://retired.example.com/search')
+    writeManifest('rejected-svc', 'https://rejected.example.com/search')
+    writeManifest('deleted-svc', 'https://deleted.example.com/search')
+
+    try {
+      // Seed pre-existing rows (note: first sync ensures bazaar presence columns exist,
+      // OR seed after ensuring columns exist via a first empty/non-empty sync — wait:
+      // simulate a DB that ALREADY had bazaar presence columns OR didn't: first verify
+      // syncCuratedManifests succeeds on bare createTestDb(), then test retired reactivation!)
+      const bareDb = createTestDb()
+      try {
+        const bareRes = syncCuratedManifests({ database: bareDb, manifestsDir: dir })
+        assert.equal(bareRes.synced, 3)
+      } finally {
+        bareDb.close()
+      }
+
+      // Now add bazaar presence columns on testDb and seed retired, rejected, and provider_deleted rows
+      syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      testDb.prepare(`
+        UPDATE services
+        SET status = 'retired',
+            retired_batch = 'auto-pass-42',
+            retired_at = '2026-10-01 00:00:00',
+            upstream_missing_since = '2026-09-25 00:00:00',
+            supply_tier = NULL,
+            source = 'bazaar'
+        WHERE url = 'https://retired.example.com/search'
+      `).run()
+      testDb.prepare(`
+        UPDATE services
+        SET status = 'rejected',
+            supply_tier = NULL
+        WHERE url = 'https://rejected.example.com/search'
+      `).run()
+      testDb.prepare(`
+        UPDATE services
+        SET provider_deleted = 1,
+            status = 'retired',
+            retired_batch = 'auto-pass-99'
+        WHERE url = 'https://deleted.example.com/search'
+      `).run()
+
+      const res = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      assert.equal(res.skippedTombstones, 1)
+
+      const retiredAfter = testDb.prepare("SELECT status, retired_batch, retired_at, upstream_missing_since, supply_tier, source FROM services WHERE url = 'https://retired.example.com/search'").get()
+      assert.equal(retiredAfter.status, 'active', 'retired row must be reactivated to active')
+      assert.equal(retiredAfter.retired_batch, null, 'retired_batch must be cleared on reactivation')
+      assert.equal(retiredAfter.retired_at, null, 'retired_at must be cleared on reactivation')
+      assert.equal(retiredAfter.upstream_missing_since, null, 'upstream_missing_since must be cleared on reactivation')
+      assert.equal(retiredAfter.supply_tier, 'tier1_curated')
+      assert.equal(retiredAfter.source, 'bazaar,curated')
+
+      const rejectedAfter = testDb.prepare("SELECT status FROM services WHERE url = 'https://rejected.example.com/search'").get()
+      assert.equal(rejectedAfter.status, 'rejected', 'rejected row must remain rejected')
+
+      const deletedAfter = testDb.prepare("SELECT provider_deleted, status, retired_batch FROM services WHERE url = 'https://deleted.example.com/search'").get()
+      assert.equal(deletedAfter.provider_deleted, 1, 'provider_deleted tombstone must be preserved')
+      assert.equal(deletedAfter.status, 'retired')
+      assert.equal(deletedAfter.retired_batch, 'auto-pass-99')
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('reconciles orphaned source_id LIKE curated/% rows for multi-source and curated-only rows', () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-curated-orphan-')
+    const writeManifest = (name, url) => {
+      writeFileSync(join(dir, `${name}.yaml`), [
+        `slug: ${name}`,
+        `name: "Svc ${name}"`,
+        `provider: "${name}"`,
+        `url: "${url}"`,
+        'protocol: x402',
+        'http_method: GET',
+        'supply_tier: tier1_curated',
+        'resale_tier: open_x402',
+        'probe_status: probeable',
+        'capabilities:',
+        '  - web-search',
+      ].join('\n'), 'utf8')
+    }
+
+    writeManifest('multi-src', 'https://multi.example.com/v1')
+    writeManifest('sole-curated', 'https://sole.example.com/v1')
+    writeManifest('kept', 'https://kept.example.com/v1')
+
+    try {
+      // Pre-seed multi-src as existing bazaar row so merged source becomes 'bazaar,curated'
+      testDb.prepare(`
+        INSERT INTO services (id, name, url, hostname, protocol, source, status)
+        VALUES ('multi-1', 'Multi Bazaar', 'https://multi.example.com/v1', 'multi.example.com', 'x402', 'bazaar', 'active')
+      `).run()
+
+      const r1 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      assert.equal(r1.synced, 3)
+
+      // Change multi-src URL to v2 and delete sole-curated.yaml
+      writeManifest('multi-src', 'https://multi.example.com/v2')
+      unlinkSync(join(dir, 'sole-curated.yaml'))
+
+      const r2 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      assert.equal(r2.synced, 2)
+
+      // Old multi-src v1 row: downgraded to plain bazaar row, stays active
+      const oldMulti = testDb.prepare("SELECT supply_tier, resale_tier, source_id, source, status FROM services WHERE url = 'https://multi.example.com/v1'").get()
+      assert.equal(oldMulti.supply_tier, null)
+      assert.equal(oldMulti.resale_tier, null)
+      assert.equal(oldMulti.source_id, null)
+      assert.equal(oldMulti.source, 'bazaar')
+      assert.equal(oldMulti.status, 'active')
+
+      // Old sole-curated row: sole 'curated' token kept for NOT NULL and status retired
+      const oldSole = testDb.prepare("SELECT supply_tier, resale_tier, source_id, source, status FROM services WHERE url = 'https://sole.example.com/v1'").get()
+      assert.equal(oldSole.supply_tier, null)
+      assert.equal(oldSole.resale_tier, null)
+      assert.equal(oldSole.source_id, null)
+      assert.equal(oldSole.source, 'curated')
+      assert.equal(oldSole.status, 'retired')
+
+      // Kept row and new v2 row remain tier1_curated and active
+      const newMulti = testDb.prepare("SELECT supply_tier, source_id, status FROM services WHERE url = 'https://multi.example.com/v2'").get()
+      assert.equal(newMulti.supply_tier, 'tier1_curated')
+      assert.equal(newMulti.source_id, 'curated/multi-src.yaml')
+      assert.equal(newMulti.status, 'active')
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('validates and syncs an L402 curated manifest with resale_tier: open_l402', () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-curated-l402-')
+    writeFileSync(join(dir, 'l402-demo.yaml'), [
+      'slug: l402-demo',
+      'name: "Lightning Weather API"',
+      'provider: "Lightning Weather"',
+      'url: "https://lnweather.example.com/v1/forecast"',
+      'protocol: L402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_l402',
+      'probe_status: probeable',
+      'price_sats: 10',
+      'payment_asset: BTC',
+      'payment_network: Lightning',
+      'capabilities:',
+      '  - weather-geo',
+    ].join('\n'), 'utf8')
+
+    try {
+      const manifests = loadCuratedManifests(dir)
+      assert.equal(manifests.length, 1)
+      assert.equal(manifests[0].resale_tier, 'open_l402')
+      assert.equal(manifests[0].protocol, 'L402')
+
+      const res = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      assert.equal(res.synced, 1)
+      const row = testDb.prepare("SELECT protocol, supply_tier, resale_tier, price_sats FROM services WHERE url = 'https://lnweather.example.com/v1/forecast'").get()
+      assert.equal(row.protocol, 'L402')
+      assert.equal(row.supply_tier, 'tier1_curated')
+      assert.equal(row.resale_tier, 'open_l402')
+      assert.equal(row.price_sats, 10)
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('protects tier1_curated rows against sponge, l402directory, l402apps, and satring ON CONFLICT overwrites and uses exact token matching', async () => {
+    db.exec('DELETE FROM fallback_edges; DELETE FROM endpoint_capabilities; DELETE FROM services;')
+    const dir = makeTempDir('402index-curated-agg-guards-')
+    writeFileSync(join(dir, 'guard-x402.yaml'), [
+      'slug: guard-x402',
+      'name: "Curated x402 Guard"',
+      'description: "Curated x402 desc"',
+      'provider: "CuratedX402"',
+      'url: "https://guard-x402.example.com/v1/run"',
+      'protocol: x402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'price_usd: 0.05',
+      'payment_asset: USDC',
+      'payment_network: Base',
+      'capabilities:',
+      '  - data-api',
+    ].join('\n'), 'utf8')
+    writeFileSync(join(dir, 'guard-l402.yaml'), [
+      'slug: guard-l402',
+      'name: "Curated L402 Guard"',
+      'description: "Curated L402 desc"',
+      'provider: "CuratedL402"',
+      'url: "https://guard-l402.example.com/v1/run"',
+      'protocol: L402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_l402',
+      'price_sats: 25',
+      'price_usd: 0.025',
+      'payment_asset: BTC',
+      'payment_network: Lightning',
+      'capabilities:',
+      '  - weather-geo',
+    ].join('\n'), 'utf8')
+
+    const origFetch = globalThis.fetch
+    const prevSatring = process.env.SATRING_ENABLED
+    process.env.SATRING_ENABLED = 'true'
+
+    try {
+      const synced = syncCuratedManifests({ database: db, manifestsDir: dir })
+      assert.equal(synced.synced, 2)
+
+      // Seed a substring-trap source token to prove exact instr() matching in sponge/l402directory/l402apps
+      db.prepare("UPDATE services SET source = 'curated,supersponge' WHERE url = 'https://guard-x402.example.com/v1/run'").run()
+      db.prepare("UPDATE services SET source = 'curated,xl402directory,xl402apps' WHERE url = 'https://guard-l402.example.com/v1/run'").run()
+
+      globalThis.fetch = async (url) => {
+        const u = String(url)
+        if (u.includes('coingecko') || u.includes('coinbase') || u.includes('mempool') || u.includes('blockchain')) {
+          return { ok: true, status: 200, async json() { return { bitcoin: { usd: 100000 }, USD: { last: 100000 } } } }
+        }
+        if (u === 'https://api.catalog.paysponge.com/api/services') {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return [{
+                id: 'sp-1',
+                name: 'Bad Sponge Provider',
+                description: 'Bad Sponge',
+                category: 'other_cat',
+                paymentsProtocolConfig: [{ protocol: 'x402', baseUrl: 'https://guard-x402.example.com', networks: ['solana'] }],
+              }]
+            },
+          }
+        }
+        if (u === 'https://api.catalog.paysponge.com/api/services/sp-1') {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                endpoints: [{
+                  id: 'sp-ep-1',
+                  path: '/v1/run',
+                  description: 'Overwritten by Sponge',
+                  price: 9900000,
+                  httpMethod: 'GET',
+                }],
+              }
+            },
+          }
+        }
+        if (u.includes('l402.directory/api/services')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                count: 1,
+                services: [{
+                  service_id: 'l402dir-1',
+                  name: 'Bad L402Dir',
+                  description: 'Bad L402Dir desc',
+                  status: 'live',
+                  categories: ['social'],
+                  provider: { name: 'Bad L402Dir Provider' },
+                  endpoints: [{
+                    url: 'https://guard-l402.example.com/v1/run',
+                    method: 'GET',
+                    description: 'Overwritten by L402Dir',
+                    pricing: { amount: 9999 },
+                  }],
+                }],
+              }
+            },
+          }
+        }
+        if (u.includes('l402apps.com')) {
+          const apis = [{
+            id: 'l402apps-1',
+            name: 'Bad L402Apps',
+            provider: 'Bad L402Apps Provider',
+            description: 'Overwritten by L402Apps',
+            endpoint: 'https://guard-l402.example.com/v1/run',
+            cost: 8888,
+          }]
+          return {
+            ok: true,
+            status: 200,
+            async text() { return `<script>window.__APPS__=[];window.__APIS__=${JSON.stringify(apis)};</script>` },
+          }
+        }
+        if (u.includes('satring.com/api/v1/services')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                total: 1,
+                services: [{
+                  id: 777,
+                  name: 'Bad Satring Name',
+                  description: 'Overwritten by Satring',
+                  url: 'https://guard-l402.example.com/v1/run',
+                  protocol: 'L402',
+                  pricing_sats: 7777,
+                  categories: [{ slug: 'social' }],
+                  owner_name: 'Bad Satring Owner',
+                }],
+              }
+            },
+          }
+        }
+        throw new Error(`Unexpected fetch URL in aggregator guard test: ${u}`)
+      }
+
+      await pollSponge()
+      await pollL402Directory()
+      await pollL402Apps()
+      await pollSatring()
+
+      const x402Row = db.prepare("SELECT * FROM services WHERE url = 'https://guard-x402.example.com/v1/run' AND protocol = 'x402'").get()
+      assert.equal(x402Row.name, 'Curated x402 Guard')
+      assert.equal(x402Row.description, 'Curated x402 desc')
+      assert.equal(x402Row.price_usd, 0.05)
+      assert.equal(x402Row.payment_network, 'Base')
+      assert.equal(x402Row.category, 'data-api')
+      assert.equal(x402Row.provider, 'CuratedX402')
+      assert.equal(x402Row.http_method, 'POST')
+      assert.equal(x402Row.source_id, 'curated/guard-x402.yaml')
+      assert.ok(x402Row.source.split(',').includes('sponge'), `Expected exact 'sponge' token appended alongside 'supersponge', got: ${x402Row.source}`)
+
+      const l402Row = db.prepare("SELECT * FROM services WHERE url = 'https://guard-l402.example.com/v1/run' AND protocol = 'L402'").get()
+      assert.equal(l402Row.name, 'Curated L402 Guard')
+      assert.equal(l402Row.description, 'Curated L402 desc')
+      assert.equal(l402Row.price_sats, 25)
+      assert.equal(l402Row.price_usd, 0.025)
+      assert.equal(l402Row.payment_asset, 'BTC')
+      assert.equal(l402Row.payment_network, 'Lightning')
+      assert.equal(l402Row.category, 'weather-geo')
+      assert.equal(l402Row.provider, 'CuratedL402')
+      assert.equal(l402Row.http_method, 'POST')
+      assert.equal(l402Row.source_id, 'curated/guard-l402.yaml')
+      assert.ok(l402Row.source.split(',').includes('l402directory'), `Expected exact 'l402directory' token appended alongside 'xl402directory', got: ${l402Row.source}`)
+      assert.ok(l402Row.source.split(',').includes('l402apps'), `Expected exact 'l402apps' token appended alongside 'xl402apps', got: ${l402Row.source}`)
+    } finally {
+      globalThis.fetch = origFetch
+      if (prevSatring === undefined) delete process.env.SATRING_ENABLED
+      else process.env.SATRING_ENABLED = prevSatring
       db.exec('DELETE FROM fallback_edges; DELETE FROM endpoint_capabilities; DELETE FROM services;')
     }
   })

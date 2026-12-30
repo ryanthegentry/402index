@@ -369,4 +369,53 @@ describe('resolveProbeUrl for Bazaar template rows', () => {
       'https://filingdelta.xyz/cpi/:missing',
     )
   })
+
+  it('appends scalar input_schema.queryParams without mutating existing URL params or adding JSON-Schema descriptors', () => {
+    const braveSchema = JSON.stringify({
+      type: 'object',
+      properties: { q: { type: 'string' } },
+      required: ['q'],
+      queryParams: { q: 'bitcoin' },
+    })
+    assert.equal(
+      resolveProbeUrl('https://search.agent.s.brave.app/res/v1/web/search', braveSchema),
+      'https://search.agent.s.brave.app/res/v1/web/search?q=bitcoin',
+    )
+
+    // Preserves query key already present on URL, appends scalar number/boolean, ignores descriptor objects/null/empty
+    const mixedSchema = JSON.stringify({
+      queryParams: {
+        q: 'bitcoin',
+        limit: 5,
+        safe: true,
+        descriptor: { type: 'string', description: 'not a scalar value' },
+        empty: '   ',
+        nil: null,
+        arr: ['a', 'b'],
+      },
+    })
+    assert.equal(
+      resolveProbeUrl('https://api.example.com/search?q=ethereum', mixedSchema),
+      'https://api.example.com/search?q=ethereum&limit=5&safe=true',
+    )
+
+    // Descriptor-only queryParams leaves URL completely unchanged
+    const descriptorOnly = JSON.stringify({
+      queryParams: { ticker: { type: 'string', required: true } },
+    })
+    assert.equal(
+      resolveProbeUrl('https://api.financialdatasets.ai/financials/income-statements', descriptorOnly),
+      'https://api.financialdatasets.ai/financials/income-statements',
+    )
+
+    // Works alongside input_schema.pathParams
+    const combinedSchema = JSON.stringify({
+      pathParams: { region: 'us' },
+      queryParams: { ticker: 'AAPL', period: 'annual' },
+    })
+    assert.equal(
+      resolveProbeUrl('https://api.example.com/v1/:region/filings', combinedSchema),
+      'https://api.example.com/v1/us/filings?ticker=AAPL&period=annual',
+    )
+  })
 })

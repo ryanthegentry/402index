@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import db, { logQuery } from '../../db.js'
-import { queryServicesHybrid, buildServiceQuery, API_COLUMNS } from '../../queries/services.js'
+import { queryServicesHybrid, buildServiceQuery, normalizeServiceQueryOpts, API_COLUMNS } from '../../queries/services.js'
 import { getServiceFallbacks, scalarParam } from '../../queries/graph-search.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { getProvider } from '../../services/l402-provider.js'
@@ -11,11 +11,8 @@ const router = Router()
 router.get('/services', async (req, res) => {
   const startTime = Date.now()
   try {
-    const { limit: rawLimit, offset: rawOffset, exclude_templates, ...filters } = req.query
-    const normalizedFilters = {
-      ...filters,
-      exclude_templates: scalarParam(exclude_templates),
-    }
+    const { limit: rawLimit, offset: rawOffset, ...filters } = req.query
+    const normalizedFilters = normalizeServiceQueryOpts(filters)
     const result = await queryServicesHybrid(
       db,
       { ...normalizedFilters, rawLimit: scalarParam(rawLimit), rawOffset: scalarParam(rawOffset) },
@@ -30,7 +27,7 @@ router.get('/services', async (req, res) => {
     res.set('X-402index-Semantic-Cap', String(semantic_cap ?? false))
     res.json(responseBody)
 
-    const { q, ...filterParams } = filters
+    const { q, ...filterParams } = normalizedFilters
     logQuery({
       queryText: q || null,
       filters: JSON.stringify(filterParams),

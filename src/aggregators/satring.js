@@ -34,15 +34,15 @@ const upsert = () => stmt('upsert', `
   INSERT INTO services (id, name, description, url, protocol, price_sats, price_usd, payment_asset, payment_network, category, provider, source, source_id, hostname)
   VALUES (@id, @name, @description, @url, @protocol, @price_sats, @price_usd, @payment_asset, @payment_network, @category, @provider, 'satring', @source_id, @hostname)
   ON CONFLICT(url, protocol) DO UPDATE SET
-    name = CASE WHEN services.domain_verified = 1 THEN services.name ELSE excluded.name END,
-    description = CASE WHEN services.domain_verified = 1 THEN services.description ELSE excluded.description END,
-    price_sats = excluded.price_sats,
-    price_usd = excluded.price_usd,
-    payment_asset = excluded.payment_asset,
-    payment_network = excluded.payment_network,
-    category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE excluded.category END,
-    provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE excluded.provider END,
-    source_id = excluded.source_id,
+    name = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END,
+    description = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE excluded.description END,
+    price_sats = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_sats ELSE excluded.price_sats END,
+    price_usd = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE excluded.price_usd END,
+    payment_asset = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_asset ELSE excluded.payment_asset END,
+    payment_network = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE excluded.payment_network END,
+    category = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE excluded.category END,
+    provider = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE excluded.provider END,
+    source_id = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.source_id ELSE excluded.source_id END,
     hostname = COALESCE(excluded.hostname, services.hostname),
     updated_at = datetime('now')
     WHERE services.provider_deleted = 0 OR services.provider_deleted IS NULL

@@ -18,16 +18,17 @@ const upsertEndpoint = () => stmt('spongeUpsert', `
   INSERT INTO services (id, name, description, url, protocol, price_usd, payment_asset, payment_network, category, provider, source, source_id, http_method, hostname)
   VALUES (@id, @name, @description, @url, 'x402', @price_usd, 'USDC', @payment_network, @category, @provider, 'sponge', @source_id, @http_method, @hostname)
   ON CONFLICT(url, protocol) DO UPDATE SET
-    name = CASE WHEN services.domain_verified = 1 THEN services.name ELSE excluded.name END,
-    description = CASE WHEN services.domain_verified = 1 THEN services.description ELSE COALESCE(excluded.description, services.description) END,
-    price_usd = COALESCE(excluded.price_usd, services.price_usd),
-    payment_network = COALESCE(excluded.payment_network, services.payment_network),
-    category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END,
-    provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END,
-    http_method = COALESCE(excluded.http_method, services.http_method),
+    name = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END,
+    description = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE COALESCE(excluded.description, services.description) END,
+    price_usd = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE COALESCE(excluded.price_usd, services.price_usd) END,
+    payment_network = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE COALESCE(excluded.payment_network, services.payment_network) END,
+    category = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END,
+    provider = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END,
+    http_method = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.http_method ELSE COALESCE(excluded.http_method, services.http_method) END,
     hostname = COALESCE(excluded.hostname, services.hostname),
     source = CASE
-      WHEN services.source LIKE '%sponge%' THEN services.source
+      WHEN services.source = 'sponge' THEN services.source
+      WHEN instr(',' || services.source || ',', ',sponge,') > 0 THEN services.source
       ELSE services.source || ',sponge'
     END,
     updated_at = datetime('now')
