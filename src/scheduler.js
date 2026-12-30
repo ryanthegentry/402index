@@ -324,6 +324,7 @@ export function shutdown(
     closeGraphStore = closeManagedGraphStore,
     isJanitorRunning = () => isJobRunning(JANITOR_JOB_NAME),
     requestJanitorAbort = requestJanitorShutdown,
+    closeDatabase = exit === process.exit ? () => { if (db?.open) db.close() } : null,
   } = {}
 ) {
   if (shutdownPromise) {
@@ -417,6 +418,13 @@ export function shutdown(
         await closeGraphStore()
       } catch (err) {
         console.error('[scheduler] Failed to close graph store:', err?.message || err)
+      }
+      if (typeof closeDatabase === 'function') {
+        try {
+          closeDatabase()
+        } catch (err) {
+          console.error('[scheduler] Failed to close SQLite database:', err?.message || err)
+        }
       }
       finish(0)
     })

@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, existsSync, readdirSync, writeFileSync, symlinkSync, utimesSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, existsSync, readdirSync, writeFileSync, symlinkSync, utimesSync, readFileSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import Database from 'better-sqlite3'
@@ -644,6 +644,121 @@ describe('Tiered auto-apply, template preservation across classifyServices, prop
     assert.equal(res.ok, true)
     assert.equal(calls, 1, 'must stop calling decide.js immediately after budget_exhausted')
     assert.equal(res.decideHaltReason, 'budget_exhausted')
+    assert.equal(res.processed, 0, 'halted row must not count as fully processed')
+    const cursorRow = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY)
+    assert.equal(cursorRow, undefined, 'janitor_cursor must not advance past unclassified rows on halt')
+  })
+
+  it('advances cursor only to the last fully classified row when decide halts mid-batch so next tick resumes cleanly', async () => {
+    const database = createFullTestDb()
+    for (let i = 0; i < 4; i++) {
+      seedService(database, { id: `mid-${i}`, url: `https://mid${i}.example.com/v1`, hostname: `mid${i}.example.com` })
+    }
+
+    let seenIds = []
+    const res1 = await runJanitorTick({
+      database,
+      env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '10', JANITOR_UNDO_DIR: tmpDir },
+      decide: makeMockDecide({
+        classifyCapabilities: async (ep) => {
+          seenIds.push(ep.id)
+          if (ep.id === 'mid-2') {
+            return { ok: false, skipped: true, reason: 'budget_exhausted' }
+          }
+          return { ok: true, capabilities: [{ slug: 'utilities', confidence: 0.92 }], confidence: 0.92 }
+        },
+      }),
+    })
+
+    assert.equal(res1.ok, true)
+    assert.equal(res1.decideHaltReason, 'budget_exhausted')
+    assert.equal(res1.processed, 2)
+    assert.deepEqual(seenIds, ['mid-0', 'mid-1', 'mid-2'])
+
+    const cursorAfterTick1 = JSON.parse(
+      database.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY).value
+    )
+    assert.equal(cursorAfterTick1.id, 'mid-1', 'cursor must stop at last fully classified row before halt')
+
+    // Next tick resumes right at mid-2 and finishes mid-2 and mid-3
+    seenIds = []
+    const res2 = await runJanitorTick({
+      database,
+      env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '10', JANITOR_UNDO_DIR: tmpDir },
+      decide: makeMockDecide({
+        classifyCapabilities: async (ep) => {
+          seenIds.push(ep.id)
+          return { ok: true, capabilities: [{ slug: 'utilities', confidence: 0.92 }], confidence: 0.92 }
+        },
+      }),
+    })
+
+    assert.equal(res2.ok, true)
+    assert.equal(res2.decideHaltReason, null)
+    assert.deepEqual(seenIds, ['mid-2', 'mid-3'])
+  })
+
+  it('never executes leading-wildcard LIKE scans on services during evidence assembly', async () => {
+    const database = createFullTestDb()
+    for (let i = 0; i < 6; i++) {
+      seedService(database, { id: `scan-${i}`, url: `https://s${i}.example.com/unique-${i}`, hostname: `s${i}.example.com` })
+    }
+
+    const preparedSql = []
+    const origPrepare = database.prepare.bind(database)
+    database.prepare = (sql) => {
+      preparedSql.push(String(sql))
+      return origPrepare(sql)
+    }
+
+    const res = await runJanitorTick({
+      database,
+      env: { JANITOR_MODE: 'dry-run', JANITOR_BATCH_SIZE: '10', JANITOR_UNDO_DIR: tmpDir },
+      decide: makeMockDecide(),
+    })
+
+    assert.equal(res.ok, true)
+    const likeScans = preparedSql.filter(sql => /\bLIKE\b/i.test(sql))
+    assert.deepEqual(likeScans, [], 'janitor evidence assembly must not execute SQL LIKE scans')
+  })
+
+  it('does not mark an already-committed undo log aborted if markUndoLogCommitted fails after SQLite commit', async () => {
+    const database = createFullTestDb()
+    seedService(database, { id: 'post-commit-1', url: 'https://pc1.example.com/api', hostname: 'pc1.example.com' })
+
+    const lockedDir = join(tmpDir, 'locked-undo')
+    let res
+    try {
+      res = await runJanitorTick({
+        database,
+        env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '10', JANITOR_UNDO_DIR: lockedDir },
+        decide: makeMockDecide({
+          classifyCapabilities: async () => ({
+            ok: true,
+            capabilities: [{ slug: 'utilities', confidence: 0.95 }],
+            confidence: 0.95,
+          }),
+        }),
+        onBeforeCommit: () => {
+          // Make undo dir read-only after writePendingUndoLog succeeded so post-commit rename fails
+          chmodSync(lockedDir, 0o555)
+        },
+      })
+    } finally {
+      if (existsSync(lockedDir)) chmodSync(lockedDir, 0o755)
+    }
+
+    assert.equal(res.ok, true)
+    assert.equal(res.applied, 1)
+    assert.deepEqual(res.abortedBatches, [], 'committed batch must never be marked aborted')
+    assert.equal(res.undoFinalizeErrors, 1)
+    assert.ok(res.batchId)
+
+    const capRow = database.prepare("SELECT capability_slug FROM endpoint_capabilities WHERE service_id = 'post-commit-1'").get()
+    assert.equal(capRow?.capability_slug, 'utilities', 'SQLite commit must remain intact')
+
+    const undoRecord = readUndoLog(res.batchId, { undoDir: lockedDir })
+    assert.equal(undoRecord.state, 'pending', 'undo log state must not be overwritten to aborted after SQLite commit')
   })
 })
 
@@ -1210,12 +1325,14 @@ describe('Additional edge cases: pathname host-cluster, pre-existing row rollbac
     assert.equal(restoredCap.updated_at, '2026-01-01 00:00:00')
   })
 
-  it('enforces module isolation: src/ops/undo-log.js and src/ops/janitor.js never import src/db.js or job-lock.js', () => {
+  it('enforces module isolation: src/ops/undo-log.js and src/ops/janitor.js never import src/db.js or job-lock.js, and src/db.js registers no SIGTERM/SIGINT handlers', () => {
     const undoSrc = readFileSync(new URL('../src/ops/undo-log.js', import.meta.url), 'utf8')
     const janitorSrc = readFileSync(new URL('../src/ops/janitor.js', import.meta.url), 'utf8')
+    const dbSrc = readFileSync(new URL('../src/db.js', import.meta.url), 'utf8')
     for (const [name, src] of [['undo-log.js', undoSrc], ['janitor.js', janitorSrc]]) {
       assert.ok(!/from\s+['"][^'"]*\/db\.js['"]/.test(src), `${name} must not import db.js`)
       assert.ok(!/from\s+['"][^'"]*job-lock\.js['"]/.test(src), `${name} must not import job-lock.js`)
     }
+    assert.doesNotMatch(dbSrc, /process\.on\(\s*['"]SIG(TERM|INT)['"]/, 'src/db.js must not preempt scheduler SIGTERM/SIGINT shutdown')
   })
 })

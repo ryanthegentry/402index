@@ -364,10 +364,6 @@ function fetchCursorBatch(database, batchSize, initialCursor) {
 
 // ─── Read-Only SQLite Evidence Assembly ──────────────────────────────────────
 
-function escapeLike(str) {
-  return str.replace(/[%_\\]/g, '\\$&')
-}
-
 function extractNonRootPathname(urlStr) {
   try {
     const pathname = new URL(urlStr).pathname
@@ -377,41 +373,41 @@ function extractNonRootPathname(urlStr) {
   }
 }
 
-function countDistinctHostsForPathname(database, pathname, cache) {
-  if (!pathname) return 0
-  if (cache.has(pathname)) return cache.get(pathname)
-
-  const escaped = escapeLike(pathname)
-  const candidates = database.prepare(`
-    SELECT url, hostname
-    FROM services
-    WHERE url LIKE @exact ESCAPE '\\'
-       OR url LIKE @query ESCAPE '\\'
-       OR url LIKE @hash ESCAPE '\\'
-  `).all({
-    exact: `%${escaped}`,
-    query: `%${escaped}?%`,
-    hash: `%${escaped}#%`,
-  })
-
-  const hosts = new Set()
-  for (const row of candidates) {
-    try {
-      const parsed = new URL(row.url)
-      if (parsed.pathname === pathname) {
-        const h = (row.hostname || parsed.hostname || '').toLowerCase()
-        if (h) hosts.add(h)
+/**
+ * Compute distinct-host counts per non-root pathname strictly from the already-fetched
+ * cursor batch in memory (O(batchSize), zero SQLite full-table LIKE scans).
+ * Cross-batch global template clusters are already materialized in
+ * graph_endpoint_scores.is_template_cluster and services.is_template.
+ */
+function buildBatchPathnameHostCounts(rows) {
+  const hostsByPathname = new Map()
+  for (const row of rows) {
+    const pathname = extractNonRootPathname(row.url)
+    if (!pathname) continue
+    let host = typeof row.hostname === 'string' && row.hostname ? row.hostname.toLowerCase() : ''
+    if (!host) {
+      try {
+        host = new URL(row.url).hostname.toLowerCase()
+      } catch {
+        host = ''
       }
-    } catch {
-      // ignore malformed URLs
     }
+    if (!host) continue
+    let hosts = hostsByPathname.get(pathname)
+    if (!hosts) {
+      hosts = new Set()
+      hostsByPathname.set(pathname, hosts)
+    }
+    hosts.add(host)
   }
-
-  cache.set(pathname, hosts.size)
-  return hosts.size
+  const counts = new Map()
+  for (const [pathname, hosts] of hostsByPathname.entries()) {
+    counts.set(pathname, hosts.size)
+  }
+  return counts
 }
 
-function assembleSubChunkEvidence(database, rows, pathnameHostCountCache) {
+function assembleSubChunkEvidence(database, rows, batchPathnameHostCounts) {
   const ids = rows.map(r => r.id)
   const placeholders = ids.map(() => '?').join(', ')
 
@@ -470,7 +466,7 @@ function assembleSubChunkEvidence(database, rows, pathnameHostCountCache) {
     let pathnameHostCount = 0
     if (Number(row.is_template || 0) === 0 && isTemplateCluster !== 1) {
       const pathname = extractNonRootPathname(row.url)
-      pathnameHostCount = countDistinctHostsForPathname(database, pathname, pathnameHostCountCache)
+      pathnameHostCount = pathname ? (batchPathnameHostCounts.get(pathname) || 0) : 0
     }
     evidenceById.set(row.id, {
       verification: verificationsById.get(row.id) || null,
@@ -655,7 +651,7 @@ export async function runJanitorTick({
   }
 
   const hasDomainClaims = tableExists(database, 'domain_claims')
-  const pathnameHostCountCache = new Map()
+  const batchPathnameHostCounts = buildBatchPathnameHostCounts(allRows)
   let decideHalted = false
 
   const checkDecideHalt = (res) => {
@@ -678,13 +674,13 @@ export async function runJanitorTick({
       }
 
       const chunkRows = allRows.slice(offset, offset + effectiveSubChunkSize)
-      const evidenceById = assembleSubChunkEvidence(database, chunkRows, pathnameHostCountCache)
+      const evidenceById = assembleSubChunkEvidence(database, chunkRows, batchPathnameHostCounts)
 
       const servicePatches = new Map() // service_id -> { status?, approval_reason?, is_template?, janitor_flagged_template? }
       const capabilityWrites = [] // { service_id, capability_slug, confidence }
       const fallbackWrites = [] // { from_service_id, to_service_id, capability_slug, priority }
       const chunkProposals = []
-      const completedRows = []
+      const fullyProcessedRows = []
 
       for (const row of chunkRows) {
         if (shutdownRequested || controller.signal.aborted) {
@@ -905,8 +901,11 @@ export async function runJanitorTick({
           break
         }
 
-        // Row completed cleanly — merge its planned actions into sub-chunk lists
-        completedRows.push(row)
+        // Only advance the cursor past rows that finished without hitting a decide halt
+        // (so missing_api_key / budget_exhausted / rate_limited never sweep unclassified rows past the cursor).
+        if (!decideHalted) {
+          fullyProcessedRows.push(row)
+        }
         if (Object.keys(rowServicePatch).length > 0) {
           servicePatches.set(row.id, rowServicePatch)
         }
@@ -915,24 +914,39 @@ export async function runJanitorTick({
         chunkProposals.push(...rowProposals)
       }
 
-      if (completedRows.length === 0) {
-        if (summary.aborted) break
+      const hasPlannedWork =
+        fullyProcessedRows.length > 0 ||
+        servicePatches.size > 0 ||
+        capabilityWrites.length > 0 ||
+        fallbackWrites.length > 0 ||
+        chunkProposals.length > 0
+
+      if (!hasPlannedWork) {
+        if (summary.aborted || decideHalted) break
         continue
       }
 
-      const lastCompletedRow = completedRows[completedRows.length - 1]
-      const nextCursor = makeCursorFromRow(lastCompletedRow)
+      const lastCursorRow = fullyProcessedRows.length > 0
+        ? fullyProcessedRows[fullyProcessedRows.length - 1]
+        : null
+      const nextCursor = lastCursorRow ? makeCursorFromRow(lastCursorRow) : null
       const chunkBatchId = generateBatchId(config.mode === 'dry-run' ? 'dryrun' : 'janitor')
 
       if (config.mode === 'dry-run') {
-        const dryRunTxn = database.transaction(() => {
-          const queued = upsertProposalsInTxn(database, chunkBatchId, chunkProposals)
-          persistCursor(database, nextCursor)
-          return queued
-        })
-        const queued = dryRunTxn.immediate()
-        summary.proposalsQueued += queued
-        summary.processed += completedRows.length
+        if (chunkProposals.length > 0 || nextCursor) {
+          const dryRunTxn = database.transaction(() => {
+            const queued = chunkProposals.length > 0
+              ? upsertProposalsInTxn(database, chunkBatchId, chunkProposals)
+              : 0
+            if (nextCursor) {
+              persistCursor(database, nextCursor)
+            }
+            return queued
+          })
+          const queued = dryRunTxn.immediate()
+          summary.proposalsQueued += queued
+          summary.processed += fullyProcessedRows.length
+        }
       } else {
         // Tiered mode: Checkpoint 2 (post-plan readback verifier before writing undo log)
         const nowIso = new Date().toISOString()
@@ -1148,21 +1162,18 @@ export async function runJanitorTick({
             upsertEdgeStmt.run(m.after)
           }
 
-          const queued = upsertProposalsInTxn(database, chunkBatchId, filteredProposals)
-          persistCursor(database, nextCursor)
+          const queued = filteredProposals.length > 0
+            ? upsertProposalsInTxn(database, chunkBatchId, filteredProposals)
+            : 0
+          if (nextCursor) {
+            persistCursor(database, nextCursor)
+          }
           return queued
         })
 
+        let queued = 0
         try {
-          const queued = commitTxn.immediate()
-          if (mutationCount > 0) {
-            markUndoLogCommitted(chunkBatchId, undoOptions)
-            summary.batchIds.push(chunkBatchId)
-            summary.batchId = chunkBatchId
-          }
-          summary.applied += mutationCount
-          summary.proposalsQueued += queued
-          summary.processed += completedRows.length
+          queued = commitTxn.immediate()
         } catch (err) {
           if (mutationCount > 0) {
             try {
@@ -1176,9 +1187,26 @@ export async function runJanitorTick({
           summary.error = err?.message || 'Janitor sub-chunk commit failed'
           break
         }
+
+        if (mutationCount > 0) {
+          try {
+            markUndoLogCommitted(chunkBatchId, undoOptions)
+          } catch (undoErr) {
+            // SQLite already committed; never mark the undo log aborted after commit.
+            console.warn(
+              `[janitor] SQLite committed batch ${chunkBatchId} but failed to finalize undo log: ${undoErr?.message || undoErr}`
+            )
+            summary.undoFinalizeErrors = (summary.undoFinalizeErrors || 0) + 1
+          }
+          summary.batchIds.push(chunkBatchId)
+          summary.batchId = chunkBatchId
+        }
+        summary.applied += mutationCount
+        summary.proposalsQueued += queued
+        summary.processed += fullyProcessedRows.length
       }
 
-      if (summary.aborted) break
+      if (summary.aborted || decideHalted) break
 
       // Yield to the event loop between sub-chunks
       if (offset + effectiveSubChunkSize < allRows.length) {
@@ -1585,7 +1613,13 @@ export function approveProposal(database, proposalId, options = {}) {
     throw err
   }
 
-  markUndoLogCommitted(batchId, undoOptions)
+  try {
+    markUndoLogCommitted(batchId, undoOptions)
+  } catch (undoErr) {
+    console.warn(
+      `[janitor] SQLite committed proposal ${proposal.id} (batch ${batchId}) but failed to finalize undo log: ${undoErr?.message || undoErr}`
+    )
+  }
 
   return {
     ok: true,

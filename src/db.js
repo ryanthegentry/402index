@@ -1398,8 +1398,7 @@ try {
   console.warn(`[db] Disk diagnostics failed: ${err.message}`)
 }
 
-// Graceful shutdown
-process.on('SIGTERM', () => { db.close(); process.exit(0) })
-process.on('SIGINT', () => { db.close(); process.exit(0) })
+// SQLite closure is coordinated by src/scheduler.js shutdown() so SIGTERM/SIGINT
+// drains HTTP and in-flight jobs before closing the database.
 
 export default db
