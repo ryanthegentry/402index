@@ -29,7 +29,8 @@ const LEDGER_COLUMNS: [string, string][] = [
   ['stage_timings', 'TEXT'],
   ['settled_at', 'TEXT'],
   ['resolved_at', 'TEXT'],
-  ['resolution_seq', 'INTEGER']
+  ['resolution_seq', 'INTEGER'],
+  ['vk_id', 'TEXT']
 ];
 
 export function backfillResolutionSeq(db: Database.Database): void {
@@ -61,6 +62,7 @@ function migrateSpendLedger(db: Database.Database): void {
     }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_resolution_seq ON spend_ledger (resolution_seq)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_vk_id_time ON spend_ledger (vk_id, settled_at, created_at)');
   backfillResolutionSeq(db);
 }
 
@@ -72,7 +74,11 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['rail', 'TEXT'],
   ['network', 'TEXT'],
   ['btc_usd', 'REAL'],
-  ['stage_timings', 'TEXT']
+  ['stage_timings', 'TEXT'],
+  ['vk_id', 'TEXT'],
+  ['charged_usd', 'REAL'],
+  ['candidate_capabilities', 'TEXT'],
+  ['candidate_supply_tier', 'TEXT']
 ];
 
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table
@@ -119,6 +125,7 @@ function migratePendingJobs(db: Database.Database): void {
       db.exec(`ALTER TABLE pending_jobs ADD COLUMN ${name} ${type}`);
     }
   }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_pending_jobs_vk_id ON pending_jobs (vk_id)');
 }
 
 export function openRouterDb(dataDir: string): Database.Database {
@@ -186,6 +193,20 @@ export function openRouterDb(dataDir: string): Database.Database {
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       revoked_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS verification_keys (
+      vk_id TEXT PRIMARY KEY,
+      principal TEXT NOT NULL,
+      root_secret TEXT NOT NULL,
+      max_usd_per_run REAL,
+      max_usd_daily REAL,
+      expires_at TEXT,
+      allowed_capabilities TEXT,
+      allowed_tiers TEXT,
+      reputation_weight REAL NOT NULL DEFAULT 0.0 CHECK (reputation_weight >= 0.0),
+      revoked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_verification_keys_principal ON verification_keys (principal);
     CREATE TABLE IF NOT EXISTS mandates (
       principal TEXT PRIMARY KEY,
       budget_usd REAL NOT NULL,

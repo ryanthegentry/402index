@@ -4,9 +4,9 @@ import { inputRequired, type McpServer } from '@modelcontextprotocol/server';
 import type { Database } from 'better-sqlite3';
 import type { RouterConfig } from '../config.js';
 import { canonicalArgsDigest, mintState, verifyState, StateError, type StatePayload } from '../state.js';
-import { fetchCandidates, type Candidate } from '../quote.js';
+import { fetchCandidates, toCapabilitySlug, type Candidate } from '../quote.js';
 import { GuardError, type createGuards, type PrincipalLimits } from '../guards.js';
-import { authContext } from '../auth.js';
+import { authContext, type AuthPrincipal } from '../auth.js';
 import { SettlementError, type AdapterRegistry, type PaymentRequest, type Settlement } from '../settlement/index.js';
 import type { Route, RouteQuote } from '../routes/index.js';
 import type { Ledger } from '../ledger.js';
@@ -44,6 +44,7 @@ export interface InvokeDeps {
   btcUsd: () => Promise<number>;
   redeemTimeoutMs?: number;
   registration?: Registration;
+  nowMs?: () => number;
 }
 
 interface McpReqSurface {
@@ -95,10 +96,81 @@ interface JobMaterial {
   candidatesConsidered: number;
   paymentIntentId: string;
   stageTimings: Record<string, number>;
+  candidateCapabilities?: string[];
+  candidateSupplyTier?: string | null;
 }
 
 function errResult(text: string) {
   return { content: [{ type: 'text' as const, text }], isError: true };
+}
+
+function currentNowMs(deps: InvokeDeps): number {
+  return deps.nowMs ? deps.nowMs() : Date.now();
+}
+
+function isTokenExpired(auth: AuthPrincipal | undefined, nowMs: number): boolean {
+  return auth?.expiresAtMs !== null && auth?.expiresAtMs !== undefined && nowMs >= auth.expiresAtMs;
+}
+
+function checkCandidateCaveats(
+  auth: AuthPrincipal | undefined,
+  candidateCapabilities: string[] | undefined,
+  candidateSupplyTier: string | null | undefined
+): { ok: true } | { ok: false; code: 'CAPABILITY_DENIED' | 'TIER_DENIED'; message: string } {
+  if (auth?.allowedCapabilities !== null && auth?.allowedCapabilities !== undefined) {
+    const allowedCaps = new Set(auth.allowedCapabilities.map(toCapabilitySlug).filter(Boolean));
+    if (allowedCaps.size === 0) {
+      return { ok: false, code: 'CAPABILITY_DENIED', message: 'delegated token allows no capabilities' };
+    }
+    const candidateCaps = Array.isArray(candidateCapabilities)
+      ? candidateCapabilities.map(toCapabilitySlug).filter(Boolean)
+      : [];
+    if (candidateCaps.length === 0 || !candidateCaps.some((cap) => allowedCaps.has(cap))) {
+      return {
+        ok: false,
+        code: 'CAPABILITY_DENIED',
+        message: 'candidate does not satisfy delegated capability allowlist'
+      };
+    }
+  }
+
+  if (auth?.allowedTiers !== null && auth?.allowedTiers !== undefined) {
+    const allowedTiers = new Set(
+      auth.allowedTiers
+        .filter((t): t is string => typeof t === 'string')
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (allowedTiers.size === 0) {
+      return { ok: false, code: 'TIER_DENIED', message: 'delegated token allows no supply tiers' };
+    }
+    const tier =
+      typeof candidateSupplyTier === 'string' && candidateSupplyTier.trim().length > 0
+        ? candidateSupplyTier.trim().toLowerCase()
+        : null;
+    if (tier === null || !allowedTiers.has(tier)) {
+      return {
+        ok: false,
+        code: 'TIER_DENIED',
+        message: 'candidate does not satisfy delegated supply tier allowlist'
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+function parseStoredCapabilities(raw: string | null | undefined): string[] | undefined {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+      return parsed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 // clientInfo-derived identity is a dev-mode convenience only. It is
@@ -153,14 +225,21 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
       const limits: PrincipalLimits = {
         principal,
         maxSatsPerJob: auth?.maxSatsPerJob ?? deps.config.principalMaxSatsPerJob,
-        maxTotalSats: auth?.maxTotalSats ?? deps.config.principalMaxTotalSats
+        maxTotalSats: auth?.maxTotalSats ?? deps.config.principalMaxTotalSats,
+        vkId: auth?.vkId ?? null,
+        maxUsdPerRun: auth?.maxUsdPerRun ?? null,
+        maxUsdDaily: auth?.maxUsdDaily ?? null,
+        stateTtlSeconds: deps.config.stateTtlSeconds
       };
+      if (isTokenExpired(auth, currentNowMs(deps))) {
+        return errResult('TOKEN_EXPIRED: delegated token has expired');
+      }
       const argsDigest = canonicalArgsDigest(args);
       const rawState = mcpReq.requestState?.<string>();
       if (typeof rawState === 'string') {
-        return handleRetry(deps, mcpReq, args, principal, limits, argsDigest, rawState);
+        return handleRetry(deps, mcpReq, args, principal, limits, argsDigest, rawState, auth);
       }
-      return handleColdCall(deps, args, principal, limits, argsDigest);
+      return handleColdCall(deps, args, principal, limits, argsDigest, auth);
     }
   );
 }
@@ -172,16 +251,28 @@ async function prepareJob(
   deps: InvokeDeps,
   args: InvokeArgs,
   limits: PrincipalLimits,
-  card: { payment_method: string; customer?: string | null }
-): Promise<{ ok: true; material: Omit<JobMaterial, 'paymentIntentId' | 'chargedUsd'> & { quoteUsd: number; chargedUsd: number } } | { ok: false; error: string }> {
+  card: { payment_method: string; customer?: string | null },
+  auth?: AuthPrincipal
+): Promise<{ ok: true; material: Omit<JobMaterial, 'paymentIntentId' | 'chargedUsd'> & { quoteUsd: number; chargedUsd: number; candidateCapabilities: string[]; candidateSupplyTier: string | null } } | { ok: false; error: string }> {
+  if (auth?.allowedCapabilities !== null && auth?.allowedCapabilities !== undefined && auth.allowedCapabilities.length === 0) {
+    return { ok: false, error: 'CAPABILITY_DENIED: delegated token allows no capabilities' };
+  }
+  if (auth?.allowedTiers !== null && auth?.allowedTiers !== undefined && auth.allowedTiers.length === 0) {
+    return { ok: false, error: 'TIER_DENIED: delegated token allows no supply tiers' };
+  }
+
   const stages: Record<string, number> = {};
   let t = Date.now();
   const btcUsd = await deps.btcUsd();
   const realFloors = deps.registry.all().filter((a) => a.movesRealFunds).map((a) => a.minSats);
   const directOnly = deps.routes.length > 0 && deps.routes.every((r) => r.name === 'direct-l402');
-  const candidates = await fetchCandidates(deps.routerDb, {
+  const effectiveMaxPriceUsd =
+    limits.maxUsdPerRun !== null && limits.maxUsdPerRun !== undefined
+      ? Math.min(args.max_price_usd, limits.maxUsdPerRun)
+      : args.max_price_usd;
+  const rawCandidates = await fetchCandidates(deps.routerDb, {
     capability: args.capability,
-    maxPriceUsd: args.max_price_usd,
+    maxPriceUsd: effectiveMaxPriceUsd,
     minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
     btcUsd,
     fetchImpl: deps.fetchImpl,
@@ -191,8 +282,22 @@ async function prepareJob(
     ...(directOnly ? { protocols: ['L402'] } : {})
   });
   stages.candidates_ms = Date.now() - t;
-  if (candidates.length === 0) {
-    return { ok: false, error: `NO_CANDIDATES: no healthy, payable endpoint matches "${args.capability}" under $${args.max_price_usd}` };
+  if (rawCandidates.length === 0) {
+    return { ok: false, error: `NO_CANDIDATES: no healthy, payable endpoint matches "${args.capability}" under $${effectiveMaxPriceUsd}` };
+  }
+
+  const candidates: Candidate[] = [];
+  let firstCaveatDenial: { code: 'CAPABILITY_DENIED' | 'TIER_DENIED'; message: string } | null = null;
+  for (const candidate of rawCandidates) {
+    const check = checkCandidateCaveats(auth, candidate.capabilities, candidate.supplyTier);
+    if (check.ok) {
+      candidates.push(candidate);
+    } else if (!firstCaveatDenial) {
+      firstCaveatDenial = check;
+    }
+  }
+  if (candidates.length === 0 && firstCaveatDenial) {
+    return { ok: false, error: `${firstCaveatDenial.code}: ${firstCaveatDenial.message}` };
   }
 
   const failures: string[] = [];
@@ -228,6 +333,7 @@ async function prepareJob(
         continue;
       }
       try {
+        deps.guards.checkUsdCaps(chargedUsd, limits);
         deps.guards.checkJob(pr.amountSats ?? 0, limits);
       } catch (err) {
         if (err instanceof GuardError) return { ok: false, error: `${err.code}: ${err.message}` };
@@ -251,7 +357,9 @@ async function prepareJob(
           httpMethod: quote.httpMethod,
           body: quote.body ?? null,
           candidatesConsidered: candidates.length,
-          stageTimings: stages
+          stageTimings: stages,
+          candidateCapabilities: candidate.capabilities ?? [],
+          candidateSupplyTier: candidate.supplyTier ?? null
         }
       };
     }
@@ -264,7 +372,8 @@ async function handleColdCall(
   args: InvokeArgs,
   principal: string,
   limits: PrincipalLimits,
-  argsDigest: string
+  argsDigest: string,
+  auth?: AuthPrincipal
 ) {
   console.log(`[invoke] cold call from "${principal}": ${args.capability} (max $${args.max_price_usd})`);
   const cardStmt = deps.routerDb.prepare('SELECT payment_method, customer FROM cards WHERE principal = ?');
@@ -301,12 +410,22 @@ async function handleColdCall(
     });
   }
 
-  const prepared = await prepareJob(deps, args, limits, card);
+  const prepared = await prepareJob(deps, args, limits, card, auth);
   if (!prepared.ok) return errResult(prepared.error);
   const m = prepared.material;
 
+  if (isTokenExpired(auth, currentNowMs(deps))) {
+    return errResult('TOKEN_EXPIRED: delegated token expired before authorization');
+  }
+  try {
+    deps.guards.checkUsdCaps(m.chargedUsd, limits);
+  } catch (err) {
+    if (err instanceof GuardError) return errResult(`${err.code}: ${err.message}`);
+    throw err;
+  }
+
   const authStart = Date.now();
-  const auth = await deps.billing.authorize(m.quoteUsd, {
+  const billingAuth = await deps.billing.authorize(m.quoteUsd, {
     paymentMethod: card.payment_method,
     customer: card.customer ?? undefined
   });
@@ -316,7 +435,11 @@ async function handleColdCall(
   // in THIS round trip. No interruption — this is the TTFP kill shot.
   const mandate = getMandate(deps.routerDb, principal);
   if (mandate && mandate.budgetUsd - mandate.spentUsd >= m.chargedUsd) {
-    return executeJob(deps, { ...m, paymentIntentId: auth.paymentIntentId }, { principal, limits, mandated: true });
+    return executeJob(
+      deps,
+      { ...m, paymentIntentId: billingAuth.paymentIntentId },
+      { principal, limits, mandated: true, auth }
+    );
   }
 
   m.stageTimings.consent_start = Date.now(); // epoch marker; replaced by consent_wait_ms on retry
@@ -328,22 +451,30 @@ async function handleColdCall(
     argsDigest,
     quotedSats: m.quotedSats,
     quotedUsd: m.chargedUsd,
-    paymentIntentId: auth.paymentIntentId,
-    issuedAt: Math.floor(Date.now() / 1000),
+    paymentIntentId: billingAuth.paymentIntentId,
+    issuedAt: Math.floor(currentNowMs(deps) / 1000),
     ttlSeconds: deps.config.stateTtlSeconds,
-    nonce
+    nonce,
+    vkId: auth?.vkId ?? null,
+    candidateCapabilities: m.candidateCapabilities,
+    candidateSupplyTier: m.candidateSupplyTier
   };
   deps.routerDb
     .prepare(
       `INSERT INTO pending_jobs
          (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
-          route, rail, network, btc_usd, stage_timings)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          route, rail, network, btc_usd, stage_timings,
+          vk_id, charged_usd, candidate_capabilities, candidate_supply_tier)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
       m.candidatesConsidered, m.route, m.rail, m.network, m.btcUsd,
-      JSON.stringify(m.stageTimings)
+      JSON.stringify(m.stageTimings),
+      auth?.vkId ?? null,
+      m.chargedUsd,
+      JSON.stringify(m.candidateCapabilities),
+      m.candidateSupplyTier
     );
   const blob = mintState(deps.config.stateKeyHex, payload);
 
@@ -377,11 +508,17 @@ async function handleRetry(
   principal: string,
   limits: PrincipalLimits,
   argsDigest: string,
-  rawState: string
+  rawState: string,
+  auth?: AuthPrincipal
 ) {
   let payload: StatePayload;
   try {
-    payload = verifyState(deps.config.stateKeyHex, deps.routerDb, rawState, { principal, argsDigest });
+    payload = verifyState(deps.config.stateKeyHex, deps.routerDb, rawState, {
+      principal,
+      argsDigest,
+      vkId: auth?.vkId ?? null,
+      now: Math.floor(currentNowMs(deps) / 1000)
+    });
   } catch (err) {
     if (err instanceof StateError) {
       return errResult(`${err.code}: requestState rejected (${err.message}). You were charged $0.`);
@@ -394,8 +531,62 @@ async function handleRetry(
     | undefined;
   const approved = consent?.action === 'accept' && consent.content?.approve === true;
   if (!approved) {
+    deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
     await deps.billing.void(payload.paymentIntentId);
     return errResult('Consent declined — the card hold was voided and you were charged $0.');
+  }
+
+  if (auth?.authKind === 'vk_macaroon' && consent?.content?.standing_budget_usd !== undefined) {
+    deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
+    await deps.billing.void(payload.paymentIntentId);
+    return errResult('MANDATE_DENIED: delegated tokens cannot create or modify standing mandates — hold voided, you were charged $0.');
+  }
+
+  const job = deps.routerDb
+    .prepare(
+      `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
+              route, rail, network, btc_usd, stage_timings, created_at,
+              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier
+       FROM pending_jobs WHERE nonce = ?`
+    )
+    .get(payload.nonce) as
+    | {
+        invoice: string; token: string; wrapped_url: string; http_method: string;
+        body: string | null; candidates_considered: number; route: string | null;
+        rail: string | null; network: string | null; btc_usd: number | null;
+        stage_timings: string | null; created_at: string;
+        vk_id: string | null; charged_usd: number | null;
+        candidate_capabilities: string | null; candidate_supply_tier: string | null;
+      }
+    | undefined;
+  deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
+  if (!job) {
+    await deps.billing.void(payload.paymentIntentId);
+    return errResult('JOB_LOST: redemption material is gone (router restarted?) — hold voided, you were charged $0. Invoke again.');
+  }
+
+  if (isTokenExpired(auth, currentNowMs(deps))) {
+    await deps.billing.void(payload.paymentIntentId);
+    return errResult('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
+  }
+
+  const boundCaps = payload.candidateCapabilities ?? parseStoredCapabilities(job.candidate_capabilities);
+  const boundTier =
+    payload.candidateSupplyTier !== undefined ? payload.candidateSupplyTier : (job.candidate_supply_tier ?? null);
+  const caveatCheck = checkCandidateCaveats(auth, boundCaps, boundTier);
+  if (!caveatCheck.ok) {
+    await deps.billing.void(payload.paymentIntentId);
+    return errResult(`${caveatCheck.code}: ${caveatCheck.message} — hold voided, you were charged $0.`);
+  }
+
+  try {
+    deps.guards.checkUsdCaps(payload.quotedUsd, limits);
+  } catch (err) {
+    if (err instanceof GuardError) {
+      await deps.billing.void(payload.paymentIntentId);
+      return errResult(`${err.code}: ${err.message} — hold voided, you were charged $0.`);
+    }
+    throw err;
   }
 
   const budgetUsd = Number(consent?.content?.standing_budget_usd);
@@ -409,26 +600,6 @@ async function handleRetry(
            spent_usd = 0, expires_at = excluded.expires_at, created_at = datetime('now')`
       )
       .run(principal, budgetUsd, `+${days} days`);
-  }
-
-  const job = deps.routerDb
-    .prepare(
-      `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
-              route, rail, network, btc_usd, stage_timings, created_at
-       FROM pending_jobs WHERE nonce = ?`
-    )
-    .get(payload.nonce) as
-    | {
-        invoice: string; token: string; wrapped_url: string; http_method: string;
-        body: string | null; candidates_considered: number; route: string | null;
-        rail: string | null; network: string | null; btc_usd: number | null;
-        stage_timings: string | null; created_at: string;
-      }
-    | undefined;
-  deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
-  if (!job) {
-    await deps.billing.void(payload.paymentIntentId);
-    return errResult('JOB_LOST: redemption material is gone (router restarted?) — hold voided, you were charged $0. Invoke again.');
   }
 
   const stages: Record<string, number> = job.stage_timings ? JSON.parse(job.stage_timings) : {};
@@ -455,9 +626,11 @@ async function handleRetry(
       body: job.body,
       candidatesConsidered: job.candidates_considered,
       paymentIntentId: payload.paymentIntentId,
-      stageTimings: stages
+      stageTimings: stages,
+      candidateCapabilities: boundCaps,
+      candidateSupplyTier: boundTier
     },
-    { principal, limits, mandated: false }
+    { principal, limits, mandated: false, auth }
   );
 }
 
@@ -466,9 +639,15 @@ async function handleRetry(
 async function executeJob(
   deps: InvokeDeps,
   m: JobMaterial,
-  opts: { principal: string; limits: PrincipalLimits; mandated: boolean }
+  opts: { principal: string; limits: PrincipalLimits; mandated: boolean; auth?: AuthPrincipal }
 ) {
+  if (isTokenExpired(opts.auth, currentNowMs(deps))) {
+    await deps.billing.void(m.paymentIntentId);
+    return errResult('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
+  }
+
   try {
+    deps.guards.checkUsdCaps(m.chargedUsd, opts.limits);
     deps.guards.checkJob(m.quotedSats, opts.limits);
   } catch (err) {
     if (err instanceof GuardError) {
@@ -495,6 +674,11 @@ async function executeJob(
     return errResult('NO_ADAPTER: no settlement adapter can pay this job — hold voided, you were charged $0.');
   }
 
+  if (isTokenExpired(opts.auth, currentNowMs(deps))) {
+    await deps.billing.void(m.paymentIntentId);
+    return errResult('TOKEN_EXPIRED: delegated token has expired — hold voided, you were charged $0.');
+  }
+
   const started = Date.now();
   let settlement: Settlement;
   let t = Date.now();
@@ -512,6 +696,7 @@ async function executeJob(
   if (adapter.movesRealFunds) {
     ledgerId = deps.ledger.recordSettlement({
       principal: opts.principal,
+      vkId: opts.limits.vkId ?? null,
       serviceId: m.serviceId,
       upstream: m.upstream,
       rail: m.rail,
