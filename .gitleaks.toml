@@ -32,3 +32,15 @@ regexes = [
   '''const jwt = 'eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9\.eyJwYXltZW50X2hhc2giOiJjZGIzMjk3OTg2ZGYyZTk3MjYzMGY0M2FkZDQ1MTkxZjU4ZjE4ZTM3OTcwM2FmZDZkZjNkMWFiMDk3NGJlNDQzIn0\.Vmh_HonFE-XTeUPamsO8B3EptcoQxzC-FEojRWOF7EA' ''',
   '''"name": "WoT Scoring API: AI trust graph visualization"''',
 ]
+
+[[allowlists]]
+description = "Public EVM contract addresses in curated endpoint probe bodies"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+paths = [
+  '''^listings/curated/.*\.yaml$''',
+]
+regexes = [
+  '''^token_address"\s*:\s*"0x[0-9a-fA-F]{40}"$''',
+]
