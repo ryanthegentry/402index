@@ -28,3 +28,7 @@ input_schema:
   required:
     - text
     - target_lang
+fallback_for:
+  - target: sats4ai-translate
+    capability: text-nlp
+    priority: 10

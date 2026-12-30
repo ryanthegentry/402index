@@ -40,3 +40,6 @@ fallback_for:
   - target: telnyx
     capability: voice-speech
     priority: 10
+  - target: sats4ai-tts
+    capability: voice-speech
+    priority: 10

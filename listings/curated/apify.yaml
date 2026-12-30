@@ -27,3 +27,6 @@ fallback_for:
   - target: firecrawl
     capability: web-scraping
     priority: 10
+  - target: lightning-enable-extract
+    capability: web-scraping
+    priority: 20

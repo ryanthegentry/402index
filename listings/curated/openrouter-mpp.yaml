@@ -37,3 +37,6 @@ fallback_for:
   - target: blockrun-chat
     capability: ai-inference
     priority: 30
+  - target: sats4ai-text
+    capability: ai-inference
+    priority: 20

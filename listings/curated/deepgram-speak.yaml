@@ -35,3 +35,6 @@ fallback_for:
   - target: elevenlabs-mpp-tts
     capability: voice-speech
     priority: 50
+  - target: sats4ai-tts
+    capability: voice-speech
+    priority: 30

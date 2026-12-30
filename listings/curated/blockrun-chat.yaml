@@ -35,3 +35,6 @@ fallback_for:
   - target: openrouter-mpp
     capability: ai-inference
     priority: 30
+  - target: sats4ai-text
+    capability: ai-inference
+    priority: 30

@@ -31,3 +31,6 @@ fallback_for:
   - target: openrouter-mpp-videos
     capability: media-gen
     priority: 20
+  - target: sats4ai-video
+    capability: media-gen
+    priority: 30

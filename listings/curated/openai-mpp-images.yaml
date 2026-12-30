@@ -38,3 +38,6 @@ fallback_for:
   - target: blockrun-images
     capability: media-gen
     priority: 20
+  - target: sats4ai-image
+    capability: media-gen
+    priority: 20

@@ -1,0 +1,35 @@
+slug: sats4ai-text
+name: Sats4AI LLM Text Generation (L402)
+description: Frontier LLM text generation over Bitcoin Lightning (L402 / llm402) with no accounts or API keys. Supports multi-turn message arrays with Kimi and GPT-OSS models.
+url: https://sats4ai.com/api/l402/generate-text
+protocol: L402
+http_method: POST
+provider: Sats4AI
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"input\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+input_schema:
+  type: object
+  properties:
+    input:
+      type: array
+    modelId:
+      type: string
+  required:
+    - input
+fallback_for:
+  - target: openai-mpp-chat
+    capability: ai-inference
+    priority: 80
+  - target: openrouter-mpp
+    capability: ai-inference
+    priority: 70
+  - target: blockrun-chat
+    capability: ai-inference
+    priority: 80

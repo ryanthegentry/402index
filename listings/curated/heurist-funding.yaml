@@ -25,3 +25,6 @@ fallback_for:
   - target: messari-assets-timeseries
     capability: finance-pricing
     priority: 30
+  - target: satspipe-funding-rates
+    capability: finance-pricing
+    priority: 10

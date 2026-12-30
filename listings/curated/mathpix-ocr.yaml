@@ -24,3 +24,7 @@ input_schema:
       type: array
   required:
     - src
+fallback_for:
+  - target: bitrovas-markdown
+    capability: doc-parse
+    priority: 10

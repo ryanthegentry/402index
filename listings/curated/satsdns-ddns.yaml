@@ -1,0 +1,24 @@
+slug: satsdns-ddns
+name: SatsDNS Dynamic DNS Provisioning 30d (L402)
+description: Provision a 30-day DNSSEC-signed dynamic DNS hostname under dynkite.com with zero account signup over Bitcoin Lightning (L402).
+url: https://api.satsdns.com/v1/ddns/create/30d
+protocol: L402
+http_method: POST
+provider: SatsDNS
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 200
+payment_asset: BTC
+payment_network: Lightning
+category: domain-intel
+capabilities:
+  - domain-intel
+probe_body: "{\"hostname\":\"probe402test\"}"
+input_schema:
+  type: object
+  properties:
+    hostname:
+      type: string
+  required:
+    - hostname

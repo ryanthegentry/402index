@@ -1,0 +1,19 @@
+slug: satspipe-yield-curve
+name: Satspipe Macro Treasury Yield Curve (L402)
+description: US Treasury yield curve rates and macro term structure snapshot paid per request over Bitcoin Lightning (L402).
+url: https://api.satspipe.com/v1/macro/yield-curve
+protocol: L402
+http_method: GET
+provider: Satspipe
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 50
+payment_asset: BTC
+payment_network: Lightning
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties: {}

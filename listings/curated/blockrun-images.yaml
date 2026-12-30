@@ -32,3 +32,6 @@ fallback_for:
   - target: openai-mpp-images
     capability: media-gen
     priority: 30
+  - target: sats4ai-image
+    capability: media-gen
+    priority: 30
