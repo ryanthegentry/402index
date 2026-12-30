@@ -16,6 +16,7 @@ import {
   MAX_SPREAD_BPS,
   MAX_ZERO_COGS_FEE_MICROS
 } from './billing/pricing.js';
+import { usdToMicros } from './spend-caps.js';
 
 export interface BackupConfig {
   enabled: boolean;
@@ -115,6 +116,12 @@ export interface RouterConfig {
   spreadBps: number;
   // Default zero-COGS fee in micro-USD (default 2000 = $0.002, range 1..1000000)
   zeroCogsFeeMicros: number;
+  // Opt-in flag enabling live Stripe billing & live SetupIntent verification (default false)
+  stripeLiveBillingEnabled: boolean;
+  // Global UTC-day paid-trial COGS circuit breaker cap in USD (default 25, range 0..50)
+  trialDailyCogsCapUsd: number;
+  // Integer micro-USD equivalent of trialDailyCogsCapUsd
+  trialDailyCogsCapMicros: number;
 }
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -129,6 +136,32 @@ const MAX_DAILY_REFUND_USD_CEILING = 2000;
 const MAX_RESERVATION_TTL_MS = 86_400_000;
 export const DEFAULT_PRIVY_SIGNER_TIMEOUT_MS = 20_000;
 export const MAX_PRIVY_SIGNER_TIMEOUT_MS = 120_000;
+export const DEFAULT_TRIAL_DAILY_COGS_CAP_USD = 25;
+export const MAX_TRIAL_DAILY_COGS_CAP_USD = 50;
+
+function parseStrictBooleanFlag(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: boolean
+): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed === '') return defaultValue;
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  throw new Error(`${envName} must be "true" or "false"`);
+}
+
+function parseTrialDailyCogsCapUsd(raw: string | undefined): number {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed === '') return DEFAULT_TRIAL_DAILY_COGS_CAP_USD;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > MAX_TRIAL_DAILY_COGS_CAP_USD) {
+    throw new Error(
+      `TRIAL_DAILY_COGS_CAP_USD must be a finite number between 0 and ${MAX_TRIAL_DAILY_COGS_CAP_USD}`
+    );
+  }
+  return n;
+}
 
 function parseRedisUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -230,6 +263,14 @@ function parseConsolePublicUrl(raw: string | undefined): string {
 }
 
 export function loadPrivyConfig(env: NodeJS.ProcessEnv = process.env): PrivyConfig {
+  const stripeLiveBillingEnabled = parseStrictBooleanFlag(
+    env.STRIPE_LIVE_BILLING_ENABLED,
+    'STRIPE_LIVE_BILLING_ENABLED',
+    false
+  );
+  const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
+  const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
+
   return {
     appId: (env.PRIVY_APP_ID ?? '').trim(),
     appSecret: (env.PRIVY_APP_SECRET ?? '').trim(),
@@ -326,6 +367,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     }
   }
 
+  const stripeLiveBillingEnabled = parseStrictBooleanFlag(
+    env.STRIPE_LIVE_BILLING_ENABLED,
+    'STRIPE_LIVE_BILLING_ENABLED',
+    false
+  );
+  const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
+  const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
+
   return {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
     dataDir: env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data'),
@@ -389,6 +438,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
       DEFAULT_ZERO_COGS_FEE_MICROS,
       1,
       MAX_ZERO_COGS_FEE_MICROS
-    )
+    ),
+    stripeLiveBillingEnabled,
+    trialDailyCogsCapUsd,
+    trialDailyCogsCapMicros
   };
 }

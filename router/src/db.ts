@@ -96,7 +96,26 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['failover_chain_json', 'TEXT'],
   ['billing_mode', 'TEXT'],
   ['reserved_micros', 'INTEGER'],
-  ['used_zero_cogs_trial', 'INTEGER']
+  ['used_zero_cogs_trial', 'INTEGER'],
+  ['used_paid_trial', 'INTEGER']
+];
+
+const ACCOUNT_COLUMNS: [string, string][] = [
+  ['trial_granted_at_ms', 'INTEGER'],
+  ['trial_grant_method', 'TEXT'],
+  ['waitlist_status', 'TEXT'],
+  ['waitlisted_at_ms', 'INTEGER'],
+  ['github_created_at_ms', 'INTEGER'],
+  ['github_public_repos', 'INTEGER'],
+  ['github_public_gists', 'INTEGER'],
+  ['github_has_public_events', 'INTEGER'],
+  ['github_account_type', 'TEXT'],
+  ['github_eligibility_checked_at_ms', 'INTEGER']
+];
+
+const BILLING_RESERVATION_COLUMNS: [string, string][] = [
+  ['allow_paid_trial', 'INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1))'],
+  ['trial_paid_committed_micros', 'INTEGER']
 ];
 
 // Canonical SQLite UTC format (`YYYY-MM-DD HH:MM:SS`) matching SQLite datetime('now').
@@ -239,6 +258,33 @@ function migratePendingJobs(db: Database.Database): void {
     }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_pending_jobs_vk_id ON pending_jobs (vk_id)');
+}
+
+function migrateAccounts(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(accounts)').all() as { name: string }[]).map((c) => c.name)
+  );
+  for (const [name, type] of ACCOUNT_COLUMNS) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${type}`);
+    }
+  }
+}
+
+function migrateBillingReservations(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(billing_reservations)').all() as { name: string }[]).map((c) => c.name)
+  );
+  for (const [name, type] of BILLING_RESERVATION_COLUMNS) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE billing_reservations ADD COLUMN ${name} ${type}`);
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_trial_paid_time
+      ON billing_reservations (status, created_at_ms, finalized_at_ms)
+      WHERE trial_paid_debited_micros > 0
+  `);
 }
 
 export function openRouterDb(dataDir: string): Database.Database {
@@ -444,6 +490,8 @@ export function openRouterDb(dataDir: string): Database.Database {
       trial_paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_debited_micros >= 0),
       trial_zero_cogs_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_debited_micros >= 0),
       allow_zero_cogs_trial INTEGER NOT NULL CHECK (allow_zero_cogs_trial IN (0, 1)),
+      allow_paid_trial INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1)),
+      trial_paid_committed_micros INTEGER,
       created_at_ms INTEGER NOT NULL,
       expires_at_ms INTEGER NOT NULL,
       finalized_at_ms INTEGER,
@@ -453,11 +501,24 @@ export function openRouterDb(dataDir: string): Database.Database {
       ON billing_reservations (status, expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_billing_reservations_account_status
       ON billing_reservations (account_id, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_trial_paid_time
+      ON billing_reservations (status, created_at_ms, finalized_at_ms)
+      WHERE trial_paid_debited_micros > 0;
     CREATE TABLE IF NOT EXISTS accounts (
       account_id TEXT PRIMARY KEY,
       email TEXT NOT NULL,
       github_id TEXT,
       github_login TEXT,
+      trial_granted_at_ms INTEGER,
+      trial_grant_method TEXT,
+      waitlist_status TEXT,
+      waitlisted_at_ms INTEGER,
+      github_created_at_ms INTEGER,
+      github_public_repos INTEGER,
+      github_public_gists INTEGER,
+      github_has_public_events INTEGER,
+      github_account_type TEXT,
+      github_eligibility_checked_at_ms INTEGER,
       created_at_ms INTEGER NOT NULL,
       updated_at_ms INTEGER NOT NULL
     );
@@ -465,6 +526,30 @@ export function openRouterDb(dataDir: string): Database.Database {
       ON accounts (email);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_github_id
       ON accounts (github_id) WHERE github_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS trial_grants (
+      grant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id TEXT NOT NULL UNIQUE,
+      grant_method TEXT NOT NULL CHECK (grant_method IN ('github', 'stripe_setup_intent')),
+      github_id TEXT,
+      card_fingerprint TEXT,
+      paid_trial_micros INTEGER NOT NULL CHECK (paid_trial_micros > 0),
+      zero_cogs_trial_micros INTEGER NOT NULL CHECK (zero_cogs_trial_micros > 0),
+      ref_id TEXT NOT NULL UNIQUE,
+      granted_at_ms INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_trial_grants_github_id
+      ON trial_grants (github_id) WHERE github_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_trial_grants_card_fingerprint
+      ON trial_grants (card_fingerprint) WHERE card_fingerprint IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS trial_paid_cogs_losses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ref_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      cogs_micros INTEGER NOT NULL CHECK (cogs_micros > 0),
+      recorded_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_trial_paid_cogs_losses_time
+      ON trial_paid_cogs_losses (recorded_at_ms);
     CREATE TABLE IF NOT EXISTS account_sessions (
       session_hash TEXT PRIMARY KEY,
       account_id TEXT NOT NULL,
@@ -508,5 +593,7 @@ export function openRouterDb(dataDir: string): Database.Database {
   migrateDegradedCandidates(db);
   migratePaidCredentials(db);
   migrateCards(db);
+  migrateAccounts(db);
+  migrateBillingReservations(db);
   return db;
 }

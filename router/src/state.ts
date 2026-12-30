@@ -24,6 +24,7 @@ export interface StatePayload {
   billingMode?: 'legacy' | 'ledger';
   reservedMicros?: number;
   usedZeroCogsTrial?: boolean;
+  usedPaidTrial?: boolean;
 }
 
 export type StateErrorCode = 'INTEGRITY' | 'EXPIRED' | 'PRINCIPAL' | 'DIGEST' | 'REPLAY';
@@ -112,6 +113,9 @@ function isStatePayload(value: unknown): value is StatePayload {
     return false;
   }
   if (p.usedZeroCogsTrial !== undefined && typeof p.usedZeroCogsTrial !== 'boolean') {
+    return false;
+  }
+  if (p.usedPaidTrial !== undefined && typeof p.usedPaidTrial !== 'boolean') {
     return false;
   }
   return (

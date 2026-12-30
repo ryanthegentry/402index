@@ -22,6 +22,7 @@ const OAUTH_STATE_COOKIE_MAX_AGE_SEC = 600 // 10 min
 
 const VK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/
 
 let githubFetchImpl = fetch
 
@@ -78,6 +79,8 @@ const magicRequestIpLimiter = createBoundedRateLimiter({ maxRequests: 5, windowM
 const deviceUiIpLimiter = createBoundedRateLimiter({ maxRequests: 20, windowMs: 15 * 60_000 })
 const deviceStartIpLimiter = createBoundedRateLimiter({ maxRequests: 20, windowMs: 15 * 60_000 })
 const devicePollIpLimiter = createBoundedRateLimiter({ maxRequests: 120, windowMs: 15 * 60_000 })
+const trialClaimLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
+const waitlistJoinLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
 
 export function resetConsoleRateLimits() {
   if (process.env.NODE_ENV === 'production') {
@@ -87,6 +90,8 @@ export function resetConsoleRateLimits() {
   deviceUiIpLimiter.reset()
   deviceStartIpLimiter.reset()
   devicePollIpLimiter.reset()
+  trialClaimLimiter.reset()
+  waitlistJoinLimiter.reset()
 }
 
 function normalizeConsolePublicUrl(raw) {
@@ -116,6 +121,9 @@ function readConsoleConfig(env = process.env) {
     : ''
   const routerInternal = readOutcomesSyncConfig(source)
   const magicEnabled = isMagicLinkEmailConfigured(source)
+  const stripeLiveBillingEnabled =
+    typeof source.STRIPE_LIVE_BILLING_ENABLED === 'string' &&
+    source.STRIPE_LIVE_BILLING_ENABLED.trim() === 'true'
   const isProduction = source.NODE_ENV === 'production'
 
   return {
@@ -126,6 +134,7 @@ function readConsoleConfig(env = process.env) {
     githubClientSecret,
     githubEnabled: githubClientId.length > 0 && githubClientSecret.length > 0,
     magicEnabled,
+    stripeLiveBillingEnabled,
     routerInternal,
     isProduction,
   }
@@ -470,6 +479,20 @@ async function loadDashboardData(accountId) {
   })
 }
 
+function buildDashboardProps(dashData, cfg, auth, extra = {}) {
+  return {
+    account: dashData.account,
+    balance: dashData.balance,
+    trial: dashData.trial || null,
+    liveBillingEnabled:
+      dashData.stripe_live_billing_enabled === true && cfg.stripeLiveBillingEnabled === true,
+    keys: dashData.keys || [],
+    history: dashData.history || [],
+    csrfToken: auth.csrfToken,
+    ...extra,
+  }
+}
+
 const consoleRouter = Router()
 consoleRouter.use(setConsoleSecurityHeaders)
 
@@ -513,16 +536,16 @@ consoleRouter.get('/', async (req, res) => {
     )
   }
 
-  const notice = req.query.notice === 'key_revoked' ? 'API key revoked.' : null
+  const notice =
+    req.query.notice === 'key_revoked'
+      ? 'API key revoked.'
+      : req.query.notice === 'trial_claimed'
+        ? 'Free $1.00 trial credit claimed.'
+        : req.query.notice === 'waitlist_joined'
+          ? 'Live USD Beta Waitlist Confirmed.'
+          : null
   return res.status(200).type('html').send(
-    consoleDashboardPage({
-      account: dash.data.account,
-      balance: dash.data.balance,
-      keys: dash.data.keys || [],
-      history: dash.data.history || [],
-      csrfToken: auth.csrfToken,
-      notice,
-    })
+    consoleDashboardPage(buildDashboardProps(dash.data, cfg, auth, { notice }))
   )
 })
 
@@ -626,6 +649,7 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
 
   let ghUser
   let ghEmails
+  let hasPublicEvents = false
   try {
     const ghHeaders = {
       Authorization: `Bearer ${accessToken}`,
@@ -633,6 +657,25 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
     }
     ghUser = await fetchGitHubJson('https://api.github.com/user', { headers: ghHeaders })
     ghEmails = await fetchGitHubJson('https://api.github.com/user/emails', { headers: ghHeaders })
+    if (
+      ghUser &&
+      typeof ghUser.created_at === 'string' &&
+      ghUser.created_at.trim().length > 0 &&
+      ghUser.public_repos === 0 &&
+      ghUser.public_gists === 0 &&
+      typeof ghUser.login === 'string' &&
+      GITHUB_LOGIN_RE.test(ghUser.login)
+    ) {
+      try {
+        const ghEvents = await fetchGitHubJson(
+          `https://api.github.com/users/${encodeURIComponent(ghUser.login)}/events/public?per_page=1`,
+          { headers: ghHeaders }
+        )
+        hasPublicEvents = Array.isArray(ghEvents) && ghEvents.length > 0
+      } catch {
+        hasPublicEvents = false
+      }
+    }
   } catch {
     return res.status(502).type('html').send(
       consoleLoginPage({
@@ -674,6 +717,22 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
   // Rotate any existing session before issuing a new one
   await revokeExistingSessionCookie(req)
 
+  const githubProfile = {
+    created_at: typeof ghUser.created_at === 'string' && ghUser.created_at.trim().length > 0
+      ? ghUser.created_at.trim()
+      : null,
+    public_repos:
+      typeof ghUser.public_repos === 'number' && Number.isSafeInteger(ghUser.public_repos) && ghUser.public_repos >= 0
+        ? ghUser.public_repos
+        : null,
+    public_gists:
+      typeof ghUser.public_gists === 'number' && Number.isSafeInteger(ghUser.public_gists) && ghUser.public_gists >= 0
+        ? ghUser.public_gists
+        : null,
+    has_public_events: hasPublicEvents,
+    type: typeof ghUser.type === 'string' && ghUser.type.trim().length > 0 ? ghUser.type.trim() : null,
+  }
+
   const loginRes = await callRouterInternal({
     method: 'POST',
     path: '/internal/accounts/oauth/github',
@@ -681,6 +740,7 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
       github_id: String(ghUser.id),
       github_login: ghUser.login,
       email: chosenEmailObj.email,
+      github_profile: githubProfile,
     },
   })
 
@@ -930,27 +990,21 @@ consoleRouter.post('/keys/mint', async (req, res) => {
   if (!mintRes.ok) {
     const status = mintRes.status === 400 ? 400 : 502
     return res.status(status).type('html').send(
-      consoleDashboardPage({
-        account: dash.data.account,
-        balance: dash.data.balance,
-        keys: dash.data.keys || [],
-        history: dash.data.history || [],
-        csrfToken: auth.csrfToken,
-        error: mintRes.error || 'Failed to mint API key.',
-      })
+      consoleDashboardPage(
+        buildDashboardProps(dash.data, cfg, auth, {
+          error: mintRes.error || 'Failed to mint API key.',
+        })
+      )
     )
   }
 
   return res.status(200).type('html').send(
-    consoleDashboardPage({
-      account: dash.data.account,
-      balance: dash.data.balance,
-      keys: dash.data.keys || [],
-      history: dash.data.history || [],
-      csrfToken: auth.csrfToken,
-      mintedToken: mintRes.data.token,
-      mintedVkId: mintRes.data.vk_id,
-    })
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, auth, {
+        mintedToken: mintRes.data.token,
+        mintedVkId: mintRes.data.vk_id,
+      })
+    )
   )
 })
 
@@ -988,26 +1042,20 @@ consoleRouter.post('/keys/attenuate', async (req, res) => {
   if (!attenRes.ok) {
     const status = [400, 403, 404].includes(attenRes.status) ? attenRes.status : 502
     return res.status(status).type('html').send(
-      consoleDashboardPage({
-        account: dash.data.account,
-        balance: dash.data.balance,
-        keys: dash.data.keys || [],
-        history: dash.data.history || [],
-        csrfToken: auth.csrfToken,
-        error: attenRes.error || 'Failed to attenuate API key.',
-      })
+      consoleDashboardPage(
+        buildDashboardProps(dash.data, cfg, auth, {
+          error: attenRes.error || 'Failed to attenuate API key.',
+        })
+      )
     )
   }
 
   return res.status(200).type('html').send(
-    consoleDashboardPage({
-      account: dash.data.account,
-      balance: dash.data.balance,
-      keys: dash.data.keys || [],
-      history: dash.data.history || [],
-      csrfToken: auth.csrfToken,
-      attenuatedToken: attenRes.data.token,
-    })
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, auth, {
+        attenuatedToken: attenRes.data.token,
+      })
+    )
   )
 })
 
@@ -1039,14 +1087,11 @@ consoleRouter.post('/keys/revoke', async (req, res) => {
     const status = [400, 404].includes(revRes.status) ? revRes.status : 502
     if (dash.ok) {
       return res.status(status).type('html').send(
-        consoleDashboardPage({
-          account: dash.data.account,
-          balance: dash.data.balance,
-          keys: dash.data.keys || [],
-          history: dash.data.history || [],
-          csrfToken: auth.csrfToken,
-          error: revRes.error || 'Key not found or already revoked.',
-        })
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: revRes.error || 'Key not found or already revoked.',
+          })
+        )
       )
     }
     return res.status(status).type('html').send(
@@ -1055,6 +1100,139 @@ consoleRouter.post('/keys/revoke', async (req, res) => {
   }
 
   return res.redirect(303, '/console?notice=key_revoked')
+})
+
+// POST /console/trial/claim — re-evaluates stored verified GitHub profile (never accepts eligibility claims from browser body)
+consoleRouter.post('/trial/claim', async (req, res) => {
+  const cfg = req.consoleConfig
+  const auth = await resolveAuthenticatedSession(req, cfg)
+  if (!auth) return res.redirect(303, '/console')
+  if (!verifyCsrf(req, auth)) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Forbidden', message: 'Invalid CSRF token.' })
+    )
+  }
+
+  const rl = trialClaimLimiter.check(`${getClientIp(req)}:${auth.account.account_id}`)
+  if (!rl.allowed) {
+    res.set('Retry-After', String(rl.retryAfterSec))
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(429).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Too many trial claim attempts. Please wait a few minutes and try again.',
+          })
+        )
+      )
+    }
+    return res.status(429).type('html').send(
+      consoleUnavailablePage({ title: 'Too Many Requests', message: 'Please wait and try again.' })
+    )
+  }
+
+  const claimBody = {}
+  if (
+    cfg.stripeLiveBillingEnabled === true &&
+    typeof req.body?.setup_intent_id === 'string' &&
+    req.body.setup_intent_id.trim().length > 0
+  ) {
+    claimBody.method = 'stripe_setup_intent'
+    claimBody.setup_intent_id = req.body.setup_intent_id.trim()
+  }
+
+  const claimRes = await callRouterInternal({
+    method: 'POST',
+    path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/trial/claim`,
+    body: claimBody,
+  })
+
+  const dash = await loadDashboardData(auth.account.account_id)
+  if (!dash.ok) {
+    return res.status(502).type('html').send(
+      consoleUnavailablePage({ title: 'Error', message: dash.error || 'Could not refresh console.' })
+    )
+  }
+
+  if (!claimRes.ok) {
+    const status = [400, 403, 404, 409].includes(claimRes.status) ? claimRes.status : 502
+    return res.status(status).type('html').send(
+      consoleDashboardPage(
+        buildDashboardProps(dash.data, cfg, auth, {
+          error: claimRes.error || 'Could not claim free trial credit.',
+        })
+      )
+    )
+  }
+
+  const notice = claimRes.data?.idempotent
+    ? 'Your $1.00 free trial credit is already active.'
+    : 'Free $1.00 trial credit claimed ($0.25 Paid Trial + $0.75 Zero-COGS Trial).'
+  return res.status(200).type('html').send(
+    consoleDashboardPage(buildDashboardProps(dash.data, cfg, auth, { notice }))
+  )
+})
+
+// POST /console/waitlist/join — idempotently joins Live USD Beta waitlist when live billing is disabled
+consoleRouter.post('/waitlist/join', async (req, res) => {
+  const cfg = req.consoleConfig
+  const auth = await resolveAuthenticatedSession(req, cfg)
+  if (!auth) return res.redirect(303, '/console')
+  if (!verifyCsrf(req, auth)) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Forbidden', message: 'Invalid CSRF token.' })
+    )
+  }
+
+  const rl = waitlistJoinLimiter.check(`${getClientIp(req)}:${auth.account.account_id}`)
+  if (!rl.allowed) {
+    res.set('Retry-After', String(rl.retryAfterSec))
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(429).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Too many waitlist requests. Please wait a few minutes and try again.',
+          })
+        )
+      )
+    }
+    return res.status(429).type('html').send(
+      consoleUnavailablePage({ title: 'Too Many Requests', message: 'Please wait and try again.' })
+    )
+  }
+
+  const wlRes = await callRouterInternal({
+    method: 'POST',
+    path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/waitlist`,
+    body: {},
+  })
+
+  const dash = await loadDashboardData(auth.account.account_id)
+  if (!dash.ok) {
+    return res.status(502).type('html').send(
+      consoleUnavailablePage({ title: 'Error', message: dash.error || 'Could not refresh console.' })
+    )
+  }
+
+  if (!wlRes.ok) {
+    const status = [400, 404, 409].includes(wlRes.status) ? wlRes.status : 502
+    return res.status(status).type('html').send(
+      consoleDashboardPage(
+        buildDashboardProps(dash.data, cfg, auth, {
+          error: wlRes.error || 'Could not join Live USD Beta waitlist.',
+        })
+      )
+    )
+  }
+
+  return res.status(200).type('html').send(
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, auth, {
+        notice: 'Live USD Beta Waitlist Confirmed — we will notify you when paid top-ups open.',
+      })
+    )
+  )
 })
 
 // GET /console/device — pure read, NEVER mutates state
