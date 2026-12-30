@@ -695,6 +695,10 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
     return { error: 'Maximum 25 service IDs per bulk delete request', status: 400 }
   }
 
+  if (!serviceIds.every((id) => typeof id === 'string' && id.trim().length > 0)) {
+    return { error: 'service_ids must be a non-empty array of non-empty string IDs', status: 400 }
+  }
+
   const normalizedDomain = (typeof domain === 'string' ? domain : '').trim().toLowerCase()
 
   const claim = stmt('getVerifiedClaim',
@@ -711,7 +715,7 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
 
   const deleted = []
   const skipped = []
-  const reasons = {}
+  const reasons = Object.create(null)
 
   const bulkDelete = db.transaction(() => {
     for (const id of serviceIds) {

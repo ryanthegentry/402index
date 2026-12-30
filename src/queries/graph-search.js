@@ -7,8 +7,15 @@ import {
   sanitizeGraphError,
   computeSupplyTier,
 } from '../graph/sync.js'
+import {
+  MAX_DISCOVERY_CACHE_QUERY_LENGTH,
+  resolveDiscoveryCacheTtlMs,
+  buildDiscoveryCacheKey,
+  getOrComputeDiscoveryCache,
+  clearDiscoveryCache,
+} from './discovery-cache.js'
 
-export { isGraphSearchEnabled }
+export { isGraphSearchEnabled, clearDiscoveryCache }
 
 const HYDRATION_COLUMNS =
   'id, name, description, url, protocol, category, provider, source, health_status, http_method, price_usd, price_sats, payment_asset, payment_network, latency_p50_ms, reliability_score, featured, domain_verified, verified, is_template, is_demo, x402_payment_valid, lnget_compatible, hostname'
@@ -209,6 +216,60 @@ export function compareRankedCandidates(a, b) {
   if (priceDiff !== 0) return priceDiff
 
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+export function matchesCapabilityQuery(slug, q) {
+  const normSlug = normalizeCapabilitySlug(slug)
+  const qSlug = normalizeCapabilitySlug(q)
+  if (!normSlug || !qSlug) return false
+  if (normSlug === qSlug) return true
+  if (qSlug.length < 2) return false
+  const slugTokens = new Set(normSlug.split('-'))
+  const qTokens = qSlug.split('-').filter(Boolean)
+  return qTokens.length > 0 && qTokens.every((tok) => slugTokens.has(tok))
+}
+
+export function computeQueryRelevanceTier(item, q) {
+  const qLower = q.toLowerCase()
+  const isCurated = item.supply_tier === 'tier1_curated'
+  const capMatch =
+    (Array.isArray(item.capabilities) && item.capabilities.some((slug) => matchesCapabilityQuery(slug, q))) ||
+    matchesCapabilityQuery(item.category, q)
+  const nameMatch = typeof item.name === 'string' && item.name.toLowerCase().includes(qLower)
+  const providerMatch = typeof item.provider === 'string' && item.provider.toLowerCase().includes(qLower)
+  const descMatch = typeof item.description === 'string' && item.description.toLowerCase().includes(qLower)
+  const urlMatch = typeof item.url === 'string' && item.url.toLowerCase().includes(qLower)
+
+  if (isCurated && (capMatch || nameMatch || providerMatch)) return 0
+  if (capMatch || (isCurated && (descMatch || urlMatch))) return 1
+  if (nameMatch || providerMatch) return 2
+  if (descMatch) return 3
+  if (urlMatch) return 4
+  return 5
+}
+
+function rankDiscoveryCandidates(formatted, q) {
+  if (!q) {
+    formatted.sort(compareRankedCandidates)
+    return formatted
+  }
+  const wrapped = formatted.map((item) => ({
+    item,
+    relevanceTier: computeQueryRelevanceTier(item, q),
+  }))
+  wrapped.sort((a, b) => {
+    const aFailing = outcomeTier(a.item) === 2 ? 1 : 0
+    const bFailing = outcomeTier(b.item) === 2 ? 1 : 0
+    if (aFailing !== bFailing) return aFailing - bFailing
+    if (a.relevanceTier !== b.relevanceTier) return a.relevanceTier - b.relevanceTier
+    return compareRankedCandidates(a.item, b.item)
+  })
+  return wrapped.map((w) => w.item)
+}
+
+function isCacheableDiscoveryResult(result) {
+  const reason = result?.degraded_reason
+  return reason !== 'graph-error' && reason !== 'graph-rebuilding'
 }
 
 // ─── Shared SQLite Hydration & Aggregation Helpers ───────────────────────────
@@ -576,68 +637,175 @@ export async function queryGraphServiceRanking(graphStore, database, { ids, env 
 
 // ─── 2. discoverServicesV2 ───────────────────────────────────────────────────
 
-async function discoverViaGraph(store, database, opts) {
-  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
-  const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
-
-  const params = {}
-  const endpointWhere = ["e.supply_tier <> 'quarantined'"]
-
-  if (!includeTemplates) {
-    endpointWhere.push("e.supply_tier <> 'template' AND e.is_template = false AND e.is_demo = false")
-  }
-  if (q) {
-    params.qLower = q.toLowerCase()
-    endpointWhere.push(
-      "(lower(coalesce(e.name, '')) CONTAINS $qLower OR lower(coalesce(e.description, '')) CONTAINS $qLower OR lower(coalesce(e.url, '')) CONTAINS $qLower)"
-    )
-  }
-  if (maxPriceUsd !== null) {
-    params.maxPriceUsd = maxPriceUsd
-    endpointWhere.push('e.price_usd IS NOT NULL AND e.price_usd <= $maxPriceUsd')
-  }
-  if (protocol === 'both') {
-    endpointWhere.push("e.protocol = 'both'")
-  }
-
-  let matchClause
-  if (capability) {
-    params.capability = capability
-    matchClause = 'MATCH (e:Endpoint)-[:IMPLEMENTS]->(:Capability {slug: $capability})'
-  } else if (protocol && protocol !== 'both') {
-    params.protocol = protocol
-    matchClause = 'MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})'
-  } else {
-    matchClause = 'MATCH (e:Endpoint)'
-  }
-
-  // Keep endpoint predicates attached to MATCH (before OPTIONAL MATCH), then project via WITH e, h
-  // so WHERE filters post-join rows instead of only the OPTIONAL MATCH pattern.
-  const cypher = `
-    ${matchClause}
-    WHERE ${endpointWhere.join(' AND ')}
-    OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
-    WITH e, h
-    WHERE h IS NULL OR h.quarantined = false
-    RETURN e.id AS id, e.authority_score AS authority_score, e.supply_tier AS supply_tier
-    ORDER BY e.authority_score DESC, e.id ASC
-    LIMIT ${fetchLimit}
-  `
-  const rawRows = await store.query(cypher, Object.keys(params).length > 0 ? params : undefined)
-  let candidateIds = []
-  const authById = new Map()
-  const tierById = new Map()
-  for (const r of rawRows) {
-    if (!r.id || authById.has(r.id)) continue
+function addGraphCandidateRows(rows, candidateIds, authById, tierById) {
+  for (const r of rows || []) {
+    if (!r?.id || authById.has(r.id)) continue
     authById.set(r.id, Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null)
     if (typeof r.supply_tier === 'string' && r.supply_tier.trim()) {
       tierById.set(r.id, r.supply_tier.trim())
     }
     candidateIds.push(r.id)
   }
+}
 
-  // If both capability and a single rail protocol were specified, intersect via isolated Rail query
-  if (capability && protocol && protocol !== 'both' && candidateIds.length > 0) {
+async function discoverViaGraph(store, database, opts) {
+  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
+  const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
+
+  let candidateIds = []
+  const authById = new Map()
+  const tierById = new Map()
+
+  if (!q) {
+    const params = {}
+    const endpointWhere = ["e.supply_tier <> 'quarantined'"]
+
+    if (!includeTemplates) {
+      endpointWhere.push("e.supply_tier <> 'template' AND e.is_template = false AND e.is_demo = false")
+    }
+    if (maxPriceUsd !== null) {
+      params.maxPriceUsd = maxPriceUsd
+      endpointWhere.push('e.price_usd IS NOT NULL AND e.price_usd <= $maxPriceUsd')
+    }
+    if (protocol === 'both') {
+      endpointWhere.push("e.protocol = 'both'")
+    }
+
+    let matchClause
+    if (capability) {
+      params.capability = capability
+      matchClause = 'MATCH (e:Endpoint)-[:IMPLEMENTS]->(:Capability {slug: $capability})'
+    } else if (protocol && protocol !== 'both') {
+      params.protocol = protocol
+      matchClause = 'MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})'
+    } else {
+      matchClause = 'MATCH (e:Endpoint)'
+    }
+
+    // Keep endpoint predicates attached to MATCH (before OPTIONAL MATCH), then project via WITH e, h
+    // so WHERE filters post-join rows instead of only the OPTIONAL MATCH pattern.
+    const cypher = `
+      ${matchClause}
+      WHERE ${endpointWhere.join(' AND ')}
+      OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
+      WITH e, h
+      WHERE h IS NULL OR h.quarantined = false
+      RETURN e.id AS id, e.authority_score AS authority_score, e.supply_tier AS supply_tier
+      ORDER BY e.authority_score DESC, e.id ASC
+      LIMIT ${fetchLimit}
+    `
+    const rawRows = await store.query(cypher, Object.keys(params).length > 0 ? params : undefined)
+    addGraphCandidateRows(rawRows, candidateIds, authById, tierById)
+  } else {
+    const sharedWhere = ["e.supply_tier <> 'quarantined'"]
+    const sharedParams = {}
+
+    if (!includeTemplates) {
+      sharedWhere.push("e.supply_tier <> 'template' AND e.is_template = false AND e.is_demo = false")
+    }
+    if (maxPriceUsd !== null) {
+      sharedParams.maxPriceUsd = maxPriceUsd
+      sharedWhere.push('e.price_usd IS NOT NULL AND e.price_usd <= $maxPriceUsd')
+    }
+    if (protocol === 'both') {
+      sharedWhere.push("e.protocol = 'both'")
+    } else if (protocol === 'L402') {
+      sharedWhere.push("(e.protocol = 'L402' OR e.protocol = 'both')")
+    } else if (protocol === 'x402') {
+      sharedWhere.push("(e.protocol = 'x402' OR e.protocol = 'both')")
+    } else if (protocol === 'MPP') {
+      sharedWhere.push("e.protocol = 'MPP'")
+    }
+
+    const sharedWhereSql = sharedWhere.join(' AND ')
+    const qLower = q.toLowerCase()
+
+    // Pool 1: Capability pool (sequential, consumes at most 1 LadybugDB reader slot)
+    const capListRows = await store.query('MATCH (c:Capability) RETURN c.slug AS slug LIMIT 500')
+    let matchingCapSlugs = (capListRows || [])
+      .map((r) => (typeof r?.slug === 'string' ? r.slug : null))
+      .filter((slug) => slug && matchesCapabilityQuery(slug, q))
+    if (capability) {
+      matchingCapSlugs = matchingCapSlugs.filter((slug) => slug === capability)
+    }
+    matchingCapSlugs = [...new Set(matchingCapSlugs)]
+
+    if (matchingCapSlugs.length > 0) {
+      const capParams = { ...sharedParams, capSlugs: matchingCapSlugs }
+      const capRows = await store.query(
+        `MATCH (e:Endpoint)-[:IMPLEMENTS]->(c:Capability)
+         WHERE c.slug IN $capSlugs AND ${sharedWhereSql}
+         OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
+         WITH DISTINCT e, h
+         WHERE h IS NULL OR h.quarantined = false
+         RETURN e.id AS id, e.authority_score AS authority_score, e.supply_tier AS supply_tier,
+                CASE WHEN e.supply_tier = 'tier1_curated' THEN 0 ELSE 1 END AS tier_rank
+         ORDER BY tier_rank ASC, authority_score DESC, id ASC
+         LIMIT ${fetchLimit}`,
+        capParams
+      )
+      addGraphCandidateRows(capRows, candidateIds, authById, tierById)
+    }
+
+    // Pool 2: Provider pool (never reference e.provider in Cypher)
+    const provParams = { ...sharedParams, qLower }
+    let provMatchClause = 'MATCH (p:Provider)-[:OPERATES]->(e:Endpoint)'
+    if (capability) {
+      provParams.capability = capability
+      provMatchClause = 'MATCH (p:Provider)-[:OPERATES]->(e:Endpoint)-[:IMPLEMENTS]->(:Capability {slug: $capability})'
+    }
+    const provRows = await store.query(
+      `${provMatchClause}
+       WHERE lower(coalesce(p.name, '')) CONTAINS $qLower AND ${sharedWhereSql}
+       OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
+       WITH DISTINCT e, h
+       WHERE h IS NULL OR h.quarantined = false
+       RETURN e.id AS id, e.authority_score AS authority_score, e.supply_tier AS supply_tier,
+              CASE WHEN e.supply_tier = 'tier1_curated' THEN 0 ELSE 1 END AS tier_rank
+       ORDER BY tier_rank ASC, authority_score DESC, id ASC
+       LIMIT ${fetchLimit}`,
+      provParams
+    )
+    addGraphCandidateRows(provRows, candidateIds, authById, tierById)
+
+    // Pool 3: Prioritized single-pass text pool (curated > name > description > url-only)
+    const textParams = { ...sharedParams, qLower }
+    let textMatchClause
+    if (capability) {
+      textParams.capability = capability
+      textMatchClause = 'MATCH (e:Endpoint)-[:IMPLEMENTS]->(:Capability {slug: $capability})'
+    } else if (protocol && protocol !== 'both') {
+      textParams.protocol = protocol
+      textMatchClause = 'MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})'
+    } else {
+      textMatchClause = 'MATCH (e:Endpoint)'
+    }
+    const textRows = await store.query(
+      `${textMatchClause}
+       WHERE ${sharedWhereSql}
+         AND (lower(coalesce(e.name, '')) CONTAINS $qLower
+           OR lower(coalesce(e.description, '')) CONTAINS $qLower
+           OR lower(coalesce(e.url, '')) CONTAINS $qLower)
+       OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
+       WITH DISTINCT e, h
+       WHERE h IS NULL OR h.quarantined = false
+       RETURN e.id AS id, e.authority_score AS authority_score, e.supply_tier AS supply_tier,
+              CASE
+                WHEN e.supply_tier = 'tier1_curated' THEN 0
+                WHEN lower(coalesce(e.name, '')) CONTAINS $qLower THEN 1
+                WHEN lower(coalesce(e.description, '')) CONTAINS $qLower THEN 2
+                ELSE 3
+              END AS match_rank
+       ORDER BY match_rank ASC, authority_score DESC, id ASC
+       LIMIT ${fetchLimit}`,
+      textParams
+    )
+    addGraphCandidateRows(textRows, candidateIds, authById, tierById)
+  }
+
+  // Enforce isolated ACCEPTS rail intersection whenever single-rail protocol is requested
+  // and candidates were not all constrained by ACCEPTS directly (capability filter or multi-pool q).
+  if (protocol && protocol !== 'both' && candidateIds.length > 0 && (q || capability)) {
     const railLimit = candidateIds.length
     const railRows = await store.query(
       `MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})
@@ -673,11 +841,11 @@ async function discoverViaGraph(store, database, opts) {
       supplyTier: tierById.get(id),
     })
   )
-  formatted.sort(compareRankedCandidates)
+  const ranked = rankDiscoveryCandidates(formatted, q)
 
   return {
-    candidates: formatted.slice(0, limit),
-    total: formatted.length,
+    candidates: ranked.slice(0, limit),
+    total: ranked.length,
     limit,
     source: 'graph',
     degraded_reason: null,
@@ -687,6 +855,8 @@ async function discoverViaGraph(store, database, opts) {
 function discoverViaSqlite(database, opts, degradedReason) {
   const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
   const hasScores = hasTable(database, 'graph_endpoint_scores')
+  const hasSupplyTier = getServiceColumnSet(database).has('supply_tier')
+  const hasCapTable = hasTable(database, 'endpoint_capabilities')
   const joinSql = hasScores ? 'LEFT JOIN graph_endpoint_scores ges ON ges.service_id = services.id' : ''
   const conditions = [LISTED]
   const params = {}
@@ -697,9 +867,73 @@ function discoverViaSqlite(database, opts, degradedReason) {
       conditions.push('COALESCE(ges.is_template_cluster, 0) = 0')
     }
   }
+
+  let qPriorityOrderSql = ''
   if (q) {
     params.q = `%${escapeLike(q)}%`
-    conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
+    const qMatchParts = [
+      "name LIKE @q ESCAPE '\\'",
+      "provider LIKE @q ESCAPE '\\'",
+      "description LIKE @q ESCAPE '\\'",
+      "url LIKE @q ESCAPE '\\'",
+    ]
+    const qCapOrderParts = []
+
+    const catRows = database
+      .prepare('SELECT DISTINCT category FROM services WHERE category IS NOT NULL')
+      .all()
+    const matchingRawCats = catRows
+      .map((r) => r.category)
+      .filter((cat) => typeof cat === 'string' && matchesCapabilityQuery(cat, q))
+    if (matchingRawCats.length > 0) {
+      const catKeys = matchingRawCats.map((cat, idx) => {
+        const key = `qRawCat${idx}`
+        params[key] = cat
+        return `@${key}`
+      })
+      const catClause = `services.category IN (${catKeys.join(', ')})`
+      qMatchParts.push(catClause)
+      qCapOrderParts.push(catClause)
+    }
+
+    if (hasCapTable) {
+      const capRows = database
+        .prepare('SELECT DISTINCT capability_slug FROM endpoint_capabilities WHERE capability_slug IS NOT NULL')
+        .all()
+      const matchingCapSlugs = capRows
+        .map((r) => r.capability_slug)
+        .filter((slug) => typeof slug === 'string' && matchesCapabilityQuery(slug, q))
+      if (matchingCapSlugs.length > 0) {
+        const slugKeys = matchingCapSlugs.map((slug, idx) => {
+          const key = `qCapSlug${idx}`
+          params[key] = slug
+          return `@${key}`
+        })
+        qMatchParts.push(
+          `services.id IN (SELECT service_id FROM endpoint_capabilities WHERE capability_slug IN (${slugKeys.join(', ')}))`
+        )
+        qCapOrderParts.push(
+          `EXISTS (SELECT 1 FROM endpoint_capabilities ec WHERE ec.service_id = services.id AND ec.capability_slug IN (${slugKeys.join(', ')}))`
+        )
+      }
+    }
+
+    conditions.push(`(${qMatchParts.join(' OR ')})`)
+
+    const capOrderExpr = qCapOrderParts.length > 0 ? `(${qCapOrderParts.join(' OR ')})` : null
+    const priorityBranches = []
+    if (hasSupplyTier && capOrderExpr) {
+      priorityBranches.push(`WHEN (services.supply_tier = 'tier1_curated' AND ${capOrderExpr}) THEN 0`)
+    }
+    if (hasSupplyTier) {
+      priorityBranches.push("WHEN services.supply_tier = 'tier1_curated' THEN 1")
+    }
+    if (capOrderExpr) {
+      priorityBranches.push(`WHEN ${capOrderExpr} THEN 2`)
+    }
+    priorityBranches.push("WHEN (name LIKE @q ESCAPE '\\' OR provider LIKE @q ESCAPE '\\') THEN 3")
+    priorityBranches.push("WHEN description LIKE @q ESCAPE '\\' THEN 4")
+    qPriorityOrderSql = `CASE ${priorityBranches.join(' ')} ELSE 5 END ASC`
   }
   if (capability) {
     const cap = buildCapabilitySqlClause(database, capability, 'discCap')
@@ -721,16 +955,17 @@ function discoverViaSqlite(database, opts, degradedReason) {
   }
 
   const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
-  const authOrderExpr = hasScores ? 'COALESCE(ges.authority_score, 0)' : '0'
-  const orderSql = `
-    ORDER BY
-      ${authOrderExpr} DESC,
-      CASE WHEN latency_p50_ms IS NULL THEN 1 ELSE 0 END ASC,
-      latency_p50_ms ASC,
-      CASE WHEN price_usd IS NULL THEN 1 ELSE 0 END ASC,
-      price_usd ASC,
-      services.id ASC
-  `
+  const orderTerms = []
+  if (qPriorityOrderSql) orderTerms.push(qPriorityOrderSql)
+  if (hasScores) orderTerms.push('COALESCE(ges.authority_score, 0) DESC')
+  orderTerms.push(
+    'CASE WHEN latency_p50_ms IS NULL THEN 1 ELSE 0 END ASC',
+    'latency_p50_ms ASC',
+    'CASE WHEN price_usd IS NULL THEN 1 ELSE 0 END ASC',
+    'price_usd ASC',
+    'services.id ASC',
+  )
+  const orderSql = `ORDER BY ${orderTerms.join(', ')}`
   const baseCols = getHydrationColumns(database)
   const selectCols = hasScores
     ? `${baseCols}, ges.authority_score AS _ges_authority_score, ges.is_template_cluster AS _ges_is_template_cluster`
@@ -768,11 +1003,11 @@ function discoverViaSqlite(database, opts, degradedReason) {
       supplyTier: computeSupplyTier(row, isTemplateCluster, false),
     })
   })
-  formatted.sort(compareRankedCandidates)
+  const ranked = rankDiscoveryCandidates(formatted, q)
 
   return {
-    candidates: formatted.slice(0, limit),
-    total: formatted.length,
+    candidates: ranked.slice(0, limit),
+    total: ranked.length,
     limit,
     source: 'sqlite-fallback',
     degraded_reason: sanitizeDegradedReason(degradedReason),
@@ -823,16 +1058,41 @@ export async function discoverServicesV2({
     limit: normalizedLimit,
   }
 
-  if (store) {
-    try {
-      return await discoverViaGraph(store, database, opts)
-    } catch (err) {
-      console.warn(`[graph-search] discoverServicesV2 graph error: ${sanitizeGraphError(err)}`)
-      return discoverViaSqlite(database, opts, 'graph-error')
-    }
-  }
+  const ttlMs = resolveDiscoveryCacheTtlMs(env)
+  const shouldSkip = Boolean(normalizedQ && normalizedQ.length > MAX_DISCOVERY_CACHE_QUERY_LENGTH)
+  const cacheKey = buildDiscoveryCacheKey({
+    endpoint: 'discover-v2',
+    db: database,
+    store,
+    degradedReason: store ? null : sanitizeDegradedReason(reason),
+    params: {
+      q: normalizedQ ? normalizedQ.toLowerCase() : null,
+      capability: normalizedCap,
+      protocol: normalizedProtocol,
+      maxPriceUsd: parsedMaxPrice,
+      minReliability: parsedMinRel,
+      includeTemplates: includeTpl,
+      limit: normalizedLimit,
+    },
+  })
 
-  return discoverViaSqlite(database, opts, reason)
+  return getOrComputeDiscoveryCache({
+    key: cacheKey,
+    ttlMs,
+    shouldSkip,
+    isCacheable: isCacheableDiscoveryResult,
+    compute: async () => {
+      if (store) {
+        try {
+          return await discoverViaGraph(store, database, opts)
+        } catch (err) {
+          console.warn(`[graph-search] discoverServicesV2 graph error: ${sanitizeGraphError(err)}`)
+          return discoverViaSqlite(database, opts, 'graph-error')
+        }
+      }
+      return discoverViaSqlite(database, opts, reason)
+    },
+  })
 }
 
 // ─── 3. getCapabilityRoutes ──────────────────────────────────────────────────
@@ -1155,16 +1415,36 @@ export async function getCapabilityRoutes({
     limit: normalizedLimit,
   }
 
-  if (store) {
-    try {
-      return await capabilityRoutesViaGraph(store, database, opts)
-    } catch (err) {
-      console.warn(`[graph-search] getCapabilityRoutes graph error: ${sanitizeGraphError(err)}`)
-      return capabilityRoutesViaSqlite(database, opts, 'graph-error')
-    }
-  }
+  const ttlMs = resolveDiscoveryCacheTtlMs(env)
+  const cacheKey = buildDiscoveryCacheKey({
+    endpoint: 'capability-routes',
+    db: database,
+    store,
+    degradedReason: store ? null : sanitizeDegradedReason(reason),
+    params: {
+      slug: normalizedSlug,
+      protocol: normalizedProtocol,
+      maxPriceUsd: parsedMaxPrice,
+      limit: normalizedLimit,
+    },
+  })
 
-  return capabilityRoutesViaSqlite(database, opts, reason)
+  return getOrComputeDiscoveryCache({
+    key: cacheKey,
+    ttlMs,
+    isCacheable: isCacheableDiscoveryResult,
+    compute: async () => {
+      if (store) {
+        try {
+          return await capabilityRoutesViaGraph(store, database, opts)
+        } catch (err) {
+          console.warn(`[graph-search] getCapabilityRoutes graph error: ${sanitizeGraphError(err)}`)
+          return capabilityRoutesViaSqlite(database, opts, 'graph-error')
+        }
+      }
+      return capabilityRoutesViaSqlite(database, opts, reason)
+    },
+  })
 }
 
 // ─── 4. getServiceFallbacks ──────────────────────────────────────────────────

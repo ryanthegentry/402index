@@ -505,3 +505,43 @@ describe('OpenAPI & api-docs parity for Service schema and flag/null semantics (
     assert.match(html, /unmeasured|not unreachable/i, 'api-docs must explain x402_facilitator_reachable null means unmeasured, not unreachable')
   })
 })
+
+// ─── Issue #516: bulk-delete OpenAPI, api-docs, and verify page parity ──────
+
+describe('OpenAPI, api-docs, and verify page parity for POST /api/v1/services/bulk-delete (#516)', async () => {
+  const { openapiSpec } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+  const { verifyPage } = await import('../src/views/verify.js')
+
+  it('OpenAPI schema uses anyOf (service_ids/ids) and string items on request and response', () => {
+    const op = openapiSpec.paths['/api/v1/services/bulk-delete']?.post
+    assert.ok(op, 'POST /api/v1/services/bulk-delete missing from OpenAPI spec')
+    const reqSchema = op.requestBody.content['application/json'].schema
+    assert.deepEqual([...reqSchema.required].sort(), ['domain', 'verification_token'])
+    assert.deepEqual(reqSchema.anyOf, [{ required: ['service_ids'] }, { required: ['ids'] }])
+    assert.equal(reqSchema.properties.service_ids?.items?.type, 'string')
+    assert.equal(reqSchema.properties.ids?.items?.type, 'string')
+
+    const resProps = op.responses['200'].content['application/json'].schema.properties
+    assert.equal(resProps.deleted?.items?.type, 'string')
+    assert.equal(resProps.skipped?.items?.type, 'string')
+  })
+
+  it('apiDocsPage and verifyPage document service_ids primary, ids alias, and string UUIDs (not integer IDs)', () => {
+    const docsHtml = apiDocsPage()
+    const bulkStart = docsHtml.indexOf('/api/v1/services/bulk-delete')
+    assert.ok(bulkStart !== -1, 'bulk-delete section missing from api-docs')
+    const bulkSection = docsHtml.slice(bulkStart, bulkStart + 2500)
+    assert.ok(bulkSection.includes('service_ids'), 'api-docs bulk-delete must document service_ids')
+    assert.ok(bulkSection.includes('ids'), 'api-docs bulk-delete must document ids alias')
+    assert.ok(!bulkSection.includes('[101, 102, 103]'), 'api-docs bulk-delete must not use integer ID example')
+
+    const verifyHtml = verifyPage()
+    const vStart = verifyHtml.indexOf('/api/v1/services/bulk-delete')
+    assert.ok(vStart !== -1, 'bulk-delete section missing from verify page')
+    const vSection = verifyHtml.slice(vStart, vStart + 1200)
+    assert.ok(vSection.includes('service_ids'), 'verify page bulk-delete must document service_ids')
+    assert.ok(vSection.includes('ids'), 'verify page bulk-delete must document ids alias')
+    assert.ok(!vSection.includes('[101, 102, 103]'), 'verify page bulk-delete must not use integer ID example')
+  })
+})

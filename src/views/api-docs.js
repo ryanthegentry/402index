@@ -644,7 +644,8 @@ export function apiDocsPage() {
               <tr><th scope="col">Parameter</th><th scope="col">Type</th><th scope="col">Description</th></tr>
             </thead>
             <tbody>
-              <tr><td>ids</td><td>array</td><td><strong>Required.</strong> Array of service IDs to delete (max 25)</td></tr>
+              <tr><td>service_ids</td><td>array of strings</td><td><strong>Required</strong> (or alias <code>ids</code>). Array of service UUID strings to delete (max 25; takes precedence over <code>ids</code> if both are provided)</td></tr>
+              <tr><td>ids</td><td>array of strings</td><td>Accepted alias for <code>service_ids</code></td></tr>
               <tr><td>domain</td><td>string</td><td><strong>Required.</strong> Your verified domain</td></tr>
               <tr><td>verification_token</td><td>string</td><td><strong>Required.</strong> Token from your domain claim</td></tr>
             </tbody>
@@ -652,7 +653,10 @@ export function apiDocsPage() {
           <div class="example-block"><button class="copy-btn" onclick="copyExample(this)">Copy</button>curl -X POST https://402index.io/api/v1/services/bulk-delete \\
   -H 'Content-Type: application/json' \\
   -d '{
-  "ids": [101, 102, 103],
+  "service_ids": [
+    "550e8400-e29b-41d4-a716-446655440000",
+    "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+  ],
   "domain": "api.example.com",
   "verification_token": "a1b2c3d4..."
 }'</div>
@@ -662,8 +666,8 @@ export function apiDocsPage() {
               <tr><th scope="col">Status</th><th scope="col">Meaning</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>200</code></td><td>Returns <code>deleted</code> (array of IDs), <code>skipped</code> (array of IDs), and <code>reasons</code> (object with skip reasons).</td></tr>
-              <tr><td><code>400</code></td><td>Missing fields, ids not an array, empty, or exceeds 25.</td></tr>
+              <tr><td><code>200</code></td><td>Returns <code>deleted</code> (array of string IDs), <code>skipped</code> (array of string IDs), and <code>reasons</code> (object with skip reasons).</td></tr>
+              <tr><td><code>400</code></td><td>Missing fields, <code>service_ids</code>/<code>ids</code> not a non-empty array of non-empty string IDs, or exceeds 25.</td></tr>
               <tr><td><code>403</code></td><td>Invalid token or unverified domain.</td></tr>
             </tbody>
           </table>

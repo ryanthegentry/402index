@@ -24,7 +24,9 @@ import {
   discoverServicesV2,
   getCapabilityRoutes,
   getServiceFallbacks,
+  clearDiscoveryCache,
 } from '../src/queries/graph-search.js'
+import { openapiSpec } from '../src/openapi.js'
 import { buildServiceQuery, queryServices, queryServicesHybrid } from '../src/queries/services.js'
 import { startServer, stopServer } from './helpers/server.js'
 
@@ -1135,5 +1137,692 @@ describe('HTTP routes: /api/v2/discover, /api/v1/capabilities/:slug/routes, /api
     assert.ok(l1?.capabilities.includes('ai-inference'))
     assert.equal(l2?.supply_tier, 'verified')
     assert.ok(l2?.capabilities.includes('ai-inference'))
+  })
+})
+
+describe('Discovery q= tiered relevance ranking (#516)', () => {
+  function seedRankingFixture() {
+    const testDb = createFullTestSqliteDb()
+    testDb.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+
+    // 1. tier1_curated web-search endpoint (lower authority_score, 0 outcomes, no "search" in name/desc/url)
+    insertSvc(testDb, {
+      id: 'rank-curated-web-search',
+      name: 'Exa Neural Index',
+      description: 'Curated live web index API',
+      url: 'https://api.exa.ai/v1/query',
+      protocol: 'x402',
+      category: 'web-search',
+      provider: 'Exa',
+      price_usd: 0.01,
+      latency_p50_ms: 150,
+      reliability_score: 95,
+    })
+    testDb.prepare("UPDATE services SET supply_tier = 'tier1_curated' WHERE id = 'rank-curated-web-search'").run()
+    testDb.prepare(`
+      INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source)
+      VALUES ('rank-curated-web-search', 'web-search', 1.0, 'explicit')
+    `).run()
+
+    // 2. Uncurated web-search capability endpoint
+    insertSvc(testDb, {
+      id: 'rank-uncurated-web-search',
+      name: 'Open Web Index',
+      description: 'General web index API',
+      url: 'https://openweb.example.com/v1/query',
+      protocol: 'x402',
+      category: 'web-search',
+      provider: 'OpenWeb',
+      price_usd: 0.01,
+      latency_p50_ms: 140,
+      reliability_score: 95,
+    })
+    testDb.prepare(`
+      INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source)
+      VALUES ('rank-uncurated-web-search', 'web-search', 1.0, 'explicit')
+    `).run()
+
+    // 3. Provider-matched uncurated endpoint (matches q="search" via Provider.name / services.provider only)
+    insertSvc(testDb, {
+      id: 'rank-provider-match',
+      name: 'Alpha Query Engine',
+      description: 'General index utility',
+      url: 'https://alpha-engine.example.com/v1/run',
+      protocol: 'L402',
+      category: 'utilities',
+      provider: 'SearchLabs',
+      price_usd: 0.005,
+      latency_p50_ms: 110,
+      reliability_score: 95,
+    })
+
+    // 4. Name-matched uncurated endpoint
+    insertSvc(testDb, {
+      id: 'rank-name-match',
+      name: 'Fast Search Utility',
+      description: 'General utility tool',
+      url: 'https://toolco.example.com/v1/run',
+      protocol: 'L402',
+      category: 'utilities',
+      provider: 'ToolCo',
+      price_usd: 0.005,
+      latency_p50_ms: 120,
+      reliability_score: 95,
+    })
+
+    // 5. Description-matched uncurated endpoint
+    insertSvc(testDb, {
+      id: 'rank-desc-match',
+      name: 'Beta Utility',
+      description: 'Supports full-text search over documents',
+      url: 'https://betaco.example.com/v1/run',
+      protocol: 'L402',
+      category: 'utilities',
+      provider: 'BetaCo',
+      price_usd: 0.005,
+      latency_p50_ms: 100,
+      reliability_score: 95,
+    })
+
+    // 6. High-authority uncurated URL-only farm endpoint (even with delivery_verified=true)
+    insertSvc(testDb, {
+      id: 'rank-url-farm',
+      name: 'One Engine Worker',
+      description: 'Generic worker endpoint',
+      url: 'https://one-search.one-engine.workers.dev/v1/run',
+      protocol: 'x402',
+      category: 'utilities',
+      provider: 'OneEngine',
+      price_usd: 0.001,
+      latency_p50_ms: 30,
+      reliability_score: 99,
+      featured: 1,
+      domain_verified: 1,
+    })
+    insertOutcome(testDb, { id: 9001, service_id: 'rank-url-farm', delivered: 1, loss_sats: 0 })
+    insertOutcome(testDb, { id: 9002, service_id: 'rank-url-farm', delivered: 1, loss_sats: 0 })
+
+    // 7. Failing/lossy web-search endpoint (loss_sats > 0 -> must sort LAST despite curated + web-search)
+    insertSvc(testDb, {
+      id: 'rank-failing-web-search',
+      name: 'Lossy Search API',
+      description: 'Search API with settlement loss',
+      url: 'https://lossy-search.example.com/v1/search',
+      protocol: 'x402',
+      category: 'web-search',
+      provider: 'LossySearch',
+      price_usd: 0.01,
+      latency_p50_ms: 40,
+      reliability_score: 99,
+    })
+    testDb.prepare("UPDATE services SET supply_tier = 'tier1_curated' WHERE id = 'rank-failing-web-search'").run()
+    insertOutcome(testDb, { id: 9003, service_id: 'rank-failing-web-search', delivered: 1, loss_sats: 500 })
+
+    // 8. URL-only curated endpoint (financialdatasets) — must still match q="financialdatasets"
+    insertSvc(testDb, {
+      id: 'rank-curated-fd',
+      name: 'SEC Filings Endpoint',
+      description: 'Public filings feed',
+      url: 'https://api.financialdatasets.ai/v1/filings',
+      protocol: 'x402',
+      category: 'financial-filings',
+      provider: 'Financial Datasets',
+      price_usd: 0.02,
+      latency_p50_ms: 90,
+      reliability_score: 98,
+    })
+    testDb.prepare("UPDATE services SET supply_tier = 'tier1_curated' WHERE id = 'rank-curated-fd'").run()
+
+    // 9. Endpoints with 'ai-inference' / 'data-api' capabilities and NO 'a' in name/desc/url/provider
+    insertSvc(testDb, {
+      id: 'rank-short-ai',
+      name: 'Echo LLM',
+      description: 'Model inference',
+      url: 'https://echo-llm.test.org/v1/run',
+      protocol: 'x402',
+      category: 'ai-inference',
+      provider: 'EchoInc',
+      price_usd: 0.01,
+      reliability_score: 95,
+    })
+    insertSvc(testDb, {
+      id: 'rank-short-data',
+      name: 'Echo Feed',
+      description: 'Numeric feed',
+      url: 'https://echo-feed.test.org/v1/run',
+      protocol: 'x402',
+      category: 'data-api',
+      provider: 'EchoInc',
+      price_usd: 0.01,
+      reliability_score: 95,
+    })
+
+    // 10. Combined filter fixtures (finance-pricing + L402 + maxPriceUsd=0.01 + minReliability=90)
+    insertSvc(testDb, {
+      id: 'rank-fin-match',
+      name: 'Finance Search L402',
+      description: 'Searchable price quotes',
+      url: 'https://fin-match.example.com/v1/search',
+      protocol: 'L402',
+      category: 'finance-pricing',
+      provider: 'FinSearchCo',
+      price_usd: 0.005,
+      reliability_score: 95,
+    })
+    insertSvc(testDb, {
+      id: 'rank-fin-x402',
+      name: 'Finance Search x402',
+      description: 'Searchable price quotes',
+      url: 'https://fin-x402.example.com/v1/search',
+      protocol: 'x402',
+      category: 'finance-pricing',
+      provider: 'FinSearchCo',
+      price_usd: 0.005,
+      reliability_score: 95,
+    })
+    insertSvc(testDb, {
+      id: 'rank-fin-expensive',
+      name: 'Finance Search Expensive',
+      description: 'Searchable price quotes',
+      url: 'https://fin-expensive.example.com/v1/search',
+      protocol: 'L402',
+      category: 'finance-pricing',
+      provider: 'FinSearchCo',
+      price_usd: 0.50,
+      reliability_score: 95,
+    })
+    insertSvc(testDb, {
+      id: 'rank-fin-lowrel',
+      name: 'Finance Search LowRel',
+      description: 'Searchable price quotes',
+      url: 'https://fin-lowrel.example.com/v1/search',
+      protocol: 'L402',
+      category: 'finance-pricing',
+      provider: 'FinSearchCo',
+      price_usd: 0.005,
+      reliability_score: 50,
+    })
+    insertSvc(testDb, {
+      id: 'rank-fin-template',
+      name: 'Finance Search Template',
+      description: 'Searchable price quotes',
+      url: 'https://fin-tpl.example.com/v1/search',
+      protocol: 'L402',
+      category: 'finance-pricing',
+      provider: 'FinSearchCo',
+      price_usd: 0.005,
+      reliability_score: 99,
+      is_template: 1,
+    })
+    insertSvc(testDb, {
+      id: 'rank-fin-quarantined',
+      name: 'Finance Search Quarantined',
+      description: 'Searchable price quotes',
+      url: 'https://bad-fin-host.example.com/v1/search',
+      protocol: 'L402',
+      category: 'finance-pricing',
+      provider: 'FinSearchCo',
+      price_usd: 0.005,
+      reliability_score: 99,
+    })
+    testDb.prepare("INSERT INTO quarantined_hosts (hostname, state) VALUES ('bad-fin-host.example.com', 'quarantined')").run()
+
+    // Seed explicit SQLite authority scores where url-farm has higher authority than curated web-search
+    testDb.prepare(`
+      INSERT INTO graph_endpoint_scores (service_id, authority_score, host_fanout_score, is_template_cluster)
+      VALUES
+        ('rank-curated-web-search', 0.40, 0.05, 0),
+        ('rank-uncurated-web-search', 0.42, 0.05, 0),
+        ('rank-provider-match', 0.50, 0.05, 0),
+        ('rank-name-match', 0.48, 0.05, 0),
+        ('rank-desc-match', 0.55, 0.05, 0),
+        ('rank-url-farm', 0.99, 0.05, 0),
+        ('rank-failing-web-search', 0.95, 0.05, 0)
+    `).run()
+
+    return testDb
+  }
+
+  function assertRankingOrder(res, label) {
+    const ids = res.candidates.map((c) => c.id)
+    const idxCurated = ids.indexOf('rank-curated-web-search')
+    const idxUncurated = ids.indexOf('rank-uncurated-web-search')
+    const idxProvider = ids.indexOf('rank-provider-match')
+    const idxName = ids.indexOf('rank-name-match')
+    const idxDesc = ids.indexOf('rank-desc-match')
+    const idxUrlFarm = ids.indexOf('rank-url-farm')
+    const idxFailing = ids.indexOf('rank-failing-web-search')
+
+    for (const [name, idx] of [
+      ['curated-web-search', idxCurated],
+      ['uncurated-web-search', idxUncurated],
+      ['provider-match', idxProvider],
+      ['name-match', idxName],
+      ['desc-match', idxDesc],
+      ['url-farm', idxUrlFarm],
+      ['failing-web-search', idxFailing],
+    ]) {
+      assert.ok(idx !== -1, `${label}: expected ${name} in results, got ${JSON.stringify(ids)}`)
+    }
+
+    assert.ok(idxCurated < idxUncurated, `${label}: curated web-search must rank above uncurated web-search`)
+    assert.ok(idxUncurated < idxProvider, `${label}: uncurated web-search must rank above provider match`)
+    assert.ok(idxUncurated < idxName, `${label}: uncurated web-search must rank above name match`)
+    assert.ok(idxProvider < idxDesc, `${label}: provider match must rank above description match`)
+    assert.ok(idxName < idxDesc, `${label}: name match must rank above description match`)
+    assert.ok(idxDesc < idxUrlFarm, `${label}: description match must rank above url-only farm`)
+    assert.ok(idxUrlFarm < idxFailing, `${label}: healthy url-only farm must rank above failing/lossy web-search`)
+
+    // Exact OpenAPI DiscoveryCandidate key parity (no internal ranking keys leaked)
+    const expectedKeys = Object.keys(openapiSpec.components.schemas.DiscoveryCandidate.properties).sort()
+    for (const cand of res.candidates) {
+      assert.deepEqual(
+        Object.keys(cand).sort(),
+        expectedKeys,
+        `${label}: candidate ${cand.id} leaked/dropped keys`
+      )
+    }
+  }
+
+  it('ranks q=search with tiered relevance and enforces filters in SQLite fallback', async () => {
+    const testDb = seedRankingFixture()
+    try {
+      const res = await discoverServicesV2({
+        graphStore: null,
+        db: testDb,
+        q: 'search',
+        limit: 50,
+        env: { GRAPH_SEARCH_ENABLED: 'false' },
+      })
+      assert.equal(res.source, 'sqlite-fallback')
+      assertRankingOrder(res, 'sqlite-fallback')
+
+      // URL-only curated endpoint still matches q=financialdatasets
+      const fd = await discoverServicesV2({
+        graphStore: null,
+        db: testDb,
+        q: 'financialdatasets',
+        env: { GRAPH_SEARCH_ENABLED: 'false' },
+      })
+      assert.deepEqual(fd.candidates.map((c) => c.id), ['rank-curated-fd'])
+
+      // Short query q="a" must NOT falsely match ai-inference or data-api capability slugs
+      const shortQ = await discoverServicesV2({
+        graphStore: null,
+        db: testDb,
+        q: 'a',
+        limit: 50,
+        env: { GRAPH_SEARCH_ENABLED: 'false' },
+      })
+      assert.ok(!shortQ.candidates.some((c) => c.id === 'rank-short-ai'), 'q="a" must not falsely boost ai-inference')
+      assert.ok(!shortQ.candidates.some((c) => c.id === 'rank-short-data'), 'q="a" must not falsely boost data-api')
+
+      // Combined filters leak zero out-of-filter, template, or quarantined endpoints
+      const combined = await discoverServicesV2({
+        graphStore: null,
+        db: testDb,
+        q: 'search',
+        capability: 'finance-pricing',
+        protocol: 'L402',
+        maxPriceUsd: 0.01,
+        minReliability: 90,
+        env: { GRAPH_SEARCH_ENABLED: 'false' },
+      })
+      assert.deepEqual(combined.candidates.map((c) => c.id), ['rank-fin-match'])
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('ranks q=search with tiered relevance and enforces filters in real :memory: LadybugDB', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = seedRankingFixture()
+    const store = createGraphStore({ dbPath: ':memory:', env: { GRAPH_ENABLED: 'true' } })
+    try {
+      await store.applySchema()
+      const syncRes = await syncGraphOnce({
+        database: testDb,
+        graphStore: store,
+        forceFull: true,
+        env: { GRAPH_ENABLED: 'true' },
+      })
+      assert.equal(syncRes.ok, true)
+
+      const res = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'search',
+        limit: 50,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(res.source, 'graph')
+      assert.equal(res.degraded_reason, null)
+      assertRankingOrder(res, 'graph')
+
+      // URL-only curated endpoint still matches q=financialdatasets
+      const fd = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'financialdatasets',
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(fd.source, 'graph')
+      assert.deepEqual(fd.candidates.map((c) => c.id), ['rank-curated-fd'])
+
+      // Short query q="a" must NOT falsely match ai-inference or data-api capability slugs
+      const shortQ = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'a',
+        limit: 50,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(shortQ.source, 'graph')
+      assert.ok(!shortQ.candidates.some((c) => c.id === 'rank-short-ai'), 'q="a" must not falsely boost ai-inference')
+      assert.ok(!shortQ.candidates.some((c) => c.id === 'rank-short-data'), 'q="a" must not falsely boost data-api')
+
+      // Combined filters leak zero out-of-filter, template, or quarantined endpoints
+      const combined = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'search',
+        capability: 'finance-pricing',
+        protocol: 'L402',
+        maxPriceUsd: 0.01,
+        minReliability: 90,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(combined.source, 'graph')
+      assert.deepEqual(combined.candidates.map((c) => c.id), ['rank-fin-match'])
+    } finally {
+      if (!store.closed) await store.close()
+      testDb.close()
+    }
+  })
+
+  it('handles minimal-schema SQLite DB lacking supply_tier and endpoint_capabilities without SqliteError', async () => {
+    const minDb = createMinimalSqliteDb()
+    try {
+      insertSvc(minDb, {
+        id: 'min-web-search',
+        name: 'Minimal Web Search',
+        description: 'Minimal search service',
+        url: 'https://min-search.example.com/v1/search',
+        category: 'web-search',
+        provider: 'MinProvider',
+      })
+      const res = await discoverServicesV2({
+        graphStore: null,
+        db: minDb,
+        q: 'search',
+        env: { GRAPH_SEARCH_ENABLED: 'false' },
+      })
+      assert.equal(res.source, 'sqlite-fallback')
+      assert.deepEqual(res.candidates.map((c) => c.id), ['min-web-search'])
+    } finally {
+      minDb.close()
+    }
+  })
+})
+
+describe('Discovery 30s LRU cache and single-flight coalescing (#516)', () => {
+  after(() => {
+    clearDiscoveryCache()
+  })
+
+  it('caches discoverServicesV2 and getCapabilityRoutes (case-folded q), returns defensive clones, and coalesces concurrent misses', async () => {
+    clearDiscoveryCache()
+    const testDb = createFullTestSqliteDb()
+    insertSvc(testDb, {
+      id: 'cache-ep-1',
+      name: 'Cache Search API',
+      description: 'Cached search endpoint',
+      url: 'https://cache-ep.example.com/v1/search',
+      category: 'web-search',
+      provider: 'CacheCo',
+    })
+
+    let queryCalls = 0
+    let delayMs = 0
+    const countingStore = {
+      closed: false,
+      async query(cypher) {
+        queryCalls += 1
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs))
+        }
+        if (cypher.includes('[:PROVEN_BY]')) return []
+        if (cypher.includes('[:IMPLEMENTS]->(c:Capability)') && cypher.includes('e.id IN $ids')) {
+          return [{ id: 'cache-ep-1', slug: 'web-search' }]
+        }
+        if (cypher.includes('MATCH (c:Capability)')) {
+          return [{ slug: 'web-search' }]
+        }
+        if (cypher.includes('[:FALLBACK_FOR]')) return []
+        return [{ id: 'cache-ep-1', authority_score: 0.8, supply_tier: 'verified' }]
+      },
+    }
+
+    const cacheEnv = { GRAPH_SEARCH_ENABLED: 'true', DISCOVERY_CACHE_TTL_MS: '30000' }
+
+    try {
+      // First discover call populates cache
+      const r1 = await discoverServicesV2({ graphStore: countingStore, db: testDb, q: 'Search', env: cacheEnv })
+      assert.equal(r1.source, 'graph')
+      const callsAfterFirst = queryCalls
+      assert.ok(callsAfterFirst > 0)
+
+      // Mutating first response must not corrupt cached value
+      r1.candidates[0].name = 'MUTATED_NAME'
+
+      // Second identical call (case-folded q="search") serves from cache with zero additional store queries
+      const r2 = await discoverServicesV2({ graphStore: countingStore, db: testDb, q: 'search', env: cacheEnv })
+      assert.equal(queryCalls, callsAfterFirst, 'second call should hit discovery cache')
+      assert.equal(r2.candidates[0].name, 'Cache Search API', 'cache must return defensive structuredClone copy')
+
+      // getCapabilityRoutes also caches and returns defensive clones
+      const callsBeforeCap = queryCalls
+      const c1 = await getCapabilityRoutes({ graphStore: countingStore, db: testDb, slug: 'web-search', env: cacheEnv })
+      assert.equal(c1.source, 'graph')
+      const callsAfterCap1 = queryCalls
+      assert.ok(callsAfterCap1 > callsBeforeCap)
+      c1.routes[0].name = 'MUTATED_ROUTE'
+      const c2 = await getCapabilityRoutes({ graphStore: countingStore, db: testDb, slug: 'web-search', env: cacheEnv })
+      assert.equal(queryCalls, callsAfterCap1, 'second capability routes call should hit discovery cache')
+      assert.equal(c2.routes[0].name, 'Cache Search API')
+
+      // Concurrent cache misses coalesce into a single underlying query pass
+      clearDiscoveryCache()
+      queryCalls = 0
+      delayMs = 25
+      const [co1, co2] = await Promise.all([
+        discoverServicesV2({ graphStore: countingStore, db: testDb, capability: 'web-search', env: cacheEnv }),
+        discoverServicesV2({ graphStore: countingStore, db: testDb, capability: 'web-search', env: cacheEnv }),
+      ])
+      const singlePassCalls = queryCalls
+      clearDiscoveryCache()
+      queryCalls = 0
+      delayMs = 0
+      await discoverServicesV2({ graphStore: countingStore, db: testDb, capability: 'web-search', env: cacheEnv })
+      assert.equal(singlePassCalls, queryCalls, 'concurrent misses must coalesce into a single query pass')
+      co1.candidates[0].name = 'MUTATED_CO1'
+      assert.equal(co2.candidates[0].name, 'Cache Search API', 'coalesced callers must get independent clones')
+    } finally {
+      clearDiscoveryCache()
+      testDb.close()
+    }
+  })
+
+  it('skips caching transient graph-error, honors closed store, invalidates on syncGraphOnce, skips q>256, and LRU-evicts past 500', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    clearDiscoveryCache()
+    const testDb = createFullTestSqliteDb()
+    insertSvc(testDb, {
+      id: 'cache-live-1',
+      name: 'Live Cache API',
+      description: 'Live graph search',
+      url: 'https://live-cache.example.com/v1/api',
+      category: 'web-search',
+      provider: 'LiveCacheCo',
+    })
+
+    const cacheEnv = { GRAPH_ENABLED: 'true', GRAPH_SEARCH_ENABLED: 'true', DISCOVERY_CACHE_TTL_MS: '30000' }
+
+    // 1. Transient graph-error is NOT cached; recovering store serves graph on retry
+    let failOnce = true
+    let flakyCalls = 0
+    const flakyStore = {
+      closed: false,
+      async query(cypher) {
+        flakyCalls += 1
+        if (failOnce) {
+          failOnce = false
+          throw new Error('transient failure')
+        }
+        if (cypher.includes('[:PROVEN_BY]')) return []
+        if (cypher.includes('[:IMPLEMENTS]->(c:Capability)') && cypher.includes('e.id IN $ids')) {
+          return [{ id: 'cache-live-1', slug: 'web-search' }]
+        }
+        return [{ id: 'cache-live-1', authority_score: 0.7, supply_tier: 'verified' }]
+      },
+    }
+    const errRes = await discoverServicesV2({ graphStore: flakyStore, db: testDb, capability: 'web-search', env: cacheEnv })
+    assert.equal(errRes.source, 'sqlite-fallback')
+    assert.equal(errRes.degraded_reason, 'graph-error')
+    const okRes = await discoverServicesV2({ graphStore: flakyStore, db: testDb, capability: 'web-search', env: cacheEnv })
+    assert.equal(okRes.source, 'graph')
+    assert.equal(okRes.degraded_reason, null)
+    assert.ok(flakyCalls >= 2, 'graph-error response must not be cached')
+
+    // 2. Oversized q (>256 chars) bypasses cache
+    const longQ = 'a'.repeat(257)
+    const callsBeforeLong = flakyCalls
+    await discoverServicesV2({ graphStore: flakyStore, db: testDb, q: longQ, env: cacheEnv })
+    const callsAfterLong1 = flakyCalls
+    await discoverServicesV2({ graphStore: flakyStore, db: testDb, q: longQ, env: cacheEnv })
+    assert.ok(flakyCalls > callsAfterLong1 && callsAfterLong1 > callsBeforeLong, 'q.length > 256 must bypass cache')
+
+    // 3. LRU eviction past 500 entries
+    clearDiscoveryCache()
+    let lruCalls = 0
+    const lruStore = {
+      closed: false,
+      async query(cypher) {
+        lruCalls += 1
+        if (cypher.includes('MATCH (c:Capability)')) return []
+        if (cypher.includes('[:PROVEN_BY]')) return []
+        if (cypher.includes('[:IMPLEMENTS]->(c:Capability)') && cypher.includes('e.id IN $ids')) return []
+        return []
+      },
+    }
+    // Insert 500 entries (k-0 through k-499)
+    for (let i = 0; i < 500; i++) {
+      await discoverServicesV2({ graphStore: lruStore, db: testDb, q: `lru-key-${i}`, env: cacheEnv })
+    }
+    // Touch k-0 so k-1 becomes the least-recently-used entry
+    const callsBeforeTouch = lruCalls
+    await discoverServicesV2({ graphStore: lruStore, db: testDb, q: 'lru-key-0', env: cacheEnv })
+    assert.equal(lruCalls, callsBeforeTouch, 'lru-key-0 should still be cached before 501st entry')
+
+    // Insert 501st entry -> should evict k-1 (oldest untouched), keeping k-0
+    await discoverServicesV2({ graphStore: lruStore, db: testDb, q: 'lru-key-500', env: cacheEnv })
+    const callsAfter501 = lruCalls
+    await discoverServicesV2({ graphStore: lruStore, db: testDb, q: 'lru-key-0', env: cacheEnv })
+    assert.equal(lruCalls, callsAfter501, 'recently touched lru-key-0 should remain cached')
+    await discoverServicesV2({ graphStore: lruStore, db: testDb, q: 'lru-key-1', env: cacheEnv })
+    assert.ok(lruCalls > callsAfter501, 'least-recently-used lru-key-1 must have been evicted')
+
+    // 4. Real :memory: LadybugDB: syncGraphOnce invalidates cache and closed store never returns stale graph hit
+    clearDiscoveryCache()
+    const store = createGraphStore({ dbPath: ':memory:', env: cacheEnv })
+    try {
+      await store.applySchema()
+      await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env: cacheEnv })
+
+      const g1 = await discoverServicesV2({ graphStore: store, db: testDb, capability: 'web-search', env: cacheEnv })
+      assert.equal(g1.source, 'graph')
+      assert.equal(g1.candidates.length, 1)
+
+      // Add a second endpoint and re-sync -> syncGraphOnce must invalidate cache
+      insertSvc(testDb, {
+        id: 'cache-live-2',
+        name: 'Live Cache API 2',
+        description: 'Second graph search',
+        url: 'https://live-cache-2.example.com/v1/api',
+        category: 'web-search',
+        provider: 'LiveCacheCo2',
+      })
+      await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env: cacheEnv })
+
+      const g2 = await discoverServicesV2({ graphStore: store, db: testDb, capability: 'web-search', env: cacheEnv })
+      assert.equal(g2.source, 'graph')
+      assert.equal(g2.candidates.length, 2, 'syncGraphOnce must invalidate discovery cache')
+
+      // Closing store immediately serves sqlite-fallback (graph-unavailable), never cached 'graph'
+      await store.close()
+      const closedRes = await discoverServicesV2({ graphStore: store, db: testDb, capability: 'web-search', env: cacheEnv })
+      assert.equal(closedRes.source, 'sqlite-fallback')
+      assert.equal(closedRes.degraded_reason, 'graph-unavailable')
+    } finally {
+      if (!store.closed) await store.close()
+      clearDiscoveryCache()
+      testDb.close()
+    }
+  })
+
+  it('does not retain rejected in-flight queries and guards against stale writes after clearDiscoveryCache()', async () => {
+    const { getOrComputeDiscoveryCache } = await import('../src/queries/discovery-cache.js')
+    clearDiscoveryCache()
+
+    // 1. Rejected concurrent compute must not be retained
+    let attempts = 0
+    const rejectingCall = () => getOrComputeDiscoveryCache({
+      key: 'test-reject-key',
+      ttlMs: 30_000,
+      compute: async () => {
+        attempts += 1
+        await new Promise((r) => setTimeout(r, 15))
+        if (attempts === 1) throw new Error('boom')
+        return { ok: true, attempt: attempts }
+      },
+    })
+    await assert.rejects(Promise.all([rejectingCall(), rejectingCall()]), /boom/)
+    assert.equal(attempts, 1, 'concurrent failing misses should coalesce into 1 attempt')
+    const recovered = await rejectingCall()
+    assert.deepEqual(recovered, { ok: true, attempt: 2 }, 'subsequent call must re-execute after rejection')
+
+    // 2. clearDiscoveryCache() while an in-flight miss is pending prevents stale write
+    clearDiscoveryCache()
+    let resolveSlow
+    const slowStarted = new Promise((resolve) => {
+      resolveSlow = resolve
+    })
+    let releaseSlow
+    const slowPromise = getOrComputeDiscoveryCache({
+      key: 'test-stale-key',
+      ttlMs: 30_000,
+      compute: () => new Promise((resolve) => {
+        releaseSlow = () => resolve({ version: 1 })
+        resolveSlow()
+      }),
+    })
+    await slowStarted
+    clearDiscoveryCache()
+    releaseSlow()
+    const staleResult = await slowPromise
+    assert.deepEqual(staleResult, { version: 1 })
+
+    let freshCalls = 0
+    const freshResult = await getOrComputeDiscoveryCache({
+      key: 'test-stale-key',
+      ttlMs: 30_000,
+      compute: async () => {
+        freshCalls += 1
+        return { version: 2 }
+      },
+    })
+    assert.equal(freshCalls, 1, 'stale pre-clear in-flight result must not populate cache')
+    assert.deepEqual(freshResult, { version: 2 })
+    clearDiscoveryCache()
   })
 })
