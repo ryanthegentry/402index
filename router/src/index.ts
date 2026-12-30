@@ -31,7 +31,14 @@ import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
 import { createRegistration, type Registration } from './registration.js';
 import { registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
-import { authContext, resolveToken, revokeTokenByHash, revokeVerificationKey } from './auth.js';
+import {
+  authContext,
+  resolveToken,
+  revokeTokenByHash,
+  revokeVerificationKey,
+  revokeVerificationKeyForPrincipal
+} from './auth.js';
+import { AccountsError, createAccountsService } from './accounts.js';
 import { createRedisClient, type RedisClient } from './redis-client.js';
 import {
   HARD_MAX_DAILY_USD,
@@ -71,6 +78,9 @@ export interface RouterOverrides {
   redisClient?: RedisClient;
   receiptsRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  setupSessionRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   vendorRegistry?: VendorRegistry;
   resolveDns?: ResolveDnsFn;
   signerProvider?: SignerProvider;
@@ -520,9 +530,37 @@ export function createRouterApp(
         res.status(400).json({ ok: false, error: 'Exactly one of vk_id or token_hash is required' });
         return;
       }
+      let scopedPrincipal: string | null = null;
+      if (body.principal !== undefined && body.principal !== null) {
+        if (
+          typeof body.principal !== 'string' ||
+          body.principal.trim().length === 0 ||
+          body.principal.trim() !== body.principal ||
+          body.principal.length > 256
+        ) {
+          res.status(400).json({ ok: false, error: 'Invalid principal' });
+          return;
+        }
+        scopedPrincipal = body.principal;
+      }
       if (hasVk) {
         if (typeof body.vk_id !== 'string' || !VK_ID_RE.test(body.vk_id) || body.vk_id.startsWith('402r_')) {
           res.status(400).json({ ok: false, error: 'Invalid vk_id' });
+          return;
+        }
+        if (scopedPrincipal !== null) {
+          const revoked = revokeVerificationKeyForPrincipal(routerDb, body.vk_id, scopedPrincipal);
+          if (!revoked) {
+            res.status(404).json({
+              ok: false,
+              target: 'vk_id',
+              id: body.vk_id,
+              revoked: false,
+              error: 'Verification key not found for principal or already revoked'
+            });
+            return;
+          }
+          res.json({ ok: true, target: 'vk_id', id: body.vk_id, revoked: true });
           return;
         }
         const revoked = revokeVerificationKey(routerDb, body.vk_id);
@@ -534,6 +572,25 @@ export function createRouterApp(
         return;
       }
       const normalizedHash = body.token_hash.toLowerCase();
+      if (scopedPrincipal !== null) {
+        const resUpdate = routerDb
+          .prepare(
+            "UPDATE tokens SET revoked_at = datetime('now') WHERE token_hash = ? AND principal = ? AND revoked_at IS NULL"
+          )
+          .run(normalizedHash, scopedPrincipal);
+        if (resUpdate.changes === 0) {
+          res.status(404).json({
+            ok: false,
+            target: 'token_hash',
+            id: `${normalizedHash.slice(0, 8)}...`,
+            revoked: false,
+            error: 'Token not found for principal or already revoked'
+          });
+          return;
+        }
+        res.json({ ok: true, target: 'token_hash', id: `${normalizedHash.slice(0, 8)}...`, revoked: true });
+        return;
+      }
       const revoked = revokeTokenByHash(routerDb, normalizedHash);
       res.json({ ok: true, target: 'token_hash', id: `${normalizedHash.slice(0, 8)}...`, revoked });
     } catch (err) {
@@ -569,6 +626,304 @@ export function createRouterApp(
     } catch (err) {
       if (res.headersSent || res.writableEnded) return;
       res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
+    }
+  });
+
+  const accountsService = createAccountsService(routerDb, {
+    encryptionKeyHex: config.stateKeyHex,
+    consolePublicUrl: config.consolePublicUrl,
+    billingLedger,
+    nowMs: overrides.nowMs
+  });
+
+  const handleAccountsError = (res: Response, err: unknown): void => {
+    if (res.headersSent || res.writableEnded) return;
+    if (err instanceof AccountsError) {
+      if (err.retryAfterSec !== undefined) {
+        res.setHeader('Retry-After', String(err.retryAfterSec));
+      }
+      res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      return;
+    }
+    res.status(500).json({
+      ok: false,
+      error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv)
+    });
+  };
+
+  app.post('/internal/accounts/oauth/github', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.oauthGithubLogin({
+        github_id: body.github_id,
+        github_login: body.github_login,
+        email: body.email
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.get('/internal/accounts/:accountId', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      let historyLimit = 50;
+      if (req.query.history_limit !== undefined) {
+        const raw = req.query.history_limit as string;
+        if (!/^\d+$/.test(raw)) {
+          res.status(400).json({ ok: false, error: 'Invalid history_limit parameter' });
+          return;
+        }
+        historyLimit = Math.min(200, Math.max(1, Number(raw)));
+      }
+      const data = accountsService.getAccountDashboard(String(req.params.accountId), historyLimit);
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.get('/internal/accounts/:accountId/keys', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      const keys = accountsService.listKeys(String(req.params.accountId));
+      res.json({ ok: true, keys });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/keys', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body))
+        ? (req.body as Record<string, unknown>)
+        : {};
+      const issued = accountsService.mintKey(String(req.params.accountId), {
+        max_usd_per_run: body.max_usd_per_run,
+        max_usd_daily: body.max_usd_daily,
+        expires_at: body.expires_at,
+        allowed_capabilities: body.allowed_capabilities,
+        allowed_tiers: body.allowed_tiers
+      });
+      res.json({ ok: true, ...issued });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/keys/attenuate', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.attenuateKey(String(req.params.accountId), {
+        token: body.token,
+        max_usd_per_run: body.max_usd_per_run,
+        max_usd_daily: body.max_usd_daily,
+        expires_at: body.expires_at,
+        allowed_capabilities: body.allowed_capabilities,
+        allowed_tiers: body.allowed_tiers
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/keys/:vkId/revoke', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      const result = accountsService.revokeKey(String(req.params.accountId), String(req.params.vkId));
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.get('/internal/accounts/:accountId/history', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      let limit = 50;
+      if (req.query.limit !== undefined) {
+        const raw = req.query.limit as string;
+        if (!/^\d+$/.test(raw)) {
+          res.status(400).json({ ok: false, error: 'Invalid limit parameter' });
+          return;
+        }
+        limit = Math.min(200, Math.max(1, Number(raw)));
+      }
+      const history = accountsService.getAccountHistory(String(req.params.accountId), limit);
+      res.json({ ok: true, history });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/sessions', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.createSession(String(body.account_id ?? ''));
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/sessions/resolve', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.resolveSession(body.session_token);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/sessions/revoke', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const revoked = accountsService.revokeSession(body.session_token);
+      res.json({ ok: true, revoked });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/magic/start', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.createMagicLink(body.email);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/magic/consume', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.consumeMagicLink(body.token);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/start', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (_req: Request, res: Response) => {
+    try {
+      const result = accountsService.startDeviceAuth();
+      res.json(result);
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.get('/internal/auth/device/lookup', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      const device = accountsService.lookupDeviceByUserCode(req.query.user_code);
+      if (!device) {
+        res.status(404).json({ ok: false, error: 'Device code not found' });
+        return;
+      }
+      res.json({ ok: true, device });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/approve', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.approveDeviceAuth({
+        user_code: body.user_code,
+        account_id: body.account_id,
+        max_usd_per_run: body.max_usd_per_run,
+        max_usd_daily: body.max_usd_daily,
+        expires_at: body.expires_at,
+        allowed_capabilities: body.allowed_capabilities,
+        allowed_tiers: body.allowed_tiers
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/deny', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.denyDeviceAuth({
+        user_code: body.user_code,
+        account_id: body.account_id
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/poll', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'invalid_request', error_description: 'Request body must be a JSON object' });
+        return;
+      }
+      const outcome = accountsService.pollDeviceAuth(body.device_code);
+      if (!outcome.ok) {
+        res.status(400).json({
+          error: outcome.error,
+          error_description: outcome.error_description,
+          ...(outcome.interval !== undefined ? { interval: outcome.interval } : {})
+        });
+        return;
+      }
+      res.json(outcome);
+    } catch (err) {
+      handleAccountsError(res, err);
     }
   });
 
@@ -834,6 +1189,89 @@ export function createRouterApp(
     }
   });
 
+  const createFixedWindowRateLimiter = (opts: { maxRequests: number; windowMs: number; maxBuckets?: number }) => {
+    const maxBuckets = opts.maxBuckets ?? 10_000;
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (req: Request, res: Response): boolean => {
+      const now = currentNowMs();
+      const clientIp = extractProofClientIp(req);
+      let bucket = buckets.get(clientIp);
+      if (!bucket || now >= bucket.resetAt) {
+        if (!bucket && buckets.size >= maxBuckets) {
+          for (const [k, b] of buckets) {
+            if (now >= b.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
+        }
+        bucket = { count: 1, resetAt: now + opts.windowMs };
+        buckets.set(clientIp, bucket);
+        return true;
+      }
+      if (bucket.count >= opts.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(429).json({ ok: false, error: 'Too many requests' });
+        return false;
+      }
+      bucket.count += 1;
+      return true;
+    };
+  };
+
+  const checkDeviceStartRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.deviceStartRateLimit?.maxRequests ?? 20,
+    windowMs: overrides.deviceStartRateLimit?.windowMs ?? 15 * 60_000,
+    maxBuckets: overrides.deviceStartRateLimit?.maxBuckets ?? 10_000
+  });
+  const checkDevicePollRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.devicePollRateLimit?.maxRequests ?? 120,
+    windowMs: overrides.devicePollRateLimit?.windowMs ?? 15 * 60_000,
+    maxBuckets: overrides.devicePollRateLimit?.maxBuckets ?? 10_000
+  });
+  const checkSetupSessionRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.setupSessionRateLimit?.maxRequests ?? 5,
+    windowMs: overrides.setupSessionRateLimit?.windowMs ?? 60 * 60_000,
+    maxBuckets: overrides.setupSessionRateLimit?.maxBuckets ?? 10_000
+  });
+
+  mcpApp.post('/v1/auth/device/start', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkDeviceStartRateLimit(req, res)) return;
+    try {
+      res.json(accountsService.startDeviceAuth());
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  mcpApp.post('/v1/auth/device/poll', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkDevicePollRateLimit(req, res)) return;
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'invalid_request', error_description: 'Request body must be a JSON object' });
+        return;
+      }
+      const outcome = accountsService.pollDeviceAuth(body.device_code);
+      if (!outcome.ok) {
+        res.status(400).json({
+          error: outcome.error,
+          error_description: outcome.error_description,
+          ...(outcome.interval !== undefined ? { interval: outcome.interval } : {})
+        });
+        return;
+      }
+      res.json(outcome);
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
   // The setup surface is the only human-interactive page (D2/D9) and it is
   // deliberately unauthenticated — it is where tokens come from.
   const setup: SetupSurface | null = overrides.setupStripeImpl
@@ -848,6 +1286,7 @@ export function createRouterApp(
     res.type('html').send(setup.page(reqBase(req)));
   });
   mcpApp.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
+    if (!checkSetupSessionRateLimit(req, res)) return;
     if (!setup) return void res.status(503).send(UNAVAILABLE);
     try {
       const { url } = await setup.createSession((req.body ?? {}) as Record<string, unknown>, reqBase(req));

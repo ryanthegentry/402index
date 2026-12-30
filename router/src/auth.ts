@@ -259,6 +259,21 @@ export function revokeVerificationKey(db: Database, vkId: string): boolean {
   return res.changes > 0;
 }
 
+export function revokeVerificationKeyForPrincipal(
+  db: Database,
+  vkId: string,
+  principal: string
+): boolean {
+  if (typeof vkId !== 'string' || vkId.length === 0) return false;
+  if (typeof principal !== 'string' || principal.trim().length === 0) return false;
+  const res = db
+    .prepare(
+      "UPDATE verification_keys SET revoked_at = datetime('now') WHERE vk_id = ? AND principal = ? AND revoked_at IS NULL"
+    )
+    .run(vkId, principal.trim());
+  return res.changes > 0;
+}
+
 function parseDbStringArrayColumn(raw: string | null, normalizer: (val: unknown) => string[]): string[] | null {
   if (raw === null) return null;
   if (typeof raw !== 'string') {

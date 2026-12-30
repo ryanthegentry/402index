@@ -1,0 +1,520 @@
+import { styles } from './styles.js'
+
+export function escConsoleHtml(str) {
+  if (str == null) return ''
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function formatMicrosUsd(micros) {
+  const n = Number(micros)
+  if (!Number.isFinite(n)) return '$0.00'
+  const usd = n / 1_000_000
+  if (usd > 0 && usd < 0.01) return `$${usd.toFixed(4)}`
+  return `$${usd.toFixed(2)}`
+}
+
+function formatUsd(val) {
+  if (val == null) return '—'
+  const n = Number(val)
+  if (!Number.isFinite(n)) return '—'
+  if (n > 0 && n < 0.01) return `$${n.toFixed(4)}`
+  return `$${n.toFixed(2)}`
+}
+
+const CONSOLE_EXTRA_CSS = `
+  .console-wrap { max-width: 1080px; margin: 0 auto; padding: 32px 20px 64px; }
+  .console-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+  .console-head h1 { font-size: 24px; color: var(--text-bright); margin-bottom: 4px; }
+  .console-sub { color: var(--text-muted); font-size: 13px; }
+  .console-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; margin-bottom: 24px; }
+  .console-card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; padding: 20px; margin-bottom: 20px; }
+  .console-card h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 14px; }
+  .console-card h3 { font-size: 15px; color: var(--text-bright); margin-bottom: 10px; }
+  .console-kv { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .console-kv:last-child { border-bottom: none; }
+  .console-kv-label { color: var(--text-muted); }
+  .console-kv-val { color: var(--text-bright); font-family: var(--mono); word-break: break-all; text-align: right; }
+  .console-alert { border-radius: 6px; padding: 12px 16px; margin-bottom: 20px; font-size: 13px; border: 1px solid var(--border); }
+  .console-alert-error { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.4); color: #fecaca; }
+  .console-alert-notice { background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.4); color: #a7f3d0; }
+  .console-alert-token { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.5); color: #fde68a; }
+  .console-token-box { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 12px; font-family: var(--mono); font-size: 12px; color: var(--text-bright); word-break: break-all; white-space: pre-wrap; margin-top: 10px; }
+  .console-form { display: flex; flex-direction: column; gap: 12px; }
+  .console-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .console-field { display: flex; flex-direction: column; gap: 4px; }
+  .console-field label { font-size: 12px; color: var(--text-muted); }
+  .console-field input, .console-field textarea { background: var(--bg); border: 1px solid var(--border); color: var(--text-bright); padding: 8px 10px; border-radius: 4px; font-size: 13px; font-family: var(--mono); width: 100%; }
+  .console-field input:focus, .console-field textarea:focus { outline: none; border-color: var(--accent); }
+  .console-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; background: var(--accent); color: #ffffff; border: none; border-radius: 5px; padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
+  .console-btn:hover { opacity: 0.92; text-decoration: none; }
+  .console-btn-secondary { background: var(--bg); color: var(--text-bright); border: 1px solid var(--border); }
+  .console-btn-secondary:hover { border-color: var(--accent); }
+  .console-btn-danger { background: rgba(248, 113, 113, 0.16); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.45); padding: 5px 10px; font-size: 12px; }
+  .console-btn-github { background: #24292f; color: #ffffff; border: 1px solid #444c56; width: 100%; }
+  .console-btn-github:hover { background: #2f363d; }
+  .console-table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono); }
+  .console-table th { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: 11px; text-transform: uppercase; }
+  .console-table td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: middle; color: var(--text); }
+  .console-pill { display: inline-block; padding: 2px 7px; border-radius: 3px; font-size: 11px; font-weight: 600; }
+  .console-pill-ok { background: rgba(52, 211, 153, 0.15); color: var(--green); }
+  .console-pill-revoked { background: rgba(248, 113, 113, 0.15); color: var(--red); }
+  .console-pill-pending { background: rgba(251, 191, 36, 0.15); color: var(--yellow); }
+  .console-divider { display: flex; align-items: center; gap: 12px; color: var(--text-muted); font-size: 12px; margin: 18px 0; }
+  .console-divider::before, .console-divider::after { content: ''; flex: 1; height: 1px; background: var(--border); }
+  .console-login-box { max-width: 460px; margin: 40px auto; }
+  .console-code-display { font-family: var(--mono); font-size: 28px; font-weight: 700; letter-spacing: 0.14em; color: var(--text-bright); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 14px 20px; text-align: center; margin: 16px 0; }
+  .console-actions-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+`
+
+function consoleShell(title, bodyHtml) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>${escConsoleHtml(title)} — 402 Index</title>
+  <style>${styles}${CONSOLE_EXTRA_CSS}</style>
+</head>
+<body>
+  <header>
+    <div class="container">
+      <a href="/" class="logo"><span>402</span>index</a>
+      <nav>
+        <a href="/">Overview</a>
+        <a href="/directory">Directory</a>
+        <a href="/api-docs">API</a>
+        <a href="/console">Console</a>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <div class="console-wrap">
+      ${bodyHtml}
+    </div>
+  </main>
+  <footer>
+    <div class="container">
+      <span>402 Index Developer Console</span>
+      <span><a href="/api-docs">API Docs</a> · <a href="/directory">Directory</a></span>
+    </div>
+  </footer>
+</body>
+</html>`
+}
+
+export function consoleUnavailablePage({ title = 'Console Unavailable', message = 'Developer console is not configured on this server.' } = {}) {
+  return consoleShell(
+    title,
+    `<div class="console-login-box">
+      <div class="console-card">
+        <h1>${escConsoleHtml(title)}</h1>
+        <p class="console-sub" style="margin-top:8px;">${escConsoleHtml(message)}</p>
+        <p style="margin-top:16px;"><a href="/">Return to 402index</a></p>
+      </div>
+    </div>`
+  )
+}
+
+export function consoleLoginPage({ githubEnabled = false, magicEnabled = false, error = null, notice = null, next = null } = {}) {
+  const nextQuery = next && next !== '/console' ? `?next=${encodeURIComponent(next)}` : ''
+  const githubHref = `/console/auth/github${nextQuery}`
+  const errorBlock = error
+    ? `<div class="console-alert console-alert-error">${escConsoleHtml(error)}</div>`
+    : ''
+  const noticeBlock = notice
+    ? `<div class="console-alert console-alert-notice">${escConsoleHtml(notice)}</div>`
+    : ''
+
+  const githubBlock = githubEnabled
+    ? `<a href="${escConsoleHtml(githubHref)}" class="console-btn console-btn-github">Sign in with GitHub</a>`
+    : `<p class="console-sub">GitHub sign-in is currently unavailable.</p>`
+
+  const magicBlock = magicEnabled
+    ? `<form method="POST" action="/console/auth/magic" class="console-form">
+        ${next && next !== '/console' ? `<input type="hidden" name="next" value="${escConsoleHtml(next)}">` : ''}
+        <div class="console-field">
+          <label for="magic-email">Email address</label>
+          <input id="magic-email" type="email" name="email" placeholder="dev@example.com" required autocomplete="email">
+        </div>
+        <button type="submit" class="console-btn">Send sign-in link</button>
+      </form>`
+    : `<p class="console-sub">Email magic-link sign-in is currently unavailable.</p>`
+
+  return consoleShell(
+    'Developer Console Sign In',
+    `<div class="console-login-box">
+      <div class="console-card">
+        <h1 style="font-size:22px;color:var(--text-bright);margin-bottom:6px;">402index Developer Console</h1>
+        <p class="console-sub" style="margin-bottom:20px;">Manage your reseller balance, delegated agent API keys, CLI sessions, and delivery receipts.</p>
+        ${errorBlock}
+        ${noticeBlock}
+        ${githubBlock}
+        <div class="console-divider">or sign in with email</div>
+        ${magicBlock}
+      </div>
+    </div>`
+  )
+}
+
+export function consoleMagicConfirmPage({ token, next = null, error = null } = {}) {
+  const errorBlock = error
+    ? `<div class="console-alert console-alert-error">${escConsoleHtml(error)}</div>`
+    : ''
+
+  return consoleShell(
+    'Confirm Sign In',
+    `<div class="console-login-box">
+      <div class="console-card">
+        <h1 style="font-size:22px;color:var(--text-bright);margin-bottom:8px;">Confirm your sign-in</h1>
+        <p class="console-sub" style="margin-bottom:18px;">Click below to complete sign-in to the 402index Developer Console. Links are single-use and confirmed only when you submit.</p>
+        ${errorBlock}
+        <form method="POST" action="/console/auth/magic/verify" class="console-form">
+          <input type="hidden" name="token" value="${escConsoleHtml(token)}">
+          ${next && next !== '/console' ? `<input type="hidden" name="next" value="${escConsoleHtml(next)}">` : ''}
+          <button type="submit" class="console-btn">Complete Sign In</button>
+        </form>
+        <p class="console-sub" style="margin-top:14px;"><a href="/console">Back to sign in</a></p>
+      </div>
+    </div>`
+  )
+}
+
+export function consoleDashboardPage({
+  account,
+  balance,
+  keys = [],
+  history = [],
+  csrfToken,
+  mintedToken = null,
+  mintedVkId = null,
+  attenuatedToken = null,
+  notice = null,
+  error = null,
+}) {
+  const errorBlock = error
+    ? `<div class="console-alert console-alert-error">${escConsoleHtml(error)}</div>`
+    : ''
+  const noticeBlock = notice
+    ? `<div class="console-alert console-alert-notice">${escConsoleHtml(notice)}</div>`
+    : ''
+
+  const tokenRevealBlock = mintedToken
+    ? `<div class="console-alert console-alert-token">
+        <strong>New API Key Created (${escConsoleHtml(mintedVkId || '')}) — Shown Once</strong>
+        <p style="margin-top:4px;">Copy this delegated token now. It is never stored in recoverable form and will not be shown again.</p>
+        <pre class="console-token-box">${escConsoleHtml(mintedToken)}</pre>
+      </div>`
+    : attenuatedToken
+      ? `<div class="console-alert console-alert-token">
+          <strong>Attenuated API Key Created — Shown Once</strong>
+          <p style="margin-top:4px;">Copy this narrowed token now. It shares its parent verification key for revocation and enforces stricter caveats.</p>
+          <pre class="console-token-box">${escConsoleHtml(attenuatedToken)}</pre>
+        </div>`
+      : ''
+
+  const keysRows = keys.length === 0
+    ? `<tr><td colspan="6" style="color:var(--text-muted);">No API keys yet. Mint one below to authenticate your MCP client or agent.</td></tr>`
+    : keys.map((k) => {
+        const statusHtml = k.revoked_at
+          ? `<span class="console-pill console-pill-revoked">Revoked</span>`
+          : `<span class="console-pill console-pill-ok">Active</span>`
+        const limitsParts = []
+        if (k.max_usd_per_run != null) limitsParts.push(`run<=${formatUsd(k.max_usd_per_run)}`)
+        if (k.max_usd_daily != null) limitsParts.push(`day<=${formatUsd(k.max_usd_daily)}`)
+        if (k.expires_at) limitsParts.push(`exp=${k.expires_at}`)
+        const scopeParts = []
+        if (Array.isArray(k.allowed_capabilities) && k.allowed_capabilities.length > 0) {
+          scopeParts.push(`caps:${k.allowed_capabilities.join(',')}`)
+        }
+        if (Array.isArray(k.allowed_tiers) && k.allowed_tiers.length > 0) {
+          scopeParts.push(`tiers:${k.allowed_tiers.join(',')}`)
+        }
+        const actionCell = k.revoked_at
+          ? `<span style="color:var(--text-muted);">—</span>`
+          : `<form method="POST" action="/console/keys/revoke" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+              <input type="hidden" name="vk_id" value="${escConsoleHtml(k.vk_id)}">
+              <button type="submit" class="console-btn console-btn-danger">Revoke</button>
+            </form>`
+        return `<tr>
+          <td>${escConsoleHtml(k.vk_id)}</td>
+          <td>${statusHtml}</td>
+          <td>${escConsoleHtml(limitsParts.length > 0 ? limitsParts.join(' · ') : 'Unbounded')}</td>
+          <td>${escConsoleHtml(scopeParts.length > 0 ? scopeParts.join(' · ') : 'All')}</td>
+          <td>${escConsoleHtml(k.created_at || '')}</td>
+          <td>${actionCell}</td>
+        </tr>`
+      }).join('\n')
+
+  const historyRows = history.length === 0
+    ? `<tr><td colspan="7" style="color:var(--text-muted);">No router calls recorded for this account yet.</td></tr>`
+    : history.map((h) => {
+        const deliveryLabel = h.delivered === 1
+          ? `<span class="console-pill console-pill-ok">Delivered</span>`
+          : h.delivered === 0
+            ? `<span class="console-pill console-pill-revoked">Failed</span>`
+            : `<span class="console-pill console-pill-pending">In flight</span>`
+        const receiptCell = h.receipt_seq != null
+          ? `#${escConsoleHtml(h.receipt_seq)}`
+          : '—'
+        return `<tr>
+          <td>${escConsoleHtml(h.ledger_id)}</td>
+          <td>${escConsoleHtml(h.service_id || h.upstream || '—')}</td>
+          <td>${escConsoleHtml(h.rail || '—')}</td>
+          <td>${escConsoleHtml(formatUsd(h.charged_usd))}</td>
+          <td>${deliveryLabel}</td>
+          <td>${receiptCell}</td>
+          <td>${escConsoleHtml(h.resolved_at || h.created_at || '')}</td>
+        </tr>`
+      }).join('\n')
+
+  return consoleShell(
+    'Developer Console',
+    `<div class="console-head">
+      <div>
+        <h1>Developer Console</h1>
+        <p class="console-sub">Signed in as <strong>${escConsoleHtml(account.email)}</strong>${account.github_login ? ` (GitHub: @${escConsoleHtml(account.github_login)})` : ''}</p>
+      </div>
+      <div class="console-actions-row" style="margin-top:0;">
+        <a href="/console/device" class="console-btn console-btn-secondary">Approve CLI Device</a>
+        <form method="POST" action="/console/logout" style="display:inline;">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <button type="submit" class="console-btn console-btn-secondary">Sign Out</button>
+        </form>
+      </div>
+    </div>
+
+    ${errorBlock}
+    ${noticeBlock}
+    ${tokenRevealBlock}
+
+    <div class="console-grid">
+      <section class="console-card">
+        <h2>Account</h2>
+        <div class="console-kv">
+          <span class="console-kv-label">Account ID</span>
+          <span class="console-kv-val">${escConsoleHtml(account.account_id)}</span>
+        </div>
+        <div class="console-kv">
+          <span class="console-kv-label">Email</span>
+          <span class="console-kv-val">${escConsoleHtml(account.email)}</span>
+        </div>
+        <div class="console-kv">
+          <span class="console-kv-label">GitHub</span>
+          <span class="console-kv-val">${account.github_login ? `@${escConsoleHtml(account.github_login)}` : 'Not linked'}</span>
+        </div>
+      </section>
+
+      <section class="console-card">
+        <h2>Reseller Balance &amp; Billing</h2>
+        <div class="console-kv">
+          <span class="console-kv-label">Total Available</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.total_micros ?? 0))}</span>
+        </div>
+        <div class="console-kv">
+          <span class="console-kv-label">Paid Balance</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.paid_micros ?? 0))}</span>
+        </div>
+        <div class="console-kv">
+          <span class="console-kv-label">Trial Credit (Paid / Zero-COGS)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.trial_paid_micros ?? 0))} / ${escConsoleHtml(formatMicrosUsd(balance?.trial_zero_cogs_micros ?? 0))}</span>
+        </div>
+        <p class="console-sub" style="margin-top:12px;">Self-serve credit top-ups and subscription plans are rolling out next (waitlist active for early accounts).</p>
+      </section>
+    </div>
+
+    <section class="console-card">
+      <h2>API Keys</h2>
+      <div class="table-wrap">
+        <table class="console-table">
+          <thead>
+            <tr>
+              <th>Key ID</th>
+              <th>Status</th>
+              <th>Limits</th>
+              <th>Scope</th>
+              <th>Created</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${keysRows}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="console-grid">
+      <section class="console-card">
+        <h2>Mint New API Key</h2>
+        <form method="POST" action="/console/keys/mint" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <div class="console-form-grid">
+            <div class="console-field">
+              <label for="mint-per-run">Max USD / Run (optional)</label>
+              <input id="mint-per-run" type="text" name="max_usd_per_run" placeholder="1.00">
+            </div>
+            <div class="console-field">
+              <label for="mint-daily">Max USD / Day (optional)</label>
+              <input id="mint-daily" type="text" name="max_usd_daily" placeholder="10.00">
+            </div>
+          </div>
+          <div class="console-field">
+            <label for="mint-expires">Expires At ISO-8601 (optional)</label>
+            <input id="mint-expires" type="text" name="expires_at" placeholder="2027-01-01T00:00:00Z">
+          </div>
+          <div class="console-field">
+            <label for="mint-caps">Allowed Capabilities (comma-separated, blank = all)</label>
+            <input id="mint-caps" type="text" name="allowed_capabilities" placeholder="weather-forecast, finance-pricing">
+          </div>
+          <div class="console-field">
+            <label for="mint-tiers">Allowed Tiers (comma-separated, blank = all)</label>
+            <input id="mint-tiers" type="text" name="allowed_tiers" placeholder="tier1_curated">
+          </div>
+          <div>
+            <button type="submit" class="console-btn">Mint Delegated Key</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="console-card">
+        <h2>Attenuate Existing Key</h2>
+        <form method="POST" action="/console/keys/attenuate" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <div class="console-field">
+            <label for="atten-token">Parent Token (&lt;vk&gt;.&lt;macaroon&gt;)</label>
+            <textarea id="atten-token" name="token" rows="2" required placeholder="vk_..."></textarea>
+          </div>
+          <div class="console-form-grid">
+            <div class="console-field">
+              <label for="atten-per-run">Narrower Max USD / Run</label>
+              <input id="atten-per-run" type="text" name="max_usd_per_run" placeholder="0.25">
+            </div>
+            <div class="console-field">
+              <label for="atten-daily">Narrower Max USD / Day</label>
+              <input id="atten-daily" type="text" name="max_usd_daily" placeholder="2.00">
+            </div>
+          </div>
+          <div class="console-field">
+            <label for="atten-expires">Earlier Expires At ISO-8601</label>
+            <input id="atten-expires" type="text" name="expires_at" placeholder="2027-01-01T00:00:00Z">
+          </div>
+          <div class="console-field">
+            <label for="atten-caps">Subset Capabilities (comma-separated)</label>
+            <input id="atten-caps" type="text" name="allowed_capabilities" placeholder="weather-forecast">
+          </div>
+          <div>
+            <button type="submit" class="console-btn console-btn-secondary">Attenuate Key</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <section class="console-card">
+      <h2>Recent Calls &amp; Delivery Receipts</h2>
+      <div class="table-wrap">
+        <table class="console-table">
+          <thead>
+            <tr>
+              <th>Ledger ID</th>
+              <th>Service / Upstream</th>
+              <th>Rail</th>
+              <th>Charged</th>
+              <th>Delivery</th>
+              <th>Receipt</th>
+              <th>Timestamp</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${historyRows}
+          </tbody>
+        </table>
+      </div>
+    </section>`
+  )
+}
+
+export function consoleDevicePage({
+  account,
+  userCode = '',
+  device = null,
+  csrfToken,
+  notice = null,
+  error = null,
+}) {
+  const errorBlock = error
+    ? `<div class="console-alert console-alert-error">${escConsoleHtml(error)}</div>`
+    : ''
+  const noticeBlock = notice
+    ? `<div class="console-alert console-alert-notice">${escConsoleHtml(notice)}</div>`
+    : ''
+
+  let bodySection = ''
+  if (device && device.status === 'pending') {
+    bodySection = `
+      <div class="console-code-display">${escConsoleHtml(device.user_code)}</div>
+      <p class="console-sub" style="margin-bottom:16px;">A CLI session is requesting a delegated API key for <strong>${escConsoleHtml(account.email)}</strong>. Optional limits below will be enforced on the minted key.</p>
+      <form method="POST" action="/console/device/approve" class="console-form">
+        <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+        <input type="hidden" name="user_code" value="${escConsoleHtml(device.user_code)}">
+        <div class="console-form-grid">
+          <div class="console-field">
+            <label for="dev-per-run">Max USD / Run (optional)</label>
+            <input id="dev-per-run" type="text" name="max_usd_per_run" placeholder="1.00">
+          </div>
+          <div class="console-field">
+            <label for="dev-daily">Max USD / Day (optional)</label>
+            <input id="dev-daily" type="text" name="max_usd_daily" placeholder="10.00">
+          </div>
+        </div>
+        <div class="console-field">
+          <label for="dev-caps">Allowed Capabilities (optional, blank = all)</label>
+          <input id="dev-caps" type="text" name="allowed_capabilities" placeholder="">
+        </div>
+        <div class="console-actions-row">
+          <button type="submit" class="console-btn">Approve Device</button>
+        </div>
+      </form>
+      <form method="POST" action="/console/device/deny" style="margin-top:12px;">
+        <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+        <input type="hidden" name="user_code" value="${escConsoleHtml(device.user_code)}">
+        <button type="submit" class="console-btn console-btn-danger">Deny Request</button>
+      </form>`
+  } else if (device) {
+    bodySection = `
+      <div class="console-code-display">${escConsoleHtml(device.user_code)}</div>
+      <p class="console-sub">This device authorization code has status: <strong>${escConsoleHtml(device.status)}</strong>.</p>`
+  } else {
+    bodySection = `
+      <form method="GET" action="/console/device" class="console-form">
+        <div class="console-field">
+          <label for="device-user-code">Enter the 8-character code displayed in your terminal</label>
+          <input id="device-user-code" type="text" name="user_code" value="${escConsoleHtml(userCode)}" placeholder="ABCD-2345" required autocomplete="off">
+        </div>
+        <div>
+          <button type="submit" class="console-btn">Look Up Code</button>
+        </div>
+      </form>`
+  }
+
+  return consoleShell(
+    'Authorize CLI Device',
+    `<div class="console-login-box">
+      <div class="console-card">
+        <h1 style="font-size:22px;color:var(--text-bright);margin-bottom:6px;">Authorize CLI Device</h1>
+        <p class="console-sub" style="margin-bottom:16px;">Signed in as <strong>${escConsoleHtml(account.email)}</strong></p>
+        ${errorBlock}
+        ${noticeBlock}
+        ${bodySection}
+        <p class="console-sub" style="margin-top:18px;"><a href="/console">&larr; Back to Console</a></p>
+      </div>
+    </div>`
+  )
+}

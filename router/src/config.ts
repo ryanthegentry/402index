@@ -81,6 +81,8 @@ export interface RouterConfig {
   // public base URL of this deployment (setup redirects + mcp add snippet);
   // empty falls back to the requesting host
   publicUrl: string;
+  // public base URL of the developer console on 402index (default https://402index.io)
+  consolePublicUrl: string;
   // Host-header allow-list for /mcp; empty allows any host
   allowedHosts: string[];
   // Operator bearer secret for /admin/* endpoints; empty or whitespace-only fails closed (503)
@@ -118,6 +120,7 @@ export interface RouterConfig {
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
 
 const DEFAULT_INDEX_API_BASE = 'https://402index.io/api/v1';
+export const DEFAULT_CONSOLE_PUBLIC_URL = 'https://402index.io';
 export const DEFAULT_TEMPO_RPC_URL = 'https://rpc.tempo.xyz';
 const DEFAULT_MAX_DAILY_REFUND_COUNT = 10;
 const DEFAULT_MAX_DAILY_REFUND_USD = 25;
@@ -220,6 +223,10 @@ function parseIndexApiBase(raw: string | undefined): string {
 
 function parseTempoRpcUrl(raw: string | undefined): string {
   return parseHttpUrl(raw, 'TEMPO_RPC_URL', DEFAULT_TEMPO_RPC_URL);
+}
+
+function parseConsolePublicUrl(raw: string | undefined): string {
+  return parseHttpUrl(raw, 'CONSOLE_PUBLIC_URL', DEFAULT_CONSOLE_PUBLIC_URL);
 }
 
 export function loadPrivyConfig(env: NodeJS.ProcessEnv = process.env): PrivyConfig {
@@ -340,6 +347,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     principalMaxTotalSats: Number(env.ROUTER_PRINCIPAL_MAX_TOTAL_SATS || maxTotalSats),
     retryIntervalMinutes: Number(env.ROUTER_RETRY_INTERVAL_MINUTES || 0),
     publicUrl: env.ROUTER_PUBLIC_URL || '',
+    consolePublicUrl: parseConsolePublicUrl(env.CONSOLE_PUBLIC_URL),
     allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean),
     adminSecret: env.ROUTER_ADMIN_SECRET || '',
     internalSecret: env.ROUTER_INTERNAL_SECRET || '',
