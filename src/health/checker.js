@@ -27,30 +27,118 @@ const SWEEP_BUDGET_MS = parseInt(process.env.HEALTH_SWEEP_BUDGET_MS) || 50 * 60 
 const HEALTH_CHECK_RETENTION_DAYS = 3
 
 /**
+ * Parse an IPv6 literal into 8 uint16 segments (handling %zone, :: compression,
+ * and trailing dotted-quad IPv4 notation). Returns null if malformed.
+ * @param {string} raw
+ * @returns {number[]|null}
+ */
+function parseIpv6Segments(raw) {
+  if (typeof raw !== 'string') return null
+  const stripped = raw.trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase()
+  if (!stripped) return null
+
+  const doubleColonParts = stripped.split('::')
+  if (doubleColonParts.length > 2) return null
+
+  const expandSide = (side) => {
+    if (!side) return []
+    const tokens = side.split(':')
+    const out = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (tok.includes('.')) {
+        // Dotted-quad IPv4 is only valid as the final token
+        if (i !== tokens.length - 1) return null
+        const octets = tok.split('.')
+        if (octets.length !== 4) return null
+        const nums = []
+        for (const o of octets) {
+          if (!/^\d{1,3}$/.test(o)) return null
+          const n = Number(o)
+          if (n < 0 || n > 255) return null
+          nums.push(n)
+        }
+        out.push((nums[0] << 8) | nums[1])
+        out.push((nums[2] << 8) | nums[3])
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+        out.push(parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+
+  if (doubleColonParts.length === 1) {
+    const segs = expandSide(doubleColonParts[0])
+    return segs && segs.length === 8 ? segs : null
+  }
+
+  const left = expandSide(doubleColonParts[0])
+  const right = expandSide(doubleColonParts[1])
+  if (!left || !right) return null
+  if (doubleColonParts[0].includes('.') && doubleColonParts[1].length > 0) return null
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return null
+  return [...left, ...new Array(missing).fill(0), ...right]
+}
+
+/**
  * Check if a resolved IP address is private/reserved.
  * @param {string|null} ip - IPv4 or IPv6 address to check
  * @returns {boolean} True if the IP is private, reserved, or malformed
  */
 export function isPrivateIp(ip) {
-  if (!ip) return true
+  if (!ip || typeof ip !== 'string') return true
 
   // IPv6 checks
   if (isIPv6(ip) || ip.includes(':')) {
-    const lower = ip.toLowerCase()
-    if (lower === '::1') return true                          // IPv6 loopback
-    if (lower.startsWith('fe80:')) return true                // Link-local fe80::/10
-    if (lower.startsWith('fd') || lower.startsWith('fc')) return true  // ULA fd00::/8 + fc00::/7
-    // IPv4-mapped IPv6 (::ffff:x.x.x.x)
-    const v4match = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-    if (v4match) return isPrivateIp(v4match[1])
+    const segs = parseIpv6Segments(ip)
+    if (!segs) return true // Malformed IPv6 = fail closed
+
+    const [s0, s1, s2, s3, s4, s5, s6, s7] = segs
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96) — delegate to IPv4 private checks
+    if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+      const v4 = `${(s6 >> 8) & 0xff}.${s6 & 0xff}.${(s7 >> 8) & 0xff}.${s7 & 0xff}`
+      return isPrivateIp(v4)
+    }
+
+    // Unspecified (::), loopback (::1), and deprecated IPv4-compatible (::/96)
+    if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0) return true
+
+    // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if (s0 === 0x0064 && s1 === 0xff9b && (
+      (s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0) || s2 === 0x0001
+    )) return true
+
+    // ULA fc00::/7 (fc00:: - fdff::)
+    if ((s0 & 0xfe00) === 0xfc00) return true
+
+    // Link-local fe80::/10 (fe80:: - febf::)
+    if ((s0 & 0xffc0) === 0xfe80) return true
+
+    // Site-local fec0::/10 (fec0:: - feff::)
+    if ((s0 & 0xffc0) === 0xfec0) return true
+
+    // Multicast ff00::/8
+    if ((s0 & 0xff00) === 0xff00) return true
+
+    // Documentation 2001:db8::/32
+    if (s0 === 0x2001 && s1 === 0x0db8) return true
+
     return false
   }
 
   // IPv4 checks — parse octets
   const parts = ip.split('.')
   if (parts.length !== 4) return true // Malformed
-  const octets = parts.map(Number)
-  if (octets.some(o => isNaN(o) || o < 0 || o > 255)) return true
+  const octets = []
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return true
+    const n = Number(p)
+    if (n < 0 || n > 255) return true
+    octets.push(n)
+  }
 
   const [a, b] = octets
   if (a === 10) return true                           // 10.0.0.0/8
@@ -76,7 +164,7 @@ export function isBlockedScheme(urlStr) {
 }
 
 /**
- * Resolve hostname and check if it points to a private IP (defeats DNS rebinding).
+ * Resolve hostname and check if any resolved record points to a private IP (defeats DNS rebinding).
  * @param {string} urlStr - URL whose hostname will be resolved via DNS
  * @returns {Promise<string|null>} Block reason string if private/unreachable, or null if safe
  */
@@ -90,9 +178,20 @@ export async function resolveAndCheck(urlStr) {
   }
 
   try {
-    const { address } = await dns.promises.lookup(hostname)
-    if (isPrivateIp(address)) {
-      return `blocked: ${hostname} resolves to private IP ${address}`
+    const resolved = await dns.promises.lookup(hostname, { all: true })
+    const records = Array.isArray(resolved)
+      ? resolved
+      : (resolved && typeof resolved === 'object' && typeof resolved.address === 'string')
+        ? [resolved]
+        : (typeof resolved === 'string' ? [resolved] : [])
+    if (records.length === 0) {
+      return `blocked: DNS resolution returned no records for ${hostname}`
+    }
+    for (const rec of records) {
+      const address = typeof rec === 'string' ? rec : rec?.address
+      if (!address || isPrivateIp(address)) {
+        return `blocked: ${hostname} resolves to private IP ${address}`
+      }
     }
     return null
   } catch (err) {
