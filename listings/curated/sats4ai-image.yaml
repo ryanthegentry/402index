@@ -1,0 +1,35 @@
+slug: sats4ai-image
+name: Sats4AI Image Generation (L402)
+description: Generate high-resolution images from text prompts across three model tiers, paid per request over Bitcoin Lightning (L402).
+url: https://sats4ai.com/api/l402/generate-image
+protocol: L402
+http_method: POST
+provider: Sats4AI
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"input\":{\"prompt\":\"a bitcoin coin\"}}"
+input_schema:
+  type: object
+  properties:
+    input:
+      type: object
+    modelId:
+      type: string
+  required:
+    - input
+fallback_for:
+  - target: fal-mpp-flux
+    capability: media-gen
+    priority: 60
+  - target: openai-mpp-images
+    capability: media-gen
+    priority: 60
+  - target: blockrun-images
+    capability: media-gen
+    priority: 60

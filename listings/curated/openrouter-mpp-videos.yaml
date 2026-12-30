@@ -43,3 +43,6 @@ fallback_for:
   - target: blockrun-videos
     capability: media-gen
     priority: 20
+  - target: sats4ai-video
+    capability: media-gen
+    priority: 20

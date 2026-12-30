@@ -33,3 +33,7 @@ input_schema:
     - customMode
     - instrumental
     - model
+fallback_for:
+  - target: sats4ai-music
+    capability: media-gen
+    priority: 10

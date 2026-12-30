@@ -1,0 +1,31 @@
+slug: satsentry-tx-privacy
+name: SatSentry Transaction Privacy Audit (L402)
+description: Bitcoin transaction privacy heuristic scoring and change-detection audit over Bitcoin Lightning (L402).
+url: https://satsentry.vercel.app/api/v1/l402/tx-privacy
+protocol: L402
+http_method: POST
+provider: SatSentry
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 25
+payment_asset: BTC
+payment_network: Lightning
+category: token-security
+capabilities:
+  - token-security
+probe_body: "{}"
+input_schema:
+  type: object
+  properties:
+    txid:
+      type: string
+    rawtx:
+      type: string
+fallback_for:
+  - target: bitrovas-poisoncheck
+    capability: token-security
+    priority: 10
+  - target: bitrovas-psbtcheck
+    capability: token-security
+    priority: 20

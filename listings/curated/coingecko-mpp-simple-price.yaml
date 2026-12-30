@@ -39,3 +39,6 @@ fallback_for:
   - target: birdeye-price
     capability: finance-pricing
     priority: 40
+  - target: mycelia-btc-usd
+    capability: finance-pricing
+    priority: 20

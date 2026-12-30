@@ -34,3 +34,6 @@ fallback_for:
   - target: conduit-mpp-rpc
     capability: onchain-data
     priority: 10
+  - target: mycelia-gas-eth
+    capability: onchain-data
+    priority: 10

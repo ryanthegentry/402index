@@ -1,0 +1,23 @@
+slug: sms4sats-order
+name: SMS4Sats Inbound SMS Verification Order (L402)
+description: Provision disposable phone numbers for inbound SMS OTP verification codes without accounts over Bitcoin Lightning (L402).
+url: https://api.sms4sats.com/v2/l402/order
+protocol: L402
+http_method: POST
+provider: SMS4Sats
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: sms-phone
+capabilities:
+  - sms-phone
+probe_body: "{}"
+input_schema:
+  type: object
+  properties:
+    country:
+      type: string
+    service:
+      type: string

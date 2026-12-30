@@ -24,6 +24,7 @@ import { computeHostFanout, computeAuthorityScores } from '../src/graph/rank.js'
 import { syncGraphOnce, resetGraphSyncShutdown } from '../src/graph/sync.js'
 import { LADYBUG_AVAILABLE, createGraphStore } from '../src/graph/ladybug.js'
 import { discoverServicesV2, getCapabilityRoutes } from '../src/queries/graph-search.js'
+import { queryServices } from '../src/queries/services.js'
 import { runJanitorTick, approveProposal, resetJanitorShutdown } from '../src/ops/janitor.js'
 import { pollMPP } from '../src/aggregators/mpp.js'
 import { pollMppscan } from '../src/aggregators/mppscan.js'
@@ -114,6 +115,109 @@ function makeX402ChallengeHeader(amountMicroUsdc = '20000') {
   return Buffer.from(JSON.stringify(payload)).toString('base64')
 }
 
+const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+const BECH32_GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+
+function bech32Polymod(values) {
+  let chk = 1
+  for (const v of values) {
+    const b = chk >>> 25
+    chk = ((chk & 0x1ffffff) << 5) ^ v
+    for (let i = 0; i < 5; i++) {
+      if ((b >>> i) & 1) chk ^= BECH32_GEN[i]
+    }
+  }
+  return chk
+}
+
+function bech32CreateChecksum(hrp, data) {
+  const hrpExpanded = []
+  for (let i = 0; i < hrp.length; i++) hrpExpanded.push(hrp.charCodeAt(i) >>> 5)
+  hrpExpanded.push(0)
+  for (let i = 0; i < hrp.length; i++) hrpExpanded.push(hrp.charCodeAt(i) & 31)
+  const mod = bech32Polymod([...hrpExpanded, ...data, 0, 0, 0, 0, 0, 0]) ^ 1
+  const ret = []
+  for (let p = 0; p < 6; p++) ret.push((mod >>> (5 * (5 - p))) & 31)
+  return ret
+}
+
+function bytesTo5Bit(buf) {
+  const out = []
+  let acc = 0
+  let bits = 0
+  for (const byte of buf) {
+    acc = (acc << 8) | byte
+    bits += 8
+    while (bits >= 5) {
+      bits -= 5
+      out.push((acc >>> bits) & 31)
+    }
+  }
+  if (bits > 0) out.push((acc << (5 - bits)) & 31)
+  return out
+}
+
+function intTo5Bit(val, count) {
+  const out = new Array(count)
+  let remaining = val
+  for (let i = count - 1; i >= 0; i--) {
+    out[i] = remaining & 31
+    remaining = Math.floor(remaining / 32)
+  }
+  return out
+}
+
+function writeVarint(value) {
+  const bytes = []
+  let v = value
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80)
+    v >>>= 7
+  }
+  bytes.push(v & 0x7f)
+  return Buffer.from(bytes)
+}
+
+function buildV2Macaroon(paymentHashBuf) {
+  const identifier = Buffer.alloc(66)
+  identifier.writeUInt16BE(0, 0)
+  paymentHashBuf.copy(identifier, 2)
+  Buffer.alloc(32, 0x42).copy(identifier, 34)
+  const sig = Buffer.alloc(32, 0xaa)
+  return Buffer.concat([
+    Buffer.from([0x02]),
+    Buffer.from([0x02]),
+    writeVarint(identifier.length),
+    identifier,
+    Buffer.from([0x00]),
+    Buffer.from([0x06]),
+    writeVarint(sig.length),
+    sig,
+    Buffer.from([0x00]),
+  ]).toString('base64')
+}
+
+function makeBolt11Invoice(sats, paymentHashBuf) {
+  const hrp = `lnbc${sats * 10}n`
+  const timestamp = 1700000000
+  const data = [
+    ...intTo5Bit(timestamp, 7),
+    1, ...intTo5Bit(52, 2), ...bytesTo5Bit(paymentHashBuf),
+    13, ...intTo5Bit(7, 2), ...bytesTo5Bit(Buffer.from('l402', 'utf8')),
+    ...new Array(104).fill(0),
+  ]
+  const checksum = bech32CreateChecksum(hrp, data)
+  return `${hrp}1${[...data, ...checksum].map(v => BECH32_CHARSET[v]).join('')}`
+}
+
+function makeL402ChallengeHeader(sats = 100) {
+  const safeSats = Number.isInteger(sats) && sats > 0 ? sats : 100
+  const paymentHash = Buffer.alloc(32, (safeSats % 251) + 1)
+  const macaroon = buildV2Macaroon(paymentHash)
+  const invoice = makeBolt11Invoice(safeSats, paymentHash)
+  return `L402 macaroon="${macaroon}", invoice="${invoice}"`
+}
+
 afterEach(() => {
   stopCuratedClaimCheckScheduler()
   resetCuratedClaimCheckShutdown()
@@ -140,9 +244,9 @@ const WAVE1_SLUGS = new Set([
 ])
 
 describe('Curated Group A YAML manifests validation', () => {
-  it('loads and validates all production Wave 1 + Wave 2A + Wave 2B + Wave 2C manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
+  it('loads and validates all production Wave 1 + Wave 2A + Wave 2B + Wave 2C + Wave 2D manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
     const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
-    assert.ok(manifests.length >= 145, `Expected >= 145 Wave 1 + Wave 2A + Wave 2B + Wave 2C curated manifests, got ${manifests.length}`)
+    assert.ok(manifests.length >= 190, `Expected >= 190 Wave 1 + Wave 2A + Wave 2B + Wave 2C + Wave 2D curated manifests, got ${manifests.length}`)
 
     const slugs = new Set(manifests.map(m => m.slug))
     const bySlug = new Map(manifests.map(m => [m.slug, m]))
@@ -154,13 +258,15 @@ describe('Curated Group A YAML manifests validation', () => {
     const wave2a = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'x402')
     const wave2b = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP' && !isLocusMpp(m))
     const wave2c = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP' && isLocusMpp(m))
+    const wave2d = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'L402')
     assert.ok(wave2a.length >= 40, `Expected >= 40 Wave 2A native x402 manifests, got ${wave2a.length}`)
     assert.ok(wave2b.length >= 40 && wave2b.length <= 55, `Expected 40..55 Wave 2B Tempo MPP manifests, got ${wave2b.length}`)
     assert.ok(wave2c.length >= 35 && wave2c.length <= 50, `Expected 35..50 Wave 2C Locus MPP manifests, got ${wave2c.length}`)
+    assert.ok(wave2d.length >= 25 && wave2d.length <= 40, `Expected 25..40 Wave 2D native L402 manifests, got ${wave2d.length}`)
     assert.equal(
-      WAVE1_SLUGS.size + wave2a.length + wave2b.length + wave2c.length,
+      WAVE1_SLUGS.size + wave2a.length + wave2b.length + wave2c.length + wave2d.length,
       manifests.length,
-      'Every manifest must partition cleanly into Wave 1, Wave 2A (x402), Wave 2B (Tempo MPP), or Wave 2C (Locus MPP)'
+      'Every manifest must partition cleanly into Wave 1, Wave 2A (x402), Wave 2B (Tempo MPP), Wave 2C (Locus MPP), or Wave 2D (L402)'
     )
 
     for (const m of manifests) {
@@ -310,6 +416,97 @@ describe('Curated Group A YAML manifests validation', () => {
     for (const meteredSlug of ['ofac-screen', 'mistral-chat', 'grok-chat', 'groq-chat', 'deepseek-chat', 'perplexity-chat', 'tavily-mpp-search', 'deepl-translate', 'replicate-run']) {
       assert.ok(bySlug.has(meteredSlug), `Missing expected Wave 2C manifest: ${meteredSlug}`)
       assert.equal(bySlug.get(meteredSlug).price_usd, null, `Metered Wave 2C manifest ${meteredSlug} must omit price_usd`)
+    }
+
+    // Verify Wave 2D native L402 Lightning invariants, priority preservation, and modality safety
+    const wave2dMinPriorities = {
+      'openai-mpp-chat': 80,
+      'blockrun-chat': 80,
+      'openrouter-mpp': 70,
+      'openai-mpp-responses': 20,
+      'fal-mpp-flux': 60,
+      'openai-mpp-images': 60,
+      'blockrun-images': 60,
+      'heygen-mpp-videos': 30,
+      'openrouter-mpp-videos': 30,
+      'blockrun-videos': 30,
+      'elevenlabs-mpp-tts': 60,
+      telnyx: 40,
+      'coingecko-simple-price': 60,
+      'coingecko-mpp-simple-price': 20,
+      'blockrun-defillama-prices': 50,
+      'heurist-funding': 20,
+      exa: 90,
+      parallel: 80,
+      'brave-search': 80,
+      'tavily-search': 50,
+      'alchemy-mpp-rpc': 60,
+      'alchemy-rpc-base': 40,
+      firecrawl: 60,
+      apify: 60,
+    }
+    const bannedL402Hosts = new Set(['llm402.ai', 'maximumsats.com', 'grid.ptsolutions.io', 'routstr.com'])
+    const ttsSlugs = new Set(['elevenlabs-mpp-tts', 'deepgram-speak', 'telnyx', 'fish-audio-mpp-tts', 'microsoft-ai-mpp-tts'])
+    const fileStorageSlugs = new Set(['pinata-pin-public', 'pinata-mpp-pin', 'tempo-storage-put'])
+    const wave2dProviders = new Set()
+    const wave2dHosts = new Set()
+    for (const m of wave2d) {
+      assert.equal(m.protocol, 'L402', `Wave 2D manifest ${m.slug} must use protocol L402`)
+      assert.equal(m.resale_tier, 'open_l402', `Wave 2D manifest ${m.slug} must use resale_tier open_l402`)
+      assert.equal(m.payment_asset, 'BTC', `Wave 2D manifest ${m.slug} must use payment_asset BTC`)
+      assert.equal(m.payment_network, 'Lightning', `Wave 2D manifest ${m.slug} must use payment_network Lightning`)
+      assert.equal(m.probe_status, 'probeable', `Wave 2D manifest ${m.slug} must be probeable`)
+      assert.ok(!bannedL402Hosts.has(m.hostname), `Wave 2D manifest ${m.slug} must not reference excluded host ${m.hostname}`)
+      wave2dProviders.add(m.provider)
+      wave2dHosts.add(m.hostname)
+      for (const fb of m.fallback_for) {
+        const minPrio = wave2dMinPriorities[fb.target]
+        if (minPrio !== undefined) {
+          assert.ok(
+            fb.priority >= minPrio,
+            `Wave 2D fallback ${m.slug} -> ${fb.target} must use priority >= ${minPrio}, got ${fb.priority}`
+          )
+        }
+        if (m.slug === 'sats4ai-transcribe') {
+          assert.ok(!ttsSlugs.has(fb.target), `STT sats4ai-transcribe must not be wired to TTS ${fb.target}`)
+        }
+        if (m.slug === 'sats4ai-tts') {
+          assert.notEqual(fb.target, 'assemblyai-mpp-transcribe', 'TTS sats4ai-tts must not be wired to STT assemblyai-mpp-transcribe')
+        }
+        if (m.slug === 'sms4sats-order') {
+          assert.notEqual(fb.target, 'stablephone-call', 'SMS OTP sms4sats-order must not be wired to voice call stablephone-call')
+        }
+        if (m.slug === 'bitrovas-markdown') {
+          assert.notEqual(fb.capability, 'ai-inference', 'doc-parse bitrovas-markdown must not be wired to ai-inference')
+        }
+        if (m.slug === 'satsdns-ddns') {
+          assert.ok(!['virustotal-domain', 'builtwith-domain'].includes(fb.target), `DDNS satsdns-ddns must not be wired to reputation/lookup ${fb.target}`)
+        }
+        if (m.slug === 'certvera-timestamp') {
+          assert.ok(!fileStorageSlugs.has(fb.target), `Timestamp certvera-timestamp must not be wired to file storage ${fb.target}`)
+        }
+      }
+    }
+    assert.ok(wave2dProviders.size >= 12, `Expected >= 12 distinct verified Wave 2D L402 providers, got ${wave2dProviders.size}`)
+    assert.ok(wave2dHosts.size >= 12, `Expected >= 12 distinct verified Wave 2D L402 hosts, got ${wave2dHosts.size}`)
+
+    // Category=video & q=llm402 discoverability invariants
+    const sats4aiVideo = bySlug.get('sats4ai-video')
+    assert.ok(sats4aiVideo, 'Missing Wave 2D manifest: sats4ai-video')
+    assert.equal(sats4aiVideo.category, 'video', 'sats4ai-video must set category: video')
+    assert.ok(sats4aiVideo.capabilities.includes('media-gen'), 'sats4ai-video must include media-gen capability')
+
+    const sats4aiText = bySlug.get('sats4ai-text')
+    assert.ok(sats4aiText, 'Missing Wave 2D manifest: sats4ai-text')
+    assert.ok((sats4aiText.description || '').toLowerCase().includes('llm402'), 'sats4ai-text description must mention llm402 for q=llm402 discovery')
+
+    for (const variableSlug of ['sats4ai-text', 'sats4ai-image', 'sats4ai-video', 'sats4ai-tts', 'sats4ai-transcribe', 'sats4ai-translate', 'sats4ai-remove-bg', 'verdict-answer-gate', 'verdict-triage', 'sms4sats-order', 'certvera-timestamp']) {
+      assert.ok(bySlug.has(variableSlug), `Missing expected Wave 2D manifest: ${variableSlug}`)
+      assert.equal(bySlug.get(variableSlug).price_sats, null, `Variable/USD-pegged Wave 2D manifest ${variableSlug} must omit price_sats`)
+    }
+    for (const fixedSlug of ['sats4ai-music', 'mycelia-btc-usd', 'satspipe-fear-greed', 'bitrovas-psbtcheck', 'satsentry-utxo-hygiene', 'compute-oracle-a100', 'satsdns-ddns', 'raikiri-btc-fee', 'satring-analytics', 'lightning-enable-extract']) {
+      assert.ok(bySlug.has(fixedSlug), `Missing expected fixed-sats Wave 2D manifest: ${fixedSlug}`)
+      assert.ok(Number.isInteger(bySlug.get(fixedSlug).price_sats) && bySlug.get(fixedSlug).price_sats > 0, `Fixed-sats Wave 2D manifest ${fixedSlug} must specify positive integer price_sats`)
     }
 
     // Verify specific audited Wave 1 endpoints and sample Wave 2A probe URLs
@@ -1462,6 +1659,13 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
         resolveFn: async () => [{ address: '93.184.216.34', family: 4 }],
         probeFn: async (targetUrl, opts) => {
           probedUrls.push(targetUrl)
+          if (opts.service.protocol === 'L402') {
+            const sats = opts.service.price_sats != null ? opts.service.price_sats : 100
+            return {
+              httpStatus: 402,
+              wwwAuthenticate: makeL402ChallengeHeader(sats),
+            }
+          }
           if (opts.service.protocol === 'MPP') {
             const amountAtomic = opts.service.price_usd != null
               ? String(Math.round(opts.service.price_usd * 1e6))
@@ -1515,6 +1719,14 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
       assert.ok(openaiVerif)
       assert.equal(openaiVerif.error, null)
       assert.equal(openaiVerif.pass_score, 1)
+
+      // Wave 2D L402 fixed-sats and metered/variable verification checks
+      for (const l402Slug of ['mycelia-btc-usd', 'satspipe-fear-greed', 'sats4ai-music', 'bitrovas-psbtcheck', 'satsdns-ddns', 'sats4ai-text', 'sats4ai-video', 'sms4sats-order', 'certvera-timestamp']) {
+        const l402Verif = getVerification(testDb, res.servicesBySlug[l402Slug])
+        assert.ok(l402Verif, `Expected verification record for Wave 2D L402 slug ${l402Slug}`)
+        assert.equal(l402Verif.error, null)
+        assert.equal(l402Verif.pass_score, 1, `Expected pass_score === 1 for Wave 2D L402 slug ${l402Slug}`)
+      }
 
       // Unprobeable dune & dune-execution-csv have no verification written and were not counted as failed
       assert.equal(getVerification(testDb, res.servicesBySlug.dune), null)
@@ -1812,6 +2024,33 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       const replicateRunId = bySlug['replicate-run']
       const stabilityCoreId = bySlug['stability-ai-core']
       const grokXSearchId = bySlug['grok-x-search']
+      const heygenVideosId = bySlug['heygen-mpp-videos']
+      const sunoMusicId = bySlug['suno-generate-music']
+      const assemblyaiId = bySlug['assemblyai-mpp-transcribe']
+      const elevenlabsTtsId = bySlug['elevenlabs-mpp-tts']
+      const deeplTranslateId = bySlug['deepl-translate']
+      const heuristFundingId = bySlug['heurist-funding']
+      // Wave 2D native L402 Lightning endpoints
+      const sats4aiTextId = bySlug['sats4ai-text']
+      const sats4aiImageId = bySlug['sats4ai-image']
+      const sats4aiVideoId = bySlug['sats4ai-video']
+      const sats4aiMusicId = bySlug['sats4ai-music']
+      const sats4aiTtsId = bySlug['sats4ai-tts']
+      const sats4aiTranscribeId = bySlug['sats4ai-transcribe']
+      const sats4aiTranslateId = bySlug['sats4ai-translate']
+      const myceliaBtcUsdId = bySlug['mycelia-btc-usd']
+      const myceliaGasEthId = bySlug['mycelia-gas-eth']
+      const satspipeFundingId = bySlug['satspipe-funding-rates']
+      const bitrovasPsbtId = bySlug['bitrovas-psbtcheck']
+      const bitrovasMarkdownId = bySlug['bitrovas-markdown']
+      const satsentryUtxoId = bySlug['satsentry-utxo-hygiene']
+      const verdictAnswerGateId = bySlug['verdict-answer-gate']
+      const sms4satsId = bySlug['sms4sats-order']
+      const satsdnsId = bySlug['satsdns-ddns']
+      const raikiriFeeId = bySlug['raikiri-btc-fee']
+      const satringAnalyticsId = bySlug['satring-analytics']
+      const leExtractId = bySlug['lightning-enable-extract']
+      const certveraId = bySlug['certvera-timestamp']
 
       // Mark curated services healthy
       testDb.prepare("UPDATE services SET health_status = 'healthy' WHERE supply_tier = 'tier1_curated'").run()
@@ -1950,6 +2189,66 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         })
         assert.equal(w2cDisc.source, 'graph')
         assert.ok(w2cDisc.candidates.length >= 1, `Expected >= 1 Wave 2C MPP candidate for newly populated capability ${cap}`)
+      }
+
+      // Verify Wave 2D real :memory: SQLite queryServices() filters (q=llm402, category=video, protocol=L402, payment_asset=BTC)
+      const sqlLlm402 = queryServices(testDb, { q: 'llm402', health: 'healthy', verified: 'true' })
+      assert.ok(sqlLlm402.services.some(s => s.id === sats4aiTextId), 'queryServices(q=llm402) must return healthy curated L402 LLM listing sats4ai-text')
+      for (const s of sqlLlm402.services) {
+        assert.equal(s.protocol, 'L402')
+        assert.equal(s.health_status, 'healthy')
+      }
+
+      const sqlL402Video = queryServices(testDb, { protocol: 'l402', verified: 'true', category: 'video' })
+      assert.ok(sqlL402Video.services.some(s => s.id === sats4aiVideoId), 'queryServices(protocol=l402&verified=true&category=video) must return sats4ai-video')
+
+      const sqlL402Healthy = queryServices(testDb, { protocol: 'L402', health: 'healthy', verified: 'true', rawLimit: 100 })
+      assert.ok(sqlL402Healthy.total >= 25, `Expected >= 25 healthy verified L402 listings, got ${sqlL402Healthy.total}`)
+
+      const sqlBtc = queryServices(testDb, { payment_asset: 'BTC', rawLimit: 100 })
+      assert.equal(sqlBtc.total, sqlL402Healthy.total, 'All Wave 2D curated L402 listings must use payment_asset=BTC')
+
+      // Verify Wave 2D real :memory: LadybugDB discovery filters (q=llm402, protocol=L402, OPTIONAL MATCH host join, capabilities)
+      const l402LlmDisc = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'llm402',
+        protocol: 'L402',
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(l402LlmDisc.source, 'graph')
+      assert.ok(l402LlmDisc.candidates.some(c => c.id === sats4aiTextId), 'discoverServicesV2(q=llm402, protocol=L402) must return sats4ai-text')
+      for (const c of l402LlmDisc.candidates) {
+        assert.equal(c.protocol, 'L402')
+        assert.equal(new URL(c.url).hostname, 'sats4ai.com')
+        assert.equal(c.provider, 'Sats4AI')
+      }
+
+      for (const cap of [
+        'ai-inference',
+        'media-gen',
+        'voice-speech',
+        'text-nlp',
+        'finance-pricing',
+        'onchain-data',
+        'token-security',
+        'doc-parse',
+        'ai-security',
+        'sms-phone',
+        'domain-intel',
+        'protocol-tooling',
+        'web-scraping',
+        'utilities',
+      ]) {
+        const l402CapDisc = await discoverServicesV2({
+          graphStore: store,
+          db: testDb,
+          capability: cap,
+          protocol: 'L402',
+          env: { GRAPH_SEARCH_ENABLED: 'true' },
+        })
+        assert.equal(l402CapDisc.source, 'graph')
+        assert.ok(l402CapDisc.candidates.length >= 1, `Expected >= 1 Wave 2D L402 candidate for capability ${cap}`)
       }
 
       // 2. Test both graph mode and sqlite-fallback mode for capability-scoped, priority-ordered fallbacks
@@ -2199,6 +2498,11 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           ['compliance-sanctions', ofacScreenId],
           ['doc-parse', mathpixOcrId],
           ['code-sandbox', judge0Id],
+          ['ai-security', verdictAnswerGateId],
+          ['sms-phone', sms4satsId],
+          ['domain-intel', satsdnsId],
+          ['protocol-tooling', satringAnalyticsId],
+          ['utilities', certveraId],
         ]) {
           const capRoutes = await getCapabilityRoutes({
             graphStore: graphArg,
@@ -2208,8 +2512,94 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
             env: envArg,
           })
           assert.equal(capRoutes.source, mode)
-          assert.ok(capRoutes.routes.some(r => r.id === expectedId), `[${mode}] Expected Wave 2C route in ${capSlug}`)
+          assert.ok(capRoutes.routes.some(r => r.id === expectedId), `[${mode}] Expected route in ${capSlug}`)
         }
+
+        // Wave 2D bidirectional cross-rail FALLBACK_FOR chains (L402 <-> MPP <-> x402 & L402 <-> L402)
+        const sats4aiTextRoute = aiInference.routes.find(r => r.id === sats4aiTextId)
+        assert.ok(sats4aiTextRoute?.fallbacks.some(f => f.id === openaiChatId), `[${mode}] sats4ai-text must fall back to OpenAI MPP Chat`)
+        assert.ok(sats4aiTextRoute?.fallbacks.some(f => f.id === blockrunChatId), `[${mode}] sats4ai-text must fall back to BlockRun x402 Chat`)
+        const openaiToSats4aiEdge = testDb.prepare(
+          "SELECT priority FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'ai-inference'"
+        ).get(openaiChatId, sats4aiTextId)
+        assert.ok(openaiToSats4aiEdge && openaiToSats4aiEdge.priority >= 80, 'sats4ai-text fallback on openai-mpp-chat must use priority >= 80')
+
+        const sats4aiVideoRoute = mediaGen.routes.find(r => r.id === sats4aiVideoId)
+        const heygenRoute = mediaGen.routes.find(r => r.id === heygenVideosId)
+        assert.ok(sats4aiVideoRoute?.fallbacks.some(f => f.id === heygenVideosId), `[${mode}] sats4ai-video must fall back to HeyGen MPP Videos`)
+        assert.ok(heygenRoute?.fallbacks.some(f => f.id === sats4aiVideoId), `[${mode}] HeyGen MPP Videos must have L402 fallback sats4ai-video`)
+
+        const sats4aiImageRoute = mediaGen.routes.find(r => r.id === sats4aiImageId)
+        assert.ok(sats4aiImageRoute?.fallbacks.some(f => f.id === falFluxId), `[${mode}] sats4ai-image must fall back to fal.ai FLUX`)
+        assert.ok(sats4aiImageRoute?.fallbacks.some(f => f.id === blockrunImagesId), `[${mode}] sats4ai-image must fall back to BlockRun x402 Images`)
+
+        const sats4aiMusicRoute = mediaGen.routes.find(r => r.id === sats4aiMusicId)
+        const sunoRoute = mediaGen.routes.find(r => r.id === sunoMusicId)
+        assert.ok(sats4aiMusicRoute?.fallbacks.some(f => f.id === sunoMusicId), `[${mode}] sats4ai-music must fall back to Suno`)
+        assert.ok(sunoRoute?.fallbacks.some(f => f.id === sats4aiMusicId), `[${mode}] Suno must have L402 fallback sats4ai-music`)
+
+        const sats4aiTtsRoute = voiceSpeech.routes.find(r => r.id === sats4aiTtsId)
+        const sats4aiSttRoute = voiceSpeech.routes.find(r => r.id === sats4aiTranscribeId)
+        const assemblyRoute = voiceSpeech.routes.find(r => r.id === assemblyaiId)
+        assert.ok(sats4aiTtsRoute?.fallbacks.some(f => f.id === elevenlabsTtsId), `[${mode}] sats4ai-tts must fall back to ElevenLabs TTS`)
+        assert.ok(sats4aiTtsRoute?.fallbacks.some(f => f.id === telnyxId), `[${mode}] sats4ai-tts must fall back to Telnyx TTS`)
+        assert.ok(sats4aiTtsRoute?.fallbacks.some(f => f.id === deepgramSpeakId), `[${mode}] sats4ai-tts must fall back to Deepgram TTS`)
+        assert.equal(sats4aiSttRoute?.fallbacks[0]?.id, assemblyaiId, `[${mode}] sats4ai-transcribe primary curated fallback must be AssemblyAI STT`)
+        assert.equal(sats4aiSttRoute?.fallbacks[0]?.fallback_source, 'curated', `[${mode}] sats4ai-transcribe primary fallback must be curated`)
+        assert.equal(assemblyRoute?.fallbacks[0]?.id, sats4aiTranscribeId, `[${mode}] AssemblyAI STT primary curated fallback must be sats4ai-transcribe`)
+        assert.ok(
+          !sats4aiSttRoute?.fallbacks.some(f => f.fallback_source === 'curated' && [elevenlabsTtsId, deepgramSpeakId, telnyxId].includes(f.id)),
+          `[${mode}] STT must not have curated fallback edges to TTS`
+        )
+
+        const sats4aiTranslateRoute = textNlp.routes.find(r => r.id === sats4aiTranslateId)
+        const deeplRoute = textNlp.routes.find(r => r.id === deeplTranslateId)
+        assert.ok(sats4aiTranslateRoute?.fallbacks.some(f => f.id === deeplTranslateId), `[${mode}] sats4ai-translate must fall back to DeepL`)
+        assert.ok(deeplRoute?.fallbacks.some(f => f.id === sats4aiTranslateId), `[${mode}] DeepL must have L402 fallback sats4ai-translate`)
+
+        const myceliaPriceRoute = pricing.routes.find(r => r.id === myceliaBtcUsdId)
+        const satspipeFundingRoute = pricing.routes.find(r => r.id === satspipeFundingId)
+        const heuristFundingRoute = pricing.routes.find(r => r.id === heuristFundingId)
+        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === cgSimpleId), `[${mode}] mycelia-btc-usd must fall back to CoinGecko x402`)
+        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === coingeckoMppId), `[${mode}] mycelia-btc-usd must fall back to CoinGecko MPP`)
+        assert.ok(satspipeFundingRoute?.fallbacks.some(f => f.id === heuristFundingId), `[${mode}] satspipe-funding-rates must fall back to Heurist Funding`)
+        assert.ok(heuristFundingRoute?.fallbacks.some(f => f.id === satspipeFundingId), `[${mode}] Heurist Funding must have L402 fallback satspipe-funding-rates`)
+
+        const myceliaGasRoute = onchain.routes.find(r => r.id === myceliaGasEthId)
+        const raikiriRoute = onchain.routes.find(r => r.id === raikiriFeeId)
+        assert.ok(myceliaGasRoute?.fallbacks.some(f => f.id === alchemyMppRpcId), `[${mode}] mycelia-gas-eth must fall back to Alchemy MPP RPC`)
+        assert.ok(myceliaGasRoute?.fallbacks.some(f => f.id === raikiriFeeId), `[${mode}] mycelia-gas-eth must have cross-host L402 fallback raikiri-btc-fee`)
+        assert.ok(raikiriRoute?.fallbacks.some(f => f.id === myceliaGasEthId), `[${mode}] raikiri-btc-fee must have cross-host L402 fallback mycelia-gas-eth`)
+
+        const docParse = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'doc-parse',
+          limit: 50,
+          env: envArg,
+        })
+        assert.equal(docParse.source, mode)
+        const bitrovasMdRoute = docParse.routes.find(r => r.id === bitrovasMarkdownId)
+        const mathpixRoute = docParse.routes.find(r => r.id === mathpixOcrId)
+        assert.ok(bitrovasMdRoute?.fallbacks.some(f => f.id === mathpixOcrId), `[${mode}] bitrovas-markdown must fall back to Mathpix OCR`)
+        assert.ok(mathpixRoute?.fallbacks.some(f => f.id === bitrovasMarkdownId), `[${mode}] Mathpix OCR must have L402 fallback bitrovas-markdown`)
+
+        const tokenSecurity = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'token-security',
+          limit: 50,
+          env: envArg,
+        })
+        assert.equal(tokenSecurity.source, mode)
+        const bitrovasPsbtRoute = tokenSecurity.routes.find(r => r.id === bitrovasPsbtId)
+        const satsentryUtxoRoute = tokenSecurity.routes.find(r => r.id === satsentryUtxoId)
+        assert.ok(bitrovasPsbtRoute?.fallbacks.some(f => f.id === satsentryUtxoId), `[${mode}] bitrovas-psbtcheck must have cross-host L402 fallback satsentry-utxo-hygiene`)
+        assert.ok(satsentryUtxoRoute?.fallbacks.some(f => f.id === bitrovasPsbtId), `[${mode}] satsentry-utxo-hygiene must have cross-host L402 fallback bitrovas-psbtcheck`)
+
+        const leExtractRoute = webScraping.routes.find(r => r.id === leExtractId)
+        assert.ok(leExtractRoute?.fallbacks.some(f => f.id === firecrawlId), `[${mode}] lightning-enable-extract must fall back to Firecrawl`)
+        assert.ok(leExtractRoute?.fallbacks.some(f => f.id === apifyId), `[${mode}] lightning-enable-extract must fall back to Apify`)
       }
     } finally {
       await store.close()

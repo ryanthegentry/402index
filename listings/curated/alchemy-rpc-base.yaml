@@ -42,3 +42,6 @@ fallback_for:
   - target: quicknode-mpp
     capability: onchain-data
     priority: 40
+  - target: mycelia-gas-eth
+    capability: onchain-data
+    priority: 20

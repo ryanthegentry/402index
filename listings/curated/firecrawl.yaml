@@ -25,3 +25,6 @@ fallback_for:
   - target: apify
     capability: web-scraping
     priority: 10
+  - target: lightning-enable-extract
+    capability: web-scraping
+    priority: 10

@@ -1,0 +1,34 @@
+slug: sats4ai-translate
+name: Sats4AI Text Translation (L402)
+description: Neural text translation across 167 languages paid per character over Bitcoin Lightning (L402).
+url: https://sats4ai.com/api/l402/translate-text
+protocol: L402
+http_method: POST
+provider: Sats4AI
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: text-nlp
+capabilities:
+  - text-nlp
+probe_body: "{\"text\":\"hello\",\"targetLanguage\":\"es\"}"
+input_schema:
+  type: object
+  properties:
+    text:
+      type: string
+    targetLanguage:
+      type: string
+    sourceLanguage:
+      type: string
+    modelId:
+      type: string
+  required:
+    - text
+    - targetLanguage
+fallback_for:
+  - target: deepl-translate
+    capability: text-nlp
+    priority: 10
