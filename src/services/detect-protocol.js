@@ -36,10 +36,11 @@ const MPP_METHOD_DEFAULTS = {
 }
 
 /**
- * Split comma-joined WWW-Authenticate Payment challenges outside quoted values.
+ * Split comma-joined WWW-Authenticate challenges outside quoted values.
  * Fetch combines repeated WWW-Authenticate headers with ", ".
  */
 function splitPaymentChallenges(wwwAuth) {
+  if (!wwwAuth || typeof wwwAuth !== 'string') return []
   const segments = []
   let start = 0
   let inQuotes = false
@@ -61,7 +62,8 @@ function splitPaymentChallenges(wwwAuth) {
     }
     if (!inQuotes && ch === ',') {
       const rest = wwwAuth.slice(i + 1)
-      const match = rest.match(/^\s*(Payment\s+)/i)
+      // A new challenge starts with `<Scheme> <param>=` (whitespace between scheme and param)
+      const match = rest.match(/^\s*([A-Za-z][A-Za-z0-9_-]*\s+[A-Za-z][A-Za-z0-9_-]*\s*=)/)
       if (match) {
         segments.push(wwwAuth.slice(start, i).trim())
         start = i + 1 + rest.indexOf(match[1])
@@ -76,8 +78,10 @@ function parseSingleMppChallenge(segment) {
   if (!segment || !/^Payment\s+/i.test(segment)) return null
 
   const extract = (key) => {
-    const m = segment.match(new RegExp(`\\b${key}="((?:[^"\\\\]|\\\\.)*)"`, 'i'))
-    return m ? m[1].replace(/\\(.)/g, '$1') : null
+    const quoted = segment.match(new RegExp(`\\b${key}="((?:[^"\\\\]|\\\\.)*)"`, 'i'))
+    if (quoted) return quoted[1].replace(/\\(.)/g, '$1')
+    const unquoted = segment.match(new RegExp(`\\b${key}=([^",\\s]+)`, 'i'))
+    return unquoted ? unquoted[1] : null
   }
 
   return {
@@ -99,7 +103,7 @@ function parseSingleMppChallenge(segment) {
  * @returns {object|null} Parsed fields, or null if not a Payment challenge
  */
 export function parseMppChallenge(wwwAuth) {
-  if (!wwwAuth || !wwwAuth.startsWith('Payment ')) return null
+  if (!wwwAuth || typeof wwwAuth !== 'string') return null
 
   const parsed = splitPaymentChallenges(wwwAuth)
     .map(parseSingleMppChallenge)
@@ -108,7 +112,7 @@ export function parseMppChallenge(wwwAuth) {
   if (parsed.length === 0) return null
   if (parsed.length === 1) return parsed[0]
 
-  const isComplete = (c) => MPP_REQUIRED_FIELDS.every(f => !!c[f])
+  const isComplete = (c) => MPP_REQUIRED_FIELDS.every(f => typeof c[f] === 'string' && c[f].trim() !== '')
   const chargeComplete = parsed.find(c => isComplete(c) && c.intent?.toLowerCase() === 'charge')
   if (chargeComplete) return chargeComplete
 
@@ -233,7 +237,9 @@ export function detectProtocol(httpResult) {
 
   // 1. L402/LSAT detection (WWW-Authenticate)
   if (wwwAuthenticate) {
-    const parsed = parseWwwAuthenticate(wwwAuthenticate)
+    const segments = splitPaymentChallenges(wwwAuthenticate)
+    const l402Segment = segments.find(seg => /^(?:L402|LSAT)\b/i.test(seg))
+    const parsed = l402Segment ? parseWwwAuthenticate(l402Segment) : parseWwwAuthenticate(wwwAuthenticate)
     if (parsed.scheme && /L402|LSAT/i.test(parsed.scheme)) {
       const macaroonValid = isValidMacaroon(parsed.macaroon)
       const invoiceValid = isValidInvoice(parsed.invoice)
@@ -258,21 +264,22 @@ export function detectProtocol(httpResult) {
         },
         rawHeaders: { 'WWW-Authenticate': wwwAuthenticate },
       })
-    } else {
-      // 2. MPP detection (also uses WWW-Authenticate — mutually exclusive with L402)
-      const mpp = parseMppChallenge(wwwAuthenticate)
-      if (mpp) {
-        const missingField = MPP_REQUIRED_FIELDS.find(f => !mpp[f])
-        const valid = !missingField
+    }
 
-        results.push({
-          protocol: 'MPP',
-          valid,
-          degradeReason: valid ? null : `missing required MPP field: ${missingField}`,
-          details: mpp,
-          rawHeaders: { 'WWW-Authenticate': wwwAuthenticate },
-        })
-      }
+    // 2. MPP detection (checked independently of L402 so multi-scheme headers work,
+    //    while keeping L402 first in results when both are present)
+    const mpp = parseMppChallenge(wwwAuthenticate)
+    if (mpp) {
+      const missingField = MPP_REQUIRED_FIELDS.find(f => !mpp[f])
+      const valid = !missingField
+
+      results.push({
+        protocol: 'MPP',
+        valid,
+        degradeReason: valid ? null : `missing required MPP field: ${missingField}`,
+        details: mpp,
+        rawHeaders: { 'WWW-Authenticate': wwwAuthenticate },
+      })
     }
   }
 

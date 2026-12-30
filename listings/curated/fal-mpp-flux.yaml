@@ -1,0 +1,36 @@
+slug: fal-mpp-flux
+name: fal.ai FLUX.2 Pro Image Generation (MPP)
+description: Photorealistic FLUX.2 Pro image synthesis hosted on fal.ai and paid per request via Tempo MPP.
+url: https://fal.mpp.tempo.xyz/fal-ai/flux-2-pro
+protocol: MPP
+http_method: POST
+provider: fal.ai
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"prompt\":\"a red circle\",\"image_size\":{\"width\":512,\"height\":512}}"
+input_schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+    image_size:
+      type: object
+  required:
+    - prompt
+    - image_size
+fallback_for:
+  - target: openai-mpp-images
+    capability: media-gen
+    priority: 10
+  - target: stablestudio-image
+    capability: media-gen
+    priority: 10
+  - target: blockrun-images
+    capability: media-gen
+    priority: 10

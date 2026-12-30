@@ -1,0 +1,26 @@
+slug: conduit-mpp-rpc
+name: Conduit Rollup JSON-RPC (MPP)
+description: High-throughput L2 rollup JSON-RPC node access billed per session over Conduit MPP.
+url: https://mpp.conduit.xyz/:network
+protocol: MPP
+http_method: POST
+provider: Conduit
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}"
+input_schema:
+  pathParams:
+    network: base-mainnet
+fallback_for:
+  - target: alchemy-mpp-rpc
+    capability: onchain-data
+    priority: 30
+  - target: quicknode-mpp
+    capability: onchain-data
+    priority: 30

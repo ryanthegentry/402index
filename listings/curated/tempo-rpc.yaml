@@ -1,0 +1,40 @@
+slug: tempo-rpc
+name: Tempo Chain JSON-RPC (MPP)
+description: Official Tempo network JSON-RPC endpoint supporting batched calls over Tempo MPP.
+url: https://rpc.mpp.tempo.xyz/
+protocol: MPP
+http_method: POST
+provider: Tempo RPC
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}"
+input_schema:
+  type: object
+  properties:
+    jsonrpc:
+      type: string
+    id:
+      type: integer
+    method:
+      type: string
+    params:
+      type: array
+  required:
+    - jsonrpc
+    - method
+fallback_for:
+  - target: alchemy-mpp-rpc
+    capability: onchain-data
+    priority: 20
+  - target: quicknode-mpp
+    capability: onchain-data
+    priority: 20
+  - target: conduit-mpp-rpc
+    capability: onchain-data
+    priority: 20

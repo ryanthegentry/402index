@@ -21,3 +21,10 @@ input_schema:
       type: string
     display_name:
       type: string
+fallback_for:
+  - target: stableemail-send
+    capability: agent-email
+    priority: 10
+  - target: stableemail-inbox-buy
+    capability: agent-email
+    priority: 10

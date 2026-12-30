@@ -25,3 +25,13 @@ input_schema:
   required:
     - model
     - messages
+fallback_for:
+  - target: openai-mpp-chat
+    capability: ai-inference
+    priority: 30
+  - target: anthropic-mpp
+    capability: ai-inference
+    priority: 30
+  - target: openrouter-mpp
+    capability: ai-inference
+    priority: 30

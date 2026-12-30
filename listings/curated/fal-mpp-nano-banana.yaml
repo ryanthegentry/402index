@@ -1,0 +1,30 @@
+slug: fal-mpp-nano-banana
+name: fal.ai Nano Banana 2 Image Generation (MPP)
+description: Fast Nano Banana 2 generative image synthesis on fal.ai billed dynamically over Tempo MPP.
+url: https://fal.mpp.tempo.xyz/fal-ai/nano-banana-2
+protocol: MPP
+http_method: POST
+provider: fal.ai
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"prompt\":\"a red circle\"}"
+input_schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+  required:
+    - prompt
+fallback_for:
+  - target: stablestudio-image
+    capability: media-gen
+    priority: 20
+  - target: openai-mpp-images
+    capability: media-gen
+    priority: 20

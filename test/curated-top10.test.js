@@ -1,7 +1,7 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'node:dns'
-import { mkdtempSync, rmSync, writeFileSync, unlinkSync, cpSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, unlinkSync, cpSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -140,9 +140,9 @@ const WAVE1_SLUGS = new Set([
 ])
 
 describe('Curated Group A YAML manifests validation', () => {
-  it('loads and validates all production Wave 1 + Wave 2A manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
+  it('loads and validates all production Wave 1 + Wave 2A + Wave 2B manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
     const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
-    assert.ok(manifests.length >= 50, `Expected >= 50 Wave 1 + Wave 2A curated manifests, got ${manifests.length}`)
+    assert.ok(manifests.length >= 100, `Expected >= 100 Wave 1 + Wave 2A + Wave 2B curated manifests, got ${manifests.length}`)
 
     const slugs = new Set(manifests.map(m => m.slug))
     const bySlug = new Map(manifests.map(m => [m.slug, m]))
@@ -150,8 +150,11 @@ describe('Curated Group A YAML manifests validation', () => {
       assert.ok(slugs.has(s), `Missing Wave 1 manifest: ${s}`)
     }
 
-    const wave2a = manifests.filter(m => !WAVE1_SLUGS.has(m.slug))
+    const wave2a = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'x402')
+    const wave2b = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP')
     assert.ok(wave2a.length >= 40, `Expected >= 40 Wave 2A native x402 manifests, got ${wave2a.length}`)
+    assert.ok(wave2b.length >= 40 && wave2b.length <= 55, `Expected 40..55 Wave 2B Tempo MPP manifests, got ${wave2b.length}`)
+    assert.equal(WAVE1_SLUGS.size + wave2a.length + wave2b.length, manifests.length, 'Every manifest must partition cleanly into Wave 1, Wave 2A (x402), or Wave 2B (MPP)')
 
     for (const m of manifests) {
       assert.equal(m.supply_tier, 'tier1_curated')
@@ -171,7 +174,13 @@ describe('Curated Group A YAML manifests validation', () => {
         const target = bySlug.get(fb.target)
         assert.ok(target, `Dangling fallback_for target ${fb.target} in ${m.slug}`)
         assert.notEqual(fb.target, m.slug)
-        assert.notEqual(m.provider, target.provider, `fallback_for must be cross-provider: ${m.slug} -> ${target.slug}`)
+        if (m.provider === target.provider) {
+          assert.notEqual(
+            m.protocol,
+            target.protocol,
+            `Same-provider fallback_for is only allowed across distinct rails: ${m.slug} (${m.protocol}) -> ${target.slug} (${target.protocol})`
+          )
+        }
         assert.notEqual(m.hostname, target.hostname, `fallback_for must be cross-host: ${m.slug} -> ${target.slug}`)
         assert.ok(CANONICAL_SET.has(fb.capability))
         assert.ok(m.capabilities.includes(fb.capability), `${m.slug} missing fallback capability ${fb.capability}`)
@@ -201,6 +210,40 @@ describe('Curated Group A YAML manifests validation', () => {
         }
       }
     }
+
+    // Verify Wave 2B Tempo MPP invariants and Wave 1 / Wave 2A primary priority preservation
+    const wave2bMinPriorities = {
+      exa: 50,
+      parallel: 40,
+      'brave-search': 40,
+      firecrawl: 20,
+      apify: 20,
+      'alchemy-rpc-base': 20,
+      'zerion-portfolio': 20,
+      'financial-datasets': 30,
+      'coingecko-simple-price': 30,
+      'neynar-cast-search': 30,
+    }
+    const wave2bProviders = new Set()
+    for (const m of wave2b) {
+      assert.equal(m.protocol, 'MPP', `Wave 2B manifest ${m.slug} must use protocol MPP`)
+      assert.equal(m.resale_tier, 'open_mpp', `Wave 2B manifest ${m.slug} must use resale_tier open_mpp`)
+      wave2bProviders.add(m.provider)
+      for (const fb of m.fallback_for) {
+        const minPrio = wave2bMinPriorities[fb.target]
+        if (minPrio !== undefined) {
+          assert.ok(
+            fb.priority >= minPrio,
+            `Wave 2B fallback ${m.slug} -> ${fb.target} must use priority >= ${minPrio}, got ${fb.priority}`
+          )
+        }
+      }
+    }
+    assert.ok(wave2bProviders.size >= 25, `Expected >= 25 distinct Wave 2B brands, got ${wave2bProviders.size}`)
+    assert.equal(bySlug.get('dune-execution-csv')?.probe_status, 'unprobeable')
+    assert.equal(bySlug.get('openai-mpp-chat')?.price_usd, null)
+    assert.equal(bySlug.get('anthropic-mpp')?.price_usd, null)
+    assert.equal(bySlug.get('tempo-storage-put')?.http_method, 'PUT')
 
     // Verify specific audited Wave 1 endpoints and sample Wave 2A probe URLs
     assert.equal(bySlug.get('exa').url, 'https://api.exa.ai/search')
@@ -483,9 +526,14 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
     const testDb = createRichTestDb()
     const tempManifests = makeTempDir('402index-curated-copy-')
     // Use an isolated self-contained 4-manifest subset so removing dune.yaml tests
-    // stale-manifest reconciliation without breaking cross-manifest Wave 2A targets.
-    for (const f of ['exa.yaml', 'parallel.yaml', 'brave-search.yaml', 'dune.yaml']) {
-      cpSync(join(CURATED_MANIFESTS_DIR, f), join(tempManifests, f))
+    // stale-manifest reconciliation without breaking cross-manifest Wave 2A/2B targets.
+    const subsetFiles = ['exa.yaml', 'parallel.yaml', 'brave-search.yaml', 'dune.yaml']
+    for (const f of subsetFiles) {
+      let raw = readFileSync(join(CURATED_MANIFESTS_DIR, f), 'utf8')
+      if (f === 'exa.yaml') {
+        raw = raw.replace(/\n\s*- target: serper-mpp-search[\s\S]*?(?=\n\s*- target:|\n[a-z_]+:|$)/, '')
+      }
+      writeFileSync(join(tempManifests, f), raw, 'utf8')
     }
 
     try {
@@ -590,6 +638,7 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
     db.exec('DELETE FROM fallback_edges; DELETE FROM endpoint_capabilities; DELETE FROM services;')
     const expectedCount = loadCuratedManifests(CURATED_MANIFESTS_DIR).length
     const synced = loadCuratedListings(db)
+    assert.equal(synced.error, undefined)
     assert.equal(synced.synced, expectedCount)
 
     const exaBefore = db.prepare("SELECT * FROM services WHERE url = 'https://api.exa.ai/search' AND protocol = 'MPP'").get()
@@ -1327,7 +1376,10 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
     dns.promises.lookup = async () => { throw new Error('Live DNS lookup MUST NOT be called') }
 
     try {
-      const expectedTotal = loadCuratedManifests(tempManifests).length
+      const tempLoaded = loadCuratedManifests(tempManifests)
+      const expectedTotal = tempLoaded.length
+      const expectedUnprobeable = tempLoaded.filter(m => m.probe_status === 'unprobeable').length
+      const expectedChecked = expectedTotal - expectedUnprobeable
       const probedUrls = []
       const res = await syncCuratedTop10({
         database: testDb,
@@ -1338,9 +1390,12 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
         probeFn: async (targetUrl, opts) => {
           probedUrls.push(targetUrl)
           if (opts.service.protocol === 'MPP') {
+            const amountAtomic = opts.service.price_usd != null
+              ? String(Math.round(opts.service.price_usd * 1e6))
+              : '10000'
             return {
               httpStatus: 402,
-              wwwAuthenticate: makeMppChallengeHeader(new URL(targetUrl).hostname),
+              wwwAuthenticate: makeMppChallengeHeader(new URL(targetUrl).hostname, amountAtomic),
               idempotencyKeySent: opts.method === 'POST',
             }
           }
@@ -1356,11 +1411,11 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
 
       assert.equal(res.synced, expectedTotal)
       assert.equal(res.claimChecks.ran, true)
-      assert.equal(res.claimChecks.checked, expectedTotal - 1)
-      assert.equal(res.claimChecks.passed, expectedTotal - 1)
+      assert.equal(res.claimChecks.checked, expectedChecked)
+      assert.equal(res.claimChecks.passed, expectedChecked)
       assert.equal(res.claimChecks.failed, 0)
-      assert.equal(res.claimChecks.skippedUnprobeable, 1)
-      assert.equal(probedUrls.length, expectedTotal - 1)
+      assert.equal(res.claimChecks.skippedUnprobeable, expectedUnprobeable)
+      assert.equal(probedUrls.length, expectedChecked)
       assert.ok(!probedUrls.includes('https://api.dune.com/api/v1/sql/execute'))
 
       const exaVerif = getVerification(testDb, res.servicesBySlug.exa)
@@ -1378,8 +1433,19 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
       assert.equal(tavilyVerif.error, null)
       assert.equal(tavilyVerif.pass_score, 1)
 
-      // Unprobeable dune has no verification written and was not counted as failed
+      const serperVerif = getVerification(testDb, res.servicesBySlug['serper-mpp-search'])
+      assert.ok(serperVerif)
+      assert.equal(serperVerif.error, null)
+      assert.equal(serperVerif.pass_score, 1)
+
+      const openaiVerif = getVerification(testDb, res.servicesBySlug['openai-mpp-chat'])
+      assert.ok(openaiVerif)
+      assert.equal(openaiVerif.error, null)
+      assert.equal(openaiVerif.pass_score, 1)
+
+      // Unprobeable dune & dune-execution-csv have no verification written and were not counted as failed
       assert.equal(getVerification(testDb, res.servicesBySlug.dune), null)
+      assert.equal(getVerification(testDb, res.servicesBySlug['dune-execution-csv']), null)
     } finally {
       globalThis.fetch = origFetch
       dns.promises.lookup = origLookup
@@ -1632,6 +1698,21 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       const neynarSearchId = bySlug['neynar-cast-search']
       const heuristElfaId = bySlug['heurist-elfa']
       const messariNewsId = bySlug['messari-news-feed']
+      // Wave 2B Tempo MPP endpoints & cross-rail counterparts
+      const openaiChatId = bySlug['openai-mpp-chat']
+      const anthropicId = bySlug['anthropic-mpp']
+      const openrouterId = bySlug['openrouter-mpp']
+      const blockrunChatId = bySlug['blockrun-chat']
+      const falFluxId = bySlug['fal-mpp-flux']
+      const openaiImagesId = bySlug['openai-mpp-images']
+      const blockrunImagesId = bySlug['blockrun-images']
+      const serperSearchId = bySlug['serper-mpp-search']
+      const browserbaseId = bySlug.browserbase
+      const kernelId = bySlug['kernel-browsers']
+      const alchemyMppRpcId = bySlug['alchemy-mpp-rpc']
+      const quicknodeMppId = bySlug['quicknode-mpp']
+      const pinataMppPinId = bySlug['pinata-mpp-pin']
+      const pinataPinPublicId = bySlug['pinata-pin-public']
 
       // Mark curated services healthy
       testDb.prepare("UPDATE services SET health_status = 'healthy' WHERE supply_tier = 'tier1_curated'").run()
@@ -1711,6 +1792,36 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.ok(capDisc.candidates.length >= 1, `Expected >= 1 x402 candidate for ${cap}`)
       }
 
+      // Verify Wave 2B Tempo MPP discovery filters: q, protocol='MPP', capability, maxPriceUsd, OPTIONAL MATCH host join
+      const serperDisc = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'serper',
+        protocol: 'MPP',
+        capability: 'web-search',
+        maxPriceUsd: 0.005,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(serperDisc.source, 'graph')
+      assert.ok(serperDisc.candidates.some(c => c.id === serperSearchId), 'Serper MPP Search must match discoverServicesV2 filters')
+      for (const c of serperDisc.candidates) {
+        assert.equal(c.protocol, 'MPP')
+        assert.equal(new URL(c.url).hostname, 'serper.mpp.tempo.xyz')
+        assert.equal(c.provider, 'Serper')
+      }
+
+      for (const cap of ['ai-inference', 'media-gen', 'voice-speech', 'cloud-browser', 'onchain-data', 'utilities', 'agent-email', 'enrichment']) {
+        const mppDisc = await discoverServicesV2({
+          graphStore: store,
+          db: testDb,
+          capability: cap,
+          protocol: 'MPP',
+          env: { GRAPH_SEARCH_ENABLED: 'true' },
+        })
+        assert.equal(mppDisc.source, 'graph')
+        assert.ok(mppDisc.candidates.length >= 1, `Expected >= 1 MPP candidate for ${cap}`)
+      }
+
       // 2. Test both graph mode and sqlite-fallback mode for capability-scoped, priority-ordered fallbacks
       for (const mode of ['graph', 'sqlite-fallback']) {
         const graphArg = mode === 'graph' ? store : null
@@ -1735,6 +1846,12 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.equal(exaRoute.fallbacks[2].priority, 30)
         assert.equal(exaRoute.fallbacks[3].id, blockrunSearchId, `[${mode}] BlockRun Search (prio 40) must sort fourth`)
         assert.equal(exaRoute.fallbacks[3].priority, 40)
+        assert.equal(exaRoute.fallbacks[4]?.id, serperSearchId, `[${mode}] Serper MPP (prio 50) must sort fifth without displacing Wave 1/2A slots`)
+        assert.equal(exaRoute.fallbacks[4]?.priority, 50)
+        const serperRoute = webSearch.routes.find(r => r.id === serperSearchId)
+        assert.ok(serperRoute, `[${mode}] Serper MPP must appear in web-search routes`)
+        assert.ok(serperRoute.fallbacks.some(f => f.id === exaId), `[${mode}] Serper MPP must fall back to Exa`)
+        assert.ok(serperRoute.fallbacks.some(f => f.id === tavilyId), `[${mode}] Serper MPP must have cross-rail fallback to Tavily x402`)
         // Unrelated 'data-api' edge (even with priority 1!) MUST NOT bleed into 'web-search'
         assert.ok(
           !exaRoute.fallbacks.some(f => f.id === fdId),
@@ -1783,13 +1900,70 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'onchain-data',
+          limit: 50,
           env: envArg,
         })
         assert.equal(onchain.source, mode)
         const alchemyRpcRoute = onchain.routes.find(r => r.id === alchemyRpcId)
+        const alchemyMppRoute = onchain.routes.find(r => r.id === alchemyMppRpcId)
         const zerionRoute = onchain.routes.find(r => r.id === zerionId)
         assert.equal(alchemyRpcRoute?.fallbacks[0]?.id, quicknodeRpcId, `[${mode}] QuickNode must be prio 10 fallback for Alchemy RPC`)
+        assert.equal(alchemyRpcRoute?.fallbacks[1]?.id, alchemyMppRpcId, `[${mode}] Alchemy MPP must be prio 20 cross-rail fallback for Alchemy x402 RPC`)
+        assert.ok(alchemyMppRoute?.fallbacks.some(f => f.id === quicknodeMppId), `[${mode}] Alchemy MPP RPC must fall back to QuickNode MPP`)
+        assert.ok(alchemyMppRoute?.fallbacks.some(f => f.id === alchemyRpcId), `[${mode}] Alchemy MPP RPC must have cross-rail fallback to Alchemy x402 RPC`)
         assert.equal(zerionRoute?.fallbacks[0]?.id, alchemyPortfolioId, `[${mode}] Alchemy Portfolio must be prio 10 fallback for Zerion`)
+
+        const aiInference = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'ai-inference',
+          env: envArg,
+        })
+        assert.equal(aiInference.source, mode)
+        const openaiChatRoute = aiInference.routes.find(r => r.id === openaiChatId)
+        const blockrunChatRoute = aiInference.routes.find(r => r.id === blockrunChatId)
+        assert.ok(openaiChatRoute, `[${mode}] OpenAI MPP Chat must appear in ai-inference routes`)
+        assert.equal(openaiChatRoute.fallbacks[0]?.id, anthropicId, `[${mode}] Anthropic MPP must be prio 10 fallback for OpenAI MPP Chat`)
+        assert.equal(openaiChatRoute.fallbacks[1]?.id, openrouterId, `[${mode}] OpenRouter MPP must be prio 20 fallback for OpenAI MPP Chat`)
+        assert.equal(openaiChatRoute.fallbacks[2]?.id, blockrunChatId, `[${mode}] BlockRun x402 Chat must be prio 30 cross-rail fallback for OpenAI MPP Chat`)
+        assert.equal(blockrunChatRoute?.fallbacks[0]?.id, openaiChatId, `[${mode}] OpenAI MPP Chat must be prio 10 cross-rail fallback for BlockRun x402 Chat`)
+
+        const mediaGen = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'media-gen',
+          env: envArg,
+        })
+        assert.equal(mediaGen.source, mode)
+        const falFluxRoute = mediaGen.routes.find(r => r.id === falFluxId)
+        const blockrunImagesRoute = mediaGen.routes.find(r => r.id === blockrunImagesId)
+        assert.ok(falFluxRoute?.fallbacks.some(f => f.id === openaiImagesId), `[${mode}] fal.ai FLUX must fall back to OpenAI MPP Images`)
+        assert.ok(falFluxRoute?.fallbacks.some(f => f.id === blockrunImagesId), `[${mode}] fal.ai FLUX must have cross-rail fallback to BlockRun x402 Images`)
+        assert.equal(blockrunImagesRoute?.fallbacks[0]?.id, falFluxId, `[${mode}] fal.ai FLUX must be prio 10 cross-rail fallback for BlockRun x402 Images`)
+
+        const cloudBrowser = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'cloud-browser',
+          env: envArg,
+        })
+        assert.equal(cloudBrowser.source, mode)
+        const bbRoute = cloudBrowser.routes.find(r => r.id === browserbaseId)
+        const kernelRoute = cloudBrowser.routes.find(r => r.id === kernelId)
+        assert.equal(bbRoute?.fallbacks[0]?.id, kernelId, `[${mode}] Browserbase must fall back to KERNEL`)
+        assert.equal(kernelRoute?.fallbacks[0]?.id, browserbaseId, `[${mode}] KERNEL must fall back to Browserbase`)
+
+        const utilities = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'utilities',
+          env: envArg,
+        })
+        assert.equal(utilities.source, mode)
+        const pinataPubRoute = utilities.routes.find(r => r.id === pinataPinPublicId)
+        const pinataMppRoute = utilities.routes.find(r => r.id === pinataMppPinId)
+        assert.equal(pinataPubRoute?.fallbacks[0]?.id, pinataMppPinId, `[${mode}] Pinata x402 must have cross-rail fallback to Pinata MPP`)
+        assert.ok(pinataMppRoute?.fallbacks.some(f => f.id === pinataPinPublicId), `[${mode}] Pinata MPP must have cross-rail fallback to Pinata x402`)
 
         const social = await getCapabilityRoutes({
           graphStore: graphArg,

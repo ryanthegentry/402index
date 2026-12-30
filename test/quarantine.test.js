@@ -166,6 +166,65 @@ describe('evaluateQuarantine state machine', () => {
       `Expected explicit probe_body precedence for POST, got: ${JSON.stringify(calls)}`
     )
   })
+
+  it('resolves probe_body and input_schema.body for PUT services before probing', async () => {
+    const richDb = new Database(':memory:')
+    richDb.exec(`CREATE TABLE services (
+      id TEXT PRIMARY KEY,
+      url TEXT,
+      hostname TEXT,
+      http_method TEXT,
+      probe_body TEXT,
+      input_schema TEXT,
+      probe_status TEXT DEFAULT 'probeable',
+      status TEXT DEFAULT 'active',
+      provider_deleted INTEGER DEFAULT 0,
+      health_status TEXT DEFAULT 'unknown'
+    )`)
+    ensureQuarantineSchema(richDb)
+
+    const host = 'curated-put.example'
+    const ins = richDb.prepare(`
+      INSERT INTO services (id, url, hostname, http_method, probe_body, input_schema, probe_status, health_status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'down')
+    `)
+    // 5 rows (>= MIN_ROWS = 5) so host is evaluated
+    ins.run('p-put-schema', `https://${host}/v1/objects/sample`, host, 'PUT', null, JSON.stringify({ bodyType: 'json', body: { data: 'hello' } }), 'probeable')
+    ins.run('p-put-explicit', `https://${host}/v1/objects/explicit`, host, 'PUT', '{"raw":1}', JSON.stringify({ bodyType: 'json', body: { ignored: true } }), 'probeable')
+    ins.run('p-put-empty', `https://${host}/v1/objects/empty`, host, 'PUT', null, null, 'probeable')
+    ins.run('p-del', `https://${host}/v1/objects/del`, host, 'DELETE', null, JSON.stringify({ bodyType: 'json', body: { ignored: true } }), 'probeable')
+    ins.run('p-get', `https://${host}/v1/objects/get`, host, 'GET', null, null, 'probeable')
+
+    const calls = []
+    try {
+      await evaluateQuarantine(richDb, {
+        minGapMinutes: 0,
+        probe: async (url, method, body) => {
+          calls.push({ url, method, body })
+          return 402
+        },
+      })
+    } finally {
+      richDb.close()
+    }
+
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/objects/sample` && c.method === 'PUT' && c.body === '{"data":"hello"}'),
+      `Expected resolved input_schema.body for PUT, got: ${JSON.stringify(calls)}`
+    )
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/objects/explicit` && c.method === 'PUT' && c.body === '{"raw":1}'),
+      `Expected explicit probe_body for PUT, got: ${JSON.stringify(calls)}`
+    )
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/objects/empty` && c.method === 'PUT' && c.body === '{}'),
+      `Expected default {} body for PUT without schema, got: ${JSON.stringify(calls)}`
+    )
+    assert.ok(
+      calls.some(c => c.url === `https://${host}/v1/objects/del` && c.method === 'DELETE' && c.body === null),
+      `Expected null body for DELETE, got: ${JSON.stringify(calls)}`
+    )
+  })
 })
 
 describe('quarantined rows leave counts and lists but keep their page', () => {

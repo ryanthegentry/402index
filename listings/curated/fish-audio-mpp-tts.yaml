@@ -1,0 +1,39 @@
+slug: fish-audio-mpp-tts
+name: Fish Audio Text-to-Speech (MPP)
+description: Low-latency multilingual voice generation with Fish Audio Drama 3 paid per byte over Tempo MPP.
+url: https://fish-audio.mpp.tempo.xyz/v1/audio/speech
+protocol: MPP
+http_method: POST
+provider: Fish Audio
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: voice-speech
+capabilities:
+  - voice-speech
+probe_body: "{\"model\":\"fish-audio/drama-3\",\"input\":\"hello\",\"voice\":\"b347db033a6549378b48d00acb0d06cd\",\"response_format\":\"mp3\"}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    input:
+      type: string
+    voice:
+      type: string
+    response_format:
+      type: string
+  required:
+    - model
+    - input
+    - voice
+    - response_format
+fallback_for:
+  - target: elevenlabs-mpp-tts
+    capability: voice-speech
+    priority: 10
+  - target: telnyx
+    capability: voice-speech
+    priority: 20

@@ -19,3 +19,7 @@ input_schema:
   properties:
     projectId:
       type: string
+fallback_for:
+  - target: kernel-browsers
+    capability: cloud-browser
+    priority: 10

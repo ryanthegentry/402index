@@ -1,0 +1,24 @@
+slug: millionverifier-email
+name: MillionVerifier Email Verification (MPP)
+description: Verify individual email addresses for deliverability and disposable-domain risk via Tempo MPP.
+url: https://millionverifier.mpp.tempo.xyz/verify
+protocol: MPP
+http_method: GET
+provider: MillionVerifier
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.005
+payment_asset: OUSD
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+  - utilities
+input_schema:
+  queryParams:
+    email: test@example.com
+fallback_for:
+  - target: stableenrich-hunter
+    capability: enrichment
+    priority: 20

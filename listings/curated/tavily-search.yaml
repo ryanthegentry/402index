@@ -39,3 +39,6 @@ fallback_for:
   - target: blockrun-search
     capability: web-search
     priority: 10
+  - target: serper-mpp-search
+    capability: web-search
+    priority: 50
