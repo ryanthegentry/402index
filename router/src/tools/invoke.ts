@@ -260,7 +260,6 @@ function shouldDegradeOnRedeemError(err: unknown): boolean {
   }
   return true;
 }
-
 // clientInfo-derived identity is a dev-mode convenience only. It is
 // self-asserted, so it never names a principal when auth is required (D3) —
 // there the bearer token decides and this function is not consulted.
@@ -482,7 +481,7 @@ async function prepareJob(
           httpMethod: quote.httpMethod,
           body: quote.body ?? null,
           headers: quote.headers ?? null,
-          wrapperParams: quote.wrapperParams ?? null,
+          wrapperParams: quote.wrapperParams ?? quote.params ?? null,
           candidatesConsidered: candidates.length,
           stageTimings: stages,
           candidateCapabilities: candidate.capabilities ?? [],

@@ -48,6 +48,7 @@ export interface SafeFetchOptions {
   timeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
+  allowCrossOriginRedirects?: boolean;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   signal?: AbortSignal;
@@ -249,7 +250,7 @@ const defaultResolveDns: ResolveDnsFn = async (hostname: string) => {
 export async function validateUpstreamUrl(
   rawUrl: string,
   baseUrl: string | URL | readonly (string | URL)[],
-  opts?: { resolveDns?: ResolveDnsFn }
+  opts?: { resolveDns?: ResolveDnsFn; allowCrossOrigin?: boolean }
 ): Promise<URL> {
   const baseList = Array.isArray(baseUrl) ? baseUrl : [baseUrl];
   if (baseList.length === 0) {
@@ -275,7 +276,7 @@ export async function validateUpstreamUrl(
   if (parsed.username || parsed.password) {
     throw new VendorError('SSRF_BLOCKED', 'Upstream request URL must not contain userinfo');
   }
-  if (!allowedOrigins.has(parsed.origin)) {
+  if (!opts?.allowCrossOrigin && !allowedOrigins.has(parsed.origin)) {
     throw new VendorError('SSRF_BLOCKED', 'Upstream request URL origin does not match registered base URL');
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
@@ -499,10 +500,13 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
     let currentUrl = url;
     let currentMethod = (opts.method ?? 'GET').toUpperCase();
     let currentBody = opts.body;
-    const headers = buildSafeHeaders(opts.headers, userAgent);
+    let headers = buildSafeHeaders(opts.headers, userAgent);
 
     for (let hop = 0; ; hop++) {
-      const validated = await validateUpstreamUrl(currentUrl, base, { resolveDns: opts.resolveDns });
+      const validated = await validateUpstreamUrl(currentUrl, base, {
+        resolveDns: opts.resolveDns,
+        allowCrossOrigin: hop >= 1 && opts.allowCrossOriginRedirects === true
+      });
 
       if (controller.signal.aborted) {
         throw timedOut
@@ -539,8 +543,9 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
         if (!location || !location.trim()) {
           throw new VendorError('SSRF_BLOCKED', 'Upstream redirect missing Location header');
         }
+        let nextUrl: URL;
         try {
-          currentUrl = new URL(location.trim(), validated).toString();
+          nextUrl = new URL(location.trim(), validated);
         } catch {
           throw new VendorError('SSRF_BLOCKED', 'Upstream redirect Location URL is invalid');
         }
@@ -548,6 +553,24 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
           currentMethod = 'GET';
           currentBody = undefined;
         }
+        if (nextUrl.origin !== validated.origin) {
+          if (currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+            throw new VendorError(
+              'SSRF_BLOCKED',
+              'Cross-origin redirect is only permitted for GET or HEAD requests'
+            );
+          }
+          const stripped: Record<string, string> = {};
+          for (const [k, v] of Object.entries(headers)) {
+            const lower = k.toLowerCase();
+            if (lower === 'authorization' || lower === 'cookie' || lower === 'proxy-authorization') {
+              continue;
+            }
+            stripped[k] = v;
+          }
+          headers = stripped;
+        }
+        currentUrl = nextUrl.toString();
         continue;
       }
 

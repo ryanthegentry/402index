@@ -141,14 +141,18 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       const validatedUrl = await validateUpstreamUrl(built.url, allowedBaseUrls(spec), { resolveDns });
       const headers = sanitizeHeaders(built.headers);
 
-      const canonicalReqJson = canonicalJson({
+      const canonicalReqPayload: Record<string, unknown> = {
         body: built.body ?? null,
         headers: headers ?? null,
         method,
         params: wrapperParams ?? null,
         slug: spec.slug,
         url: validatedUrl.toString()
-      });
+      };
+      if (spec.postProcess) {
+        canonicalReqPayload.params = parsed.data;
+      }
+      const canonicalReqJson = canonicalJson(canonicalReqPayload);
 
       return {
         route: 'saas-reseller',
@@ -168,6 +172,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         httpMethod: method,
         body: built.body,
         headers,
+        params: parsed.data as Record<string, unknown>,
         inputSchema: spec.inputSchema,
         ...(wrapperParams !== undefined ? { wrapperParams } : {}),
         credentialKind: 'token'
@@ -184,6 +189,16 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       let validatedParams: Record<string, unknown> | undefined;
       if (rawJobParams !== undefined && rawJobParams !== null) {
         const parsedParams = spec.paramsSchema.safeParse(rawJobParams);
+        if (!parsedParams.success) {
+          throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
+            details: parsedParams.error.issues
+          });
+        }
+        validatedParams = isPlainObject(parsedParams.data)
+          ? (parsedParams.data as Record<string, unknown>)
+          : undefined;
+      } else if (spec.postProcess) {
+        const parsedParams = spec.paramsSchema.safeParse({});
         if (!parsedParams.success) {
           throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
             details: parsedParams.error.issues
@@ -227,6 +242,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           timeoutMs: effectiveTimeoutMs,
           maxBytes: spec.maxBytes,
           maxRedirects: spec.maxRedirects ?? 0,
+          allowCrossOriginRedirects: spec.allowCrossOriginRedirects === true,
           fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
           resolveDns
         });
@@ -313,14 +329,22 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         method: job.http_method,
         url: safeUrlString,
         body: job.body,
-        ...(validatedParams !== undefined ? { params: validatedParams } : {})
+        ...(validatedParams !== undefined && !spec.postProcess ? { params: validatedParams } : {})
       });
 
       // Cache check MUST happen BEFORE rate limiting so cache hits bypass the limiter
       if (cacheTtlMs > 0) {
         const cached = cache.get(cacheKey);
         if (cached !== undefined) {
-          return new Response(JSON.stringify(cached), {
+          let output: unknown = cached;
+          if (spec.postProcess) {
+            try {
+              output = spec.postProcess(cached, validatedParams);
+            } catch {
+              throw new VendorError('PARSE_ERROR', `Failed to post-process cached response for "${spec.slug}"`);
+            }
+          }
+          return new Response(JSON.stringify(output), {
             status: 200,
             headers: { 'content-type': 'application/json', 'x-402index-cache': 'HIT' }
           });
@@ -331,7 +355,8 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
 
       const res = await executeUpstreamFetch();
 
-      if (!res.ok) {
+      const statusAccepted = res.ok || (spec.acceptedStatuses?.includes(res.status) ?? false);
+      if (!statusAccepted) {
         throw new VendorError('UPSTREAM_HTTP_ERROR', `Upstream returned HTTP ${res.status}`, {
           status: res.status
         });
@@ -349,11 +374,21 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         throw new VendorError('PARSE_ERROR', `Failed to parse upstream response for "${spec.slug}"`);
       }
 
-      if (cacheTtlMs > 0) {
+      // Never cache non-2xx accepted responses (e.g. 404 negative lookups)
+      if (res.ok && cacheTtlMs > 0) {
         cache.set(cacheKey, parsed, cacheTtlMs);
       }
 
-      return new Response(JSON.stringify(parsed), {
+      let output: unknown = parsed;
+      if (spec.postProcess) {
+        try {
+          output = spec.postProcess(parsed, validatedParams);
+        } catch {
+          throw new VendorError('PARSE_ERROR', `Failed to post-process upstream response for "${spec.slug}"`);
+        }
+      }
+
+      return new Response(JSON.stringify(output), {
         status: 200,
         headers: { 'content-type': 'application/json', 'x-402index-cache': 'MISS' }
       });
