@@ -11,6 +11,7 @@ import { createLedger } from './ledger.js';
 import { createReceiptStore, type ReceiptStore } from './receipts.js';
 import { createCredentials } from './credentials.js';
 import { createBilling } from './billing/stripe.js';
+import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import {
   buildRegistry,
   createAdapterRegistry,
@@ -52,6 +53,7 @@ import {
 
 export interface RouterOverrides {
   billing?: InvokeDeps['billing'];
+  billingLedger?: BillingLedger;
   // single-adapter override, wrapped in a registry; test doubles may be partial
   adapter?: Partial<SettlementAdapter> & { name: string; minSats: number };
   registry?: AdapterRegistry;
@@ -158,9 +160,18 @@ export function createRouterApp(
   shutdown: () => Promise<void>;
   routerDb: Database;
   spendCapStore: SpendCapStore;
+  billingLedger: BillingLedger;
   receiptStore: ReceiptStore | null;
 } {
   const routerDb = openRouterDb(config.dataDir);
+  const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
+  const billingLedger = overrides.billingLedger ?? createBillingLedger(routerDb);
+  if (
+    overrides.billingLedger ||
+    routerDb.prepare("SELECT 1 FROM billing_reservations WHERE status = 'pending' LIMIT 1").get()
+  ) {
+    billingLedger.reapExpiredReservations(currentNowMs());
+  }
   const receiptStore: ReceiptStore | null = config.receiptsEnabled
     ? createReceiptStore(routerDb, { signingKey: config.receiptSigningKey })
     : null;
@@ -183,6 +194,7 @@ export function createRouterApp(
     config,
     routerDb,
     spendCapStore,
+    billingLedger,
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
     ledger: createLedger(routerDb, { receiptStore }),
     credentials: createCredentials(routerDb),
@@ -304,7 +316,6 @@ export function createRouterApp(
   });
 
   const backupSecretEnv = secretEnvFromConfig(config);
-  const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
 
   const requireInternalControlAuth = (req: Request, res: Response, next: NextFunction): void => {
     res.setHeader('Cache-Control', 'no-store');
@@ -861,6 +872,7 @@ export function createRouterApp(
     app,
     routerDb,
     spendCapStore,
+    billingLedger,
     receiptStore,
     shutdown: async () => {
       backup.stop();
