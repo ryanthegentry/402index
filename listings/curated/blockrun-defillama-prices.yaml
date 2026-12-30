@@ -1,0 +1,29 @@
+slug: blockrun-defillama-prices
+name: BlockRun DeFiLlama Prices
+description: Multi-chain token spot prices backed by DeFiLlama coins index over x402.
+url: https://blockrun.ai/api/v1/defillama/prices/coingecko:bitcoin
+protocol: x402
+http_method: GET
+provider: BlockRun
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.002
+payment_asset: USDC
+payment_network: Base
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties: {}
+fallback_for:
+  - target: coingecko-simple-price
+    capability: finance-pricing
+    priority: 10
+  - target: birdeye-price
+    capability: finance-pricing
+    priority: 10
+  - target: alchemy-prices
+    capability: finance-pricing
+    priority: 10

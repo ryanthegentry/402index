@@ -126,27 +126,32 @@ afterEach(() => {
   }
 })
 
+const WAVE1_SLUGS = new Set([
+  'exa',
+  'firecrawl',
+  'apify',
+  'browserbase',
+  'brave-search',
+  'financial-datasets',
+  'parallel',
+  'agentmail',
+  'dune',
+  'telnyx',
+])
+
 describe('Curated Group A YAML manifests validation', () => {
-  it('loads and validates all 10 production Group A manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
+  it('loads and validates all production Wave 1 + Wave 2A manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
     const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
-    assert.equal(manifests.length, 10)
+    assert.ok(manifests.length >= 50, `Expected >= 50 Wave 1 + Wave 2A curated manifests, got ${manifests.length}`)
 
     const slugs = new Set(manifests.map(m => m.slug))
-    const expectedSlugs = [
-      'exa',
-      'firecrawl',
-      'apify',
-      'browserbase',
-      'brave-search',
-      'financial-datasets',
-      'parallel',
-      'agentmail',
-      'dune',
-      'telnyx',
-    ]
-    for (const s of expectedSlugs) {
-      assert.ok(slugs.has(s), `Missing Group A manifest: ${s}`)
+    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+    for (const s of WAVE1_SLUGS) {
+      assert.ok(slugs.has(s), `Missing Wave 1 manifest: ${s}`)
     }
+
+    const wave2a = manifests.filter(m => !WAVE1_SLUGS.has(m.slug))
+    assert.ok(wave2a.length >= 40, `Expected >= 40 Wave 2A native x402 manifests, got ${wave2a.length}`)
 
     for (const m of manifests) {
       assert.equal(m.supply_tier, 'tier1_curated')
@@ -163,15 +168,41 @@ describe('Curated Group A YAML manifests validation', () => {
         assert.notEqual(cap, 'comms-telephony')
       }
       for (const fb of m.fallback_for) {
-        assert.ok(slugs.has(fb.target), `Dangling fallback_for target ${fb.target} in ${m.slug}`)
+        const target = bySlug.get(fb.target)
+        assert.ok(target, `Dangling fallback_for target ${fb.target} in ${m.slug}`)
         assert.notEqual(fb.target, m.slug)
+        assert.notEqual(m.provider, target.provider, `fallback_for must be cross-provider: ${m.slug} -> ${target.slug}`)
+        assert.notEqual(m.hostname, target.hostname, `fallback_for must be cross-host: ${m.slug} -> ${target.slug}`)
         assert.ok(CANONICAL_SET.has(fb.capability))
+        assert.ok(m.capabilities.includes(fb.capability), `${m.slug} missing fallback capability ${fb.capability}`)
+        assert.ok(target.capabilities.includes(fb.capability), `target ${target.slug} missing fallback capability ${fb.capability}`)
         assert.ok(Number.isInteger(fb.priority) && fb.priority >= 1 && fb.priority <= 1000)
       }
     }
 
-    // Verify specific audited endpoints and symmetric chains
-    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+    // Verify Wave 2A native x402 invariants and Wave 1 primary priority preservation
+    for (const m of wave2a) {
+      assert.equal(m.protocol, 'x402', `Wave 2A manifest ${m.slug} must use protocol x402`)
+      assert.equal(m.probe_status, 'probeable', `Wave 2A manifest ${m.slug} must be probeable`)
+      const expectedResale = m.provider === 'Financial Datasets' ? 'commercial_self_serve' : 'open_x402'
+      assert.equal(m.resale_tier, expectedResale, `Unexpected resale_tier on ${m.slug}`)
+      for (const fb of m.fallback_for) {
+        if (fb.capability === 'web-search' && ['exa', 'parallel', 'brave-search'].includes(fb.target)) {
+          assert.ok(
+            fb.priority >= 30,
+            `Wave 2A web-search fallback ${m.slug} -> ${fb.target} must use priority >= 30, got ${fb.priority}`
+          )
+        }
+        if (fb.capability === 'web-scraping' && ['firecrawl', 'apify'].includes(fb.target)) {
+          assert.ok(
+            fb.priority >= 20,
+            `Wave 2A web-scraping fallback ${m.slug} -> ${fb.target} must use priority >= 20, got ${fb.priority}`
+          )
+        }
+      }
+    }
+
+    // Verify specific audited Wave 1 endpoints and sample Wave 2A probe URLs
     assert.equal(bySlug.get('exa').url, 'https://api.exa.ai/search')
     assert.equal(bySlug.get('parallel').url, 'https://parallelmpp.dev/v1beta/search')
     assert.equal(bySlug.get('brave-search').url, 'https://search.agent.s.brave.app/res/v1/web/search')
@@ -195,6 +226,14 @@ describe('Curated Group A YAML manifests validation', () => {
     assert.deepEqual(bySlug.get('telnyx').capabilities, ['voice-speech'])
     assert.deepEqual(bySlug.get('firecrawl').capabilities, ['web-scraping'])
     assert.deepEqual(bySlug.get('apify').capabilities, ['web-scraping'])
+    assert.equal(
+      resolveProbeUrl(bySlug.get('coingecko-simple-price').url, bySlug.get('coingecko-simple-price').input_schema),
+      'https://pro-api.coingecko.com/api/v3/x402/simple/price?ids=bitcoin&vs_currencies=usd'
+    )
+    assert.equal(
+      bySlug.get('blockrun-defillama-prices').url,
+      'https://blockrun.ai/api/v1/defillama/prices/coingecko:bitcoin'
+    )
   })
 
   it('rejects unsafe YAML tags, bad URLs/private IPs, non-canonical slugs, invalid tiers, self-edges, dangling targets, and duplicates', () => {
@@ -260,6 +299,114 @@ describe('Curated Group A YAML manifests validation', () => {
       'Expected duplicate (normalizedUrl, protocol) to be rejected'
     )
   })
+
+  it('rejects unresolved pathname template tokens on probeable manifests while allowing colon literals and satisfied pathParams', () => {
+    const mkManifest = (url, extras = '') => [
+      'slug: alpha',
+      'name: Alpha API',
+      'provider: Alpha',
+      `url: "${url}"`,
+      'protocol: x402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'capabilities:',
+      '  - finance-pricing',
+      extras,
+    ].filter(Boolean).join('\n')
+
+    const rejectCases = [
+      ['curly {ticker} without pathParams', mkManifest('https://api.example.com/v1/tickers/{ticker}')],
+      ['percent-encoded %7Bticker%7D without pathParams', mkManifest('https://api.example.com/v1/tickers/%7Bticker%7D')],
+      ['whole-segment /:ticker without pathParams', mkManifest('https://api.example.com/v1/tickers/:ticker')],
+      ['empty string pathParams value', mkManifest('https://api.example.com/v1/tickers/{ticker}', 'input_schema:\n  pathParams:\n    ticker: "   "')],
+      ['object descriptor in pathParams', mkManifest('https://api.example.com/v1/tickers/{ticker}', 'input_schema:\n  pathParams:\n    ticker:\n      type: string')],
+      ['partial pathParams missing second token', mkManifest('https://api.example.com/v1/{network}/tokens/{address}', 'input_schema:\n  pathParams:\n    network: base')],
+    ]
+
+    for (const [label, content] of rejectCases) {
+      const dir = makeTempDir('402index-tpl-reject-')
+      writeFileSync(join(dir, 'alpha.yaml'), content, 'utf8')
+      assert.throws(
+        () => loadCuratedManifests(dir),
+        /path|template|param/i,
+        `Expected loadCuratedManifests to reject: ${label}`
+      )
+    }
+
+    const acceptCases = [
+      ['segment-internal colon literal coingecko:bitcoin', mkManifest('https://api.example.com/prices/coingecko:bitcoin')],
+      ['segment-internal colon literal ethereum:0xabc', mkManifest('https://api.example.com/tokens/ethereum:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')],
+      ['curly {ticker} satisfied by string pathParams', mkManifest('https://api.example.com/v1/tickers/{ticker}', 'input_schema:\n  pathParams:\n    ticker: AAPL')],
+      ['whole-segment /:id satisfied by numeric pathParams', mkManifest('https://api.example.com/v1/items/:id', 'input_schema:\n  pathParams:\n    id: 42')],
+      ['percent-encoded %7Bticker%7D satisfied by pathParams', mkManifest('https://api.example.com/v1/tickers/%7Bticker%7D', 'input_schema:\n  pathParams:\n    ticker: AAPL')],
+      ['unresolved token allowed when probe_status is unprobeable', mkManifest('https://api.example.com/v1/tickers/{ticker}').replace('probe_status: probeable', 'probe_status: unprobeable')],
+    ]
+
+    for (const [label, content] of acceptCases) {
+      const dir = makeTempDir('402index-tpl-accept-')
+      writeFileSync(join(dir, 'alpha.yaml'), content, 'utf8')
+      const loaded = loadCuratedManifests(dir)
+      assert.equal(loaded.length, 1, `Expected loadCuratedManifests to accept: ${label}`)
+    }
+  })
+
+  it('enforces bidirectional capability alignment on fallback_for edges', () => {
+    const mk = (slug, url, caps, fallbackFor = '') => [
+      `slug: ${slug}`,
+      `name: "${slug}"`,
+      `provider: "${slug}"`,
+      `url: "${url}"`,
+      'protocol: x402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'capabilities:',
+      ...caps.map(c => `  - ${c}`),
+      fallbackFor,
+    ].filter(Boolean).join('\n')
+
+    // Case 1: capability missing from declaring manifest
+    const dir1 = makeTempDir('402index-fb-decl-')
+    writeFileSync(join(dir1, 'primary.yaml'), mk('primary', 'https://primary.example.com/v1', ['web-search']), 'utf8')
+    writeFileSync(
+      join(dir1, 'secondary.yaml'),
+      mk('secondary', 'https://secondary.example.com/v1', ['web-scraping'], 'fallback_for:\n  - target: primary\n    capability: web-search\n    priority: 10'),
+      'utf8'
+    )
+    assert.throws(
+      () => loadCuratedManifests(dir1),
+      /capability/i,
+      'Expected rejection when fallback_for.capability is missing from declaring manifest capabilities'
+    )
+
+    // Case 2: capability missing from target manifest
+    const dir2 = makeTempDir('402index-fb-target-')
+    writeFileSync(join(dir2, 'primary.yaml'), mk('primary', 'https://primary.example.com/v1', ['web-scraping']), 'utf8')
+    writeFileSync(
+      join(dir2, 'secondary.yaml'),
+      mk('secondary', 'https://secondary.example.com/v1', ['web-search'], 'fallback_for:\n  - target: primary\n    capability: web-search\n    priority: 10'),
+      'utf8'
+    )
+    assert.throws(
+      () => loadCuratedManifests(dir2),
+      /capability/i,
+      'Expected rejection when fallback_for.capability is missing from target manifest capabilities'
+    )
+
+    // Case 3: capability present on both manifests -> accepted
+    const dir3 = makeTempDir('402index-fb-ok-')
+    writeFileSync(join(dir3, 'primary.yaml'), mk('primary', 'https://primary.example.com/v1', ['web-search']), 'utf8')
+    writeFileSync(
+      join(dir3, 'secondary.yaml'),
+      mk('secondary', 'https://secondary.example.com/v1', ['web-search', 'web-scraping'], 'fallback_for:\n  - target: primary\n    capability: web-search\n    priority: 10'),
+      'utf8'
+    )
+    const loaded = loadCuratedManifests(dir3)
+    assert.equal(loaded.length, 2)
+  })
 })
 
 describe('Curated sync, protection, and reconciliation on :memory: SQLite', () => {
@@ -272,36 +419,41 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
       throw new Error('Unexpected live fetch during syncCuratedManifests')
     }
 
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const expectedCount = manifests.length
+    const expectedCaps = manifests.reduce((n, m) => n + m.capabilities.length, 0)
+    const expectedFallbacks = manifests.reduce((n, m) => n + m.fallback_for.length, 0)
+
     try {
       const r1 = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
-      assert.equal(r1.synced, 10)
-      assert.equal(r1.created, 10)
+      assert.equal(r1.synced, expectedCount)
+      assert.equal(r1.created, expectedCount)
       assert.equal(r1.updated, 0)
       assert.equal(r1.skippedTombstones, 0)
 
       // Second sync is fully idempotent
       const r2 = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
-      assert.equal(r2.synced, 10)
+      assert.equal(r2.synced, expectedCount)
       assert.equal(r2.created, 0)
-      assert.equal(r2.updated, 10)
+      assert.equal(r2.updated, expectedCount)
       assert.equal(r2.capabilitiesPruned, 0)
       assert.equal(r2.fallbacksPruned, 0)
 
       const serviceCount = testDb.prepare("SELECT COUNT(*) AS c FROM services WHERE supply_tier = 'tier1_curated'").get().c
-      assert.equal(serviceCount, 10)
+      assert.equal(serviceCount, expectedCount)
 
       const capCount = testDb.prepare("SELECT COUNT(*) AS c FROM endpoint_capabilities WHERE source = 'curated'").get().c
-      assert.equal(capCount, 10)
+      assert.equal(capCount, expectedCaps)
 
-      // 6 web-search edges + 2 web-scraping edges = 8 symmetric curated fallback edges
       const fbCount = testDb.prepare("SELECT COUNT(*) AS c FROM fallback_edges WHERE source = 'curated'").get().c
-      assert.equal(fbCount, 8)
+      assert.equal(fbCount, expectedFallbacks)
 
       // Verify zero SQLite triggers were added
       const triggerCount = testDb.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get().c
       assert.equal(triggerCount, 0)
 
-      // Verify fallback_edges direction: Exa primary (from_service_id) -> Parallel (prio 10) and Brave (prio 20)
+      // Verify fallback_edges direction and Wave 1 primary priority preservation:
+      // Exa primary (from_service_id) -> Parallel (prio 10), Brave (prio 20), then Wave 2A (prio >= 30)
       const exaId = r2.servicesBySlug.exa
       const parallelId = r2.servicesBySlug.parallel
       const braveId = r2.servicesBySlug['brave-search']
@@ -311,10 +463,14 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
         WHERE from_service_id = ?
         ORDER BY priority ASC
       `).all(exaId)
-      assert.deepEqual(exaFallbacks, [
+      assert.ok(exaFallbacks.length >= 2)
+      assert.deepEqual(exaFallbacks.slice(0, 2), [
         { to_service_id: parallelId, capability_slug: 'web-search', priority: 10, source: 'curated' },
         { to_service_id: braveId, capability_slug: 'web-search', priority: 20, source: 'curated' },
       ])
+      for (const extra of exaFallbacks.slice(2)) {
+        assert.ok(extra.priority >= 30, `Wave 2A Exa fallback must have priority >= 30, got ${extra.priority}`)
+      }
 
       assert.equal(fetchCalled, false)
     } finally {
@@ -326,11 +482,16 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
   it('honors provider_deleted tombstones, preserves domain_verified=1 fields + provider, and prunes stale curated tags/edges without touching janitor rows', () => {
     const testDb = createRichTestDb()
     const tempManifests = makeTempDir('402index-curated-copy-')
-    cpSync(CURATED_MANIFESTS_DIR, tempManifests, { recursive: true })
+    // Use an isolated self-contained 4-manifest subset so removing dune.yaml tests
+    // stale-manifest reconciliation without breaking cross-manifest Wave 2A targets.
+    for (const f of ['exa.yaml', 'parallel.yaml', 'brave-search.yaml', 'dune.yaml']) {
+      cpSync(join(CURATED_MANIFESTS_DIR, f), join(tempManifests, f))
+    }
 
     try {
       // Initial sync
       const r1 = syncCuratedManifests({ database: testDb, manifestsDir: tempManifests })
+      assert.equal(r1.synced, 4)
       const exaId = r1.servicesBySlug.exa
       const parallelId = r1.servicesBySlug.parallel
       const braveId = r1.servicesBySlug['brave-search']
@@ -372,7 +533,7 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
       // Re-sync
       const r2 = syncCuratedManifests({ database: testDb, manifestsDir: tempManifests })
       assert.equal(r2.skippedTombstones, 1)
-      assert.equal(r2.synced, 8) // 10 - 1 removed (dune) - 1 tombstoned (parallel)
+      assert.equal(r2.synced, 2) // 4 - 1 removed (dune) - 1 tombstoned (parallel)
 
       // Verify all 8 editable fields + provider were preserved on domain_verified = 1 Exa
       const exaRow = testDb.prepare('SELECT * FROM services WHERE id = ?').get(exaId)
@@ -427,8 +588,9 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
   it('protects tier1_curated rows against mpp, mppscan, and bazaar ON CONFLICT overwrites', async () => {
     // Load curated manifests into singleton db (used by mpp/mppscan/bazaar pollers)
     db.exec('DELETE FROM fallback_edges; DELETE FROM endpoint_capabilities; DELETE FROM services;')
+    const expectedCount = loadCuratedManifests(CURATED_MANIFESTS_DIR).length
     const synced = loadCuratedListings(db)
-    assert.equal(synced.synced, 10)
+    assert.equal(synced.synced, expectedCount)
 
     const exaBefore = db.prepare("SELECT * FROM services WHERE url = 'https://api.exa.ai/search' AND protocol = 'MPP'").get()
     const fdBefore = db.prepare("SELECT * FROM services WHERE url = 'https://api.financialdatasets.ai/financials/income-statements' AND protocol = 'x402'").get()
@@ -1165,11 +1327,13 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
     dns.promises.lookup = async () => { throw new Error('Live DNS lookup MUST NOT be called') }
 
     try {
+      const expectedTotal = loadCuratedManifests(tempManifests).length
       const probedUrls = []
       const res = await syncCuratedTop10({
         database: testDb,
         manifestsDir: tempManifests,
         runClaimCheck: true,
+        perHostDelayMs: 0,
         resolveFn: async () => [{ address: '93.184.216.34', family: 4 }],
         probeFn: async (targetUrl, opts) => {
           probedUrls.push(targetUrl)
@@ -1180,20 +1344,23 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
               idempotencyKeySent: opts.method === 'POST',
             }
           }
+          const amountMicroUsdc = opts.service.price_usd != null
+            ? String(Math.round(opts.service.price_usd * 1e6))
+            : '20000'
           return {
             httpStatus: 402,
-            paymentRequired: makeX402ChallengeHeader('20000'),
+            paymentRequired: makeX402ChallengeHeader(amountMicroUsdc),
           }
         },
       })
 
-      assert.equal(res.synced, 10)
+      assert.equal(res.synced, expectedTotal)
       assert.equal(res.claimChecks.ran, true)
-      assert.equal(res.claimChecks.checked, 9)
-      assert.equal(res.claimChecks.passed, 9)
+      assert.equal(res.claimChecks.checked, expectedTotal - 1)
+      assert.equal(res.claimChecks.passed, expectedTotal - 1)
       assert.equal(res.claimChecks.failed, 0)
       assert.equal(res.claimChecks.skippedUnprobeable, 1)
-      assert.equal(probedUrls.length, 9)
+      assert.equal(probedUrls.length, expectedTotal - 1)
       assert.ok(!probedUrls.includes('https://api.dune.com/api/v1/sql/execute'))
 
       const exaVerif = getVerification(testDb, res.servicesBySlug.exa)
@@ -1205,6 +1372,11 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
       assert.ok(fdVerif)
       assert.equal(fdVerif.error, null)
       assert.equal(fdVerif.pass_score, 1)
+
+      const tavilyVerif = getVerification(testDb, res.servicesBySlug['tavily-search'])
+      assert.ok(tavilyVerif)
+      assert.equal(tavilyVerif.error, null)
+      assert.equal(tavilyVerif.pass_score, 1)
 
       // Unprobeable dune has no verification written and was not counted as failed
       assert.equal(getVerification(testDb, res.servicesBySlug.dune), null)
@@ -1310,6 +1482,123 @@ describe('Unpaid Claim -> Check runner, opt-in scheduler, watchdog, and shutdown
       testDb.close()
     }
   })
+
+  it('interleaves probeable endpoints round-robin by hostname, enforces perHostDelayMs spacing, and aborts immediately mid-wait', async () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-round-robin-')
+    const writeEp = (slug, host, path) => {
+      writeFileSync(join(dir, `${slug}.yaml`), [
+        `slug: ${slug}`,
+        `name: "${slug}"`,
+        `provider: "${host}"`,
+        `url: "https://${host}${path}"`,
+        'protocol: x402',
+        'http_method: GET',
+        'supply_tier: tier1_curated',
+        'resale_tier: open_x402',
+        'probe_status: probeable',
+        'capabilities:',
+        '  - finance-pricing',
+      ].join('\n'), 'utf8')
+    }
+
+    // Alphabetically clustered on alpha-1..3, beta-1..3, gamma-1
+    writeEp('alpha-1', 'alpha.example.com', '/v1/a1')
+    writeEp('alpha-2', 'alpha.example.com', '/v1/a2')
+    writeEp('alpha-3', 'alpha.example.com', '/v1/a3')
+    writeEp('beta-1', 'beta.example.com', '/v1/b1')
+    writeEp('beta-2', 'beta.example.com', '/v1/b2')
+    writeEp('beta-3', 'beta.example.com', '/v1/b3')
+    writeEp('gamma-1', 'gamma.example.com', '/v1/g1')
+
+    const makePassResult = (service) => ({
+      service_id: service.id,
+      checked_at: new Date().toISOString(),
+      claims: {},
+      checks: [{ name: 'method_check', status: 'pass' }],
+      pass_score: 1,
+      evidence_hash: 'rr-hash',
+      error: null,
+    })
+
+    try {
+      // 1. Round-robin ordering with perHostDelayMs: 0
+      const probedHosts = []
+      const res1 = await syncCuratedTop10({
+        database: testDb,
+        manifestsDir: dir,
+        runClaimCheck: true,
+        perHostDelayMs: 0,
+        verifyFn: async (service) => {
+          probedHosts.push(service.hostname)
+          return makePassResult(service)
+        },
+      })
+      assert.equal(res1.claimChecks.checked, 7)
+      assert.equal(probedHosts.length, 7)
+      // Round-robin: alpha, beta, gamma, alpha, beta, alpha, beta -> zero consecutive same-host probes
+      for (let i = 1; i < probedHosts.length; i++) {
+        assert.notEqual(
+          probedHosts[i],
+          probedHosts[i - 1],
+          `Expected round-robin interleaving without back-to-back probes to ${probedHosts[i]}: ${probedHosts.join(', ')}`
+        )
+      }
+
+      // 2. Per-host minimum delay enforcement (only 2 endpoints on same host)
+      const sameHostDir = makeTempDir('402index-perhost-delay-')
+      writeFileSync(join(sameHostDir, 'single-a.yaml'), [
+        'slug: single-a', 'name: A', 'provider: Paced', 'url: "https://paced.example.com/v1/one"',
+        'protocol: x402', 'http_method: GET', 'supply_tier: tier1_curated', 'resale_tier: open_x402',
+        'probe_status: probeable', 'capabilities:', '  - finance-pricing',
+      ].join('\n'), 'utf8')
+      writeFileSync(join(sameHostDir, 'single-b.yaml'), [
+        'slug: single-b', 'name: B', 'provider: Paced', 'url: "https://paced.example.com/v1/two"',
+        'protocol: x402', 'http_method: GET', 'supply_tier: tier1_curated', 'resale_tier: open_x402',
+        'probe_status: probeable', 'capabilities:', '  - finance-pricing',
+      ].join('\n'), 'utf8')
+
+      const timestamps = []
+      const res2 = await syncCuratedTop10({
+        database: testDb,
+        manifestsDir: sameHostDir,
+        runClaimCheck: true,
+        perHostDelayMs: 80,
+        verifyFn: async (service) => {
+          timestamps.push(Date.now())
+          return makePassResult(service)
+        },
+      })
+      assert.equal(res2.claimChecks.checked, 2)
+      assert.equal(timestamps.length, 2)
+      assert.ok(
+        timestamps[1] - timestamps[0] >= 70,
+        `Expected >= 70ms per-host spacing (perHostDelayMs=80), got ${timestamps[1] - timestamps[0]}ms`
+      )
+
+      // 3. Abort during per-host wait resolves immediately without waiting full delay
+      const controller = new AbortController()
+      const startAbort = Date.now()
+      const abortPromise = syncCuratedTop10({
+        database: testDb,
+        manifestsDir: sameHostDir,
+        runClaimCheck: true,
+        perHostDelayMs: 10_000,
+        signal: controller.signal,
+        verifyFn: async (service) => {
+          setTimeout(() => controller.abort(new Error('test abort')), 20)
+          return makePassResult(service)
+        },
+      })
+      const res3 = await abortPromise
+      const elapsedAbort = Date.now() - startAbort
+      assert.equal(res3.claimChecks.aborted, true)
+      assert.equal(res3.claimChecks.checked, 1)
+      assert.ok(elapsedAbort < 1000, `Expected immediate abort during per-host wait, took ${elapsedAbort}ms`)
+    } finally {
+      testDb.close()
+    }
+  })
 })
 
 describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-scoped fallback routing', () => {
@@ -1322,12 +1611,27 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
 
     try {
       const synced = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
-      const exaId = synced.servicesBySlug.exa
-      const parallelId = synced.servicesBySlug.parallel
-      const braveId = synced.servicesBySlug['brave-search']
-      const firecrawlId = synced.servicesBySlug.firecrawl
-      const apifyId = synced.servicesBySlug.apify
-      const fdId = synced.servicesBySlug['financial-datasets']
+      const bySlug = synced.servicesBySlug
+      const exaId = bySlug.exa
+      const parallelId = bySlug.parallel
+      const braveId = bySlug['brave-search']
+      const tavilyId = bySlug['tavily-search']
+      const blockrunSearchId = bySlug['blockrun-search']
+      const firecrawlId = bySlug.firecrawl
+      const apifyId = bySlug.apify
+      const fdId = bySlug['financial-datasets']
+      const massive10kId = bySlug['massive-10k-sections']
+      const massive8kId = bySlug['massive-8k-disclosures']
+      const cgSimpleId = bySlug['coingecko-simple-price']
+      const brLlamaId = bySlug['blockrun-defillama-prices']
+      const birdeyePriceId = bySlug['birdeye-price']
+      const alchemyRpcId = bySlug['alchemy-rpc-base']
+      const quicknodeRpcId = bySlug['quicknode-rpc-base']
+      const zerionId = bySlug['zerion-portfolio']
+      const alchemyPortfolioId = bySlug['alchemy-portfolio']
+      const neynarSearchId = bySlug['neynar-cast-search']
+      const heuristElfaId = bySlug['heurist-elfa']
+      const messariNewsId = bySlug['messari-news-feed']
 
       // Mark curated services healthy
       testDb.prepare("UPDATE services SET health_status = 'healthy' WHERE supply_tier = 'tier1_curated'").run()
@@ -1362,18 +1666,50 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         env: { GRAPH_SEARCH_ENABLED: 'true' },
       })
       assert.equal(byQ.source, 'graph')
-      assert.equal(byQ.candidates.length, 1)
-      assert.equal(byQ.candidates[0].id, fdId)
+      assert.equal(byQ.candidates.length, 5, 'Expected all 5 Financial Datasets financial-filings x402 endpoints')
+      assert.ok(byQ.candidates.some(c => c.id === fdId))
+      for (const c of byQ.candidates) {
+        assert.equal(c.protocol, 'x402')
+        assert.equal(new URL(c.url).hostname, 'api.financialdatasets.ai')
+        assert.equal(c.provider, 'Financial Datasets')
+      }
+
+      // maxPriceUsd: 0.01 returns Massive's $0.01 financial-filings endpoints and excludes $0.02 Financial Datasets
+      const pennyFilings = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        capability: 'financial-filings',
+        protocol: 'x402',
+        maxPriceUsd: 0.01,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(pennyFilings.source, 'graph')
+      assert.equal(pennyFilings.candidates.length, 2)
+      assert.ok(pennyFilings.candidates.some(c => c.id === massive10kId))
+      assert.ok(pennyFilings.candidates.some(c => c.id === massive8kId))
 
       const tooCheap = await discoverServicesV2({
         graphStore: store,
         db: testDb,
         capability: 'financial-filings',
-        maxPriceUsd: 0.01,
+        maxPriceUsd: 0.005,
         env: { GRAPH_SEARCH_ENABLED: 'true' },
       })
       assert.equal(tooCheap.source, 'graph')
       assert.equal(tooCheap.candidates.length, 0)
+
+      // Verify Wave 2A native x402 discovery across core capabilities
+      for (const cap of ['onchain-data', 'finance-pricing', 'social-news', 'prediction-markets', 'ai-inference', 'media-gen', 'utilities']) {
+        const capDisc = await discoverServicesV2({
+          graphStore: store,
+          db: testDb,
+          capability: cap,
+          protocol: 'x402',
+          env: { GRAPH_SEARCH_ENABLED: 'true' },
+        })
+        assert.equal(capDisc.source, 'graph')
+        assert.ok(capDisc.candidates.length >= 1, `Expected >= 1 x402 candidate for ${cap}`)
+      }
 
       // 2. Test both graph mode and sqlite-fallback mode for capability-scoped, priority-ordered fallbacks
       for (const mode of ['graph', 'sqlite-fallback']) {
@@ -1389,12 +1725,16 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.equal(webSearch.source, mode)
         const exaRoute = webSearch.routes.find(r => r.id === exaId)
         assert.ok(exaRoute, `[${mode}] Exa must appear in web-search routes`)
-        assert.ok(exaRoute.fallbacks.length >= 2, `[${mode}] Exa must have >=2 web-search fallbacks`)
-        // Parallel (priority 10) MUST come before Brave Search (priority 20)
-        assert.equal(exaRoute.fallbacks[0].id, parallelId, `[${mode}] Parallel (prio 10) must sort before Brave (prio 20)`)
+        assert.ok(exaRoute.fallbacks.length >= 4, `[${mode}] Exa must have Wave 1 + Wave 2A web-search fallbacks`)
+        // Wave 1 priority slots preserved: Parallel (10) -> Brave (20) -> Tavily (30) -> BlockRun (40)
+        assert.equal(exaRoute.fallbacks[0].id, parallelId, `[${mode}] Parallel (prio 10) must sort first`)
         assert.equal(exaRoute.fallbacks[0].priority, 10)
-        assert.equal(exaRoute.fallbacks[1].id, braveId, `[${mode}] Brave (prio 20) must be second fallback for Exa`)
+        assert.equal(exaRoute.fallbacks[1].id, braveId, `[${mode}] Brave (prio 20) must sort second`)
         assert.equal(exaRoute.fallbacks[1].priority, 20)
+        assert.equal(exaRoute.fallbacks[2].id, tavilyId, `[${mode}] Tavily (prio 30) must sort third`)
+        assert.equal(exaRoute.fallbacks[2].priority, 30)
+        assert.equal(exaRoute.fallbacks[3].id, blockrunSearchId, `[${mode}] BlockRun Search (prio 40) must sort fourth`)
+        assert.equal(exaRoute.fallbacks[3].priority, 40)
         // Unrelated 'data-api' edge (even with priority 1!) MUST NOT bleed into 'web-search'
         assert.ok(
           !exaRoute.fallbacks.some(f => f.id === fdId),
@@ -1414,6 +1754,53 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.ok(apifyRoute, `[${mode}] Apify must appear in web-scraping routes`)
         assert.equal(fcRoute.fallbacks[0]?.id, apifyId, `[${mode}] Firecrawl primary fallback must be Apify`)
         assert.equal(apifyRoute.fallbacks[0]?.id, firecrawlId, `[${mode}] Apify primary fallback must be Firecrawl`)
+
+        const filings = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'financial-filings',
+          env: envArg,
+        })
+        assert.equal(filings.source, mode)
+        const fdRoute = filings.routes.find(r => r.id === fdId)
+        assert.ok(fdRoute, `[${mode}] Financial Datasets must appear in financial-filings routes`)
+        assert.equal(fdRoute.fallbacks[0]?.id, massive10kId, `[${mode}] Massive 10-K must be prio 10 fallback for Financial Datasets`)
+        assert.equal(fdRoute.fallbacks[1]?.id, massive8kId, `[${mode}] Massive 8-K must be prio 20 fallback for Financial Datasets`)
+
+        const pricing = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'finance-pricing',
+          env: envArg,
+        })
+        assert.equal(pricing.source, mode)
+        const cgRoute = pricing.routes.find(r => r.id === cgSimpleId)
+        assert.ok(cgRoute, `[${mode}] CoinGecko Simple Price must appear in finance-pricing routes`)
+        assert.equal(cgRoute.fallbacks[0]?.id, brLlamaId, `[${mode}] BlockRun DeFiLlama must be prio 10 fallback for CoinGecko`)
+        assert.equal(cgRoute.fallbacks[1]?.id, birdeyePriceId, `[${mode}] Birdeye Price must be prio 20 fallback for CoinGecko`)
+
+        const onchain = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'onchain-data',
+          env: envArg,
+        })
+        assert.equal(onchain.source, mode)
+        const alchemyRpcRoute = onchain.routes.find(r => r.id === alchemyRpcId)
+        const zerionRoute = onchain.routes.find(r => r.id === zerionId)
+        assert.equal(alchemyRpcRoute?.fallbacks[0]?.id, quicknodeRpcId, `[${mode}] QuickNode must be prio 10 fallback for Alchemy RPC`)
+        assert.equal(zerionRoute?.fallbacks[0]?.id, alchemyPortfolioId, `[${mode}] Alchemy Portfolio must be prio 10 fallback for Zerion`)
+
+        const social = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'social-news',
+          env: envArg,
+        })
+        assert.equal(social.source, mode)
+        const neynarRoute = social.routes.find(r => r.id === neynarSearchId)
+        assert.equal(neynarRoute?.fallbacks[0]?.id, heuristElfaId, `[${mode}] Heurist Elfa must be prio 10 fallback for Neynar Search`)
+        assert.equal(neynarRoute?.fallbacks[1]?.id, messariNewsId, `[${mode}] Messari News must be prio 20 fallback for Neynar Search`)
       }
     } finally {
       await store.close()

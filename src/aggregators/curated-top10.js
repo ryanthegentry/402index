@@ -29,6 +29,7 @@ export const CURATED_CLAIM_CHECK_JOB_NAME = 'curated.claim-check'
 export const CURATED_WATCHDOG_SOURCE = 'curated_top10'
 export const DEFAULT_CURATED_CLAIM_CHECK_INITIAL_DELAY_MS = 120_000
 export const DEFAULT_CURATED_CLAIM_CHECK_INTERVAL_MS = 21_600_000 // 6 hours
+export const DEFAULT_CURATED_PER_HOST_DELAY_MS = 1000
 
 const MAX_TIMER_MS = 2_147_483_647
 const ALLOWED_PROTOCOLS = new Set(['L402', 'x402', 'both', 'MPP'])
@@ -39,6 +40,8 @@ const CANONICAL_CAPABILITY_SET = new Set(CANONICAL_CAPABILITIES)
 const VALID_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const JSON_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
 const BAZAAR_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'])
+const CURLY_PATH_PARAM_RE = /(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_]*)(?:\}|%7[Dd])/g
+const COLON_SEGMENT_PARAM_RE = /(?:^|\/):([A-Za-z_][A-Za-z0-9_]*)(?=\/|$)/g
 
 const stmtCache = new WeakMap()
 
@@ -297,6 +300,35 @@ function validateManifestDoc(rawDoc, file) {
 
   const inputSchema = validateInputSchema(rawDoc.input_schema, file)
 
+  // Reject unresolved pathname template tokens on probeable manifests unless
+  // every referenced parameter has a valid scalar value in input_schema.pathParams.
+  if (probeStatus === 'probeable') {
+    const pathname = new URL(url).pathname
+    const templateParams = new Set()
+    for (const re of [CURLY_PATH_PARAM_RE, COLON_SEGMENT_PARAM_RE]) {
+      re.lastIndex = 0
+      let match
+      while ((match = re.exec(pathname)) !== null) {
+        templateParams.add(match[1])
+      }
+    }
+    if (templateParams.size > 0) {
+      const pathParams = isPlainObject(rawDoc.input_schema?.pathParams)
+        ? rawDoc.input_schema.pathParams
+        : null
+      for (const paramName of templateParams) {
+        const val = pathParams ? pathParams[paramName] : undefined
+        const hasValidScalar = (typeof val === 'string' && val.trim() !== '') ||
+          (typeof val === 'number' && Number.isFinite(val))
+        if (!hasValidScalar) {
+          throw new Error(
+            `[curated] ${file}: probeable url pathname has unresolved template parameter "${paramName}" without scalar input_schema.pathParams.${paramName}`
+          )
+        }
+      }
+    }
+  }
+
   let outputSchema = null
   if (rawDoc.output_schema !== undefined && rawDoc.output_schema !== null) {
     if (!isPlainObject(rawDoc.output_schema)) {
@@ -404,14 +436,26 @@ export function loadCuratedManifests(manifestsDir = CURATED_MANIFESTS_DIR) {
     manifests.push(manifest)
   }
 
-  // Cross-manifest fallback_for target validation
+  // Cross-manifest fallback_for target and bidirectional capability alignment validation
   for (const manifest of manifests) {
+    const ownCaps = new Set(manifest.capabilities)
     for (const fb of manifest.fallback_for) {
       if (fb.target === manifest.slug) {
         throw new Error(`[curated] ${manifest.file}: self-edge fallback_for "${fb.target}"`)
       }
-      if (!bySlug.has(fb.target)) {
+      const targetManifest = bySlug.get(fb.target)
+      if (!targetManifest) {
         throw new Error(`[curated] ${manifest.file}: dangling fallback_for target "${fb.target}"`)
+      }
+      if (!ownCaps.has(fb.capability)) {
+        throw new Error(
+          `[curated] ${manifest.file}: fallback_for capability "${fb.capability}" is not in manifest capabilities [${manifest.capabilities.join(', ')}]`
+        )
+      }
+      if (!targetManifest.capabilities.includes(fb.capability)) {
+        throw new Error(
+          `[curated] ${manifest.file}: fallback_for capability "${fb.capability}" is not in target "${fb.target}" capabilities [${targetManifest.capabilities.join(', ')}]`
+        )
       }
     }
   }
@@ -700,6 +744,7 @@ export function syncCuratedManifests({
 
 let shutdownRequested = false
 let activeAbortController = null
+const activeWaitCancels = new Set()
 
 export function requestCuratedClaimCheckShutdown() {
   shutdownRequested = true
@@ -710,15 +755,82 @@ export function requestCuratedClaimCheckShutdown() {
       // ignore
     }
   }
+  for (const cancel of [...activeWaitCancels]) {
+    try {
+      cancel()
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function resetCuratedClaimCheckShutdown() {
   shutdownRequested = false
 }
 
+function waitAbortable(ms, signal) {
+  if (ms <= 0) return Promise.resolve(false)
+  if (signal?.aborted || shutdownRequested) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    let settled = false
+    let timer = null
+    const finish = (wasAborted) => {
+      if (settled) return
+      settled = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (signal) {
+        signal.removeEventListener('abort', onAbort)
+      }
+      activeWaitCancels.delete(onAbort)
+      resolve(wasAborted)
+    }
+    const onAbort = () => finish(true)
+    activeWaitCancels.add(onAbort)
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    if (signal?.aborted || shutdownRequested) {
+      finish(true)
+      return
+    }
+    timer = setTimeout(() => finish(false), ms)
+  })
+}
+
+function interleaveByHost(services) {
+  const buckets = new Map()
+  for (const service of services) {
+    const hostKey = (service.hostname || extractHostname(service.url) || service.id).toLowerCase()
+    let queue = buckets.get(hostKey)
+    if (!queue) {
+      queue = []
+      buckets.set(hostKey, queue)
+    }
+    queue.push({ service, hostKey })
+  }
+  const queues = [...buckets.values()]
+  const ordered = []
+  let round = 0
+  while (true) {
+    let pushed = false
+    for (const q of queues) {
+      if (round < q.length) {
+        ordered.push(q[round])
+        pushed = true
+      }
+    }
+    if (!pushed) break
+    round++
+  }
+  return ordered
+}
+
 /**
  * Sync curated Group A manifests and optionally run unpaid $0 Claim -> Check verification
- * sequentially across active probeable endpoints, persisting evidence to endpoint_verifications.
+ * round-robin across hosts with per-host pacing, persisting evidence to endpoint_verifications.
  */
 export async function syncCuratedTop10({
   database = db,
@@ -728,6 +840,7 @@ export async function syncCuratedTop10({
   probeFn,
   fetchFn,
   resolveFn,
+  perHostDelayMs = DEFAULT_CURATED_PER_HOST_DELAY_MS,
   signal,
 } = {}) {
   const manifestResult = syncCuratedManifests({ database, manifestsDir })
@@ -760,22 +873,48 @@ export async function syncCuratedTop10({
   if (fetchFn !== undefined) verifyOpts.fetchFn = fetchFn
   if (resolveFn !== undefined) verifyOpts.resolveFn = resolveFn
 
-  const ids = manifestResult.serviceIds
-  for (let i = 0; i < ids.length; i++) {
+  const effectivePerHostDelayMs = Number.isFinite(perHostDelayMs) && perHostDelayMs > 0
+    ? perHostDelayMs
+    : 0
+
+  const probeableServices = []
+  for (const id of manifestResult.serviceIds) {
+    const service = stmts.selectServiceById.get(id)
+    if (!service || Number(service.provider_deleted || 0) === 1) continue
+    if (service.probe_status === 'unprobeable') {
+      skippedUnprobeable++
+      continue
+    }
+    probeableServices.push(service)
+  }
+
+  const ordered = interleaveByHost(probeableServices)
+  const hostLastProbedAt = new Map()
+
+  for (let i = 0; i < ordered.length; i++) {
     if (signal?.aborted || shutdownRequested) {
       aborted = true
       break
     }
 
-    const service = stmts.selectServiceById.get(ids[i])
-    if (!service || Number(service.provider_deleted || 0) === 1) continue
+    const { service, hostKey } = ordered[i]
 
-    if (service.probe_status === 'unprobeable') {
-      skippedUnprobeable++
-      continue
+    if (effectivePerHostDelayMs > 0) {
+      const lastAt = hostLastProbedAt.get(hostKey)
+      if (lastAt !== undefined) {
+        const remaining = effectivePerHostDelayMs - (Date.now() - lastAt)
+        if (remaining > 0) {
+          const wasAborted = await waitAbortable(remaining, signal)
+          if (wasAborted || signal?.aborted || shutdownRequested) {
+            aborted = true
+            break
+          }
+        }
+      }
     }
 
     const result = await verifyFn(service, verifyOpts)
+    hostLastProbedAt.set(hostKey, Date.now())
     persistVerification(database, result)
     checked++
     if (result && result.error == null && (result.pass_score ?? 0) > 0) {
@@ -789,7 +928,7 @@ export async function syncCuratedTop10({
       break
     }
 
-    if (i + 1 < ids.length) {
+    if (i + 1 < ordered.length) {
       await yieldEventLoop()
     }
   }

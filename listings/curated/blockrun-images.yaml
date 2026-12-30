@@ -1,0 +1,27 @@
+slug: blockrun-images
+name: BlockRun Image Generation
+description: Pay-per-image generative image synthesis across leading diffusion models over x402.
+url: https://blockrun.ai/api/v1/images/generations
+protocol: x402
+http_method: POST
+provider: BlockRun
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.051
+payment_asset: USDC
+payment_network: Base
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"model\":\"google/nano-banana\",\"prompt\":\"a red dot\"}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    prompt:
+      type: string
+  required:
+    - model
+    - prompt

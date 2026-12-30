@@ -1,0 +1,33 @@
+slug: messari-assets-details
+name: Messari Asset Details
+description: Fundamental crypto asset profiles, supply metrics, and sector classification over x402.
+url: https://api.messari.io/metrics/v2/assets/details
+protocol: x402
+http_method: GET
+provider: Messari
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.75
+payment_asset: USDC
+payment_network: Base
+category: onchain-data
+capabilities:
+  - onchain-data
+input_schema:
+  type: object
+  properties:
+    slugs:
+      type: string
+  queryParams:
+    slugs: bitcoin
+fallback_for:
+  - target: nansen-token-screener
+    capability: onchain-data
+    priority: 30
+  - target: coingecko-onchain-token-info
+    capability: onchain-data
+    priority: 40
+  - target: heurist-aixbt
+    capability: onchain-data
+    priority: 20
