@@ -239,7 +239,7 @@ function stmt(key, sql) {
 }
 
 // Quarantined hosts are excluded (LISTED): evaluateQuarantine() probes them once per run instead.
-export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, input_schema, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, source, domain_verified, supply_tier, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
+export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, input_schema, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, x402_facilitator_reachable, x402_asset_known, source, domain_verified, supply_tier, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
 const getServices = () => stmt('getServices', SWEEP_SQL)
 
 const insertHealthCheck = () => stmt('insertHealthCheck', `
@@ -702,6 +702,22 @@ function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, r
   return oldStatus
 }
 
+const L402_COMPLIANT_FORMATS = new Set(['v2_tlv', 'v1_binary'])
+const L402_NON_COMPLIANT_FORMATS = new Set(['v0_text', 'json', 'unknown'])
+
+/**
+ * Derive integer l402_compliant flag from l402_format using explicit allowlists
+ * matching ?l402_compliant=true|false in src/queries/services.js.
+ *
+ * @param {string|null|undefined} l402Format
+ * @returns {1|0|null}
+ */
+export function deriveL402Compliant(l402Format) {
+  if (L402_COMPLIANT_FORMATS.has(l402Format)) return 1
+  if (L402_NON_COMPLIANT_FORMATS.has(l402Format)) return 0
+  return null
+}
+
 /**
  * Build protocol-specific fields for persistHealthResult.
  * Extracted from checkService to enable reuse for sibling updates.
@@ -709,10 +725,10 @@ function writeHealthResult(serviceId, { checkStatus, healthStatus, httpStatus, r
  * @param {string} protocol - 'L402'|'x402'|'MPP'
  * @param {object} detection - Primary detection for this protocol from getPrimaryDetection()
  * @param {object} result - Probe result from probeEndpoint()
- * @param {object} service - Service row (needs x402_payment_valid, http_method)
+ * @param {object} service - Service row (needs x402_payment_valid, x402_facilitator_reachable, x402_asset_known, http_method)
  * @returns {Promise<{x402PaymentValid, x402FacilitatorReachable, x402AssetKnown, l402Format, lngetCompatible, l402DegradeReason, l402Compliant}>}
  */
-async function buildProtocolFields(protocol, detection, result, service, { signal = null } = {}) {
+export async function buildProtocolFields(protocol, detection, result, service, { signal = null } = {}) {
   let x402PaymentValid = null
   let x402FacilitatorReachable = null
   let x402AssetKnown = null
@@ -733,8 +749,10 @@ async function buildProtocolFields(protocol, detection, result, service, { signa
 
   if (protocol === 'x402' && result.httpStatus === 402 && !result.errorMessage) {
     const currentPaymentValid = service.x402_payment_valid
-    if (currentPaymentValid != null && !result.paymentRequired) {
+    if (currentPaymentValid != null && !result.paymentRequired && !result.responseBody) {
       x402PaymentValid = currentPaymentValid
+      x402FacilitatorReachable = service.x402_facilitator_reachable ?? null
+      x402AssetKnown = service.x402_asset_known ?? null
     } else {
       let paymentRequiredHeader = result.paymentRequired
       let v1BodyText = result.responseBody
@@ -861,7 +879,7 @@ async function buildProtocolFields(protocol, detection, result, service, { signa
     x402AssetKnown,
     l402Format,
     lngetCompatible: protocol === 'L402' ? (l402Format === 'v2_tlv' ? 1 : (l402Format ? 0 : null)) : null,
-    l402Compliant: null,
+    l402Compliant: protocol === 'L402' ? deriveL402Compliant(l402Format) : null,
     mppPaymentAsset,
     mppPaymentNetwork,
   }
@@ -922,7 +940,8 @@ export function detectProtocolChanges(url, serviceId, protocol, allDetections, h
   }
 }
 
-const getSiblings = () => stmt('getSiblings', "SELECT id, url, protocol, http_method, probe_body, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, probe_status FROM services WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
+export const SIBLINGS_SQL = "SELECT id, url, protocol, http_method, probe_body, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, x402_facilitator_reachable, x402_asset_known, probe_status FROM services WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)"
+const getSiblings = () => stmt('getSiblings', SIBLINGS_SQL)
 
 const getFreshProbeConfig = () => stmt('getFreshProbeConfig',
   'SELECT http_method, probe_body, input_schema FROM services WHERE id = ?'

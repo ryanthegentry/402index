@@ -420,3 +420,88 @@ describe('OpenAPI & api-docs parity for GET /api/v1/services and UUID IDs (#336)
     assert.ok(!html.includes('&quot;id&quot;: 1,'), 'api-docs response sample must not use integer id: 1')
   })
 })
+
+// ─── Issue #335: Service schema 32-key parity, SQLite 0/1 flags, null semantics ─
+
+describe('OpenAPI & api-docs parity for Service schema and flag/null semantics (#335)', async () => {
+  const { openapiSpec, generateMarkdownDocs } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+
+  const SQLITE_FLAGS = [
+    'featured',
+    'domain_verified',
+    'x402_payment_valid',
+    'x402_asset_known',
+    'x402_facilitator_reachable',
+    'l402_compliant',
+    'lnget_compatible',
+  ]
+
+  it('Service schema declares 32 properties including l402_compliant, probe_status, and l402_degrade_reason', () => {
+    const props = openapiSpec.components.schemas.Service.properties
+    assert.equal(Object.keys(props).length, 32, `Expected 32 Service properties, got ${Object.keys(props).length}`)
+
+    assert.ok(props.l402_compliant, 'Service schema missing l402_compliant')
+    assert.ok(props.probe_status, 'Service schema missing probe_status')
+    assert.deepEqual(props.probe_status.type, ['string', 'null'])
+    assert.deepEqual(props.probe_status.enum, ['probeable', 'unprobeable', null])
+
+    assert.ok(props.l402_degrade_reason, 'Service schema missing l402_degrade_reason')
+    assert.deepEqual(props.l402_degrade_reason.type, ['string', 'null'])
+  })
+
+  it('all 7 SQLite integer flags on Service use type ["integer", "null"], enum [0, 1, null], and accurate descriptions', () => {
+    const props = openapiSpec.components.schemas.Service.properties
+    for (const flag of SQLITE_FLAGS) {
+      const prop = props[flag]
+      assert.ok(prop, `Service schema missing flag: ${flag}`)
+      assert.deepEqual(prop.type, ['integer', 'null'], `${flag} must have type ['integer', 'null']`)
+      assert.deepEqual(prop.enum, [0, 1, null], `${flag} must have enum [0, 1, null]`)
+      assert.equal(typeof prop.description, 'string', `${flag} must have a description`)
+      assert.match(prop.description, /0\/1|SQLite/i, `${flag} description should note SQLite 0/1 encoding`)
+    }
+
+    assert.match(props.l402_compliant.description, /l402_format/, 'l402_compliant must mention derivation from l402_format')
+    assert.match(props.l402_compliant.description, /lnget_compatible/, 'l402_compliant should advise preferring l402_format and lnget_compatible')
+    assert.match(props.l402_compliant.description, /l402_degrade_reason|payment[- ]hash/i, 'l402_compliant must clarify format-only vs payment-hash mismatch')
+
+    assert.match(props.x402_facilitator_reachable.description, /facilitator URL/i, 'x402_facilitator_reachable must mention declared facilitator URL')
+    assert.match(props.x402_facilitator_reachable.description, /unmeasured|not unreachable/i, 'x402_facilitator_reachable must explain null means unmeasured, not unreachable')
+  })
+
+  it('DiscoveryCandidate, FallbackCandidate, and CapabilityRoute preserve boolean schemas', () => {
+    const { DiscoveryCandidate, FallbackCandidate, CapabilityRoute } = openapiSpec.components.schemas
+    for (const [name, schema, boolFields] of [
+      ['DiscoveryCandidate', DiscoveryCandidate, ['featured', 'domain_verified', 'verified', 'x402_payment_valid', 'lnget_compatible']],
+      ['FallbackCandidate', FallbackCandidate, ['lnget_compatible', 'delivery_verified']],
+      ['CapabilityRoute', CapabilityRoute, ['featured', 'domain_verified', 'verified', 'x402_payment_valid', 'lnget_compatible']],
+    ]) {
+      for (const field of boolFields) {
+        const type = schema.properties[field].type
+        const isBool = type === 'boolean' || (Array.isArray(type) && type.includes('boolean'))
+        assert.ok(isBool, `${name}.${field} must remain boolean, got ${JSON.stringify(type)}`)
+      }
+    }
+  })
+
+  it('/api/v1/docs.md markdown output documents SQLite 0/1 flag encoding, l402_compliant, and x402_facilitator_reachable null semantics', () => {
+    const md = generateMarkdownDocs(openapiSpec)
+    assert.match(md, /SQLite.*0\/1|0\/1.*SQLite/i, 'docs.md must mention SQLite 0/1 flag encoding')
+    assert.match(md, /l402_compliant/, 'docs.md must mention l402_compliant')
+    assert.match(md, /x402_facilitator_reachable/, 'docs.md must mention x402_facilitator_reachable')
+    assert.match(md, /unmeasured.*not unreachable|no facilitator URL/i, 'docs.md must explain x402_facilitator_reachable null semantics')
+  })
+
+  it('apiDocsPage response sample includes all 32 keys and documents SQLite 0/1 flags and null semantics', () => {
+    const html = apiDocsPage()
+    const serviceKeys = Object.keys(openapiSpec.components.schemas.Service.properties)
+    for (const key of serviceKeys) {
+      assert.ok(html.includes(`&quot;${key}&quot;`), `api-docs response sample missing key: ${key}`)
+    }
+    assert.match(html, /0\/1/, 'api-docs must document SQLite 0/1 flag encoding')
+    assert.match(html, /\/api\/v2\/discover/, 'api-docs must contrast v1 integer flags with /api/v2/discover booleans')
+    assert.match(html, /\/api\/v1\/capabilities\/:slug\/routes/, 'api-docs must contrast v1 integer flags with /api/v1/capabilities/:slug/routes booleans')
+    assert.match(html, /x402_facilitator_reachable/, 'api-docs must document x402_facilitator_reachable')
+    assert.match(html, /unmeasured|not unreachable/i, 'api-docs must explain x402_facilitator_reachable null means unmeasured, not unreachable')
+  })
+})

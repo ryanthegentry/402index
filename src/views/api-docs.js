@@ -296,6 +296,8 @@ export function apiDocsPage() {
               payment_asset: 'BTC',
               payment_network: 'Lightning',
               category: 'real-time-data/weather',
+              capabilities: ['real-time-data'],
+              supply_tier: 'tier1_curated',
               provider: 'Example Corp',
               source: 'exclusive',
               featured: 1,
@@ -311,6 +313,8 @@ export function apiDocsPage() {
               x402_facilitator_reachable: null,
               x402_asset_known: null,
               domain_verified: 1,
+              l402_compliant: 1,
+              l402_degrade_reason: null,
               l402_format: 'v2_tlv',
               lnget_compatible: 1,
               related_protocols: ['x402']
@@ -320,6 +324,27 @@ export function apiDocsPage() {
           limit: 50,
           offset: 0
         }, null, 2))}</div>
+
+        <h3>Response Field &amp; Flag Semantics</h3>
+        <p>
+          On <code>/api/v1/services</code> and <code>/api/v1/services/:id</code>, the 7 boolean-like flag columns
+          (<code>featured</code>, <code>domain_verified</code>, <code>x402_payment_valid</code>,
+          <code>x402_asset_known</code>, <code>x402_facilitator_reachable</code>, <code>l402_compliant</code>,
+          <code>lnget_compatible</code>) serialize as SQLite integer <code>0/1/null</code> values
+          (unlike JSON booleans returned on <code>/api/v2/discover</code> and <code>/api/v1/capabilities/:slug/routes</code>).
+        </p>
+        <table class="params-table">
+          <thead>
+            <tr><th scope="col">Field</th><th scope="col">Values</th><th scope="col">Semantics</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>featured</code>, <code>domain_verified</code></td><td><code>0</code>, <code>1</code>, <code>null</code></td><td>SQLite <code>0/1</code> listing and domain-ownership verification flags (<code>null</code> = unset).</td></tr>
+            <tr><td><code>x402_payment_valid</code>, <code>x402_asset_known</code></td><td><code>0</code>, <code>1</code>, <code>null</code></td><td>SQLite <code>0/1</code> x402 payment requirement validation and known-asset flags (<code>null</code> = non-x402 or unmeasured).</td></tr>
+            <tr><td><code>x402_facilitator_reachable</code></td><td><code>0</code>, <code>1</code>, <code>null</code></td><td>Only measured when an x402 challenge explicitly declares a facilitator URL (<code>1</code> = HTTP &lt;500, <code>0</code> = unreachable). <code>null</code> means no facilitator URL was declared (unmeasured, NOT unreachable).</td></tr>
+            <tr><td><code>l402_compliant</code></td><td><code>0</code>, <code>1</code>, <code>null</code></td><td>Derived from <code>l402_format</code> (<code>1</code> = binary <code>v2_tlv</code>/<code>v1_binary</code>, <code>0</code> = legacy/non-binary <code>v0_text</code>/<code>json</code>/<code>unknown</code>, <code>null</code> = non-L402 or unprobed). Reflects binary macaroon format only — payment-hash mismatches degrade <code>health_status</code> and set <code>l402_degrade_reason</code>. Prefer <code>l402_format</code> and <code>lnget_compatible</code>.</td></tr>
+            <tr><td><code>lnget_compatible</code></td><td><code>0</code>, <code>1</code>, <code>null</code></td><td>SQLite <code>0/1</code> Lightning Labs <code>lnget</code> compatibility flag (<code>1</code> = <code>v2_tlv</code>, <code>0</code> = other L402 format, <code>null</code> = non-L402 or unprobed).</td></tr>
+          </tbody>
+        </table>
 
         <h2>Upcoming Fields</h2>
         <p>The following fields are present in the schema but currently <code>null</code> for all services. They will be populated as providers adopt these standards.</p>

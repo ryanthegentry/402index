@@ -510,9 +510,9 @@ try {
   console.warn(`[db] Hostname index note: ${err.message}`)
 }
 
-// DEPRECATED: l402_compliant is no longer written by the health checker (since f3d9a1a relaxation).
-// Kept for backward-compat reads. Format data lives in l402_format column.
-// Payment hash issues tracked via health_status='degraded' + l402_degrade_reason.
+// l402_compliant is derived from l402_format (1 = binary v2_tlv/v1_binary, 0 = legacy/non-binary
+// v0_text/json/unknown, NULL = non-L402 or unprobed). Format-only metadata does not degrade
+// health_status (per BLIP-0026); payment-hash mismatches degrade health_status + l402_degrade_reason.
 // Migration: L402 spec compliance columns
 try {
   db.exec('ALTER TABLE services ADD COLUMN l402_compliant INTEGER')
@@ -553,6 +553,34 @@ try {
   }
 } catch (e) {
   console.warn('[db] l402_format backfill skipped:', e.message)
+}
+
+export const BACKFILL_L402_COMPLIANT_SQL = `
+  UPDATE services SET l402_compliant = CASE
+    WHEN l402_format IN ('v2_tlv', 'v1_binary') THEN 1
+    WHEN l402_format IN ('v0_text', 'json', 'unknown') THEN 0
+  END
+  WHERE protocol = 'L402'
+    AND l402_format IN ('v2_tlv', 'v1_binary', 'v0_text', 'json', 'unknown')
+    AND l402_compliant IS NULL
+`
+
+/**
+ * Idempotent, indexed startup backfill deriving l402_compliant from l402_format for L402 rows.
+ * Uses idx_services_protocol and performs zero writes once rows are populated.
+ */
+export function backfillL402Compliant(database = db) {
+  const result = database.prepare(BACKFILL_L402_COMPLIANT_SQL).run()
+  if (result.changes > 0) {
+    console.log(`[db] Backfilled l402_compliant for ${result.changes} L402 services`)
+  }
+  return result
+}
+
+try {
+  backfillL402Compliant(db)
+} catch (e) {
+  console.warn('[db] l402_compliant backfill skipped:', e.message)
 }
 
 // Migration: consecutive latency spike counter (buffer before degrading on slow 402s)
