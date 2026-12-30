@@ -278,6 +278,36 @@ function isFullyDegraded(degradedRoutes: Set<string> | undefined, routeNames?: s
   return false;
 }
 
+export function isLocusProxyHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === 'paywithlocus.com' || host.endsWith('.paywithlocus.com');
+  } catch {
+    return false;
+  }
+}
+
+function isExemptFromL402Floor(
+  routeNames: string[] | undefined,
+  lowerRails: string[],
+  resaleTier: string | null
+): boolean {
+  if (!routeNames || routeNames.length === 0) return false;
+  const configured = new Set(routeNames);
+  if (resaleTier === 'zero_cogs_public' && configured.has('saas-reseller')) {
+    return true;
+  }
+  const hasDirectX402 = configured.has('direct-x402');
+  const hasDirectMpp = configured.has('direct-mpp');
+  if (hasDirectX402 && lowerRails.some((r) => r === 'x402' || r === 'mpp' || r === 'both')) {
+    return true;
+  }
+  if (hasDirectMpp && lowerRails.some((r) => r === 'mpp' || r === 'x402' || r === 'both')) {
+    return true;
+  }
+  return false;
+}
+
 function filterAndRankV2Rows(
   items: { row: V2CandidateRow; isHopFallback: boolean }[],
   degradedBy: Map<string, Set<string>>,
@@ -289,7 +319,12 @@ function filterAndRankV2Rows(
       ? new Set(opts.protocols.map((p) => p.trim().toLowerCase()).filter(Boolean))
       : null;
 
-  const ranked: { candidate: Candidate; isHopFallback: boolean; orderIndex: number }[] = [];
+  const ranked: {
+    candidate: Candidate;
+    isHopFallback: boolean;
+    isLocusProxy: boolean;
+    orderIndex: number;
+  }[] = [];
 
   for (let i = 0; i < items.length; i++) {
     const { row, isHopFallback } = items[i];
@@ -358,6 +393,10 @@ function filterAndRankV2Rows(
     const httpMethod =
       typeof row.http_method === 'string' && row.http_method.trim().length > 0 ? row.http_method : 'GET';
 
+    const belowCatalogFloor = isExemptFromL402Floor(opts.routeNames, lowerRails, resaleTier)
+      ? false
+      : priceSats < opts.minSats;
+
     ranked.push({
       candidate: {
         id: row.id,
@@ -369,7 +408,7 @@ function filterAndRankV2Rows(
         score: authorityScore ?? 0,
         fallback: isFallback,
         degradedRoutes: degradedRoutes ? [...degradedRoutes] : [],
-        belowCatalogFloor: priceSats < opts.minSats,
+        belowCatalogFloor,
         protocol: typeof row.protocol === 'string' ? row.protocol : undefined,
         rails,
         authorityScore,
@@ -382,18 +421,21 @@ function filterAndRankV2Rows(
         ...(wrapperSlug ? { wrapperSlug } : {})
       },
       isHopFallback,
+      isLocusProxy: isLocusProxyHost(row.url),
       orderIndex: i
     });
   }
 
   // Preserve server outcome-ranked order: provenFallbacks last, primaries ahead of hop-only fallbacks,
   // above-floor candidates ahead of belowCatalogFloor (< minSats) rows so sub-cent/unpriced entries
-  // cannot exhaust MAX_DEAD_CANDIDATES, then original server order index ASC. Never re-sort by raw authorityScore DESC.
+  // cannot exhaust MAX_DEAD_CANDIDATES, direct hosts ahead of *.paywithlocus.com proxy hosts,
+  // then original server order index ASC. Never re-sort by raw authorityScore DESC.
   ranked.sort(
     (a, b) =>
       Number(a.candidate.fallback) - Number(b.candidate.fallback) ||
       Number(a.isHopFallback) - Number(b.isHopFallback) ||
       Number(a.candidate.belowCatalogFloor) - Number(b.candidate.belowCatalogFloor) ||
+      Number(a.isLocusProxy) - Number(b.isLocusProxy) ||
       a.orderIndex - b.orderIndex
   );
 

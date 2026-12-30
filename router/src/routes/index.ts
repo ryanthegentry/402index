@@ -8,12 +8,22 @@ import {
   type VendorRegistry
 } from '../vendors/registry.js';
 import { createDirectL402Route } from './direct-l402.js';
+import { createDirectMppRoute } from './direct-mpp.js';
+import { createDirectX402Route } from './direct-x402.js';
 import { createL402SpaceRoute } from './l402space.js';
 import { createSaasResellerRoute } from './saas-reseller.js';
+import type { DirectProbeResult } from './safe-direct-fetch.js';
 
 // The route answers "who quotes the price, and where do I redeem"; the
 // adapter answers "how do I pay". Direct-L402 and gateway-L402 are two routes
-// over one adapter; a future gateway-x402-out is one route over another.
+// over one adapter; direct-x402 and direct-mpp ride Base USDC and Tempo USDC.e.
+
+const STRIPPED_PAYMENT_HEADERS = new Set([
+  'authorization',
+  'payment-signature',
+  'x-payment',
+  'payment-authorization'
+]);
 
 export interface UpstreamRequest {
   url: string;
@@ -57,15 +67,27 @@ export interface BuildRoutesOptions {
   nowMs?: () => number;
 }
 
+export interface RouteQuoteContext {
+  fetchImpl: typeof fetch;
+  directProbe?: () => Promise<DirectProbeResult>;
+  nowMs?: () => number;
+}
+
 export interface Route {
   name: string;
   supports(candidate: Candidate): boolean;
-  quote(candidate: Candidate, req: UpstreamRequest, ctx: { fetchImpl: typeof fetch }): Promise<RouteQuote>;
-  redeem(job: RedeemJob, settlement: { proof: string }, opts: { timeoutMs: number; fetchImpl: typeof fetch }): Promise<Response>;
+  quote(candidate: Candidate, req: UpstreamRequest, ctx: RouteQuoteContext): Promise<RouteQuote>;
+  redeem(
+    job: RedeemJob,
+    settlement: { proof: string },
+    opts: { timeoutMs: number; fetchImpl: typeof fetch }
+  ): Promise<Response>;
 }
 
 const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
   'direct-l402': (opts) => createDirectL402Route({ resolveDns: opts?.resolveDns }),
+  'direct-x402': (opts) => createDirectX402Route({ resolveDns: opts?.resolveDns }),
+  'direct-mpp': (opts) => createDirectMppRoute({ resolveDns: opts?.resolveDns }),
   'l402space': () => createL402SpaceRoute(),
   'saas-reseller': (opts) =>
     createSaasResellerRoute({
@@ -102,7 +124,7 @@ export function mergeQuoteHeaders(
     for (const [k, v] of Object.entries(reqHeaders)) {
       if (typeof v !== 'string') continue;
       const lower = k.toLowerCase();
-      if (lower === 'authorization' || lower === 'idempotency-key') continue;
+      if (STRIPPED_PAYMENT_HEADERS.has(lower) || lower === 'idempotency-key') continue;
       if (hasBody && lower === 'content-type') continue;
       out[k] = v;
     }
@@ -122,7 +144,7 @@ export function buildRedeemQuoteHeaders(
     for (const [k, v] of Object.entries(reqHeaders)) {
       if (typeof v !== 'string') continue;
       const lower = k.toLowerCase();
-      if (lower === 'authorization' || lower === 'idempotency-key') continue;
+      if (STRIPPED_PAYMENT_HEADERS.has(lower) || lower === 'idempotency-key') continue;
       out[k] = v;
     }
   }
@@ -132,10 +154,9 @@ export function buildRedeemQuoteHeaders(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function mergeRedeemHeaders(
+export function mergePaymentRedeemHeaders(
   jobHeaders: Record<string, string> | null | undefined,
-  credential: string,
-  proof: string,
+  paymentHeaders: Record<string, string>,
   hasBody: boolean
 ): Record<string, string> {
   const out: Record<string, string> = {};
@@ -143,13 +164,27 @@ export function mergeRedeemHeaders(
     for (const [k, v] of Object.entries(jobHeaders)) {
       if (typeof v !== 'string') continue;
       const lower = k.toLowerCase();
-      if (lower === 'authorization') continue;
+      if (STRIPPED_PAYMENT_HEADERS.has(lower)) continue;
       if (hasBody && lower === 'content-type') continue;
       out[k] = v;
     }
   }
   return {
     ...out,
-    ...redeemHeaders(credential, proof, hasBody)
+    ...paymentHeaders,
+    ...(hasBody ? { 'content-type': 'application/json' } : {})
   };
+}
+
+export function mergeRedeemHeaders(
+  jobHeaders: Record<string, string> | null | undefined,
+  credential: string,
+  proof: string,
+  hasBody: boolean
+): Record<string, string> {
+  return mergePaymentRedeemHeaders(
+    jobHeaders,
+    { Authorization: `L402 ${credential}:${proof}` },
+    hasBody
+  );
 }

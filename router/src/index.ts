@@ -17,6 +17,9 @@ import {
   type SettlementAdapter,
   type AdapterRegistry
 } from './settlement/index.js';
+import type { TempoClientInput } from './settlement/mpp-tempo.js';
+import { createPrivySignerProvider } from './settlement/privy-signer.js';
+import type { SignerProvider } from './settlement/signer.js';
 import { buildRoutes } from './routes/index.js';
 import { CANONICAL_CAPABILITIES, type VendorRegistry } from './vendors/registry.js';
 import {
@@ -67,6 +70,8 @@ export interface RouterOverrides {
   catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   vendorRegistry?: VendorRegistry;
   resolveDns?: ResolveDnsFn;
+  signerProvider?: SignerProvider;
+  tempoClient?: TempoClientInput;
 }
 
 function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {
@@ -125,7 +130,17 @@ function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterR
     registry.register(normalized);
     return registry;
   }
-  return buildRegistry(config);
+  const signerProvider = overrides.signerProvider ?? createPrivySignerProvider(config.privy);
+  const hasConfiguredSigner =
+    overrides.signerProvider !== undefined ||
+    signerProvider.isConfigured('base') ||
+    signerProvider.isConfigured('tempo');
+  return buildRegistry({
+    ...config,
+    ...(hasConfiguredSigner ? { signerProvider } : {}),
+    tempoRpcUrl: config.tempoRpcUrl,
+    tempoClient: overrides.tempoClient
+  });
 }
 
 export function buildServer(deps: InvokeDeps): McpServer {

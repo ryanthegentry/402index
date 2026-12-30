@@ -19,6 +19,9 @@ const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
 const FORBIDDEN_HEADERS = new Set([
   'authorization',
   'proxy-authorization',
+  'payment-signature',
+  'x-payment',
+  'payment-authorization',
   'host',
   'cookie',
   'content-length',

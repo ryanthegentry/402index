@@ -85,6 +85,8 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['asset', 'TEXT'],
   ['amount', 'TEXT'],
   ['amount_usd', 'REAL'],
+  ['pay_to', 'TEXT'],
+  ['expires_at', 'INTEGER'],
   ['headers_json', 'TEXT'],
   ['wrapper_params_json', 'TEXT']
 ];
