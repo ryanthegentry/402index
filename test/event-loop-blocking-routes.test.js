@@ -98,6 +98,20 @@ describe('before the first background refresh', () => {
     assert.equal(core.status, 200)
     assert.match(core.headers.get('content-type'), /application\/xml/)
   })
+
+  it('/llms.txt serves no-store while warming up and /llms-full.txt serves cached static markdown', async () => {
+    const llms = await fetch(`${BASE}/llms.txt`)
+    assert.equal(llms.status, 200)
+    assert.match(llms.headers.get('content-type'), /text\/markdown/)
+    assert.equal(llms.headers.get('cache-control'), 'no-store')
+    assert.match(await llms.text(), /endpoint counts are being computed/)
+
+    const full = await fetch(`${BASE}/llms-full.txt`)
+    assert.equal(full.status, 200)
+    assert.match(full.headers.get('content-type'), /text\/markdown/)
+    assert.equal(full.headers.get('cache-control'), 'public, max-age=3600')
+    assert.ok((await full.text()).includes('/api/v2/discover'))
+  })
 })
 
 describe('after the background refresh', () => {
