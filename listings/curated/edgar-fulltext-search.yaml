@@ -1,0 +1,39 @@
+slug: edgar-fulltext-search
+name: SEC EDGAR Full-Text Filing Search (MPP)
+description: Full-text search across SEC EDGAR filings (10-K, 10-Q, 8-K, S-1) by keyword, form type, and date range over Locus MPP.
+url: https://edgar-search.mpp.paywithlocus.com/edgar-search/search
+protocol: MPP
+http_method: POST
+provider: SEC EDGAR
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.008
+payment_asset: USDC
+payment_network: Tempo
+category: financial-filings
+capabilities:
+  - financial-filings
+probe_body: "{\"q\":\"bitcoin\",\"forms\":\"10-K\"}"
+input_schema:
+  type: object
+  properties:
+    q:
+      type: string
+    forms:
+      type: string
+    startdt:
+      type: string
+    enddt:
+      type: string
+    entity:
+      type: string
+  required:
+    - q
+fallback_for:
+  - target: massive-10k-sections
+    capability: financial-filings
+    priority: 50
+  - target: massive-8k-disclosures
+    capability: financial-filings
+    priority: 40

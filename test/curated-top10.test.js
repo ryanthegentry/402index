@@ -140,9 +140,9 @@ const WAVE1_SLUGS = new Set([
 ])
 
 describe('Curated Group A YAML manifests validation', () => {
-  it('loads and validates all production Wave 1 + Wave 2A + Wave 2B manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
+  it('loads and validates all production Wave 1 + Wave 2A + Wave 2B + Wave 2C manifests under JSON_SCHEMA against CANONICAL_CAPABILITIES', () => {
     const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
-    assert.ok(manifests.length >= 100, `Expected >= 100 Wave 1 + Wave 2A + Wave 2B curated manifests, got ${manifests.length}`)
+    assert.ok(manifests.length >= 145, `Expected >= 145 Wave 1 + Wave 2A + Wave 2B + Wave 2C curated manifests, got ${manifests.length}`)
 
     const slugs = new Set(manifests.map(m => m.slug))
     const bySlug = new Map(manifests.map(m => [m.slug, m]))
@@ -150,11 +150,18 @@ describe('Curated Group A YAML manifests validation', () => {
       assert.ok(slugs.has(s), `Missing Wave 1 manifest: ${s}`)
     }
 
+    const isLocusMpp = (m) => m.hostname.endsWith('.mpp.paywithlocus.com')
     const wave2a = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'x402')
-    const wave2b = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP')
+    const wave2b = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP' && !isLocusMpp(m))
+    const wave2c = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP' && isLocusMpp(m))
     assert.ok(wave2a.length >= 40, `Expected >= 40 Wave 2A native x402 manifests, got ${wave2a.length}`)
     assert.ok(wave2b.length >= 40 && wave2b.length <= 55, `Expected 40..55 Wave 2B Tempo MPP manifests, got ${wave2b.length}`)
-    assert.equal(WAVE1_SLUGS.size + wave2a.length + wave2b.length, manifests.length, 'Every manifest must partition cleanly into Wave 1, Wave 2A (x402), or Wave 2B (MPP)')
+    assert.ok(wave2c.length >= 35 && wave2c.length <= 50, `Expected 35..50 Wave 2C Locus MPP manifests, got ${wave2c.length}`)
+    assert.equal(
+      WAVE1_SLUGS.size + wave2a.length + wave2b.length + wave2c.length,
+      manifests.length,
+      'Every manifest must partition cleanly into Wave 1, Wave 2A (x402), Wave 2B (Tempo MPP), or Wave 2C (Locus MPP)'
+    )
 
     for (const m of manifests) {
       assert.equal(m.supply_tier, 'tier1_curated')
@@ -244,6 +251,66 @@ describe('Curated Group A YAML manifests validation', () => {
     assert.equal(bySlug.get('openai-mpp-chat')?.price_usd, null)
     assert.equal(bySlug.get('anthropic-mpp')?.price_usd, null)
     assert.equal(bySlug.get('tempo-storage-put')?.http_method, 'PUT')
+
+    // Verify Wave 2C Locus MPP invariants and Wave 1 / Wave 2A / Wave 2B primary priority preservation
+    const wave2cMinPriorities = {
+      exa: 60,
+      parallel: 50,
+      'brave-search': 50,
+      'tavily-search': 40,
+      firecrawl: 40,
+      apify: 40,
+      browserbase: 20,
+      'kernel-browsers': 20,
+      'financial-datasets': 30,
+      'coingecko-simple-price': 50,
+      'openai-mpp-chat': 40,
+      'blockrun-chat': 40,
+      'blockrun-images': 40,
+      'neynar-cast-search': 50,
+      'millionverifier-email': 30,
+      'stableenrich-hunter': 30,
+    }
+    const emailInboxSlugs = new Set(['agentmail', 'agentmail-domains', 'stableemail-inbox-buy', 'stableemail-send'])
+    const wave2cProviders = new Set()
+    const wave2cHosts = new Set()
+    for (const m of wave2c) {
+      assert.equal(m.protocol, 'MPP', `Wave 2C manifest ${m.slug} must use protocol MPP`)
+      assert.equal(m.resale_tier, 'open_mpp', `Wave 2C manifest ${m.slug} must use resale_tier open_mpp`)
+      assert.notEqual(m.provider.toLowerCase(), 'locus', `Wave 2C manifest ${m.slug} must use upstream brand provider, not Locus`)
+      assert.notEqual(m.provider.toLowerCase(), 'locus mpp', `Wave 2C manifest ${m.slug} must use upstream brand provider, not Locus MPP`)
+      assert.ok(m.hostname.endsWith('.mpp.paywithlocus.com'), `Wave 2C manifest ${m.slug} must use *.mpp.paywithlocus.com host`)
+      wave2cProviders.add(m.provider)
+      wave2cHosts.add(m.hostname)
+      for (const fb of m.fallback_for) {
+        const minPrio = wave2cMinPriorities[fb.target]
+        if (minPrio !== undefined) {
+          assert.ok(
+            fb.priority >= minPrio,
+            `Wave 2C fallback ${m.slug} -> ${fb.target} must use priority >= ${minPrio}, got ${fb.priority}`
+          )
+        }
+        if (m.provider === 'Hunter' || m.provider === 'ZeroBounce') {
+          assert.ok(
+            !emailInboxSlugs.has(fb.target),
+            `Email verifier ${m.slug} must not be wired as fallback for inbox/send endpoint ${fb.target}`
+          )
+        }
+        if (m.slug === 'deepgram-speak') {
+          assert.notEqual(
+            fb.target,
+            'assemblyai-mpp-transcribe',
+            'TTS deepgram-speak must not be wired as fallback for STT assemblyai-mpp-transcribe'
+          )
+        }
+      }
+    }
+    assert.ok(wave2cProviders.size >= 30, `Expected >= 30 distinct Wave 2C upstream brands, got ${wave2cProviders.size}`)
+    assert.ok(wave2cHosts.size >= 30, `Expected >= 30 distinct Wave 2C Locus namespaces, got ${wave2cHosts.size}`)
+    for (const meteredSlug of ['ofac-screen', 'mistral-chat', 'grok-chat', 'groq-chat', 'deepseek-chat', 'perplexity-chat', 'tavily-mpp-search', 'deepl-translate', 'replicate-run']) {
+      assert.ok(bySlug.has(meteredSlug), `Missing expected Wave 2C manifest: ${meteredSlug}`)
+      assert.equal(bySlug.get(meteredSlug).price_usd, null, `Metered Wave 2C manifest ${meteredSlug} must omit price_usd`)
+    }
 
     // Verify specific audited Wave 1 endpoints and sample Wave 2A probe URLs
     assert.equal(bySlug.get('exa').url, 'https://api.exa.ai/search')
@@ -361,6 +428,9 @@ describe('Curated Group A YAML manifests validation', () => {
 
     const rejectCases = [
       ['curly {ticker} without pathParams', mkManifest('https://api.example.com/v1/tickers/{ticker}')],
+      ['hyphenated {ip-address} without pathParams', mkManifest('https://api.example.com/v1/ip/{ip-address}')],
+      ['hyphenated %7Bcik-number%7D without pathParams', mkManifest('https://api.example.com/v1/sec/%7Bcik-number%7D')],
+      ['hyphenated /:ip-address without pathParams', mkManifest('https://api.example.com/v1/ip/:ip-address')],
       ['percent-encoded %7Bticker%7D without pathParams', mkManifest('https://api.example.com/v1/tickers/%7Bticker%7D')],
       ['whole-segment /:ticker without pathParams', mkManifest('https://api.example.com/v1/tickers/:ticker')],
       ['empty string pathParams value', mkManifest('https://api.example.com/v1/tickers/{ticker}', 'input_schema:\n  pathParams:\n    ticker: "   "')],
@@ -382,6 +452,8 @@ describe('Curated Group A YAML manifests validation', () => {
       ['segment-internal colon literal coingecko:bitcoin', mkManifest('https://api.example.com/prices/coingecko:bitcoin')],
       ['segment-internal colon literal ethereum:0xabc', mkManifest('https://api.example.com/tokens/ethereum:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')],
       ['curly {ticker} satisfied by string pathParams', mkManifest('https://api.example.com/v1/tickers/{ticker}', 'input_schema:\n  pathParams:\n    ticker: AAPL')],
+      ['hyphenated {ip-address} satisfied by string pathParams', mkManifest('https://api.example.com/v1/ip/{ip-address}', 'input_schema:\n  pathParams:\n    ip-address: 8.8.8.8')],
+      ['hyphenated /:cik-number satisfied by string pathParams', mkManifest('https://api.example.com/v1/sec/:cik-number', 'input_schema:\n  pathParams:\n    cik-number: "0000320193"')],
       ['whole-segment /:id satisfied by numeric pathParams', mkManifest('https://api.example.com/v1/items/:id', 'input_schema:\n  pathParams:\n    id: 42')],
       ['percent-encoded %7Bticker%7D satisfied by pathParams', mkManifest('https://api.example.com/v1/tickers/%7Bticker%7D', 'input_schema:\n  pathParams:\n    ticker: AAPL')],
       ['unresolved token allowed when probe_status is unprobeable', mkManifest('https://api.example.com/v1/tickers/{ticker}').replace('probe_status: probeable', 'probe_status: unprobeable')],
@@ -526,13 +598,14 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
     const testDb = createRichTestDb()
     const tempManifests = makeTempDir('402index-curated-copy-')
     // Use an isolated self-contained 4-manifest subset so removing dune.yaml tests
-    // stale-manifest reconciliation without breaking cross-manifest Wave 2A/2B targets.
+    // stale-manifest reconciliation without breaking cross-manifest Wave 2A/2B/2C targets.
     const subsetFiles = ['exa.yaml', 'parallel.yaml', 'brave-search.yaml', 'dune.yaml']
+    const subsetSlugs = new Set(subsetFiles.map(f => f.replace(/\.ya?ml$/, '')))
     for (const f of subsetFiles) {
       let raw = readFileSync(join(CURATED_MANIFESTS_DIR, f), 'utf8')
-      if (f === 'exa.yaml') {
-        raw = raw.replace(/\n\s*- target: serper-mpp-search[\s\S]*?(?=\n\s*- target:|\n[a-z_]+:|$)/, '')
-      }
+      raw = raw.replace(/\n\s*- target:\s*([a-z0-9-]+)[\s\S]*?(?=\n\s*- target:|\n[a-z_]+:|$)/g, (block, target) => (
+        subsetSlugs.has(target) ? block : ''
+      ))
       writeFileSync(join(tempManifests, f), raw, 'utf8')
     }
 
@@ -1713,6 +1786,32 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       const quicknodeMppId = bySlug['quicknode-mpp']
       const pinataMppPinId = bySlug['pinata-mpp-pin']
       const pinataPinPublicId = bySlug['pinata-pin-public']
+      // Wave 2C Locus MPP endpoints
+      const openweatherCurrentId = bySlug['openweather-current']
+      const ofacScreenId = bySlug['ofac-screen']
+      const virustotalDomainId = bySlug['virustotal-domain']
+      const builtwithDomainId = bySlug['builtwith-domain']
+      const mathpixOcrId = bySlug['mathpix-ocr']
+      const diffbotNlId = bySlug['diffbot-nl-analyze']
+      const deepgramAnalyzeId = bySlug['deepgram-analyze']
+      const deepgramSpeakId = bySlug['deepgram-speak']
+      const telnyxId = bySlug.telnyx
+      const judge0Id = bySlug['judge0-execute-code']
+      const perplexityChatId = bySlug['perplexity-chat']
+      const braveAnswersId = bySlug['brave-mpp-answers']
+      const wolframId = bySlug['wolframalpha-short-answer']
+      const tavilyMppSearchId = bySlug['tavily-mpp-search']
+      const coingeckoMppId = bySlug['coingecko-mpp-simple-price']
+      const edgarSubmissionsId = bySlug['edgar-submissions']
+      const avIncomeId = bySlug['alphavantage-income-statement']
+      const hunterVerifierId = bySlug['hunter-email-verifier']
+      const zerobounceId = bySlug['zerobounce-validate']
+      const millionverifierId = bySlug['millionverifier-email']
+      const screenshotoneId = bySlug['screenshotone-take']
+      const mistralChatId = bySlug['mistral-chat']
+      const replicateRunId = bySlug['replicate-run']
+      const stabilityCoreId = bySlug['stability-ai-core']
+      const grokXSearchId = bySlug['grok-x-search']
 
       // Mark curated services healthy
       testDb.prepare("UPDATE services SET health_status = 'healthy' WHERE supply_tier = 'tier1_curated'").run()
@@ -1773,6 +1872,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         graphStore: store,
         db: testDb,
         capability: 'financial-filings',
+        protocol: 'x402',
         maxPriceUsd: 0.005,
         env: { GRAPH_SEARCH_ENABLED: 'true' },
       })
@@ -1822,6 +1922,36 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.ok(mppDisc.candidates.length >= 1, `Expected >= 1 MPP candidate for ${cap}`)
       }
 
+      // Verify Wave 2C Locus MPP discovery filters (q, protocol='MPP', capability, maxPriceUsd, OPTIONAL MATCH host join)
+      const weatherDisc = await discoverServicesV2({
+        graphStore: store,
+        db: testDb,
+        q: 'openweather',
+        protocol: 'MPP',
+        capability: 'weather-geo',
+        maxPriceUsd: 0.01,
+        env: { GRAPH_SEARCH_ENABLED: 'true' },
+      })
+      assert.equal(weatherDisc.source, 'graph')
+      assert.ok(weatherDisc.candidates.some(c => c.id === openweatherCurrentId), 'OpenWeather Current must match discoverServicesV2 filters')
+      for (const c of weatherDisc.candidates) {
+        assert.equal(c.protocol, 'MPP')
+        assert.equal(new URL(c.url).hostname, 'openweather.mpp.paywithlocus.com')
+        assert.equal(c.provider, 'OpenWeather')
+      }
+
+      for (const cap of ['weather-geo', 'compliance-sanctions', 'doc-parse', 'text-nlp', 'domain-intel', 'code-sandbox', 'fact-verification']) {
+        const w2cDisc = await discoverServicesV2({
+          graphStore: store,
+          db: testDb,
+          capability: cap,
+          protocol: 'MPP',
+          env: { GRAPH_SEARCH_ENABLED: 'true' },
+        })
+        assert.equal(w2cDisc.source, 'graph')
+        assert.ok(w2cDisc.candidates.length >= 1, `Expected >= 1 Wave 2C MPP candidate for newly populated capability ${cap}`)
+      }
+
       // 2. Test both graph mode and sqlite-fallback mode for capability-scoped, priority-ordered fallbacks
       for (const mode of ['graph', 'sqlite-fallback']) {
         const graphArg = mode === 'graph' ? store : null
@@ -1831,6 +1961,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'web-search',
+          limit: 50,
           env: envArg,
         })
         assert.equal(webSearch.source, mode)
@@ -1862,6 +1993,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'web-scraping',
+          limit: 50,
           env: envArg,
         })
         assert.equal(webScraping.source, mode)
@@ -1876,6 +2008,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'financial-filings',
+          limit: 50,
           env: envArg,
         })
         assert.equal(filings.source, mode)
@@ -1888,6 +2021,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'finance-pricing',
+          limit: 50,
           env: envArg,
         })
         assert.equal(pricing.source, mode)
@@ -1917,6 +2051,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'ai-inference',
+          limit: 50,
           env: envArg,
         })
         assert.equal(aiInference.source, mode)
@@ -1932,6 +2067,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'media-gen',
+          limit: 50,
           env: envArg,
         })
         assert.equal(mediaGen.source, mode)
@@ -1969,12 +2105,111 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           graphStore: graphArg,
           db: testDb,
           slug: 'social-news',
+          limit: 50,
           env: envArg,
         })
         assert.equal(social.source, mode)
         const neynarRoute = social.routes.find(r => r.id === neynarSearchId)
         assert.equal(neynarRoute?.fallbacks[0]?.id, heuristElfaId, `[${mode}] Heurist Elfa must be prio 10 fallback for Neynar Search`)
         assert.equal(neynarRoute?.fallbacks[1]?.id, messariNewsId, `[${mode}] Messari News must be prio 20 fallback for Neynar Search`)
+        assert.ok(neynarRoute?.fallbacks.some(f => f.id === grokXSearchId), `[${mode}] Grok X Search must be cross-rail fallback for Neynar Search`)
+
+        // Wave 2C newly populated capabilities & cross-rail FALLBACK_FOR chains
+        const cgMppRoute = pricing.routes.find(r => r.id === coingeckoMppId)
+        assert.ok(cgMppRoute?.fallbacks.some(f => f.id === cgSimpleId), `[${mode}] CoinGecko Locus MPP must have cross-rail fallback to CoinGecko x402`)
+        const brLlamaRoute = pricing.routes.find(r => r.id === brLlamaId)
+        assert.ok(brLlamaRoute?.fallbacks.some(f => f.id === coingeckoMppId), `[${mode}] CoinGecko Locus MPP must be cross-rail fallback for BlockRun DeFiLlama`)
+        const cgCrossRailEdge = testDb.prepare(
+          "SELECT priority FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'finance-pricing'"
+        ).get(cgSimpleId, coingeckoMppId)
+        assert.equal(cgCrossRailEdge?.priority, 50, 'CoinGecko Locus MPP edge on CoinGecko x402 must have priority 50 (preserving Wave 2A/2B top-5 slots)')
+
+        assert.ok(fdRoute.fallbacks.some(f => f.id === edgarSubmissionsId), `[${mode}] SEC EDGAR must be cross-rail fallback for Financial Datasets`)
+        assert.ok(fdRoute.fallbacks.some(f => f.id === avIncomeId), `[${mode}] Alpha Vantage Income Statement must be cross-rail fallback for Financial Datasets`)
+
+        const tavilyRoute = webSearch.routes.find(r => r.id === tavilyId)
+        const tavilyMppRoute = webSearch.routes.find(r => r.id === tavilyMppSearchId)
+        assert.ok(tavilyRoute?.fallbacks.some(f => f.id === tavilyMppSearchId), `[${mode}] Tavily MPP must be cross-rail fallback for Tavily x402`)
+        assert.ok(tavilyMppRoute?.fallbacks.some(f => f.id === tavilyId), `[${mode}] Tavily MPP must have cross-rail fallback to Tavily x402`)
+
+        assert.ok(bbRoute?.fallbacks.some(f => f.id === screenshotoneId), `[${mode}] ScreenshotOne must be fallback for Browserbase`)
+        assert.ok(openaiChatRoute?.fallbacks.some(f => f.id === mistralChatId), `[${mode}] Mistral Chat must be fallback for OpenAI MPP Chat`)
+        assert.ok(blockrunImagesRoute?.fallbacks.some(f => f.id === replicateRunId), `[${mode}] Replicate must be cross-rail fallback for BlockRun Images`)
+        assert.ok(blockrunImagesRoute?.fallbacks.some(f => f.id === stabilityCoreId), `[${mode}] Stability AI must be cross-rail fallback for BlockRun Images`)
+
+        const enrichment = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'enrichment',
+          limit: 50,
+          env: envArg,
+        })
+        assert.equal(enrichment.source, mode)
+        const mvRoute = enrichment.routes.find(r => r.id === millionverifierId)
+        assert.ok(mvRoute?.fallbacks.some(f => f.id === hunterVerifierId), `[${mode}] Hunter Verifier must be fallback for MillionVerifier`)
+        assert.ok(mvRoute?.fallbacks.some(f => f.id === zerobounceId), `[${mode}] ZeroBounce must be fallback for MillionVerifier`)
+
+        const voiceSpeech = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'voice-speech',
+          limit: 50,
+          env: envArg,
+        })
+        assert.equal(voiceSpeech.source, mode)
+        const telnyxRoute = voiceSpeech.routes.find(r => r.id === telnyxId)
+        assert.ok(telnyxRoute?.fallbacks.some(f => f.id === deepgramSpeakId), `[${mode}] Deepgram TTS must be cross-rail fallback for Telnyx TTS`)
+
+        const factVerification = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'fact-verification',
+          limit: 50,
+          env: envArg,
+        })
+        assert.equal(factVerification.source, mode)
+        const pplxRoute = factVerification.routes.find(r => r.id === perplexityChatId)
+        assert.ok(pplxRoute?.fallbacks.some(f => f.id === braveAnswersId), `[${mode}] Brave Answers must be fallback for Perplexity Chat`)
+        assert.ok(pplxRoute?.fallbacks.some(f => f.id === wolframId), `[${mode}] Wolfram|Alpha must be fallback for Perplexity Chat`)
+
+        const domainIntel = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'domain-intel',
+          limit: 50,
+          env: envArg,
+        })
+        assert.equal(domainIntel.source, mode)
+        const vtRoute = domainIntel.routes.find(r => r.id === virustotalDomainId)
+        assert.ok(vtRoute?.fallbacks.some(f => f.id === builtwithDomainId), `[${mode}] BuiltWith must be fallback for VirusTotal Domain`)
+
+        const textNlp = await getCapabilityRoutes({
+          graphStore: graphArg,
+          db: testDb,
+          slug: 'text-nlp',
+          limit: 50,
+          env: envArg,
+        })
+        assert.equal(textNlp.source, mode)
+        const diffbotNlRoute = textNlp.routes.find(r => r.id === diffbotNlId)
+        assert.ok(diffbotNlRoute?.fallbacks.some(f => f.id === deepgramAnalyzeId), `[${mode}] Deepgram Analyze must be fallback for Diffbot NL`)
+
+        for (const [capSlug, expectedId] of [
+          ['weather-geo', openweatherCurrentId],
+          ['compliance-sanctions', ofacScreenId],
+          ['doc-parse', mathpixOcrId],
+          ['code-sandbox', judge0Id],
+        ]) {
+          const capRoutes = await getCapabilityRoutes({
+            graphStore: graphArg,
+            db: testDb,
+            slug: capSlug,
+            limit: 50,
+            env: envArg,
+          })
+          assert.equal(capRoutes.source, mode)
+          assert.ok(capRoutes.routes.some(r => r.id === expectedId), `[${mode}] Expected Wave 2C route in ${capSlug}`)
+        }
       }
     } finally {
       await store.close()

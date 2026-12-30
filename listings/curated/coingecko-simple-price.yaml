@@ -40,3 +40,6 @@ fallback_for:
   - target: alchemy-prices
     capability: finance-pricing
     priority: 20
+  - target: coingecko-mpp-simple-price
+    capability: finance-pricing
+    priority: 10

@@ -1,0 +1,30 @@
+slug: perplexity-embed
+name: Perplexity Text Embeddings (MPP)
+description: Generate dense text embeddings using Perplexity pplx-embed models over Locus MPP.
+url: https://perplexity.mpp.paywithlocus.com/perplexity/embed
+protocol: MPP
+http_method: POST
+provider: Perplexity
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"pplx-embed-v1-0.6b\",\"input\":\"hello world\"}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    input:
+      type: string
+  required:
+    - model
+    - input
+fallback_for:
+  - target: mistral-embed
+    capability: ai-inference
+    priority: 10

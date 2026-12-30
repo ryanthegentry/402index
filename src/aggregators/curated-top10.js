@@ -40,8 +40,8 @@ const CANONICAL_CAPABILITY_SET = new Set(CANONICAL_CAPABILITIES)
 const VALID_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const JSON_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
 const BAZAAR_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'])
-const CURLY_PATH_PARAM_RE = /(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_]*)(?:\}|%7[Dd])/g
-const COLON_SEGMENT_PARAM_RE = /(?:^|\/):([A-Za-z_][A-Za-z0-9_]*)(?=\/|$)/g
+const CURLY_PATH_PARAM_RE = /(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_-]*)(?:\}|%7[Dd])/g
+const COLON_SEGMENT_PARAM_RE = /(?:^|\/):([A-Za-z_][A-Za-z0-9_-]*)(?=\/|$)/g
 
 const stmtCache = new WeakMap()
 

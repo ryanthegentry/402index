@@ -1,0 +1,36 @@
+slug: deepgram-analyze
+name: Deepgram Text Intelligence (MPP)
+description: Analyze text for sentiment, topics, intents, and abstractive summaries via Deepgram Text Intelligence over Locus MPP.
+url: https://deepgram.mpp.paywithlocus.com/deepgram/analyze
+protocol: MPP
+http_method: POST
+provider: Deepgram
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.013
+payment_asset: USDC
+payment_network: Tempo
+category: text-nlp
+capabilities:
+  - text-nlp
+probe_body: "{\"text\":\"Bitcoin is a peer-to-peer electronic cash system.\",\"sentiment\":true}"
+input_schema:
+  type: object
+  properties:
+    text:
+      type: string
+    sentiment:
+      type: boolean
+    summarize:
+      type: boolean
+    topics:
+      type: boolean
+    intents:
+      type: boolean
+  required:
+    - text
+fallback_for:
+  - target: diffbot-nl-analyze
+    capability: text-nlp
+    priority: 10

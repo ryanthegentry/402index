@@ -1,0 +1,41 @@
+slug: coingecko-mpp-simple-price
+name: CoinGecko Simple Price (MPP)
+description: Real-time cryptocurrency spot prices, 24h volume, and market cap via CoinGecko over Locus MPP.
+url: https://coingecko.mpp.paywithlocus.com/coingecko/simple-price
+protocol: MPP
+http_method: POST
+provider: CoinGecko
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.06
+payment_asset: USDC
+payment_network: Tempo
+category: finance-pricing
+capabilities:
+  - finance-pricing
+probe_body: "{\"ids\":\"bitcoin\",\"vs_currencies\":\"usd\"}"
+input_schema:
+  type: object
+  properties:
+    ids:
+      type: string
+    vs_currencies:
+      type: string
+    include_market_cap:
+      type: boolean
+    include_24hr_vol:
+      type: boolean
+  required:
+    - ids
+    - vs_currencies
+fallback_for:
+  - target: coingecko-simple-price
+    capability: finance-pricing
+    priority: 50
+  - target: blockrun-defillama-prices
+    capability: finance-pricing
+    priority: 40
+  - target: birdeye-price
+    capability: finance-pricing
+    priority: 40

@@ -1,0 +1,26 @@
+slug: mathpix-ocr
+name: Mathpix Scientific & Document OCR (MPP)
+description: Extract LaTeX equations, tables, and structured text from document and scientific images via Mathpix OCR over Locus MPP.
+url: https://mathpix.mpp.paywithlocus.com/mathpix/process-image
+protocol: MPP
+http_method: POST
+provider: Mathpix
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.005
+payment_asset: USDC
+payment_network: Tempo
+category: doc-parse
+capabilities:
+  - doc-parse
+probe_body: "{\"src\":\"https://example.com/equation.png\",\"formats\":[\"text\"]}"
+input_schema:
+  type: object
+  properties:
+    src:
+      type: string
+    formats:
+      type: array
+  required:
+    - src
