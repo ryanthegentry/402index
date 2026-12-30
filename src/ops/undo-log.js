@@ -241,6 +241,125 @@ export function readUndoLog(batchId, options = {}) {
   return parsed
 }
 
+function clampListBatchesLimit(raw, fallback = 50) {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim())
+  if (!Number.isFinite(n)) return fallback
+  const intVal = Math.trunc(n)
+  if (intVal < 1) return 1
+  if (intVal > 200) return 200
+  return intVal
+}
+
+function readRegularJsonNoFollow(fullPath) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0)
+  let fd = null
+  try {
+    fd = openSync(fullPath, flags)
+    const raw = readFileSync(fd, 'utf8')
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd) } catch {}
+    }
+  }
+}
+
+/**
+ * Pure read-only lister for undo batch metadata summaries.
+ * - Never calls mkdirSync; returns empty result when undoDir does not exist
+ * - Refuses symlinked undoDir via SYMLINK_REJECTED (400)
+ * - Skips symlinks, non-regular files, invalid batchIds, corrupt JSON, and concurrently unlinked files
+ * - Sorts by mtimeMs DESC (tie-break batchId DESC) BEFORE reading contents so reads are bounded by limit
+ * - Never returns raw mutations arrays, filenames, or host paths
+ */
+export function listUndoBatches({ undoDir, limit = 50, env = process.env } = {}) {
+  const clampedLimit = clampListBatchesLimit(limit, 50)
+  const resolvedDir = resolveUndoDir({ undoDir }, env)
+
+  const exists = assertDirNotSymlink(resolvedDir, { mustExist: false })
+  if (!exists) {
+    return { batches: [], total: 0, limit: clampedLimit }
+  }
+
+  let names
+  try {
+    names = readdirSync(resolvedDir)
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { batches: [], total: 0, limit: clampedLimit }
+    }
+    throw new UndoLogError('UNDO_DIR_ERROR', 500, 'Failed to read undo log directory')
+  }
+
+  const candidates = []
+  for (const name of names) {
+    if (!name.endsWith(APPLIED_SUFFIX)) continue
+    const batchId = name.slice(0, -APPLIED_SUFFIX.length)
+    if (!isValidBatchId(batchId)) continue
+    const fullPath = resolve(resolvedDir, name)
+    if (dirname(fullPath) !== resolvedDir || !fullPath.startsWith(resolvedDir + sep)) continue
+
+    let st
+    try {
+      st = lstatSync(fullPath)
+    } catch {
+      continue
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue
+    candidates.push({ batchId, fullPath, mtimeMs: st.mtimeMs })
+  }
+
+  candidates.sort((a, b) => {
+    if (a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs
+    return b.batchId > a.batchId ? 1 : b.batchId < a.batchId ? -1 : 0
+  })
+
+  const batches = []
+  let skippedInvalid = 0
+  for (const entry of candidates) {
+    if (batches.length >= clampedLimit) break
+    const parsed = readRegularJsonNoFollow(entry.fullPath)
+    if (!parsed) {
+      skippedInvalid += 1
+      continue
+    }
+    const mutations = normalizeMutations(parsed.mutations)
+    batches.push({
+      batch_id: typeof parsed.batch_id === 'string' && isValidBatchId(parsed.batch_id)
+        ? parsed.batch_id
+        : entry.batchId,
+      state: typeof parsed.state === 'string'
+        ? (sanitizeShortText(parsed.state, 40) || 'unknown')
+        : 'unknown',
+      kind: typeof parsed.kind === 'string' ? sanitizeShortText(parsed.kind, 60) : null,
+      mode: typeof parsed.mode === 'string' ? sanitizeShortText(parsed.mode, 40) : null,
+      created_at: typeof parsed.created_at === 'string' ? sanitizeShortText(parsed.created_at, 64) : null,
+      committed_at: typeof parsed.committed_at === 'string' ? sanitizeShortText(parsed.committed_at, 64) : null,
+      rolled_back_at: typeof parsed.rolled_back_at === 'string' ? sanitizeShortText(parsed.rolled_back_at, 64) : null,
+      aborted_at: typeof parsed.aborted_at === 'string' ? sanitizeShortText(parsed.aborted_at, 64) : null,
+      abort_reason: sanitizeShortText(parsed.abort_reason),
+      mutation_counts: {
+        services: mutations.services.length,
+        endpoint_capabilities: mutations.endpoint_capabilities.length,
+        fallback_edges: mutations.fallback_edges.length,
+      },
+    })
+  }
+
+  return {
+    batches,
+    total: Math.max(batches.length, candidates.length - skippedInvalid),
+    limit: clampedLimit,
+  }
+}
+
 export function writePendingUndoLog(record, options = {}) {
   if (!record || typeof record !== 'object') {
     throw new UndoLogError('INVALID_UNDO_LOG', 400, 'Undo log record must be an object')

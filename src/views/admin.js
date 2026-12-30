@@ -33,6 +33,10 @@ export function adminPage() {
             <button class="tab" data-tab="search" role="tab">Search</button>
             <button class="tab" data-tab="traffic" role="tab">Traffic</button>
             <button class="tab" data-tab="protocol-changes" role="tab">Protocol Changes <span id="pc-count" class="tab-count"></span></button>
+            <button class="tab" data-tab="backups" role="tab">Backups</button>
+            <button class="tab" data-tab="loss-ledger" role="tab">Loss-Ledger</button>
+            <button class="tab" data-tab="kill-switch" role="tab">Kill-Switch</button>
+            <button class="tab" data-tab="janitor" role="tab">Janitor</button>
           </div>
 
           <!-- Pending panel -->
@@ -85,6 +89,34 @@ export function adminPage() {
               <div class="empty-state">Loading protocol changes...</div>
             </div>
           </div>
+
+          <!-- Backups panel -->
+          <div id="panel-backups" class="tab-panel" style="display:none">
+            <div id="backups-content">
+              <div class="empty-state">Loading backup status...</div>
+            </div>
+          </div>
+
+          <!-- Loss-Ledger panel -->
+          <div id="panel-loss-ledger" class="tab-panel" style="display:none">
+            <div id="loss-ledger-content">
+              <div class="empty-state">Loading loss ledger...</div>
+            </div>
+          </div>
+
+          <!-- Kill-Switch panel -->
+          <div id="panel-kill-switch" class="tab-panel" style="display:none">
+            <div id="kill-switch-content">
+              <div class="empty-state">Loading kill switches...</div>
+            </div>
+          </div>
+
+          <!-- Janitor panel -->
+          <div id="panel-janitor" class="tab-panel" style="display:none">
+            <div id="janitor-content">
+              <div class="empty-state">Loading janitor data...</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -95,6 +127,7 @@ export function adminPage() {
       /* Tab bar */
       .tab-bar {
         display: flex;
+        flex-wrap: wrap;
         gap: 4px;
         border-bottom: 1px solid var(--border);
         margin-bottom: 24px;
@@ -296,6 +329,121 @@ export function adminPage() {
         border-bottom: 1px solid rgba(255,255,255,0.04);
         color: var(--text);
       }
+
+      /* Operational tabs */
+      .ops-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-bottom: 20px;
+      }
+      .ops-header h2 {
+        margin: 0;
+        font-size: 18px;
+        color: var(--text-bright);
+      }
+      .ops-controls {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+      .ops-select, .ops-input {
+        padding: 7px 12px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        color: var(--text-bright);
+        font-size: 13px;
+        font-family: var(--sans);
+      }
+      .btn-ops-refresh, .btn-backup-run, .btn-backup-verify,
+      .btn-ks-global-toggle, .btn-ks-deactivate, .btn-ks-submit,
+      .btn-janitor-approve, .btn-janitor-reject, .btn-janitor-rollback {
+        padding: 7px 14px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 13px;
+        font-family: var(--sans);
+        font-weight: 500;
+        border: 1px solid transparent;
+      }
+      .btn-ops-refresh {
+        background: transparent;
+        border-color: var(--border);
+        color: var(--text-muted);
+      }
+      .btn-ops-refresh:hover { color: var(--text-bright); border-color: var(--text-muted); }
+      .btn-backup-run, .btn-janitor-approve {
+        background: var(--green);
+        color: #0f1117;
+      }
+      .btn-backup-verify, .btn-ks-submit {
+        background: var(--accent);
+        color: #fff;
+      }
+      .btn-ks-global-toggle.danger, .btn-janitor-reject {
+        background: var(--red);
+        color: #fff;
+      }
+      .btn-ks-global-toggle.safe {
+        background: var(--green);
+        color: #0f1117;
+      }
+      .btn-ks-deactivate, .btn-janitor-rollback {
+        background: transparent;
+        border-color: var(--yellow);
+        color: var(--yellow);
+        padding: 4px 10px;
+        font-size: 12px;
+      }
+      .btn-ks-deactivate:hover, .btn-janitor-rollback:hover {
+        background: var(--yellow);
+        color: #0f1117;
+      }
+      .btn-janitor-approve, .btn-janitor-reject {
+        padding: 4px 10px;
+        font-size: 12px;
+      }
+      .btn-backup-run:disabled, .btn-backup-verify:disabled,
+      .btn-ks-global-toggle:disabled, .btn-ks-deactivate:disabled,
+      .btn-ks-submit:disabled, .btn-janitor-approve:disabled,
+      .btn-janitor-reject:disabled, .btn-janitor-rollback:disabled,
+      .btn-ops-refresh:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .ops-banner {
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 14px 18px;
+        margin-bottom: 20px;
+        font-size: 13px;
+        color: var(--text);
+      }
+      .ops-banner.error {
+        border-color: var(--red);
+        color: var(--red);
+      }
+      .ops-banner.warn {
+        border-color: var(--yellow);
+        color: var(--yellow);
+      }
+      .ops-banner.ok {
+        border-color: var(--green);
+      }
+      .ops-section-title {
+        margin: 24px 0 12px;
+        font-size: 15px;
+        color: var(--text-bright);
+      }
+      .ops-mono {
+        font-family: var(--mono);
+        font-size: 12px;
+      }
     </style>
 
     <script>
@@ -344,8 +492,13 @@ export function adminPage() {
     }
 
     function escHtml(s) {
-      if (!s) return ''
-      return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')
+      if (s === null || s === undefined) return ''
+      return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
     }
 
     function safeHref(url) {
@@ -387,6 +540,18 @@ export function adminPage() {
       if (name === 'protocol-changes' && !tabLoaded['protocol-changes']) {
         loadProtocolChanges()
         tabLoaded['protocol-changes'] = true
+      }
+      if (name === 'backups') {
+        loadBackups()
+      }
+      if (name === 'loss-ledger') {
+        loadLossLedger()
+      }
+      if (name === 'kill-switch') {
+        loadKillSwitch()
+      }
+      if (name === 'janitor') {
+        loadJanitor()
       }
     }
 
@@ -579,6 +744,7 @@ export function adminPage() {
     // ─── Event delegation ────────────────────────────────────────────────────
 
     document.getElementById('dashboard').addEventListener('click', function(e) {
+      if (!e.target.closest('#panel-pending, #panel-recent, #panel-search')) return
       var btn = e.target.closest('.btn-approve, .btn-reject, .btn-delete')
       if (!btn) return
       if (btn.classList.contains('btn-approve')) {
@@ -904,6 +1070,540 @@ export function adminPage() {
         approveProtocolChange(btn.dataset.pcId, btn)
       } else if (btn.classList.contains('btn-pc-dismiss')) {
         dismissProtocolChange(btn.dataset.pcId, btn)
+      }
+    })
+
+    // ─── Operational helpers ─────────────────────────────────────────────────
+
+    function fmtOpsDate(ts) {
+      if (ts === null || ts === undefined || ts === '') return '\u2014'
+      var d = typeof ts === 'number'
+        ? new Date(ts)
+        : new Date(String(ts).endsWith('Z') || String(ts).includes('T') ? ts : String(ts) + 'Z')
+      if (isNaN(d.getTime())) return escHtml(ts)
+      return escHtml(d.toLocaleString())
+    }
+
+    function shortHash(val, len) {
+      if (typeof val !== 'string' || !val) return '\u2014'
+      var n = len || 16
+      return escHtml(val.length > n ? val.slice(0, n) + '\u2026' : val)
+    }
+
+    function fmtBytes(bytes) {
+      if (typeof bytes !== 'number' || !isFinite(bytes)) return '\u2014'
+      if (bytes < 1024) return escHtml(bytes) + ' B'
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
+      return (bytes / (1024 * 1024)).toFixed(2) + ' MB'
+    }
+
+    // ─── Backups Tab ─────────────────────────────────────────────────────────
+
+    async function loadBackups() {
+      var el = document.getElementById('backups-content')
+      el.innerHTML = '<div class="empty-state">Loading backup status...</div>'
+      var res = await apiFetch('/admin/backup/status')
+      if (!res) return
+      if (!res.ok) {
+        var errBody = await res.json().catch(function() { return {} })
+        el.innerHTML = '<div class="ops-header"><h2>SQLite Restic Backups</h2><button class="btn-ops-refresh" data-refresh="backups">Refresh</button></div>'
+          + '<div class="ops-banner error">' + escHtml(errBody.error || 'Failed to load backup status') + '</div>'
+        return
+      }
+      var data = await res.json()
+      var b = data.backup || {}
+      var stateLabel = !b.enabled ? 'Disabled' : b.in_progress ? 'In Progress' : b.stale ? 'Stale' : 'Healthy'
+      var stateBadge = !b.enabled ? 'unknown' : b.in_progress ? 'pending' : b.stale ? 'rejected' : 'active'
+      var verifyLabel = b.last_verify_ok === true ? 'OK' : b.last_verify_ok === false ? 'Failed' : '\u2014'
+
+      var html = '<div class="ops-header">'
+        + '<h2>SQLite Restic Backups <span class="status-badge ' + stateBadge + '" style="margin-left:8px">' + escHtml(stateLabel) + '</span></h2>'
+        + '<div class="ops-controls">'
+        + '<button class="btn-backup-run"' + (!b.enabled || b.in_progress ? ' disabled' : '') + '>Run Backup Now</button>'
+        + '<button class="btn-backup-verify"' + (!b.enabled || b.in_progress ? ' disabled' : '') + '>Verify Backup</button>'
+        + '<button class="btn-ops-refresh" data-refresh="backups">Refresh</button>'
+        + '</div></div>'
+
+      if (b.last_error) {
+        html += '<div class="ops-banner error"><strong>Last Error:</strong> ' + escHtml(b.last_error) + '</div>'
+      }
+
+      html += '<div class="traffic-cards">'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + (b.enabled ? 'Yes' : 'No') + '</div><div class="traffic-card-label">Enabled</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + (b.age_hours !== null && b.age_hours !== undefined ? escHtml(b.age_hours) + 'h' : '\u2014') + '</div><div class="traffic-card-label">Backup Age</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + fmtBytes(b.last_bytes) + '</div><div class="traffic-card-label">Last Snapshot Size</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + escHtml(b.consecutive_failures != null ? b.consecutive_failures : 0) + '</div><div class="traffic-card-label">Consecutive Failures</div></div>'
+        + '</div>'
+
+      html += '<table class="admin-table"><thead><tr>'
+        + '<th scope="col">Field</th><th scope="col">Value</th>'
+        + '</tr></thead><tbody>'
+        + '<tr><td>Last Success</td><td>' + fmtOpsDate(b.last_success_at) + '</td></tr>'
+        + '<tr><td>Snapshot ID</td><td class="ops-mono">' + escHtml(b.last_snapshot_id || '\u2014') + '</td></tr>'
+        + '<tr><td>Lock Held</td><td>' + (b.last_lock_ms !== null && b.last_lock_ms !== undefined ? escHtml(b.last_lock_ms) + ' ms' : '\u2014') + '</td></tr>'
+        + '<tr><td>In Progress</td><td>' + (b.in_progress ? 'Yes' : 'No') + '</td></tr>'
+        + '<tr><td>Last Verification</td><td>' + fmtOpsDate(b.last_verify_at) + ' (' + escHtml(verifyLabel) + ')</td></tr>'
+        + '</tbody></table>'
+
+      el.innerHTML = html
+    }
+
+    async function triggerBackup(endpoint, label, btn) {
+      if (!confirm(label + '?')) return
+      btn.disabled = true
+      var res = await apiFetch(endpoint, { method: 'POST' })
+      if (!res) { btn.disabled = false; return }
+      var body = await res.json().catch(function() { return {} })
+      if (res.ok) {
+        toast(label + ' succeeded', true)
+      } else {
+        toast(body.error || (label + ' failed'), false)
+      }
+      loadBackups()
+    }
+
+    document.getElementById('panel-backups').addEventListener('click', function(e) {
+      var refreshBtn = e.target.closest('.btn-ops-refresh')
+      if (refreshBtn) { loadBackups(); return }
+      var runBtn = e.target.closest('.btn-backup-run')
+      if (runBtn) { triggerBackup('/admin/backup', 'Run SQLite backup now', runBtn); return }
+      var verBtn = e.target.closest('.btn-backup-verify')
+      if (verBtn) { triggerBackup('/admin/backup/verify', 'Verify restic backup', verBtn); return }
+    })
+
+    // ─── Loss-Ledger Tab ─────────────────────────────────────────────────────
+
+    var lossLedgerDays = 'all'
+
+    async function loadLossLedger() {
+      var el = document.getElementById('loss-ledger-content')
+      el.innerHTML = '<div class="empty-state">Loading loss ledger...</div>'
+      var qs = lossLedgerDays && lossLedgerDays !== 'all' ? '?days=' + encodeURIComponent(lossLedgerDays) : ''
+      var res = await apiFetch('/admin/loss-ledger' + qs)
+      if (!res) return
+      if (!res.ok) {
+        var errBody = await res.json().catch(function() { return {} })
+        el.innerHTML = '<div class="ops-header"><h2>Router Loss Ledger &amp; Merkle Receipts</h2><button class="btn-ops-refresh" data-refresh="loss-ledger">Refresh</button></div>'
+          + '<div class="ops-banner error">' + escHtml(errBody.error || 'Failed to load loss ledger') + '</div>'
+        return
+      }
+      var d = await res.json()
+      var s = d.summary || {}
+      var sync = d.sync || {}
+      var rec = d.receipts || {}
+
+      var html = '<div class="ops-header">'
+        + '<h2>Router Loss Ledger &amp; Merkle Receipts</h2>'
+        + '<div class="ops-controls">'
+        + '<select id="loss-ledger-days" class="ops-select" aria-label="Time window">'
+        + '<option value="all"' + (lossLedgerDays === 'all' ? ' selected' : '') + '>All time</option>'
+        + '<option value="7"' + (lossLedgerDays === '7' ? ' selected' : '') + '>Last 7 days</option>'
+        + '<option value="30"' + (lossLedgerDays === '30' ? ' selected' : '') + '>Last 30 days</option>'
+        + '<option value="90"' + (lossLedgerDays === '90' ? ' selected' : '') + '>Last 90 days</option>'
+        + '</select>'
+        + '<button class="btn-ops-refresh" data-refresh="loss-ledger">Refresh</button>'
+        + '</div></div>'
+
+      html += '<div class="traffic-cards">'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + escHtml(s.total_outcomes != null ? s.total_outcomes : 0) + '</div><div class="traffic-card-label">Total Outcomes</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + escHtml(s.delivered_count != null ? s.delivered_count : 0) + ' / ' + escHtml(s.failed_count != null ? s.failed_count : 0) + '</div><div class="traffic-card-label">Delivered / Failed</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">$' + Number(s.settled_usd || 0).toFixed(4) + '</div><div class="traffic-card-label">Settled USD</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + escHtml(s.settled_sats != null ? s.settled_sats : 0) + '</div><div class="traffic-card-label">Settled Sats</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + escHtml(s.absorbed_loss_sats != null ? s.absorbed_loss_sats : 0) + '</div><div class="traffic-card-label">Absorbed Loss Sats</div></div>'
+        + '<div class="traffic-card"><div class="traffic-card-value">' + (Number(s.loss_rate || 0) * 100).toFixed(2) + '%</div><div class="traffic-card-label">Loss Rate</div></div>'
+        + '</div>'
+
+      html += '<div class="ops-banner"><strong>Outcomes Sync Watermark:</strong> seq ' + escHtml(sync.since_seq != null ? sync.since_seq : 0)
+        + ' &middot; <strong>Last Synced:</strong> ' + fmtOpsDate(sync.last_synced_at) + '</div>'
+
+      // Merkle Receipts Card
+      var recStatus = rec.status || 'degraded'
+      var recBadge = recStatus === 'active' ? 'active' : recStatus === 'disabled' ? 'unknown' : recStatus === 'unconfigured' ? 'pending' : 'rejected'
+      var recBannerClass = recStatus === 'active' ? 'ok' : recStatus === 'degraded' ? 'error' : recStatus === 'unconfigured' ? 'warn' : ''
+      html += '<h3 class="ops-section-title">Signed Merkle Delivery Receipts <span class="status-badge ' + recBadge + '" style="margin-left:8px">' + escHtml(recStatus) + '</span></h3>'
+      if (recStatus === 'disabled') {
+        html += '<div class="ops-banner">Merkle receipts are currently disabled on router (<code>ROUTER_RECEIPTS_ENABLED</code> not set).</div>'
+      } else if (recStatus === 'unconfigured' || recStatus === 'degraded') {
+        html += '<div class="ops-banner ' + recBannerClass + '">' + escHtml(rec.error || 'Merkle receipt telemetry unavailable') + '</div>'
+      } else {
+        html += '<div class="ops-banner ok">'
+          + '<strong>Count:</strong> ' + escHtml(rec.count != null ? rec.count : 0)
+          + ' &middot; <strong>Latest Seq:</strong> ' + escHtml(rec.latest_seq != null ? rec.latest_seq : '\u2014')
+          + ' &middot; <strong>Key ID:</strong> <span class="ops-mono">' + escHtml(rec.public_key_id || '\u2014') + '</span>'
+          + ' &middot; <strong>Tree Root:</strong> <span class="ops-mono" title="' + escHtml(rec.tree_root || '') + '">' + shortHash(rec.tree_root, 24) + '</span>'
+          + '</div>'
+        if (Array.isArray(rec.recent_receipts) && rec.recent_receipts.length > 0) {
+          html += '<table class="admin-table"><thead><tr>'
+            + '<th scope="col">Seq</th><th scope="col">Service</th><th scope="col">Rail</th><th scope="col">Delivered</th><th scope="col">Charged USD</th><th scope="col">Loss Sats</th><th scope="col">Leaf Hash</th><th scope="col">Created</th>'
+            + '</tr></thead><tbody>'
+          for (var rIdx = 0; rIdx < rec.recent_receipts.length; rIdx++) {
+            var rr = rec.recent_receipts[rIdx] || {}
+            html += '<tr>'
+              + '<td>' + escHtml(rr.seq != null ? rr.seq : '\u2014') + '</td>'
+              + '<td class="ops-mono">' + escHtml(rr.service_id || '\u2014') + '</td>'
+              + '<td>' + escHtml(rr.rail || '\u2014') + '</td>'
+              + '<td><span class="status-badge ' + (rr.delivered ? 'active' : 'rejected') + '">' + (rr.delivered ? 'yes' : 'no') + '</span></td>'
+              + '<td>' + (rr.charged_usd != null ? '$' + Number(rr.charged_usd).toFixed(4) : '\u2014') + '</td>'
+              + '<td>' + escHtml(rr.loss_sats != null ? rr.loss_sats : 0) + '</td>'
+              + '<td class="ops-mono" title="' + escHtml(rr.leaf_hash || '') + '">' + shortHash(rr.leaf_hash, 16) + '</td>'
+              + '<td>' + fmtOpsDate(rr.created_at) + '</td>'
+              + '</tr>'
+          }
+          html += '</tbody></table>'
+        }
+      }
+
+      // Failures by route
+      html += '<h3 class="ops-section-title">Failures &amp; Absorbed Loss by Route</h3>'
+      if (!d.by_route || d.by_route.length === 0) {
+        html += '<div class="empty-state" style="padding:24px">No failed outcomes recorded in this window.</div>'
+      } else {
+        html += '<table class="admin-table"><thead><tr>'
+          + '<th scope="col">Route</th><th scope="col">Total</th><th scope="col">Delivered</th><th scope="col">Failed</th><th scope="col">Loss Sats</th><th scope="col">Settled Sats</th><th scope="col">Settled USD</th>'
+          + '</tr></thead><tbody>'
+        for (var i = 0; i < d.by_route.length; i++) {
+          var rt = d.by_route[i]
+          html += '<tr>'
+            + '<td class="ops-mono">' + escHtml(rt.route) + '</td>'
+            + '<td>' + escHtml(rt.total) + '</td>'
+            + '<td>' + escHtml(rt.delivered) + '</td>'
+            + '<td>' + escHtml(rt.failed) + '</td>'
+            + '<td>' + escHtml(rt.loss_sats) + '</td>'
+            + '<td>' + escHtml(rt.settled_sats) + '</td>'
+            + '<td>$' + Number(rt.settled_usd || 0).toFixed(4) + '</td>'
+            + '</tr>'
+        }
+        html += '</tbody></table>'
+      }
+
+      // Failures by service
+      html += '<h3 class="ops-section-title">Failures &amp; Absorbed Loss by Service</h3>'
+      if (!d.by_service || d.by_service.length === 0) {
+        html += '<div class="empty-state" style="padding:24px">No service-level losses recorded in this window.</div>'
+      } else {
+        html += '<table class="admin-table"><thead><tr>'
+          + '<th scope="col">Service</th><th scope="col">Service ID</th><th scope="col">Total</th><th scope="col">Delivered</th><th scope="col">Failed</th><th scope="col">Loss Sats</th><th scope="col">Settled Sats</th><th scope="col">Settled USD</th>'
+          + '</tr></thead><tbody>'
+        for (var j = 0; j < d.by_service.length; j++) {
+          var sv = d.by_service[j]
+          html += '<tr>'
+            + '<td>' + escHtml(sv.service_name || '\u2014') + '</td>'
+            + '<td class="ops-mono">' + escHtml(sv.service_id) + '</td>'
+            + '<td>' + escHtml(sv.total) + '</td>'
+            + '<td>' + escHtml(sv.delivered) + '</td>'
+            + '<td>' + escHtml(sv.failed) + '</td>'
+            + '<td>' + escHtml(sv.loss_sats) + '</td>'
+            + '<td>' + escHtml(sv.settled_sats) + '</td>'
+            + '<td>$' + Number(sv.settled_usd || 0).toFixed(4) + '</td>'
+            + '</tr>'
+        }
+        html += '</tbody></table>'
+      }
+
+      el.innerHTML = html
+    }
+
+    document.getElementById('panel-loss-ledger').addEventListener('click', function(e) {
+      var refreshBtn = e.target.closest('.btn-ops-refresh')
+      if (refreshBtn) loadLossLedger()
+    })
+    document.getElementById('panel-loss-ledger').addEventListener('change', function(e) {
+      if (e.target && e.target.id === 'loss-ledger-days') {
+        lossLedgerDays = e.target.value || 'all'
+        loadLossLedger()
+      }
+    })
+
+    // ─── Kill-Switch Tab ─────────────────────────────────────────────────────
+
+    var ksIncludeInactive = false
+
+    async function loadKillSwitch() {
+      var el = document.getElementById('kill-switch-content')
+      el.innerHTML = '<div class="empty-state">Loading kill switches...</div>'
+      var qs = '?include_inactive=' + (ksIncludeInactive ? 'true' : 'false')
+      var res = await apiFetch('/admin/kill-switch' + qs)
+      if (!res) return
+      if (!res.ok) {
+        var errBody = await res.json().catch(function() { return {} })
+        el.innerHTML = '<div class="ops-header"><h2>Instant Router Kill Switches</h2><button class="btn-ops-refresh" data-refresh="kill-switch">Refresh</button></div>'
+          + '<div class="ops-banner error">' + escHtml(errBody.error || 'Failed to load kill switches') + '</div>'
+        return
+      }
+      var data = await res.json()
+      var list = Array.isArray(data.kill_switches) ? data.kill_switches : []
+      var globalSwitch = list.find(function(k) { return k.scope === '*' && k.active === true })
+      var globalActive = Boolean(globalSwitch)
+
+      var html = '<div class="ops-header">'
+        + '<h2>Instant Router Kill Switches</h2>'
+        + '<div class="ops-controls">'
+        + '<label style="font-size:13px;color:var(--text-muted);display:flex;align-items:center;gap:6px">'
+        + '<input type="checkbox" id="ks-include-inactive"' + (ksIncludeInactive ? ' checked' : '') + ' /> Show inactive'
+        + '</label>'
+        + '<button class="btn-ops-refresh" data-refresh="kill-switch">Refresh</button>'
+        + '</div></div>'
+
+      // Global kill switch card
+      html += '<div class="ops-banner ' + (globalActive ? 'error' : 'ok') + '" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">'
+        + '<div>'
+        + '<strong>Global Kill Switch (<code>*</code>):</strong> '
+        + '<span class="status-badge ' + (globalActive ? 'rejected' : 'active') + '" style="margin-left:6px">' + (globalActive ? 'ACTIVE (HALTED)' : 'INACTIVE') + '</span>'
+        + (globalActive && globalSwitch.reason ? '<div style="margin-top:6px;color:var(--text-muted)">Reason: ' + escHtml(globalSwitch.reason) + '</div>' : '')
+        + '</div>'
+        + '<button class="btn-ks-global-toggle ' + (globalActive ? 'safe' : 'danger') + '" data-next-active="' + (globalActive ? 'false' : 'true') + '">'
+        + (globalActive ? 'Deactivate Global Kill Switch' : 'Activate Global Kill Switch')
+        + '</button>'
+        + '</div>'
+
+      // Targeted kill-switch form
+      html += '<form id="ks-form" class="reg-card" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">'
+        + '<input type="text" id="ks-scope" class="ops-input" style="flex:1;min-width:200px" placeholder="Scope: *, principal:<name>, or vk:<id>" required />'
+        + '<input type="text" id="ks-reason" class="ops-input" style="flex:1;min-width:200px" maxlength="500" placeholder="Reason (optional, max 500 chars)" />'
+        + '<select id="ks-active" class="ops-select" aria-label="Kill switch action">'
+        + '<option value="true">Activate</option>'
+        + '<option value="false">Deactivate</option>'
+        + '</select>'
+        + '<button type="submit" class="btn-ks-submit">Apply</button>'
+        + '</form>'
+
+      // Table
+      if (list.length === 0) {
+        html += '<div class="empty-state" style="padding:30px">No kill switches found.</div>'
+      } else {
+        html += '<table class="admin-table"><thead><tr>'
+          + '<th scope="col">Scope</th><th scope="col">Status</th><th scope="col">Reason</th><th scope="col">Actor</th><th scope="col">Updated</th><th scope="col">Actions</th>'
+          + '</tr></thead><tbody>'
+        for (var i = 0; i < list.length; i++) {
+          var ks = list[i]
+          html += '<tr>'
+            + '<td class="ops-mono">' + escHtml(ks.scope) + '</td>'
+            + '<td><span class="status-badge ' + (ks.active ? 'rejected' : 'unknown') + '">' + (ks.active ? 'active' : 'inactive') + '</span></td>'
+            + '<td>' + escHtml(ks.reason || '\u2014') + '</td>'
+            + '<td>' + escHtml(ks.actor || '\u2014') + '</td>'
+            + '<td style="white-space:nowrap">' + fmtOpsDate(ks.updated_at_ms) + '</td>'
+            + '<td>' + (ks.active ? '<button class="btn-ks-deactivate" data-scope="' + escHtml(ks.scope) + '">Deactivate</button>' : '\u2014') + '</td>'
+            + '</tr>'
+        }
+        html += '</tbody></table>'
+      }
+
+      el.innerHTML = html
+    }
+
+    async function setKillSwitchState(scope, active, reason, btn) {
+      if (btn) btn.disabled = true
+      var res = await apiFetch('/admin/kill-switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: scope, active: active, reason: reason || null }),
+      })
+      if (!res) { if (btn) btn.disabled = false; return }
+      var body = await res.json().catch(function() { return {} })
+      if (res.ok) {
+        toast((active ? 'Activated' : 'Deactivated') + ' kill switch for ' + scope, true)
+        loadKillSwitch()
+      } else {
+        toast(body.error || 'Kill switch update failed', false)
+        if (btn) btn.disabled = false
+      }
+    }
+
+    document.getElementById('panel-kill-switch').addEventListener('click', function(e) {
+      var refreshBtn = e.target.closest('.btn-ops-refresh')
+      if (refreshBtn) { loadKillSwitch(); return }
+
+      var globalBtn = e.target.closest('.btn-ks-global-toggle')
+      if (globalBtn) {
+        var nextActive = globalBtn.dataset.nextActive === 'true'
+        var promptMsg = nextActive
+          ? 'ACTIVATE global kill switch (*)? This immediately halts all router invocations.'
+          : 'Deactivate global kill switch (*)?'
+        if (!confirm(promptMsg)) return
+        setKillSwitchState('*', nextActive, nextActive ? 'Global halt via admin UI' : 'Global resume via admin UI', globalBtn)
+        return
+      }
+
+      var deactBtn = e.target.closest('.btn-ks-deactivate')
+      if (deactBtn) {
+        var scope = deactBtn.dataset.scope
+        if (!confirm('Deactivate kill switch for ' + scope + '?')) return
+        setKillSwitchState(scope, false, 'Deactivated via admin UI', deactBtn)
+        return
+      }
+    })
+
+    document.getElementById('panel-kill-switch').addEventListener('change', function(e) {
+      if (e.target && e.target.id === 'ks-include-inactive') {
+        ksIncludeInactive = Boolean(e.target.checked)
+        loadKillSwitch()
+      }
+    })
+
+    document.getElementById('panel-kill-switch').addEventListener('submit', function(e) {
+      if (!e.target || e.target.id !== 'ks-form') return
+      e.preventDefault()
+      var scope = (document.getElementById('ks-scope').value || '').trim()
+      var reason = (document.getElementById('ks-reason').value || '').trim()
+      var active = document.getElementById('ks-active').value === 'true'
+      if (!scope) return
+      if (!confirm((active ? 'Activate' : 'Deactivate') + ' kill switch for ' + scope + '?')) return
+      setKillSwitchState(scope, active, reason || null, e.target.querySelector('.btn-ks-submit'))
+    })
+
+    // ─── Janitor Tab ─────────────────────────────────────────────────────────
+
+    var janitorProposalStatus = 'pending'
+
+    async function loadJanitor() {
+      var el = document.getElementById('janitor-content')
+      el.innerHTML = '<div class="empty-state">Loading janitor data...</div>'
+      var results = await Promise.all([
+        apiFetch('/admin/janitor/proposals?status=' + encodeURIComponent(janitorProposalStatus) + '&limit=50'),
+        apiFetch('/admin/janitor/batches?limit=50'),
+      ])
+      var propRes = results[0]
+      var batchRes = results[1]
+      if (!propRes || !batchRes) return
+
+      var propData = propRes.ok ? await propRes.json() : { error: (await propRes.json().catch(function() { return {} })).error || 'Failed to load proposals' }
+      var batchData = batchRes.ok ? await batchRes.json() : { error: (await batchRes.json().catch(function() { return {} })).error || 'Failed to load batches' }
+
+      var html = '<div class="ops-header">'
+        + '<h2>Catalog Janitor &mdash; Proposals &amp; Undo Batches</h2>'
+        + '<div class="ops-controls">'
+        + '<select id="janitor-proposal-status" class="ops-select" aria-label="Proposal status">'
+        + '<option value="pending"' + (janitorProposalStatus === 'pending' ? ' selected' : '') + '>Pending proposals</option>'
+        + '<option value="approved"' + (janitorProposalStatus === 'approved' ? ' selected' : '') + '>Approved proposals</option>'
+        + '<option value="rejected"' + (janitorProposalStatus === 'rejected' ? ' selected' : '') + '>Rejected proposals</option>'
+        + '<option value="all"' + (janitorProposalStatus === 'all' ? ' selected' : '') + '>All proposals</option>'
+        + '</select>'
+        + '<button class="btn-ops-refresh" data-refresh="janitor">Refresh</button>'
+        + '</div></div>'
+
+      // Section A: Proposals
+      html += '<h3 class="ops-section-title">Proposals (' + escHtml(propData.total != null ? propData.total : 0) + ')</h3>'
+      if (propData.error) {
+        html += '<div class="ops-banner error">' + escHtml(propData.error) + '</div>'
+      } else if (!propData.proposals || propData.proposals.length === 0) {
+        html += '<div class="empty-state" style="padding:24px">No ' + escHtml(janitorProposalStatus) + ' janitor proposals.</div>'
+      } else {
+        html += '<table class="admin-table"><thead><tr>'
+          + '<th scope="col">Action</th><th scope="col">Service ID</th><th scope="col">Confidence</th><th scope="col">Reason</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Actions</th>'
+          + '</tr></thead><tbody>'
+        for (var i = 0; i < propData.proposals.length; i++) {
+          var p = propData.proposals[i]
+          var pBadge = p.status === 'approved' ? 'active' : p.status === 'pending' ? 'pending' : 'rejected'
+          html += '<tr>'
+            + '<td class="ops-mono">' + escHtml(p.action) + '</td>'
+            + '<td class="ops-mono">' + escHtml(p.service_id) + '</td>'
+            + '<td>' + (typeof p.confidence === 'number' ? p.confidence.toFixed(2) : escHtml(p.confidence)) + '</td>'
+            + '<td>' + escHtml(p.reason || '\u2014') + '</td>'
+            + '<td><span class="status-badge ' + pBadge + '">' + escHtml(p.status) + '</span></td>'
+            + '<td style="white-space:nowrap">' + fmtOpsDate(p.created_at) + '</td>'
+            + '<td style="white-space:nowrap">'
+          if (p.status === 'pending') {
+            html += '<button class="btn-janitor-approve" data-proposal-id="' + escHtml(p.id) + '" data-action="' + escHtml(p.action) + '" style="margin-right:6px">Approve</button>'
+              + '<button class="btn-janitor-reject" data-proposal-id="' + escHtml(p.id) + '" data-action="' + escHtml(p.action) + '">Reject</button>'
+          } else {
+            html += '\u2014'
+          }
+          html += '</td></tr>'
+        }
+        html += '</tbody></table>'
+      }
+
+      // Section B: Undo Batches
+      html += '<h3 class="ops-section-title">Undo Batches (' + escHtml(batchData.total != null ? batchData.total : 0) + ')</h3>'
+      if (batchData.error) {
+        html += '<div class="ops-banner error">' + escHtml(batchData.error) + '</div>'
+      } else if (!batchData.batches || batchData.batches.length === 0) {
+        html += '<div class="empty-state" style="padding:24px">No undo batches recorded yet.</div>'
+      } else {
+        html += '<table class="admin-table"><thead><tr>'
+          + '<th scope="col">Batch ID</th><th scope="col">State</th><th scope="col">Kind / Mode</th><th scope="col">Mutations (svc / cap / edge)</th><th scope="col">Created</th><th scope="col">Timestamp</th><th scope="col">Actions</th>'
+          + '</tr></thead><tbody>'
+        for (var j = 0; j < batchData.batches.length; j++) {
+          var b = batchData.batches[j]
+          var bBadge = b.state === 'committed' ? 'active' : b.state === 'pending' ? 'pending' : b.state === 'aborted' ? 'rejected' : 'unknown'
+          var mc = b.mutation_counts || {}
+          var stateTs = b.rolled_back_at || b.aborted_at || b.committed_at || null
+          html += '<tr>'
+            + '<td class="ops-mono">' + escHtml(b.batch_id) + (b.abort_reason ? '<div style="color:var(--red);font-size:11px">' + escHtml(b.abort_reason) + '</div>' : '') + '</td>'
+            + '<td><span class="status-badge ' + bBadge + '">' + escHtml(b.state) + '</span></td>'
+            + '<td>' + escHtml(b.kind || '\u2014') + ' / ' + escHtml(b.mode || '\u2014') + '</td>'
+            + '<td class="ops-mono">' + escHtml(mc.services != null ? mc.services : 0) + ' / ' + escHtml(mc.endpoint_capabilities != null ? mc.endpoint_capabilities : 0) + ' / ' + escHtml(mc.fallback_edges != null ? mc.fallback_edges : 0) + '</td>'
+            + '<td style="white-space:nowrap">' + fmtOpsDate(b.created_at) + '</td>'
+            + '<td style="white-space:nowrap">' + fmtOpsDate(stateTs) + '</td>'
+            + '<td>' + (b.state === 'committed' ? '<button class="btn-janitor-rollback" data-batch-id="' + escHtml(b.batch_id) + '">Rollback</button>' : '\u2014') + '</td>'
+            + '</tr>'
+        }
+        html += '</tbody></table>'
+      }
+
+      el.innerHTML = html
+    }
+
+    async function handleJanitorAction(path, confirmMsg, okMsg, btn) {
+      if (!confirm(confirmMsg)) return
+      btn.disabled = true
+      var res = await apiFetch(path, { method: 'POST' })
+      if (!res) { btn.disabled = false; return }
+      var body = await res.json().catch(function() { return {} })
+      if (res.ok) {
+        toast(okMsg, true)
+        loadJanitor()
+      } else {
+        toast(body.error || 'Action failed', false)
+        btn.disabled = false
+      }
+    }
+
+    document.getElementById('panel-janitor').addEventListener('click', function(e) {
+      var refreshBtn = e.target.closest('.btn-ops-refresh')
+      if (refreshBtn) { loadJanitor(); return }
+
+      var approveBtn = e.target.closest('.btn-janitor-approve')
+      if (approveBtn) {
+        var id = approveBtn.dataset.proposalId
+        handleJanitorAction(
+          '/admin/janitor/proposals/' + encodeURIComponent(id) + '/approve',
+          'Approve janitor proposal (' + approveBtn.dataset.action + ')?',
+          'Janitor proposal approved',
+          approveBtn
+        )
+        return
+      }
+
+      var rejectBtn = e.target.closest('.btn-janitor-reject')
+      if (rejectBtn) {
+        var rejId = rejectBtn.dataset.proposalId
+        handleJanitorAction(
+          '/admin/janitor/proposals/' + encodeURIComponent(rejId) + '/reject',
+          'Reject janitor proposal (' + rejectBtn.dataset.action + ')?',
+          'Janitor proposal rejected',
+          rejectBtn
+        )
+        return
+      }
+
+      var rbBtn = e.target.closest('.btn-janitor-rollback')
+      if (rbBtn) {
+        var batchId = rbBtn.dataset.batchId
+        handleJanitorAction(
+          '/admin/janitor/rollback/' + encodeURIComponent(batchId),
+          'Roll back janitor batch ' + batchId + '?',
+          'Janitor batch rolled back',
+          rbBtn
+        )
+        return
+      }
+    })
+
+    document.getElementById('panel-janitor').addEventListener('change', function(e) {
+      if (e.target && e.target.id === 'janitor-proposal-status') {
+        janitorProposalStatus = e.target.value || 'pending'
+        loadJanitor()
       }
     })
 
