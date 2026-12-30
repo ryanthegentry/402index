@@ -1,5 +1,7 @@
 // OpenAPI 3.1 spec for the 402 Index API — served at GET /api/v1/openapi.json
 
+import { VALID_SOURCE, SORT_COLUMNS } from './queries/service-params.js'
+
 export const openapiSpec = {
   openapi: '3.1.0',
   info: {
@@ -21,16 +23,24 @@ export const openapiSpec = {
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP'] }, description: 'Filter by payment protocol' },
           { name: 'category', in: 'query', schema: { type: 'string' }, description: 'Filter by category (prefix match — "crypto" matches "crypto/nft")' },
           { name: 'health', in: 'query', schema: { type: 'string', enum: ['healthy', 'degraded', 'down', 'unknown'] }, description: 'Filter by health status (alias: health_status)' },
-          { name: 'source', in: 'query', schema: { type: 'string', enum: ['bazaar', 'satring', 'l402apps', 'sponge', 'l402directory', 'mpp', 'discovery', 'self-registered'] }, description: 'Filter by data source' },
+          { name: 'health_status', in: 'query', schema: { type: 'string', enum: ['healthy', 'degraded', 'down', 'unknown'] }, description: 'Alias for health (health takes precedence when both are provided)' },
+          { name: 'source', in: 'query', schema: { type: 'string', enum: [...VALID_SOURCE].sort() }, description: 'Filter by data source (matches standalone and merged multi-source rows)' },
+          { name: 'probe_status', in: 'query', schema: { type: 'string', enum: ['probeable', 'unprobeable'] }, description: 'Filter by probe status (probeable or unprobeable)' },
           { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Hybrid semantic + LIKE search (alias: search). When q is present and no explicit sort is specified, results are re-ranked using a 5-tier composite: (A) exact name match, (B) LIKE name, (C) LIKE description, (D) cosine similarity from embeddings, (E) default order. Semantic search requires embeddings to be backfilled. Falls back to LIKE-only if the embedding service is unavailable.' },
+          { name: 'search', in: 'query', schema: { type: 'string' }, description: 'Alias for q (q takes precedence when both are provided)' },
           { name: 'featured', in: 'query', schema: { type: 'boolean' }, description: 'Only return featured services' },
-          { name: 'sort', in: 'query', schema: { type: 'string', enum: ['name', 'price', 'latency', 'uptime', 'reliability'] }, description: 'Sort field' },
+          { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'payment_asset', in: 'query', schema: { type: 'string' }, description: 'Filter by payment asset (e.g. BTC, USDC)' },
+          { name: 'sort', in: 'query', schema: { type: 'string', enum: Object.keys(SORT_COLUMNS) }, description: 'Sort field' },
           { name: 'order', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'] }, description: 'Sort order' },
           { name: 'payment_valid', in: 'query', schema: { type: 'boolean' }, description: 'Filter by verified paywall validity across protocols (x402: x402_payment_valid=1; L402 and MPP: health_status=healthy)' },
           { name: 'verified', in: 'query', schema: { type: 'boolean' }, description: 'Only services whose 402 challenge parsed (x402: valid payment headers, L402/MPP: healthy). This is not proof a payment settles. Domain-verified services ranked first. Recommended for agents making payment decisions.' },
+          { name: 'l402_compliant', in: 'query', schema: { type: 'boolean' }, description: 'Filter L402 endpoints by spec-compliant macaroon format (true: v2_tlv/v1_binary; false: v0_text/json/unknown)' },
           { name: 'l402_format', in: 'query', schema: { type: 'string', enum: ['v2_tlv', 'v1_binary', 'v0_text', 'json', 'unknown'] }, description: 'Filter L402 endpoints by macaroon token format' },
           { name: 'lnget_compatible', in: 'query', schema: { type: 'boolean' }, description: 'Filter L402 endpoints by lnget client compatibility' },
           { name: 'exclude_templates', in: 'query', schema: { type: 'boolean' }, description: 'Exclude template, demo, and template-cluster endpoints from results' },
+          { name: 'quarantined', in: 'query', schema: { type: 'boolean' }, description: 'Include services on quarantined hosts when true' },
+          { name: 'l402', in: 'query', schema: { type: 'string', enum: ['require'] }, description: 'Set to "require" to immediately request an L402 payment challenge instead of using the free tier' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Results per page' },
           { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0 }, description: 'Pagination offset' },
         ],
@@ -57,6 +67,18 @@ export const openapiSpec = {
               },
             } } },
           },
+          '400': {
+            description: 'Unsupported query parameter(s)',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              required: ['error', 'unsupported_params', 'supported_params'],
+              properties: {
+                error: { type: 'string' },
+                unsupported_params: { type: 'array', items: { type: 'string' } },
+                supported_params: { type: 'array', items: { type: 'string' } },
+              },
+            } } },
+          },
           '402': {
             description: 'L402 payment required (rate limit exceeded). The WWW-Authenticate header contains a Lightning invoice.',
             headers: {
@@ -73,7 +95,7 @@ export const openapiSpec = {
         operationId: 'getService',
         tags: ['Services'],
         parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Full service UUID (prefixes are not supported)' },
         ],
         responses: {
           '200': {
@@ -107,7 +129,7 @@ export const openapiSpec = {
         operationId: 'editService',
         tags: ['Domain Verification'],
         parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Full service UUID (prefixes are not supported)' },
         ],
         requestBody: {
           required: true,
@@ -143,7 +165,7 @@ export const openapiSpec = {
         operationId: 'deleteService',
         tags: ['Domain Verification'],
         parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Full service UUID (prefixes are not supported)' },
         ],
         requestBody: {
           required: true,

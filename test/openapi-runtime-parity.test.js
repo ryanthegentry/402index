@@ -362,4 +362,19 @@ describe('OpenAPI runtime schema parity', () => {
       '/api/v1/digest aggregators.sources[0] keys drifted from OpenAPI schema',
     )
   })
+
+  it('GET /api/v1/services 400 response matches OpenAPI 400 schema', async () => {
+    const res = await fetch(`${API}/api/v1/services?provider=foo`)
+    assert.equal(res.status, 400)
+    const body = await res.json()
+
+    const resp400 = spec.paths['/api/v1/services']?.get?.responses?.['400']
+    assert.ok(resp400, 'OpenAPI spec must document 400 response on GET /api/v1/services')
+    const schema400 = resp400.content['application/json'].schema
+    assert.deepEqual(
+      sortedKeys(body),
+      sortedKeys(schema400.properties),
+      '/api/v1/services 400 runtime keys drifted from OpenAPI schema',
+    )
+  })
 })

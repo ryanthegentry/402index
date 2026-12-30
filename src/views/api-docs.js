@@ -1,5 +1,8 @@
 import { layout } from './layout.js'
 import { escapeHtml } from './helpers.js'
+import { VALID_SOURCE } from '../queries/service-params.js'
+
+const VALID_SOURCE_HTML = [...VALID_SOURCE].sort().map(s => `<code>${s}</code>`).join(', ')
 
 export function apiDocsPage() {
   return layout('API Documentation', `
@@ -32,20 +35,26 @@ export function apiDocsPage() {
               <tr><th scope="col">Parameter</th><th scope="col">Type</th><th scope="col">Description</th></tr>
             </thead>
             <tbody>
-              <tr><td>protocol</td><td>string</td><td>Filter by protocol: <code>l402</code> or <code>x402</code></td></tr>
+              <tr><td>protocol</td><td>string</td><td>Filter by protocol: <code>L402</code>, <code>x402</code>, or <code>MPP</code></td></tr>
               <tr><td>category</td><td>string</td><td>Filter by category (prefix match — <code>crypto</code> matches <code>crypto/nft</code>)</td></tr>
               <tr><td>health</td><td>string</td><td>Filter by health: <code>healthy</code>, <code>degraded</code>, <code>down</code>, <code>unknown</code> (alias: <code>health_status</code>)</td></tr>
-              <tr><td>source</td><td>string</td><td>Filter by source: <code>bazaar</code>, <code>satring</code>, <code>l402apps</code>, <code>sponge</code>, <code>well-known</code>, <code>exclusive</code>, <code>self-registered</code>, <code>discovery</code></td></tr>
+              <tr><td>health_status</td><td>string</td><td>Alias for <code>health</code> (<code>health</code> takes precedence when both are provided)</td></tr>
+              <tr><td>source</td><td>string</td><td>Filter by source: ${VALID_SOURCE_HTML}</td></tr>
               <tr><td>probe_status</td><td>string</td><td>Filter by probe status: <code>probeable</code> or <code>unprobeable</code>. Unprobeable services have gateways that validate request parameters before presenting payment challenges, so generic health probes cannot elicit a 402.</td></tr>
               <tr><td>featured</td><td>boolean</td><td>Only featured services: <code>true</code></td></tr>
               <tr><td>q</td><td>string</td><td>Hybrid semantic + LIKE search (alias: <code>search</code>; see below)</td></tr>
+              <tr><td>search</td><td>string</td><td>Alias for <code>q</code> (<code>q</code> takes precedence when both are provided)</td></tr>
               <tr><td>max_price_usd</td><td>number</td><td>Maximum price in USD</td></tr>
               <tr><td>payment_asset</td><td>string</td><td>Filter by payment asset (e.g. <code>BTC</code>, <code>USDC</code>)</td></tr>
               <tr><td>payment_valid</td><td>boolean</td><td>Filter by verified paywall validity (<code>true</code>/<code>false</code>): x402 with valid payment requirements, or healthy L402/MPP paywalls</td></tr>
               <tr><td>verified</td><td>boolean</td><td>Only services whose 402 header parsed (not proof a payment settles). x402: valid payment headers. L402/MPP: healthy endpoint. Domain-verified services ranked first. Recommended for agents. Example: <code>?verified=true</code></td></tr>
+              <tr><td>l402_compliant</td><td>boolean</td><td>Filter L402 endpoints by spec-compliant macaroon format: <code>true</code> (<code>v2_tlv</code>/<code>v1_binary</code>) or <code>false</code> (<code>v0_text</code>/<code>json</code>/<code>unknown</code>)</td></tr>
               <tr><td>l402_format</td><td>string</td><td>Filter L402 endpoints by macaroon format: <code>v2_tlv</code>, <code>v1_binary</code>, <code>v0_text</code>, <code>json</code>, <code>unknown</code></td></tr>
               <tr><td>lnget_compatible</td><td>boolean</td><td>Filter L402 endpoints by <code>lnget</code> client compatibility: <code>true</code> or <code>false</code></td></tr>
-              <tr><td>sort</td><td>string</td><td>Sort by: <code>name</code>, <code>price</code>, <code>latency</code>, <code>uptime</code>, <code>reliability</code></td></tr>
+              <tr><td>exclude_templates</td><td>boolean</td><td>Exclude template, demo, and template-cluster endpoints: <code>true</code></td></tr>
+              <tr><td>quarantined</td><td>boolean</td><td>Include services on quarantined hosts: <code>true</code></td></tr>
+              <tr><td>l402</td><td>string</td><td>Set to <code>require</code> to immediately request an L402 payment challenge instead of using the free tier</td></tr>
+              <tr><td>sort</td><td>string</td><td>Sort by: <code>name</code>, <code>price</code>, <code>latency</code>, <code>uptime</code>, <code>reliability</code>, <code>registered_at</code></td></tr>
               <tr><td>order</td><td>string</td><td>Sort order: <code>asc</code> or <code>desc</code></td></tr>
               <tr><td>limit</td><td>integer</td><td>Results per page (default 50, max 200)</td></tr>
               <tr><td>offset</td><td>integer</td><td>Pagination offset</td></tr>
@@ -77,6 +86,17 @@ export function apiDocsPage() {
           <p>If the embedding service is unavailable, results fall back to LIKE-only and the response includes an <code>X-402index-Search-Degraded</code> header with a reason code: <code>no-api-key</code>, <code>embed-timeout</code>, <code>embed-error</code>, <code>circuit-open</code>, <code>vec-deadline</code>, or <code>vec-unavailable</code>.</p>
 
           <div class="example-block"><button class="copy-btn" onclick="copyExample(this)">Copy</button>GET /api/v1/services?protocol=l402&amp;health=healthy</div>
+          <p style="margin-top:12px"><strong>Response codes:</strong></p>
+          <table class="params-table">
+            <thead>
+              <tr><th scope="col">Status</th><th scope="col">Meaning</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>200</code></td><td>Paginated list of services matching the filters.</td></tr>
+              <tr><td><code>400</code></td><td>Unsupported query parameter(s). Returns <code>error</code>, <code>unsupported_params</code>, and <code>supported_params</code>.</td></tr>
+              <tr><td><code>402</code></td><td>L402 payment required (free tier rate limit exceeded or L402 challenge requested). Returns a Lightning invoice in the <code>WWW-Authenticate</code> header.</td></tr>
+            </tbody>
+          </table>
         </div>
 
         <div class="endpoint">
@@ -84,8 +104,8 @@ export function apiDocsPage() {
             <span class="endpoint-method">GET</span>
             <span class="endpoint-path">/api/v1/services/:id</span>
           </div>
-          <p>Get full details for a single service, including recent health check history and <code>related_services</code> (other protocol listings for the same URL with their health, pricing, and reliability data).</p>
-          <div class="example-block"><button class="copy-btn" onclick="copyExample(this)">Copy</button>GET /api/v1/services/1</div>
+          <p>Get full details for a single service, including recent health check history and <code>related_services</code> (other protocol listings for the same URL with their health, pricing, and reliability data). Expects a full service UUID (prefixes are not supported).</p>
+          <div class="example-block"><button class="copy-btn" onclick="copyExample(this)">Copy</button>GET /api/v1/services/550e8400-e29b-41d4-a716-446655440000</div>
         </div>
 
         <div class="endpoint">
@@ -266,7 +286,7 @@ export function apiDocsPage() {
         <div class="response-sample">${escapeHtml(JSON.stringify({
           services: [
             {
-              id: 1,
+              id: '550e8400-e29b-41d4-a716-446655440000',
               name: 'Example Weather API',
               description: 'Real-time weather data from NOAA',
               url: 'https://api.example.com/weather',

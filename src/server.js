@@ -7,6 +7,7 @@ import { verifyL402 } from './middleware/l402.js'
 import { freeLimiter, l402Limiter, digestLimiter, queryRateLimiterMin, queryRateLimiterHour } from './middleware/rate-limit.js'
 import { adminAuth, digestAuth } from './middleware/admin-auth.js'
 import apiRoutes from './routes/api.js'
+import { validateServicesQueryParams } from './routes/api/services.js'
 import v2Routes from './routes/api/v2.js'
 import pageRoutes from './routes/pages.js'
 import { startScheduler, shutdown } from './scheduler.js'
@@ -87,7 +88,7 @@ app.use('/api/v1/claim', express.json({ limit: '10kb' }), claimLimiter)
 
 // Rate-limited API routes: services, services/:id, categories, export
 // express.json() included for PATCH /api/v1/services/:id (domain-verified edits)
-app.use('/api/v1/services', express.json({ limit: '10kb' }), verifyL402, queryRateLimiterMin, queryRateLimiterHour, freeLimiter, l402Limiter)
+app.use('/api/v1/services', express.json({ limit: '10kb' }), verifyL402, freeLimiter, l402Limiter, validateServicesQueryParams, queryRateLimiterMin, queryRateLimiterHour)
 app.use('/api/v1/categories', verifyL402, freeLimiter, l402Limiter)
 app.use('/api/v1/capabilities', verifyL402, freeLimiter, l402Limiter)
 app.use('/api/v1/export.csv', verifyL402, freeLimiter, l402Limiter)

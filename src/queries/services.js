@@ -2,6 +2,20 @@ import { SQLITE_VEC_AVAILABLE } from '../db.js'
 import { ACTIVE, LISTED } from '../services/visibility.js'
 import { isGraphSearchEnabled, computeSupplyTier } from '../graph/sync.js'
 import { queryGraphServiceRanking, fetchSqliteCapabilities, scalarParam } from './graph-search.js'
+import {
+  VALID_SOURCE,
+  SORT_COLUMNS,
+  SUPPORTED_SERVICE_QUERY_PARAMS,
+  findUnsupportedServiceQueryParams,
+  pickPublicServiceFilters,
+} from './service-params.js'
+
+export {
+  VALID_SOURCE,
+  SUPPORTED_SERVICE_QUERY_PARAMS,
+  findUnsupportedServiceQueryParams,
+  pickPublicServiceFilters,
+}
 
 // Replicates SQLite's default NOCASE collation: folds only ASCII A-Z → a-z.
 // Non-ASCII characters (accented letters, etc.) are left untouched, matching
@@ -14,10 +28,8 @@ const asciiLower = (s) => s.replace(/[A-Z]/g, c => c.toLowerCase())
 // something has changed, not that the index is inherently too slow.
 const VEC_SCAN_BUDGET_MS = 500
 
-const SORT_COLUMNS = { name: 'name', price: 'price_usd', latency: 'latency_p50_ms', uptime: 'uptime_30d', reliability: 'reliability_score', registered_at: 'registered_at' }
 const VALID_HEALTH = new Set(['healthy', 'degraded', 'down', 'unknown'])
 const VALID_PROBE_STATUS = new Set(['probeable', 'unprobeable'])
-const VALID_SOURCE = new Set(['bazaar', 'satring', 'exclusive', 'l402apps', 'self-registered', 'sponge', 'well-known', 'discovery'])
 
 const RELATED_PROTOCOLS_SQL = `(SELECT CASE WHEN COUNT(*) = 0 THEN '[]' ELSE json_group_array(s2.protocol) END FROM services s2 WHERE s2.url = services.url AND s2.id != services.id AND (s2.status = 'active' OR s2.status IS NULL) AND (s2.provider_deleted = 0 OR s2.provider_deleted IS NULL)) as related_protocols`
 
@@ -231,7 +243,9 @@ export function buildServiceQuery(opts = {}) {
     params.health = health
   }
   if (source && VALID_SOURCE.has(source)) {
-    conditions.push('source = @source')
+    conditions.push(
+      "services.source IN (WITH RECURSIVE _ds(source) AS (SELECT MIN(source) FROM services UNION ALL SELECT (SELECT MIN(source) FROM services WHERE services.source > _ds.source) FROM _ds WHERE _ds.source IS NOT NULL) SELECT source FROM _ds WHERE source = @source OR instr(',' || source || ',', ',' || @source || ',') > 0)"
+    )
     params.source = source
   }
   if (probe_status && VALID_PROBE_STATUS.has(probe_status)) {

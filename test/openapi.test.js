@@ -358,3 +358,65 @@ describe('OpenAPI route — cache headers', async () => {
     assert.ok(docsRouteSource.includes('86400'), 'Missing 86400 max-age for openapi.json route')
   })
 })
+
+// ─── Issue #336: Services query validation, source enum, UUID docs parity ───
+
+describe('OpenAPI & api-docs parity for GET /api/v1/services and UUID IDs (#336)', async () => {
+  const { openapiSpec } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+  const { SUPPORTED_SERVICE_QUERY_PARAMS, VALID_SOURCE } = await import('../src/queries/service-params.js')
+
+  it('GET /api/v1/services documents exactly all 23 supported query params', () => {
+    const paramNames = openapiSpec.paths['/api/v1/services'].get.parameters.map(p => p.name).sort()
+    assert.deepEqual(paramNames, [...SUPPORTED_SERVICE_QUERY_PARAMS].sort())
+  })
+
+  it('GET /api/v1/services source enum equals VALID_SOURCE and sort enum includes registered_at', () => {
+    const params = openapiSpec.paths['/api/v1/services'].get.parameters
+    const sourceParam = params.find(p => p.name === 'source')
+    assert.deepEqual(sourceParam.schema.enum, [...VALID_SOURCE].sort())
+
+    const sortParam = params.find(p => p.name === 'sort')
+    assert.ok(sortParam.schema.enum.includes('registered_at'), 'sort enum must include registered_at')
+  })
+
+  it('GET /api/v1/services documents structured 400 response', () => {
+    const resp400 = openapiSpec.paths['/api/v1/services'].get.responses['400']
+    assert.ok(resp400, 'GET /api/v1/services must document 400 response')
+    const props = resp400.content?.['application/json']?.schema?.properties
+    assert.deepEqual(Object.keys(props || {}).sort(), ['error', 'supported_params', 'unsupported_params'])
+  })
+
+  it('/api/v1/services/{id} (get, patch, delete) documents full UUID requirement', () => {
+    const pathSpec = openapiSpec.paths['/api/v1/services/{id}']
+    for (const method of ['get', 'patch', 'delete']) {
+      const idParam = pathSpec[method].parameters.find(p => p.name === 'id' && p.in === 'path')
+      assert.ok(idParam, `Missing id path param on ${method.toUpperCase()} /api/v1/services/{id}`)
+      assert.match(idParam.description, /uuid/i, `${method.toUpperCase()} /api/v1/services/{id} id description should mention full UUID`)
+    }
+  })
+
+  it('apiDocsPage documents 400, all 13 VALID_SOURCE values, MPP, and full UUID examples', () => {
+    const html = apiDocsPage()
+    const servicesStart = html.indexOf('/api/v1/services</span>')
+    const detailStart = html.indexOf('/api/v1/services/:id</span>')
+    assert.ok(servicesStart !== -1 && detailStart !== -1, 'Expected services and services/:id sections in api-docs')
+
+    const servicesSection = html.slice(servicesStart, detailStart)
+    assert.ok(servicesSection.includes('MPP'), 'services section should mention MPP protocol')
+    assert.ok(servicesSection.includes('<code>400</code>'), 'services section should document 400 response code')
+    assert.ok(servicesSection.includes('registered_at'), 'services section should document registered_at sort')
+    for (const src of VALID_SOURCE) {
+      assert.ok(servicesSection.includes(`<code>${src}</code>`), `services section missing source: ${src}`)
+    }
+    for (const param of ['l402_compliant', 'exclude_templates', 'quarantined', 'l402', 'search', 'health_status']) {
+      assert.ok(servicesSection.includes(param), `services section missing param: ${param}`)
+    }
+
+    const categoriesStart = html.indexOf('/api/v1/categories</span>', detailStart)
+    const detailSection = html.slice(detailStart, categoriesStart)
+    assert.match(detailSection, /uuid/i, 'services/:id section should document full UUID requirement')
+    assert.ok(!html.includes('GET /api/v1/services/1'), 'api-docs must not use integer ID example GET /api/v1/services/1')
+    assert.ok(!html.includes('&quot;id&quot;: 1,'), 'api-docs response sample must not use integer id: 1')
+  })
+})
