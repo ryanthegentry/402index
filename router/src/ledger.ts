@@ -33,6 +33,7 @@ export interface DeliveryOutcome {
   latencyMs?: number;
   failureReason?: string;
   stageTimings?: Record<string, number>;
+  upstreamPaymentProof?: string | null;
 }
 
 export interface LedgerSummary {
@@ -87,6 +88,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
         failure_reason = @failureReason,
         latency_ms = @latencyMs,
         stage_timings = @stageTimings,
+        upstream_payment_proof = COALESCE(@upstreamPaymentProof, upstream_payment_proof),
         resolved_at = @resolvedAt,
         resolution_seq = (SELECT COALESCE(MAX(resolution_seq), 0) + 1 FROM spend_ledger)
     WHERE id = @id
@@ -118,6 +120,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
       failureReason: outcome.failureReason ?? null,
       latencyMs: outcome.latencyMs ?? null,
       stageTimings: outcome.stageTimings ? JSON.stringify(outcome.stageTimings) : null,
+      upstreamPaymentProof: outcome.upstreamPaymentProof ?? null,
       resolvedAt
     });
     if (!receiptStore) return null;

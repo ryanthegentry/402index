@@ -99,9 +99,12 @@ export interface RouterConfig {
   backup: BackupConfig;
   // Optional Privy server-wallet signer configuration (Base + Tempo)
   privy: PrivyConfig;
+  // Tempo Mainnet JSON-RPC endpoint (default https://rpc.tempo.xyz)
+  tempoRpcUrl: string;
 }
 
 const DEFAULT_INDEX_API_BASE = 'https://402index.io/api/v1';
+export const DEFAULT_TEMPO_RPC_URL = 'https://rpc.tempo.xyz';
 const DEFAULT_MAX_DAILY_REFUND_COUNT = 10;
 const DEFAULT_MAX_DAILY_REFUND_USD = 25;
 const DEFAULT_RESERVATION_TTL_MS = 300_000;
@@ -162,20 +165,28 @@ function parseStrictPositiveUsd(
   return n;
 }
 
-function parseIndexApiBase(raw: string | undefined): string {
+function parseHttpUrl(raw: string | undefined, envName: string, defaultValue: string): string {
   const trimmed = (raw ?? '').trim();
-  if (!trimmed) return DEFAULT_INDEX_API_BASE;
+  if (!trimmed) return defaultValue;
   const cleaned = trimmed.replace(/\/+$/, '');
   let parsed: URL;
   try {
     parsed = new URL(cleaned);
   } catch {
-    throw new Error(`ROUTER_INDEX_API_BASE must be a valid http(s) URL (got "${trimmed}")`);
+    throw new Error(`${envName} must be a valid http(s) URL (got "${trimmed}")`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`ROUTER_INDEX_API_BASE must use http: or https: scheme (got "${parsed.protocol}")`);
+    throw new Error(`${envName} must use http: or https: scheme (got "${parsed.protocol}")`);
   }
   return cleaned;
+}
+
+function parseIndexApiBase(raw: string | undefined): string {
+  return parseHttpUrl(raw, 'ROUTER_INDEX_API_BASE', DEFAULT_INDEX_API_BASE);
+}
+
+function parseTempoRpcUrl(raw: string | undefined): string {
+  return parseHttpUrl(raw, 'TEMPO_RPC_URL', DEFAULT_TEMPO_RPC_URL);
 }
 
 export function loadPrivyConfig(env: NodeJS.ProcessEnv = process.env): PrivyConfig {
@@ -312,6 +323,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     receiptsEnabled,
     receiptSigningKey,
     backup,
-    privy
+    privy,
+    tempoRpcUrl: parseTempoRpcUrl(env.TEMPO_RPC_URL)
   };
 }

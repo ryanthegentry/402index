@@ -10,6 +10,9 @@ import { authContext, isCredentialRevoked, type AuthPrincipal } from '../auth.js
 import { SqliteSpendCapStore, type SpendCapStore } from '../spend-caps.js';
 import { SettlementError, type AdapterRegistry, type PaymentRequest, type Settlement } from '../settlement/index.js';
 import type { Route, RouteQuote, UpstreamRequest } from '../routes/index.js';
+import { probeDirect402, type DirectProbeResult } from '../routes/safe-direct-fetch.js';
+import { extractX402SettlementTxHash } from '../challenge-x402.js';
+import { extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
 import type { Registration } from '../registration.js';
@@ -114,7 +117,11 @@ interface JobMaterial {
   network: string;
   asset: string;
   amount: string;
+  amountSats: number | null;
   amountUsd: number | null;
+  payTo: string | null;
+  expiresAt: number | null;
+  maxUsd: number;
   quotedSats: number;
   chargedUsd: number;
   btcUsd: number;
@@ -352,7 +359,10 @@ async function prepareJob(
   const stages: Record<string, number> = {};
   let t = Date.now();
   const btcUsd = await deps.btcUsd();
-  const realFloors = deps.registry.all().filter((a) => a.movesRealFunds).map((a) => a.minSats);
+  const realFloors = deps.registry
+    .all()
+    .filter((a) => a.movesRealFunds && a.rails.includes('l402'))
+    .map((a) => a.minSats);
   const directOnly = deps.routes.length > 0 && deps.routes.every((r) => r.name === 'direct-l402');
   const effectiveMaxPriceUsd =
     limits.maxUsdPerRun !== null && limits.maxUsdPerRun !== undefined
@@ -391,7 +401,16 @@ async function prepareJob(
 
   const failures: string[] = [];
   const isStructuredParamsMode = args.input === undefined;
-  for (const candidate of candidates.slice(0, MAX_DEAD_CANDIDATES)) {
+  const routableCandidates = candidates.filter((candidate) =>
+    deps.routes.some((r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name))
+  );
+  if (routableCandidates.length === 0) {
+    return {
+      ok: false,
+      error: `ALL_CANDIDATES_FAILED after 0: no configured route supports any matching candidate`
+    };
+  }
+  for (const candidate of routableCandidates.slice(0, MAX_DEAD_CANDIDATES)) {
     let upstream: UpstreamRequest;
     const isZeroCogs = candidate.resaleTier?.toLowerCase() === 'zero_cogs_public';
     if (isZeroCogs) {
@@ -420,13 +439,29 @@ async function prepareJob(
         throw err;
       }
     }
+    // Single-probe memoization per (candidate, upstream) so dual-protocol direct
+    // routes (direct-x402, direct-mpp, direct-l402) never double-probe POST upstreams.
+    let directProbePromise: Promise<DirectProbeResult> | null = null;
+    const directProbe = (): Promise<DirectProbeResult> => {
+      if (!directProbePromise) {
+        directProbePromise = probeDirect402(upstream, {
+          fetchImpl: deps.fetchImpl,
+          resolveDns: deps.resolveDns
+        });
+      }
+      return directProbePromise;
+    };
     for (const route of deps.routes.filter(
       (r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name)
     )) {
       let quote: RouteQuote;
       t = Date.now();
       try {
-        quote = await route.quote(candidate, upstream, { fetchImpl: deps.fetchImpl });
+        quote = await route.quote(candidate, upstream, {
+          fetchImpl: deps.fetchImpl,
+          directProbe,
+          nowMs: () => currentNowMs(deps)
+        });
       } catch (err) {
         failures.push(`${candidate.url} via ${route.name}: ${(err as Error).message}`);
         continue; // a dead or drifted route is stale data, not a bug — next route
@@ -436,10 +471,14 @@ async function prepareJob(
       const pr = quote.paymentRequest;
       const adapter = deps.registry.select(pr);
       if (!adapter) {
-        failures.push(`${candidate.url} via ${route.name}: firm quote ${pr.amountSats} sats is under the settlement floor (no adapter can settle it)`);
+        failures.push(
+          pr.amountSats !== null
+            ? `${candidate.url} via ${route.name}: firm quote ${pr.amountSats} sats is under the settlement floor (no adapter can settle it)`
+            : `${candidate.url} via ${route.name}: no funded settlement adapter configured for rail ${pr.rail}`
+        );
         continue;
       }
-      if (!adapter.movesRealFunds && pr.rail !== 'reseller' && deps.config.settlementAdapter !== 'mock') {
+      if (!adapter.movesRealFunds && pr.rail !== 'reseller' && adapter.name !== 'mock') {
         failures.push(`${candidate.url} via ${route.name}: rail ${pr.rail} is designed but unfunded`);
         continue;
       }
@@ -488,7 +527,11 @@ async function prepareJob(
           network: pr.network,
           asset: pr.asset,
           amount: pr.amount,
+          amountSats: pr.amountSats,
           amountUsd: pr.amountUsd ?? null,
+          payTo: pr.payTo ?? null,
+          expiresAt: pr.expiresAt ?? null,
+          maxUsd: effectiveMaxPriceUsd,
           quotedSats: pr.amountSats ?? 0,
           quoteUsd,
           chargedUsd,
@@ -658,8 +701,8 @@ async function handleColdCall(
            (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
             route, rail, network, btc_usd, stage_timings,
             vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
-            asset, amount, amount_usd, headers_json, wrapper_params_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -673,6 +716,8 @@ async function handleColdCall(
         m.asset,
         m.amount,
         m.amountUsd,
+        m.payTo,
+        m.expiresAt,
         m.headers ? JSON.stringify(m.headers) : null,
         m.wrapperParams ? JSON.stringify(m.wrapperParams) : null
       );
@@ -787,7 +832,7 @@ async function handleRetry(
       `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
               route, rail, network, btc_usd, stage_timings, created_at,
               vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
-              asset, amount, amount_usd, headers_json, wrapper_params_json
+              asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -800,6 +845,7 @@ async function handleRetry(
         candidate_capabilities: string | null; candidate_supply_tier: string | null;
         tool_schema_hash: string | null;
         asset: string | null; amount: string | null; amount_usd: number | null;
+        pay_to: string | null; expires_at: number | null;
         headers_json: string | null; wrapper_params_json: string | null;
       }
     | undefined;
@@ -875,6 +921,12 @@ async function handleRetry(
       supplyTier: boundTier ?? null
     });
 
+  const effectiveRail = job.rail ?? 'l402';
+  const effectiveMaxPriceUsd =
+    limits.maxUsdPerRun !== null && limits.maxUsdPerRun !== undefined
+      ? Math.min(args.max_price_usd, limits.maxUsdPerRun)
+      : args.max_price_usd;
+
   return executeJob(
     deps,
     {
@@ -882,11 +934,15 @@ async function handleRetry(
       serviceId: payload.serviceId,
       upstream: payload.upstream,
       route: effectiveRoute,
-      rail: job.rail ?? 'l402',
+      rail: effectiveRail,
       network: job.network ?? 'lightning',
       asset: job.asset ?? 'BTC',
       amount: job.amount ?? String(payload.quotedSats),
+      amountSats: effectiveRail === 'x402' || effectiveRail === 'mpp' ? null : payload.quotedSats,
       amountUsd: job.amount_usd ?? null,
+      payTo: job.pay_to ?? null,
+      expiresAt: typeof job.expires_at === 'number' && Number.isFinite(job.expires_at) ? job.expires_at : null,
+      maxUsd: effectiveMaxPriceUsd,
       quotedSats: payload.quotedSats,
       chargedUsd: payload.quotedUsd,
       btcUsd: job.btc_usd ?? 0,
@@ -954,12 +1010,12 @@ async function executeJob(
       network: m.network,
       asset: m.asset || 'BTC',
       amount: m.amount || String(m.quotedSats),
-      amountSats: m.quotedSats,
+      amountSats: m.amountSats,
       amountUsd: m.amountUsd ?? null,
-      payTo: null,
+      payTo: m.payTo,
       credential: m.credential,
       raw: m.invoiceRaw,
-      expiresAt: null
+      expiresAt: m.expiresAt
     };
     const adapter = deps.registry.select(pr);
     if (!adapter) {
@@ -986,7 +1042,11 @@ async function executeJob(
     let settlement: Settlement;
     let t = Date.now();
     try {
-      settlement = await adapter.pay(pr, { maxSats: deps.config.maxSatsPerJob });
+      settlement = await adapter.pay(pr, {
+        maxSats: deps.config.maxSatsPerJob,
+        maxUsd: m.maxUsd,
+        nowMs: currentNowMs(deps)
+      });
     } catch (err) {
       const detail = err instanceof SettlementError ? `${err.code}: ${err.message}` : (err as Error).message;
       return await abortBeforeSettlement(`SETTLEMENT_FAILED (${detail}) — hold voided, you were charged $0.`);
@@ -994,7 +1054,16 @@ async function executeJob(
     m.stageTimings.settle_ms = Date.now() - t;
 
     // first ledger write: the money has left the wallet (or a zero-COGS reseller
-    // delivery is underway and must emit a #439 Merkle receipt), outcome unknown
+    // delivery is underway and must emit a #439 Merkle receipt), outcome unknown.
+    // Never write raw x402/MPP signed authorization credentials into upstream_payment_proof;
+    // only validated on-chain tx hashes (push-mode settlement.txHash or post-redeem receipt headers).
+    const initialPaymentProof =
+      m.rail === 'x402' || m.rail === 'mpp'
+        ? settlement.txHash
+          ? deriveUpstreamPaymentProof({ proof: settlement.txHash, proofKind: 'txhash' })
+          : null
+        : deriveUpstreamPaymentProof(settlement);
+
     let ledgerId: number | null = null;
     if (adapter.movesRealFunds || pr.rail === 'reseller') {
       ledgerId = deps.ledger.recordSettlement({
@@ -1013,16 +1082,17 @@ async function executeJob(
         btcUsd: m.btcUsd,
         paymentIntent: m.paymentIntentId,
         jobNonce: null,
-        upstreamPaymentProof: deriveUpstreamPaymentProof(settlement),
+        upstreamPaymentProof: initialPaymentProof,
         toolSchemaHash: m.toolSchemaHash
       });
     }
 
     // Paid L402 credentials are bearer assets — persist BEFORE redeeming so a
-    // failed delivery never destroys an asset we bought. Zero-COGS reseller calls
-    // hold no bearer credential and must NEVER enter paid_credentials.
+    // failed delivery never destroys an asset we bought. Restrict strictly to
+    // m.rail === 'l402' so recovery.ts never replays x402/MPP authorizations or
+    // zero-COGS reseller slugs after voiding Stripe holds.
     let credentialId: number | null = null;
-    if (m.rail !== 'reseller') {
+    if (m.rail === 'l402') {
       credentialId = deps.credentials.record({
         ledgerId,
         serviceId: m.serviceId,
@@ -1042,6 +1112,7 @@ async function executeJob(
     let text: string | undefined;
     let failure: string | undefined;
     let degradeCandidate = true;
+    let postRedeemProof: string | null = null;
     t = Date.now();
     if (!route) {
       failure = `route "${m.route}" is not configured`;
@@ -1059,6 +1130,17 @@ async function executeJob(
           { proof: settlement.proof },
           { timeoutMs: deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS, fetchImpl: deps.fetchImpl }
         );
+        if (m.rail === 'x402') {
+          const txHash = extractX402SettlementTxHash(upstreamRes.headers);
+          if (txHash) {
+            postRedeemProof = deriveUpstreamPaymentProof({ proof: txHash, proofKind: 'txhash' });
+          }
+        } else if (m.rail === 'mpp') {
+          const txHash = extractMppReceiptTxHash(upstreamRes.headers);
+          if (txHash) {
+            postRedeemProof = deriveUpstreamPaymentProof({ proof: txHash, proofKind: 'txhash' });
+          }
+        }
         if (!upstreamRes.ok) {
           failure = `upstream returned ${upstreamRes.status}`;
         } else {
@@ -1093,7 +1175,8 @@ async function executeJob(
           delivered: false,
           latencyMs: Date.now() - started,
           failureReason: failure,
-          stageTimings: m.stageTimings
+          stageTimings: m.stageTimings,
+          upstreamPaymentProof: postRedeemProof
         });
       }
       if (credentialId !== null) {
@@ -1144,7 +1227,8 @@ async function executeJob(
       receiptSummary = deps.ledger.recordDelivery(ledgerId, {
         delivered: true,
         latencyMs: Date.now() - started,
-        stageTimings: m.stageTimings
+        stageTimings: m.stageTimings,
+        upstreamPaymentProof: postRedeemProof
       });
     }
     if (credentialId !== null) {

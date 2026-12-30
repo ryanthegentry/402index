@@ -1,7 +1,8 @@
 import { PrivyClient, type AuthorizationContext } from '@privy-io/node';
 import { createViemAccount, type CreateViemAccountInput } from '@privy-io/node/viem';
-import { getAddress as checksumAddress, isAddress } from 'viem';
+import { getAddress as checksumAddress, isAddress, keccak256, parseSignature } from 'viem';
 import type { LocalAccount } from 'viem/accounts';
+import { Transaction as ViemTempoTransaction } from 'viem/tempo';
 import { sanitizeBackupText } from '../backup.js';
 import {
   DEFAULT_PRIVY_SIGNER_TIMEOUT_MS,
@@ -223,11 +224,40 @@ export function createPrivySignerProvider(
       ...baseAccount,
       signMessage: (params) =>
         withTimeout(() => baseAccount.signMessage(params), `Privy signMessage (${rail})`),
-      signTransaction: ((transaction, options) =>
-        withTimeout(
+      signTransaction: ((transaction, options) => {
+        const serializer = options?.serializer;
+        const shouldBridgeTempo =
+          typeof serializer === 'function' &&
+          typeof baseAccount.sign === 'function' &&
+          (rail === 'tempo' ||
+            ViemTempoTransaction.isTempo(
+              transaction as Parameters<typeof ViemTempoTransaction.isTempo>[0]
+            ));
+
+        if (shouldBridgeTempo) {
+          return withTimeout(async () => {
+            const signable = {
+              ...(transaction as Record<string, unknown>),
+              r: undefined,
+              s: undefined,
+              v: undefined,
+              yParity: undefined
+            };
+            const unsignedSerialized = await serializer(
+              signable as Parameters<typeof serializer>[0]
+            );
+            const hash = keccak256(unsignedSerialized);
+            const sigHex = await baseAccount.sign!({ hash });
+            const parsedSig = parseSignature(sigHex);
+            return await serializer(transaction, parsedSig);
+          }, `Privy signTransaction (${rail})`);
+        }
+
+        return withTimeout(
           () => baseAccount.signTransaction(transaction, options),
           `Privy signTransaction (${rail})`
-        )) as LocalAccount['signTransaction'],
+        );
+      }) as LocalAccount['signTransaction'],
       signTypedData: ((params) =>
         withTimeout(
           () => baseAccount.signTypedData(params),
