@@ -850,6 +850,147 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/admin/janitor/rollback/{batchId}': {
+      post: {
+        summary: 'Roll back a committed janitor batch using its applied.json undo log (admin only)',
+        operationId: 'adminJanitorRollback',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'batchId', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,80}$' }, description: 'Committed janitor batch ID' },
+        ],
+        responses: {
+          '200': {
+            description: 'Batch rolled back successfully',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                batch_id: { type: 'string' },
+                restored: {
+                  type: 'object',
+                  properties: {
+                    services: { type: 'integer' },
+                    endpoint_capabilities: { type: 'integer' },
+                    fallback_edges: { type: 'integer' },
+                  },
+                },
+                skipped_protected: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      table: { type: 'string' },
+                      service_id: { type: 'string' },
+                      reason: { type: 'string' },
+                    },
+                  },
+                },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid batchId format' },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '404': { description: 'Undo log not found for batch' },
+          '409': { description: 'Janitor job in progress, batch not committed, or batch already rolled back' },
+          '503': { description: 'Admin auth not configured' },
+        },
+      },
+    },
+
+    '/api/v1/admin/janitor/proposals': {
+      get: {
+        summary: 'List janitor proposals for operator review (admin only)',
+        operationId: 'adminListJanitorProposals',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'status', in: 'query', schema: { type: 'string', enum: ['pending', 'approved', 'rejected', 'all'], default: 'pending' }, description: 'Filter proposals by status' },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Maximum proposals to return (clamped to [1, 200])' },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, default: 0 }, description: 'Pagination offset (clamped >= 0)' },
+        ],
+        responses: {
+          '200': {
+            description: 'Paginated janitor proposals',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                proposals: { type: 'array', items: { $ref: '#/components/schemas/JanitorProposal' } },
+                total: { type: 'integer' },
+                limit: { type: 'integer' },
+                offset: { type: 'integer' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid status filter' },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '503': { description: 'Admin auth not configured' },
+        },
+      },
+    },
+
+    '/api/v1/admin/janitor/proposals/{id}/approve': {
+      post: {
+        summary: 'Approve and apply a pending janitor proposal with an atomic undo log (admin only)',
+        operationId: 'adminApproveJanitorProposal',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Proposal ID' },
+        ],
+        responses: {
+          '200': {
+            description: 'Proposal approved and applied',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                id: { type: 'string' },
+                batch_id: { type: 'string' },
+                action: { type: 'string', enum: ['set_capabilities', 'approve_service', 'reject_service', 'flag_template', 'add_fallback_edge'] },
+                service_id: { type: 'string' },
+                status: { type: 'string', enum: ['approved'] },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid proposal action or payload_json schema' },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '404': { description: 'Proposal not found' },
+          '409': { description: 'Janitor job in progress, proposal not pending, or target service is protected/deleted' },
+          '503': { description: 'Admin auth not configured' },
+        },
+      },
+    },
+
+    '/api/v1/admin/janitor/proposals/{id}/reject': {
+      post: {
+        summary: 'Reject a pending janitor proposal without mutating the target service (admin only)',
+        operationId: 'adminRejectJanitorProposal',
+        tags: ['Admin'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Proposal ID' },
+        ],
+        responses: {
+          '200': {
+            description: 'Proposal rejected',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                id: { type: 'string' },
+                status: { type: 'string', enum: ['rejected'] },
+              },
+            } } },
+          },
+          '401': { description: 'Missing or invalid admin authorization' },
+          '404': { description: 'Proposal not found' },
+          '409': { description: 'Proposal is not pending' },
+          '503': { description: 'Admin auth not configured' },
+        },
+      },
+    },
+
     '/api/v1/digest': {
       get: {
         summary: 'Operational daily digest of directory health, traffic, backups, and aggregators',
@@ -1244,6 +1385,21 @@ export const openapiSpec = {
           backed_off: { type: 'integer' },
           sources: { type: 'array', items: { $ref: '#/components/schemas/AggregatorHealth' } },
           error: { type: ['string', 'null'] },
+        },
+      },
+      JanitorProposal: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          batch_id: { type: 'string' },
+          service_id: { type: 'string' },
+          action: { type: 'string', enum: ['set_capabilities', 'approve_service', 'reject_service', 'flag_template', 'add_fallback_edge'] },
+          payload_json: { type: 'string' },
+          confidence: { type: 'number' },
+          reason: { type: ['string', 'null'] },
+          status: { type: 'string', enum: ['pending', 'approved', 'rejected'] },
+          created_at: { type: 'string' },
+          reviewed_at: { type: ['string', 'null'] },
         },
       },
     },

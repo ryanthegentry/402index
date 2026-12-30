@@ -13,7 +13,20 @@ import {
   runVerify as defaultRunVerify,
   BACKUP_JOB_NAME,
 } from '../../services/backup.js'
-import { isJobRunning } from '../../services/job-lock.js'
+import { runExclusive, isJobRunning } from '../../services/job-lock.js'
+import {
+  JANITOR_JOB_NAME,
+  JanitorError,
+  readJanitorConfig,
+  listProposals,
+  approveProposal,
+  rejectProposal,
+} from '../../ops/janitor.js'
+import {
+  rollbackBatch,
+  isValidBatchId,
+  UndoLogError,
+} from '../../ops/undo-log.js'
 
 const router = Router()
 
@@ -71,6 +84,12 @@ const deleteServiceTxn = db.transaction((id) => {
   db.prepare('DELETE FROM health_checks WHERE service_id = ?').run(id)
   db.prepare('DELETE FROM service_embeddings WHERE service_id = ?').run(id)
   deleteVecEmbedding(id)
+  const hasJanitorProposals = Boolean(db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+  ).get())
+  if (hasJanitorProposals) {
+    db.prepare('DELETE FROM janitor_proposals WHERE service_id = ?').run(id)
+  }
   const result = db.prepare('DELETE FROM services WHERE id = ?').run(id)
   if (result.changes > 0 && svc.url) {
     suppressBazaarUrl(svc.url, 'admin-deleted')
@@ -507,6 +526,101 @@ router.post('/admin/backup/verify', async (_req, res) => {
     if (res.headersSent || res.writableEnded) return
     const error = sanitizeBackupText(err?.message || String(err), process.env)
     res.status(500).json({ ok: false, error })
+  }
+})
+
+// ─── Admin Janitor Rollback & Proposal Review ───────────────────────────────
+
+router.post('/admin/janitor/rollback/:batchId', async (req, res) => {
+  const batchId = req.params.batchId
+  if (!isValidBatchId(batchId)) {
+    return res.status(400).json({ ok: false, error: 'Invalid batchId format' })
+  }
+  if (isJobRunning(JANITOR_JOB_NAME)) {
+    return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+  }
+
+  const config = readJanitorConfig(process.env)
+  try {
+    const result = await runExclusive(
+      JANITOR_JOB_NAME,
+      () => rollbackBatch(batchId, db, { undoDir: config.undoDir, env: process.env }),
+      { database: db }
+    )
+    if (res.headersSent || res.writableEnded) return
+    if (result?.skipped) {
+      return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+    }
+    res.json({
+      ok: true,
+      batch_id: result.batch_id,
+      restored: result.restored,
+      skipped_protected: result.skipped_protected,
+    })
+  } catch (err) {
+    if (res.headersSent || res.writableEnded) return
+    if (err instanceof UndoLogError) {
+      return res.status(err.statusCode).json({ ok: false, error: err.message })
+    }
+    res.status(500).json({ ok: false, error: 'Rollback failed' })
+  }
+})
+
+router.get('/admin/janitor/proposals', (req, res) => {
+  try {
+    const result = listProposals(db, {
+      status: req.query.status,
+      limit: req.query.limit,
+      offset: req.query.offset,
+    })
+    res.json(result)
+  } catch (err) {
+    if (err instanceof JanitorError) {
+      return res.status(err.statusCode).json({ error: err.message })
+    }
+    res.status(500).json({ error: 'Failed to list janitor proposals' })
+  }
+})
+
+router.post('/admin/janitor/proposals/:id/approve', async (req, res) => {
+  if (isJobRunning(JANITOR_JOB_NAME)) {
+    return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+  }
+
+  const config = readJanitorConfig(process.env)
+  try {
+    const result = await runExclusive(
+      JANITOR_JOB_NAME,
+      () => approveProposal(db, req.params.id, {
+        undoDir: config.undoDir,
+        maxFiles: config.undoMaxFiles,
+        env: process.env,
+      }),
+      { database: db }
+    )
+    if (res.headersSent || res.writableEnded) return
+    if (result?.skipped) {
+      return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+    }
+    res.json(result)
+  } catch (err) {
+    if (res.headersSent || res.writableEnded) return
+    if (err instanceof JanitorError || err instanceof UndoLogError) {
+      return res.status(err.statusCode).json({ ok: false, error: err.message })
+    }
+    res.status(500).json({ ok: false, error: 'Failed to approve proposal' })
+  }
+})
+
+router.post('/admin/janitor/proposals/:id/reject', (req, res) => {
+  try {
+    const result = rejectProposal(db, req.params.id)
+    res.json(result)
+  } catch (err) {
+    if (err instanceof JanitorError) {
+      return res.status(err.statusCode).json({ ok: false, error: err.message })
+    }
+    res.status(500).json({ ok: false, error: 'Failed to reject proposal' })
   }
 })
 

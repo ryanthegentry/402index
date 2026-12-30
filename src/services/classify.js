@@ -120,7 +120,11 @@ export function computeClassification(rows) {
  * @returns {{ templates: number, demos: number, changed: number }}
  */
 export function classifyServices(database = db) {
-  const rows = database.prepare('SELECT id, url, is_template, is_demo FROM services').all()
+  const hasJanitorTemplateCol = database.prepare('PRAGMA table_info(services)').all()
+    .some(col => col.name === 'janitor_flagged_template')
+  const rows = hasJanitorTemplateCol
+    ? database.prepare('SELECT id, url, is_template, is_demo, janitor_flagged_template FROM services').all()
+    : database.prepare('SELECT id, url, is_template, is_demo FROM services').all()
   const desired = computeClassification(rows)
   const update = database.prepare('UPDATE services SET is_template = ?, is_demo = ? WHERE id = ?')
 
@@ -130,10 +134,11 @@ export function classifyServices(database = db) {
   const txn = database.transaction(() => {
     for (const row of rows) {
       const want = desired.get(row.id)
-      if (want.is_template) templates++
+      const wantTemplate = (want.is_template || (hasJanitorTemplateCol && row.janitor_flagged_template ? 1 : 0)) ? 1 : 0
+      if (wantTemplate) templates++
       if (want.is_demo) demos++
-      if ((row.is_template ? 1 : 0) !== want.is_template || (row.is_demo ? 1 : 0) !== want.is_demo) {
-        update.run(want.is_template, want.is_demo, row.id)
+      if ((row.is_template ? 1 : 0) !== wantTemplate || (row.is_demo ? 1 : 0) !== want.is_demo) {
+        update.run(wantTemplate, want.is_demo, row.id)
         changed++
       }
     }
