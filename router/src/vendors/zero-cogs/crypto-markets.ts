@@ -336,6 +336,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'hyperliquid-mids',
     name: 'Hyperliquid Mid Prices',
+    provider: 'Hyperliquid',
     description: 'Live Hyperliquid mid-market prices for all coins or a single symbol (perp or spot index).',
     capability: 'finance-pricing',
     upstreamBaseUrl: 'https://api.hyperliquid.xyz',
@@ -400,6 +401,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'hyperliquid-perp-meta',
     name: 'Hyperliquid Perpetuals Meta & Asset Contexts',
+    provider: 'Hyperliquid',
     description: 'Hyperliquid perpetual universe metadata, funding rates, open interest, and mark/oracle prices.',
     capability: 'finance-pricing',
     upstreamBaseUrl: 'https://api.hyperliquid.xyz',
@@ -503,6 +505,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'hyperliquid-candles',
     name: 'Hyperliquid OHLCV Candles',
+    provider: 'Hyperliquid',
     description: 'Historical OHLCV candlestick snapshot from Hyperliquid (up to 5,000 candles per request).',
     capability: 'finance-pricing',
     upstreamBaseUrl: 'https://api.hyperliquid.xyz',
@@ -565,6 +568,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'polymarket-markets',
     name: 'Polymarket Markets',
+    provider: 'Polymarket',
     description: 'Search and filter Polymarket prediction markets via Gamma API with normalized outcomes and prices.',
     capability: 'prediction-markets',
     upstreamBaseUrl: 'https://gamma-api.polymarket.com',
@@ -608,6 +612,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'polymarket-events',
     name: 'Polymarket Events',
+    provider: 'Polymarket',
     description: 'List Polymarket prediction events and their nested markets via Gamma API.',
     capability: 'prediction-markets',
     upstreamBaseUrl: 'https://gamma-api.polymarket.com',
@@ -670,6 +675,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'polymarket-orderbook',
     name: 'Polymarket CLOB Orderbook',
+    provider: 'Polymarket',
     description: 'Live orderbook best bid/ask, spread, midpoint, and top-5 depth for a Polymarket CLOB token_id.',
     capability: 'prediction-markets',
     upstreamBaseUrl: 'https://clob.polymarket.com',
@@ -751,6 +757,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'mempool-fees',
     name: 'Mempool.space Recommended Bitcoin Fees',
+    provider: 'Mempool.space',
     description: 'Recommended Bitcoin on-chain fee rates (sat/vB) from mempool.space.',
     capability: 'onchain-data',
     upstreamBaseUrl: 'https://mempool.space',
@@ -790,6 +797,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'mempool-tx',
     name: 'Mempool.space Bitcoin Transaction Summary',
+    provider: 'Mempool.space',
     description: 'Compact Bitcoin transaction summary (fee, weight, counts, total output sats, confirmation status).',
     capability: 'onchain-data',
     upstreamBaseUrl: 'https://mempool.space',
@@ -852,6 +860,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'mempool-address',
     name: 'Mempool.space Bitcoin Address Balance',
+    provider: 'Mempool.space',
     description: 'Confirmed and mempool balance statistics for a Bitcoin address from mempool.space.',
     capability: 'onchain-data',
     upstreamBaseUrl: 'https://mempool.space',
@@ -916,6 +925,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'blockscout-address',
     name: 'Blockscout V2 EVM Address Lookup',
+    provider: 'Blockscout',
     description: 'Multi-chain EVM address balance and contract metadata via Blockscout V2 (ethereum, base, optimism, arbitrum, polygon).',
     capability: 'onchain-data',
     upstreamBaseUrl: 'https://eth.blockscout.com',
@@ -974,6 +984,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'blockscout-tx',
     name: 'Blockscout V2 EVM Transaction Lookup',
+    provider: 'Blockscout',
     description: 'Multi-chain EVM transaction details via Blockscout V2 (ethereum, base, optimism, arbitrum, polygon).',
     capability: 'onchain-data',
     upstreamBaseUrl: 'https://eth.blockscout.com',
@@ -1042,6 +1053,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'honeypot-token-check',
     name: 'Honeypot.is Token Security Check',
+    provider: 'Honeypot.is',
     description: 'Check an EVM token contract for honeypot risk, buy/sell taxes, and simulation flags via Honeypot.is v2.',
     capability: 'token-security',
     upstreamBaseUrl: 'https://api.honeypot.is',
@@ -1131,6 +1143,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'web3bio-profile',
     name: 'Web3.bio Identity Profile Lookup',
+    provider: 'Web3.bio',
     description: 'Resolve cross-platform Web3 identity profiles (ENS, Farcaster, Lens, Basenames, 0x) via Web3.bio.',
     capability: 'domain-intel',
     upstreamBaseUrl: 'https://api.web3.bio',
@@ -1199,6 +1212,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'ensdata-resolve',
     name: 'ENSData Name & Address Resolution',
+    provider: 'ENSData',
     description: 'Forward and reverse ENS resolution plus profile records via ENSData.',
     capability: 'domain-intel',
     upstreamBaseUrl: 'https://ensdata.net',
@@ -1254,6 +1268,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   registry.register({
     slug: 'lifi-quote',
     name: 'LI.FI Cross-Chain Swap & Bridge Quote',
+    provider: 'LI.FI',
     description: 'Live cross-chain swap/bridge route quote with string-preserved uint256 token amounts via LI.FI.',
     capability: 'onchain-data',
     upstreamBaseUrl: 'https://li.quest',

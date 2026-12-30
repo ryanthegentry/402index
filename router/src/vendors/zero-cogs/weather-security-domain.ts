@@ -397,6 +397,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'open-meteo-forecast',
     name: 'Open-Meteo Weather Forecast',
+    provider: 'Open-Meteo',
     description: 'Current weather conditions and multi-day forecast by latitude and longitude.',
     capability: 'weather-geo',
     upstreamBaseUrl: 'https://api.open-meteo.com',
@@ -474,6 +475,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'open-meteo-geocode',
     name: 'Open-Meteo Geocoding',
+    provider: 'Open-Meteo',
     description: 'Forward geocode place names to coordinates, country, population, and timezone.',
     capability: 'weather-geo',
     upstreamBaseUrl: 'https://geocoding-api.open-meteo.com',
@@ -581,6 +583,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'open-meteo-archive',
     name: 'Open-Meteo Historical Weather Archive',
+    provider: 'Open-Meteo',
     description: 'Historical daily weather observations by coordinates and date range.',
     capability: 'weather-geo',
     upstreamBaseUrl: 'https://archive-api.open-meteo.com',
@@ -657,6 +660,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'rdap-domain',
     name: 'RDAP Domain Lookup',
+    provider: 'RDAP.org',
     description: 'Authoritative RDAP domain registration record via rdap.org bootstrap.',
     capability: 'domain-intel',
     upstreamBaseUrl: 'https://rdap.org',
@@ -783,6 +787,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'rdap-ip',
     name: 'RDAP IP Network Lookup',
+    provider: 'RDAP.org',
     description: 'Authoritative RDAP IPv4/IPv6 network allocation and registry record via rdap.org.',
     capability: 'domain-intel',
     upstreamBaseUrl: 'https://rdap.org',
@@ -879,6 +884,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'cloudflare-doh-lookup',
     name: 'Cloudflare DNS-over-HTTPS Lookup',
+    provider: 'Cloudflare DNS',
     description: 'DNS record lookup via Cloudflare DNS-over-HTTPS JSON API.',
     capability: 'domain-intel',
     upstreamBaseUrl: 'https://cloudflare-dns.com',
@@ -971,6 +977,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register<z.infer<typeof cisaKevParams>, Record<string, unknown>, CompactKevCatalog>({
     slug: 'cisa-kev-search',
     name: 'CISA Known Exploited Vulnerabilities Search',
+    provider: 'CISA',
     description: 'Search the CISA Known Exploited Vulnerabilities (KEV) catalog with 6h shared feed caching.',
     capability: 'ai-security',
     upstreamBaseUrl: 'https://www.cisa.gov',
@@ -1082,6 +1089,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'osv-query-package',
     name: 'OSV Package Vulnerability Query',
+    provider: 'OSV.dev',
     description: 'Query OSV.dev for known vulnerabilities affecting a package ecosystem, name, and optional version.',
     capability: 'protocol-tooling',
     upstreamBaseUrl: 'https://api.osv.dev',
@@ -1145,6 +1153,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'osv-vuln-detail',
     name: 'OSV Vulnerability Detail',
+    provider: 'OSV.dev',
     description: 'Fetch detailed vulnerability advisory metadata by OSV/GHSA/CVE identifier.',
     capability: 'protocol-tooling',
     upstreamBaseUrl: 'https://api.osv.dev',
@@ -1211,6 +1220,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'endoflife-product',
     name: 'endoflife.date Product Lifecycle',
+    provider: 'endoflife.date',
     description: 'Release cycles, LTS flags, support windows, and end-of-life dates for a software product.',
     capability: 'protocol-tooling',
     upstreamBaseUrl: 'https://endoflife.date',
@@ -1287,6 +1297,7 @@ export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry):
   registry.register({
     slug: 'nager-public-holidays',
     name: 'Nager.Date Public Holidays',
+    provider: 'Nager.Date',
     description: 'Public holidays for a given year and ISO 3166-1 alpha-2 country code.',
     capability: 'data-api',
     upstreamBaseUrl: 'https://date.nager.at',
