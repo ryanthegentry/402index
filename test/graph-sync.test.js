@@ -441,7 +441,7 @@ describe('sync.js config, degraded mode, O(1) telemetry, and import safety', () 
     const def = readGraphSyncConfig({})
     assert.equal(def.chunkSize, 5000)
     assert.equal(def.initialDelayMs, 45000)
-    assert.equal(def.intervalMs, 300000)
+    assert.equal(def.intervalMs, 900000)
 
     const clampedLow = readGraphSyncConfig({
       GRAPH_SYNC_CHUNK_SIZE: '5',
@@ -450,7 +450,7 @@ describe('sync.js config, degraded mode, O(1) telemetry, and import safety', () 
     })
     assert.equal(clampedLow.chunkSize, 100)
     assert.equal(clampedLow.initialDelayMs, 45000)
-    assert.equal(clampedLow.intervalMs, 300000)
+    assert.equal(clampedLow.intervalMs, 900000)
 
     const clampedHigh = readGraphSyncConfig({
       GRAPH_SYNC_CHUNK_SIZE: '999999',
@@ -459,7 +459,7 @@ describe('sync.js config, degraded mode, O(1) telemetry, and import safety', () 
     })
     assert.equal(clampedHigh.chunkSize, 50000)
     assert.equal(clampedHigh.initialDelayMs, 45000)
-    assert.equal(clampedHigh.intervalMs, 300000)
+    assert.equal(clampedHigh.intervalMs, 900000)
   })
 
   it('returns clean skipped status when GRAPH_ENABLED=false or DISABLE_LADYBUG=1 without touching disk', async () => {
@@ -1295,6 +1295,734 @@ describe('LadybugDB integration: full projection, incremental sync, rebuild from
       )
     } finally {
       resetGraphSyncShutdown()
+      await store.close()
+      testDb.close()
+    }
+  })
+})
+
+function instrumentGraphStore(store) {
+  const reads = []
+  const writes = []
+  let barrierCalls = 0
+  const origQuery = store.query.bind(store)
+  const origBarrier = store.withWriteBarrier.bind(store)
+
+  store.query = async (cypher, params) => {
+    reads.push({ cypher, params })
+    return origQuery(cypher, params)
+  }
+
+  store.withWriteBarrier = async (fn, opts) => {
+    barrierCalls += 1
+    return origBarrier(async (tx) => {
+      const wrappedTx = {
+        async query(cypher, params) {
+          reads.push({ cypher, params })
+          return tx.query(cypher, params)
+        },
+        async exec(cypher, params) {
+          writes.push({ cypher, params })
+          return tx.exec(cypher, params)
+        },
+      }
+      return fn(wrappedTx)
+    }, opts)
+  }
+
+  return {
+    reads,
+    writes,
+    getBarrierCalls: () => barrierCalls,
+    origQuery,
+    reset() {
+      reads.length = 0
+      writes.length = 0
+      barrierCalls = 0
+    },
+    restore() {
+      store.query = origQuery
+      store.withWriteBarrier = origBarrier
+    },
+  }
+}
+
+function waitWithTimeout(promise, ms = 5000) {
+  let timer
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+describe('post-completion scheduler semantics (#495)', () => {
+  after(() => {
+    stopGraphSyncScheduler()
+    resetGraphSyncShutdown()
+  })
+
+  it('waits intervalMs AFTER a slow async tick settles before starting the next tick (zero overlap)', async () => {
+    let active = 0
+    let maxActive = 0
+    const starts = []
+    const ends = []
+    let resolveTwoTicks
+    const twoTicksDone = new Promise((resolve) => {
+      resolveTwoTicks = resolve
+    })
+
+    let stopped = false
+    const env = { GRAPH_ENABLED: 'true', GRAPH_SYNC_INTERVAL_MS: '60' }
+    const sched = startGraphSyncScheduler({
+      env,
+      graphStore: { closed: false },
+      initialDelayMs: 5,
+      tickFn: async () => {
+        active += 1
+        if (active > maxActive) maxActive = active
+        starts.push(Date.now())
+        await new Promise((r) => setTimeout(r, 120))
+        ends.push(Date.now())
+        active -= 1
+        if (!stopped && ends.length >= 2) {
+          stopped = true
+          stopGraphSyncScheduler()
+          resolveTwoTicks()
+        }
+      },
+    })
+
+    assert.equal(sched.started, true)
+    assert.equal(sched.intervalMs, 60)
+    await waitWithTimeout(twoTicksDone, 2000)
+    assert.equal(maxActive, 1, 'Ticks must never overlap')
+    assert.ok(
+      starts[1] - ends[0] >= 45,
+      `Expected tick #2 to start after tick #1 completion + cooldown (~60ms), got gap=${starts[1] - ends[0]}ms`
+    )
+  })
+
+  it('recovers and schedules subsequent ticks after both rejected promises and synchronous throws', async () => {
+    const calls = []
+    let resolveThird
+    const thirdDone = new Promise((resolve) => {
+      resolveThird = resolve
+    })
+
+    const origErr = console.error
+    console.error = () => {}
+    try {
+      startGraphSyncScheduler({
+        env: { GRAPH_ENABLED: 'true', GRAPH_SYNC_INTERVAL_MS: '25' },
+        graphStore: { closed: false },
+        initialDelayMs: 5,
+        tickFn: () => {
+          const n = calls.length + 1
+          calls.push(n)
+          if (n === 1) throw new Error('sync throw in tick 1')
+          if (n === 2) return Promise.reject(new Error('async reject in tick 2'))
+          stopGraphSyncScheduler()
+          resolveThird()
+          return Promise.resolve({ ok: true })
+        },
+      })
+      await waitWithTimeout(thirdDone, 2000)
+      assert.deepEqual(calls, [1, 2, 3])
+    } finally {
+      stopGraphSyncScheduler()
+      console.error = origErr
+    }
+  })
+
+  it('does not arm a subsequent tick when stopGraphSyncScheduler() is called while tickFn is in-flight', async () => {
+    let calls = 0
+    let releaseFirst
+    const firstStarted = new Promise((resolveStarted) => {
+      startGraphSyncScheduler({
+        env: { GRAPH_ENABLED: 'true', GRAPH_SYNC_INTERVAL_MS: '20' },
+        graphStore: { closed: false },
+        initialDelayMs: 5,
+        tickFn: async () => {
+          calls += 1
+          if (calls === 1) {
+            resolveStarted()
+            await new Promise((r) => {
+              releaseFirst = r
+            })
+          }
+        },
+      })
+    })
+
+    await waitWithTimeout(firstStarted, 2000)
+    stopGraphSyncScheduler()
+    releaseFirst()
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(calls, 1, 'No follow-up tick should run after stopGraphSyncScheduler() during in-flight tick')
+  })
+
+  it('does not arm a subsequent tick when requestGraphSyncShutdown() is called while tickFn is in-flight', async () => {
+    let calls = 0
+    let releaseFirst
+    try {
+      const firstStarted = new Promise((resolveStarted) => {
+        startGraphSyncScheduler({
+          env: { GRAPH_ENABLED: 'true', GRAPH_SYNC_INTERVAL_MS: '20' },
+          graphStore: { closed: false },
+          initialDelayMs: 5,
+          tickFn: async () => {
+            calls += 1
+            if (calls === 1) {
+              resolveStarted()
+              await new Promise((r) => {
+                releaseFirst = r
+              })
+            }
+          },
+        })
+      })
+
+      await waitWithTimeout(firstStarted, 2000)
+      requestGraphSyncShutdown()
+      releaseFirst()
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(calls, 1, 'No follow-up tick should run after requestGraphSyncShutdown() during in-flight tick')
+    } finally {
+      stopGraphSyncScheduler()
+      resetGraphSyncShutdown()
+    }
+  })
+})
+
+describe('scoped incremental Step 9/10/12/13 reconciliation & observability (#495)', () => {
+  const tempDirs = []
+  after(async () => {
+    stopGraphSyncScheduler()
+    resetGraphSyncShutdown()
+    await closeManagedGraphStore()
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('health-only / updated_at-only incremental tick updates Endpoint scalars while skipping Step 9 dimensions, Step 10 edge churn, and Step 12 fallbacks', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = createTestSqliteDb()
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 128, env: { GRAPH_ENABLED: 'true' } })
+    const env = { GRAPH_ENABLED: 'true' }
+
+    try {
+      await store.applySchema()
+      insertService(testDb, {
+        id: 'solo-1',
+        url: 'https://solo1.example/v1/unique',
+        protocol: 'L402',
+        provider: 'SoloProv',
+        category: 'unique-cap',
+        price_usd: 0.01,
+        price_sats: 10,
+        payment_network: 'lightning',
+        payment_asset: 'BTC',
+        health_status: 'healthy',
+        updated_at: '2026-12-01 10:00:00',
+      })
+      insertService(testDb, {
+        id: 'chat-1',
+        url: 'https://chat1.example/v1/chat',
+        protocol: 'L402',
+        provider: 'ChatProv1',
+        category: 'ai-chat',
+        health_status: 'healthy',
+        updated_at: '2026-12-01 10:00:00',
+      })
+      insertService(testDb, {
+        id: 'chat-2',
+        url: 'https://chat2.example/v1/chat',
+        protocol: 'x402',
+        provider: 'ChatProv2',
+        category: 'ai-chat',
+        health_status: 'healthy',
+        updated_at: '2026-12-01 10:00:00',
+      })
+
+      const initial = await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+      assert.equal(initial.ok, true)
+      assert.equal(initial.noop, false)
+      assert.equal(initial.full, true)
+      assert.equal(initial.upserted, 3)
+      assert.equal(initial.fallbacks_checked, 3)
+
+      const spy = instrumentGraphStore(store)
+      try {
+        // Flip health_status + bump updated_at on solo-1 (no primary fallback set changes)
+        testDb.prepare(
+          "UPDATE services SET health_status = 'degraded', updated_at = '2026-12-01 10:05:00' WHERE id = 'solo-1'"
+        ).run()
+
+        const inc = await syncGraphOnce({ database: testDb, graphStore: store, env })
+        assert.equal(inc.ok, true)
+        assert.equal(inc.noop, false)
+        assert.equal(inc.full, false)
+        assert.ok(inc.upserted >= 1, `Expected upserted >= 1, got ${inc.upserted}`)
+        assert.equal(inc.fallbacks_checked, 0, 'Unchanged fallbacks must check 0 primaries')
+
+        // ZERO Step 9 dimension MERGE barriers
+        const dimMerges = spy.writes.filter((w) =>
+          /MERGE\s*\((?::Rail|p:Provider|c:Capability|h:Host)/.test(w.cypher)
+        )
+        assert.equal(dimMerges.length, 0, `Expected 0 dimension MERGE writes, got ${dimMerges.length}`)
+
+        // ZERO Step 10 DELETE or CREATE edge queries
+        const edgeWrites = spy.writes.filter((w) =>
+          /(?:OPERATES|IMPLEMENTS|ACCEPTS|HOSTED_ON)/.test(w.cypher)
+        )
+        assert.equal(edgeWrites.length, 0, `Expected 0 edge DELETE/CREATE writes, got ${edgeWrites.length}`)
+
+        // ZERO Step 12 FALLBACK_FOR queries (read or write, excluding Step 15 telemetry count)
+        const fbQueries = [...spy.reads, ...spy.writes].filter(
+          (q) => q.cypher.includes('FALLBACK_FOR') && !q.cypher.includes('RETURN count(r)')
+        )
+        assert.equal(fbQueries.length, 0, `Expected 0 Step 12 FALLBACK_FOR queries, got ${fbQueries.length}`)
+
+        // Endpoint scalar property WAS updated
+        const epRow = await spy.origQuery(
+          'MATCH (e:Endpoint {id: $id}) RETURN e.health_status AS hs, e.updated_at AS upd',
+          { id: 'solo-1' }
+        )
+        assert.deepEqual(epRow, [{ hs: 'degraded', upd: '2026-12-01 10:05:00' }])
+      } finally {
+        spy.restore()
+      }
+    } finally {
+      await store.close()
+      testDb.close()
+    }
+  })
+
+  it('combined health_status + structural mutations update only affected edge types with zero duplicate edges', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = createTestSqliteDb()
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 128, env: { GRAPH_ENABLED: 'true' } })
+    const env = { GRAPH_ENABLED: 'true' }
+
+    try {
+      await store.applySchema()
+      insertService(testDb, {
+        id: 'mut-1',
+        url: 'https://old-host.example/v1/api',
+        hostname: 'old-host.example',
+        protocol: 'L402',
+        provider: 'OldProv',
+        category: 'finance/pricing',
+        price_usd: 0.01,
+        price_sats: 15,
+        payment_network: 'lightning',
+        payment_asset: 'BTC',
+        health_status: 'healthy',
+        updated_at: '2026-12-01 10:00:00',
+      })
+      insertService(testDb, {
+        id: 'mut-2',
+        url: 'https://stable.example/v1/api',
+        hostname: 'stable.example',
+        protocol: 'x402',
+        provider: 'StableProv',
+        category: 'ai/chat',
+        price_usd: 0.02,
+        payment_network: 'base',
+        payment_asset: 'USDC',
+        health_status: 'healthy',
+        updated_at: '2026-12-01 10:00:00',
+      })
+
+      await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+
+      const spy = instrumentGraphStore(store)
+      try {
+        // Step A: Mutate ONLY health_status + provider on mut-1 (IMPLEMENTS, ACCEPTS, HOSTED_ON unchanged)
+        testDb.prepare(
+          "UPDATE services SET health_status = 'degraded', provider = 'NewProv', updated_at = '2026-12-01 10:05:00' WHERE id = 'mut-1'"
+        ).run()
+        const resA = await syncGraphOnce({ database: testDb, graphStore: store, env })
+        assert.equal(resA.ok, true)
+
+        assert.ok(spy.writes.some((w) => w.cypher.includes('OPERATES') && w.cypher.includes('DELETE')))
+        assert.ok(spy.writes.some((w) => w.cypher.includes('OPERATES') && w.cypher.includes('CREATE')))
+        assert.equal(spy.writes.some((w) => w.cypher.includes('IMPLEMENTS')), false)
+        assert.equal(spy.writes.some((w) => w.cypher.includes('ACCEPTS')), false)
+        assert.equal(spy.writes.some((w) => w.cypher.includes('HOSTED_ON')), false)
+
+        const provsA = await spy.origQuery('MATCH (p:Provider)-[:OPERATES]->(e:Endpoint {id: $id}) RETURN p.name AS name', { id: 'mut-1' })
+        assert.deepEqual(provsA, [{ name: 'NewProv' }])
+
+        // Step B: Combined mutation of protocol, hostname, price_usd, payment_network, payment_asset, category, endpoint_capabilities, and clear provider = NULL
+        spy.reset()
+        testDb.prepare(`
+          UPDATE services
+          SET health_status = 'healthy',
+              provider = NULL,
+              protocol = 'both',
+              hostname = 'new-host.example',
+              price_usd = 0.05,
+              payment_network = 'base-sepolia',
+              payment_asset = 'USDC',
+              category = 'crypto/defi',
+              updated_at = '2026-12-01 10:10:00'
+          WHERE id = 'mut-1'
+        `).run()
+        testDb.prepare(
+          "INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source) VALUES ('mut-1', 'defi-oracle', 0.85, 'explicit')"
+        ).run()
+
+        const resB = await syncGraphOnce({ database: testDb, graphStore: store, env })
+        assert.equal(resB.ok, true)
+
+        const provsB = await spy.origQuery('MATCH (p:Provider)-[:OPERATES]->(e:Endpoint {id: $id}) RETURN p.name AS name', { id: 'mut-1' })
+        assert.deepEqual(provsB, [], 'Clearing provider=NULL must delete stale OPERATES edge')
+
+        const capsB = await spy.origQuery(
+          'MATCH (e:Endpoint {id: $id})-[r:IMPLEMENTS]->(c:Capability) RETURN c.slug AS slug, r.confidence AS conf, r.source AS src ORDER BY c.slug',
+          { id: 'mut-1' }
+        )
+        assert.deepEqual(capsB, [
+          { slug: 'crypto-defi', conf: 1, src: 'category' },
+          { slug: 'defi-oracle', conf: 0.85, src: 'explicit' },
+        ])
+
+        const railsB = await spy.origQuery(
+          'MATCH (e:Endpoint {id: $id})-[r:ACCEPTS]->(rail:Rail) RETURN rail.name AS name, r.network AS net, r.asset AS asset, r.price_usd AS usd, r.price_sats AS sats ORDER BY rail.name',
+          { id: 'mut-1' }
+        )
+        assert.deepEqual(railsB, [
+          { name: 'L402', net: 'base-sepolia', asset: 'USDC', usd: 0.05, sats: 15 },
+          { name: 'x402', net: 'base-sepolia', asset: 'USDC', usd: 0.05, sats: 15 },
+        ])
+
+        const hostsB = await spy.origQuery('MATCH (e:Endpoint {id: $id})-[:HOSTED_ON]->(h:Host) RETURN h.hostname AS host', { id: 'mut-1' })
+        assert.deepEqual(hostsB, [{ host: 'new-host.example' }])
+
+        // Verify mut-2 edges remain completely intact with zero duplicates
+        const mut2Rails = await spy.origQuery('MATCH (e:Endpoint {id: $id})-[:ACCEPTS]->(rail:Rail) RETURN rail.name AS name', { id: 'mut-2' })
+        assert.deepEqual(mut2Rails, [{ name: 'x402' }])
+      } finally {
+        spy.restore()
+      }
+    } finally {
+      await store.close()
+      testDb.close()
+    }
+  })
+
+  it('cold-start incremental sync without in-process baseline uses bounded live lookup and converges with zero duplicates', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-cold-start-495-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const env = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '64' }
+
+    let store1 = null
+    let store2 = null
+    try {
+      insertService(testDb, {
+        id: 'cs-1',
+        url: 'https://cs1.example/v1',
+        protocol: 'L402',
+        provider: 'ColdProv1',
+        category: 'ai-chat',
+        price_usd: 0.01,
+        health_status: 'healthy',
+        updated_at: '2026-12-01 10:00:00',
+      })
+      insertService(testDb, {
+        id: 'cs-2',
+        url: 'https://cs2.example/v1',
+        protocol: 'x402',
+        provider: 'ColdProv2',
+        category: 'ai-chat',
+        price_usd: 0.02,
+        health_status: 'healthy',
+        updated_at: '2026-12-01 10:00:00',
+      })
+      insertService(testDb, {
+        id: 'cs-3',
+        url: 'https://cs3.example/v1',
+        protocol: 'MPP',
+        provider: 'ColdProv3',
+        category: 'weather',
+        health_status: 'healthy',
+        updated_at: '2026-12-01 09:00:00',
+      })
+
+      store1 = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+      await store1.applySchema()
+      const init = await syncGraphOnce({ database: testDb, graphStore: store1, forceFull: true, env })
+      assert.equal(init.ok, true)
+      await store1.close()
+      store1 = null
+
+      // Cold start: brand new store instance with intact .lbug + sync_state, NO in-process baseline
+      store2 = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+      testDb.prepare(
+        "UPDATE services SET provider = 'ColdProv1Updated', protocol = 'x402', price_usd = 0.07, updated_at = '2026-12-01 10:05:00' WHERE id = 'cs-1'"
+      ).run()
+      testDb.prepare(
+        "UPDATE services SET health_status = 'degraded', updated_at = '2026-12-01 10:05:00' WHERE id = 'cs-2'"
+      ).run()
+
+      const spy = instrumentGraphStore(store2)
+      try {
+        const res = await syncGraphOnce({ database: testDb, graphStore: store2, env })
+        assert.equal(res.ok, true)
+        assert.equal(res.full, false)
+        assert.equal(res.noop, false)
+        assert.equal(res.fallbacks_checked, 3, 'Cold start without baseline must reconcile all primaries')
+
+        // Bounded live-edge verification queries strictly for uncached dirty IDs (cs-1, cs-2 — NOT cs-3)
+        const boundedEdgeReads = spy.reads.filter(
+          (r) => r.cypher.includes('WHERE e.id IN $ids') && /(?:OPERATES|IMPLEMENTS|ACCEPTS|HOSTED_ON)/.test(r.cypher)
+        )
+        assert.equal(boundedEdgeReads.length, 4, `Expected 4 bounded edge reads on cold start, got ${boundedEdgeReads.length}`)
+        for (const r of boundedEdgeReads) {
+          assert.deepEqual([...r.params.ids].sort(), ['cs-1', 'cs-2'])
+        }
+
+        // cs-2 (scalar-only) must NOT have its edges deleted/recreated
+        const cs2EdgeWrites = spy.writes.filter((w) => {
+          if (!/(?:OPERATES|IMPLEMENTS|ACCEPTS|HOSTED_ON)/.test(w.cypher)) return false
+          if (w.params?.ids?.includes('cs-2')) return true
+          if (w.params?.rows?.some((row) => row.eid === 'cs-2')) return true
+          return false
+        })
+        assert.equal(cs2EdgeWrites.length, 0, 'Cold-start live verification must skip unchanged edges on cs-2')
+
+        // Verify live graph state for cs-1 and cs-2 with zero duplicates
+        const cs1Prov = await spy.origQuery('MATCH (p:Provider)-[:OPERATES]->(e:Endpoint {id: $id}) RETURN p.name AS name', { id: 'cs-1' })
+        assert.deepEqual(cs1Prov, [{ name: 'ColdProv1Updated' }])
+        const cs1Rail = await spy.origQuery('MATCH (e:Endpoint {id: $id})-[r:ACCEPTS]->(rail:Rail) RETURN rail.name AS name, r.price_usd AS usd', { id: 'cs-1' })
+        assert.deepEqual(cs1Rail, [{ name: 'x402', usd: 0.07 }])
+        const cs2Row = await spy.origQuery('MATCH (e:Endpoint {id: $id}) RETURN e.health_status AS hs', { id: 'cs-2' })
+        assert.deepEqual(cs2Row, [{ hs: 'degraded' }])
+      } finally {
+        spy.restore()
+      }
+    } finally {
+      if (store1 && !store1.closed) await store1.close()
+      if (store2 && !store2.closed) await store2.close()
+      testDb.close()
+    }
+  })
+
+  it('reconciles target-side FALLBACK_FOR invalidations (down, quarantine, template, retired, exact_url) while skipping untouched capabilities', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = createTestSqliteDb()
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 128, env: { GRAPH_ENABLED: 'true' } })
+    const env = { GRAPH_ENABLED: 'true' }
+
+    const getFallbacksForP = async () => {
+      const rows = await store.query(
+        'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint {id: $id}) RETURN fb.id AS fb, r.source AS src ORDER BY r.priority, fb.id',
+        { id: 'P' }
+      )
+      return rows
+    }
+
+    try {
+      await store.applySchema()
+      insertService(testDb, { id: 'P', url: 'https://p.example/v1/chat', protocol: 'L402', category: 'ai-chat', health_status: 'healthy' })
+      insertService(testDb, { id: 'T1', url: 'https://t1.example/v1/chat', protocol: 'x402', category: 'ai-chat', featured: 1, domain_verified: 1, health_status: 'healthy' })
+      insertService(testDb, { id: 'T2', url: 'https://t2.example/v1/chat', protocol: 'MPP', category: 'ai-chat', domain_verified: 1, health_status: 'healthy' })
+      insertService(testDb, { id: 'T3', url: 'https://t3.example/v1/chat', protocol: 'L402', category: 'ai-chat', domain_verified: 1, health_status: 'healthy' })
+      insertService(testDb, { id: 'T4', url: 'https://t4.example/v1/chat', protocol: 'x402', category: 'ai-chat', health_status: 'healthy' })
+      insertService(testDb, { id: 'T5', url: 'https://t5.example/v1/chat', protocol: 'MPP', category: 'ai-chat', health_status: 'healthy' })
+      insertService(testDb, { id: 'T6', url: 'https://t6.example/v1/chat', protocol: 'L402', category: 'ai-chat', health_status: 'healthy' })
+      // Unrelated capability whose primaries must be skipped
+      insertService(testDb, { id: 'U1', url: 'https://u1.example/v1/weather', protocol: 'L402', category: 'weather', health_status: 'healthy' })
+      insertService(testDb, { id: 'U2', url: 'https://u2.example/v1/weather', protocol: 'x402', category: 'weather', health_status: 'healthy' })
+
+      const init = await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+      assert.equal(init.ok, true)
+      const fbInit = await getFallbacksForP()
+      assert.equal(fbInit.length, 5)
+      assert.ok(fbInit.some((r) => r.fb === 'T1'))
+      assert.ok(fbInit.some((r) => r.fb === 'T2'))
+      assert.equal(fbInit.some((r) => r.fb === 'T6'), false, 'T6 should start outside top-5 cap')
+
+      // (a) T1 transitions to health_status = 'down' -> T1 dropped, T6 backfilled, U1/U2 skipped
+      testDb.prepare("UPDATE services SET health_status = 'down', updated_at = '2026-12-01 11:00:00' WHERE id = 'T1'").run()
+      const resA = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resA.ok, true)
+      assert.ok(resA.fallbacks_checked > 0 && resA.fallbacks_checked < resA.endpoints, `Expected partial fallback check, got ${resA.fallbacks_checked}/${resA.endpoints}`)
+      const fbA = await getFallbacksForP()
+      assert.equal(fbA.some((r) => r.fb === 'T1'), false, 'Down target T1 must be removed')
+      assert.equal(fbA.some((r) => r.fb === 'T6'), true, 'T6 must be backfilled')
+
+      // (b) T2 host added to quarantined_hosts -> T2 removed
+      testDb.prepare("INSERT INTO quarantined_hosts (hostname, state) VALUES ('t2.example', 'quarantined')").run()
+      const resB = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resB.ok, true)
+      assert.ok(resB.fallbacks_checked > 0 && resB.fallbacks_checked < resB.endpoints)
+      const fbB = await getFallbacksForP()
+      assert.equal(fbB.some((r) => r.fb === 'T2'), false, 'Quarantined target T2 must be removed')
+
+      // (c) T3 becomes is_template = 1 -> T3 removed
+      testDb.prepare("UPDATE services SET is_template = 1, updated_at = '2026-12-01 11:05:00' WHERE id = 'T3'").run()
+      const resC = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resC.ok, true)
+      assert.ok(resC.fallbacks_checked > 0 && resC.fallbacks_checked < resC.endpoints)
+      const fbC = await getFallbacksForP()
+      assert.equal(fbC.some((r) => r.fb === 'T3'), false, 'Template target T3 must be removed')
+
+      // (d) T4 is retired -> T4 removed
+      testDb.prepare("UPDATE services SET status = 'retired', updated_at = '2026-12-01 11:10:00' WHERE id = 'T4'").run()
+      const resD = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resD.ok, true)
+      assert.ok(resD.fallbacks_checked > 0 && resD.fallbacks_checked < resD.endpoints)
+      const fbD = await getFallbacksForP()
+      assert.equal(fbD.some((r) => r.fb === 'T4'), false, 'Retired target T4 must be removed')
+
+      // (e) exact_url sibling P-sib added, then host p.example quarantined
+      insertService(testDb, {
+        id: 'P-sib',
+        url: 'https://p.example/v1/chat/',
+        protocol: 'x402',
+        category: 'ai-chat',
+        health_status: 'healthy',
+        updated_at: '2026-12-01 11:15:00',
+      })
+      const resE1 = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resE1.ok, true)
+      assert.ok(resE1.fallbacks_checked > 0 && resE1.fallbacks_checked < resE1.endpoints)
+      const fbE1 = await getFallbacksForP()
+      assert.ok(fbE1.some((r) => r.fb === 'P-sib' && r.src === 'exact_url'), 'exact_url sibling must be added')
+
+      testDb.prepare("INSERT INTO quarantined_hosts (hostname, state) VALUES ('p.example', 'quarantined')").run()
+      const resE2 = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resE2.ok, true)
+      assert.ok(resE2.fallbacks_checked > 0 && resE2.fallbacks_checked < resE2.endpoints)
+      const fbE2 = await getFallbacksForP()
+      assert.equal(fbE2.some((r) => r.fb === 'P-sib'), false, 'Quarantined exact_url sibling must be removed')
+
+      // (f) explicit fallback_edges insert & delete reconciles ONLY impacted primary P
+      testDb.prepare(
+        "INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source) VALUES ('P', 'T5', 'ai-chat', 1, 'manual')"
+      ).run()
+      const resF1 = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resF1.ok, true)
+      assert.equal(resF1.fallbacks_checked, 1, 'Explicit fallback_edges insert must reconcile only primary P')
+      const fbF1 = await getFallbacksForP()
+      assert.ok(fbF1.some((r) => r.fb === 'T5' && r.src === 'manual'))
+
+      testDb.prepare("DELETE FROM fallback_edges WHERE from_service_id = 'P' AND to_service_id = 'T5'").run()
+      const resF2 = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(resF2.ok, true)
+      assert.equal(resF2.fallbacks_checked, 1, 'Explicit fallback_edges delete must reconcile only primary P')
+      const fbF2 = await getFallbacksForP()
+      assert.equal(fbF2.some((r) => r.fb === 'T5' && r.src === 'manual'), false)
+    } finally {
+      await store.close()
+      testDb.close()
+    }
+  })
+
+  it('mid-sync write-barrier failure invalidates baseline so the next incremental sync falls back to full verification and converges', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = createTestSqliteDb()
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 128, env: { GRAPH_ENABLED: 'true' } })
+    const env = { GRAPH_ENABLED: 'true' }
+
+    try {
+      await store.applySchema()
+      insertService(testDb, { id: 'mf-p', url: 'https://mfp.example/v1', protocol: 'L402', category: 'ai-chat', health_status: 'healthy' })
+      insertService(testDb, { id: 'mf-t1', url: 'https://mft1.example/v1', protocol: 'x402', category: 'ai-chat', health_status: 'healthy' })
+      insertService(testDb, { id: 'mf-u1', url: 'https://mfu1.example/v1', protocol: 'L402', category: 'weather', health_status: 'healthy' })
+
+      await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+
+      // Mutate target health to down, then inject write-barrier failure mid-sync (after Step 10 Endpoint write succeeds, before Step 12 completes)
+      testDb.prepare("UPDATE services SET health_status = 'down', updated_at = '2026-12-01 12:00:00' WHERE id = 'mf-t1'").run()
+
+      const origBarrier = store.withWriteBarrier.bind(store)
+      let barrierCount = 0
+      store.withWriteBarrier = async (fn, opts) => {
+        barrierCount += 1
+        if (barrierCount === 2) {
+          throw new Error('synthetic mid-sync failure after partial write')
+        }
+        return origBarrier(fn, opts)
+      }
+
+      const origErr = console.error
+      console.error = () => {}
+      let failed
+      try {
+        failed = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      } finally {
+        console.error = origErr
+        store.withWriteBarrier = origBarrier
+      }
+      assert.equal(failed.ok, false)
+
+      // Next incremental sync must have invalidated baseline -> full fallback verification (all 3 primaries) and converge
+      const recovered = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(recovered.ok, true)
+      assert.equal(recovered.full, false)
+      assert.equal(recovered.fallbacks_checked, 3, 'Post-failure sync must fall back to checking all primaries')
+
+      const fbForP = await store.query(
+        'MATCH (fb:Endpoint)-[:FALLBACK_FOR]->(p:Endpoint {id: $id}) RETURN fb.id AS fb',
+        { id: 'mf-p' }
+      )
+      assert.deepEqual(fbForP, [], 'Stale FALLBACK_FOR edge to down target must be removed after recovery')
+    } finally {
+      await store.close()
+      testDb.close()
+    }
+  })
+
+  it('emits structured [graph-sync] Done log line via console.log on both non-noop and no-op runs without paths or undefined', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = createTestSqliteDb()
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 128, env: { GRAPH_ENABLED: 'true' } })
+    const env = { GRAPH_ENABLED: 'true' }
+
+    const logs = []
+    const origLog = console.log
+    console.log = (...args) => {
+      logs.push(args.join(' '))
+    }
+
+    try {
+      await store.applySchema()
+      insertService(testDb, { id: 'log-1', url: 'https://log1.example/v1', category: 'ai-chat', health_status: 'healthy' })
+
+      const fullRes = await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+      assert.equal(fullRes.ok, true)
+      const fullDone = logs.filter((l) => l.startsWith('[graph-sync] Done '))
+      assert.equal(fullDone.length, 1)
+      assert.match(
+        fullDone[0],
+        /^\[graph-sync\] Done duration_ms=\d+ noop=false full=true upserted=1 fallbacks_checked=1$/
+      )
+      assert.equal(fullDone[0].includes('undefined'), false)
+      assert.equal(fullDone[0].includes('/'), false)
+
+      logs.length = 0
+      const noopRes = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(noopRes.ok, true)
+      assert.equal(noopRes.noop, true)
+      const noopDone = logs.filter((l) => l.startsWith('[graph-sync] Done '))
+      assert.equal(noopDone.length, 1)
+      assert.match(
+        noopDone[0],
+        /^\[graph-sync\] Done duration_ms=\d+ noop=true full=false upserted=0 fallbacks_checked=0$/
+      )
+      assert.equal(noopDone[0].includes('undefined'), false)
+      assert.equal(noopDone[0].includes('/'), false)
+    } finally {
+      console.log = origLog
       await store.close()
       testDb.close()
     }

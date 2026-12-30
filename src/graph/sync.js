@@ -21,7 +21,7 @@ export const GRAPH_SYNC_JOB_NAME = 'graph.sync'
 export const FULL_RECONCILE_INTERVAL_MS = 6 * 60 * 60 * 1000 // 6 hours
 export const DEFAULT_GRAPH_SYNC_CHUNK_SIZE = 5000
 export const DEFAULT_GRAPH_SYNC_INITIAL_DELAY_MS = 45_000
-export const DEFAULT_GRAPH_SYNC_INTERVAL_MS = 300_000
+export const DEFAULT_GRAPH_SYNC_INTERVAL_MS = 900_000
 
 const MIN_CHUNK_SIZE = 100
 const MAX_CHUNK_SIZE = 50_000
@@ -172,6 +172,7 @@ let managedStore = null
 let managedStorePath = null
 let fullReconciling = false
 let rebuilding = false
+const storeBaselines = new WeakMap()
 
 const telemetry = {
   ready: false,
@@ -227,8 +228,11 @@ export async function closeManagedGraphStore() {
   managedStore = null
   managedStorePath = null
   telemetry.ready = false
-  if (store && !store.closed) {
-    await store.close()
+  if (store) {
+    storeBaselines.delete(store)
+    if (!store.closed) {
+      await store.close()
+    }
   }
 }
 
@@ -514,6 +518,181 @@ async function queryGraphCounts(store) {
   }
 }
 
+function providerSig(prov) {
+  return `${toStr(prov.domain) ?? '\x01'}\0${toBool(prov.verified) ? '1' : '0'}`
+}
+
+function hostSig(host) {
+  return `${toInt64(host.endpoint_count) ?? 0}\0${String(toDouble(host.template_ratio) ?? 0)}\0${String(toDouble(host.host_fanout_score) ?? 0)}\0${toBool(host.quarantined) ? '1' : '0'}`
+}
+
+function buildOperatesSig(names) {
+  if (!names || names.length === 0) return ''
+  return [...names].sort().join('\x02')
+}
+
+function buildImplementsSig(entries) {
+  if (!entries || entries.length === 0) return ''
+  return entries
+    .map((c) => `${c.slug}\0${c.conf ?? '\x01'}\0${c.src ?? '\x01'}`)
+    .sort()
+    .join('\x02')
+}
+
+function buildAcceptsSig(entries) {
+  if (!entries || entries.length === 0) return ''
+  return entries
+    .map((a) => `${a.rname}\0${a.net ?? '\x01'}\0${a.asset ?? '\x01'}\0${a.usd ?? '\x01'}\0${a.sats === null || a.sats === undefined ? '\x01' : String(a.sats)}`)
+    .sort()
+    .join('\x02')
+}
+
+function buildHostedOnSig(hosts) {
+  if (!hosts || hosts.length === 0) return ''
+  return [...hosts].sort().join('\x02')
+}
+
+async function fetchLiveEndpointEdgeTuples(store, ids) {
+  const [opRows, impRows, accRows, hostRows] = await Promise.all([
+    store.query(
+      'MATCH (p:Provider)-[:OPERATES]->(e:Endpoint) WHERE e.id IN $ids RETURN e.id AS eid, p.name AS pname',
+      { ids }
+    ),
+    store.query(
+      'MATCH (e:Endpoint)-[r:IMPLEMENTS]->(c:Capability) WHERE e.id IN $ids RETURN e.id AS eid, c.slug AS slug, r.confidence AS conf, r.source AS src',
+      { ids }
+    ),
+    store.query(
+      'MATCH (e:Endpoint)-[r:ACCEPTS]->(rail:Rail) WHERE e.id IN $ids RETURN e.id AS eid, rail.name AS rname, r.network AS net, r.asset AS asset, r.price_usd AS usd, r.price_sats AS sats',
+      { ids }
+    ),
+    store.query(
+      'MATCH (e:Endpoint)-[:HOSTED_ON]->(h:Host) WHERE e.id IN $ids RETURN e.id AS eid, h.hostname AS host',
+      { ids }
+    ),
+  ])
+
+  const opById = new Map()
+  for (const r of opRows) {
+    if (!r.eid || r.pname === null || r.pname === undefined) continue
+    let list = opById.get(r.eid)
+    if (!list) {
+      list = []
+      opById.set(r.eid, list)
+    }
+    list.push(toStr(r.pname))
+  }
+
+  const impById = new Map()
+  for (const r of impRows) {
+    if (!r.eid || !r.slug) continue
+    let list = impById.get(r.eid)
+    if (!list) {
+      list = []
+      impById.set(r.eid, list)
+    }
+    list.push({
+      slug: toStr(r.slug),
+      conf: toDoubleStr(toDouble(r.conf) ?? 1.0),
+      src: toStr(r.src) || '',
+    })
+  }
+
+  const accById = new Map()
+  for (const r of accRows) {
+    if (!r.eid || !r.rname) continue
+    let list = accById.get(r.eid)
+    if (!list) {
+      list = []
+      accById.set(r.eid, list)
+    }
+    list.push({
+      rname: toStr(r.rname),
+      net: toStr(r.net),
+      asset: toStr(r.asset),
+      usd: toDoubleStr(r.usd),
+      sats: toInt64(r.sats),
+    })
+  }
+
+  const hostById = new Map()
+  for (const r of hostRows) {
+    if (!r.eid || !r.host) continue
+    let list = hostById.get(r.eid)
+    if (!list) {
+      list = []
+      hostById.set(r.eid, list)
+    }
+    list.push(toStr(r.host))
+  }
+
+  const tuples = new Map()
+  for (const eid of ids) {
+    tuples.set(eid, [
+      buildOperatesSig(opById.get(eid)),
+      buildImplementsSig(impById.get(eid)),
+      buildAcceptsSig(accById.get(eid)),
+      buildHostedOnSig(hostById.get(eid)),
+    ])
+  }
+  return tuples
+}
+
+async function computeFallbackDigests(eligibleById, desiredFallbacks) {
+  const tokensByPrimary = new Map()
+  for (let i = 0; i < desiredFallbacks.length; i++) {
+    const edge = desiredFallbacks[i]
+    let list = tokensByPrimary.get(edge.from_service_id)
+    if (!list) {
+      list = []
+      tokensByPrimary.set(edge.from_service_id, list)
+    }
+    list.push(`${edge.to_service_id}\0${edge.capability_slug}\0${toInt64(edge.priority) ?? 100}\0${edge.source ?? ''}`)
+    if ((i + 1) % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
+    }
+  }
+
+  const digests = new Map()
+  let idx = 0
+  for (const pid of eligibleById.keys()) {
+    const list = tokensByPrimary.get(pid)
+    if (!list || list.length === 0) {
+      digests.set(pid, '')
+    } else {
+      list.sort()
+      const joined = list.join('\x02')
+      digests.set(
+        pid,
+        joined.length <= 64
+          ? `r:${joined}`
+          : `h:${createHash('sha256').update(joined).digest('base64')}`
+      )
+      tokensByPrimary.delete(pid)
+    }
+    idx += 1
+    if (idx % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
+    }
+  }
+  return digests
+}
+
+async function hasMissingBaselineKey(baselineKeys, expectedCollection) {
+  let idx = 0
+  for (const key of baselineKeys) {
+    if (!expectedCollection.has(key)) return true
+    idx += 1
+    if (idx % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
+    }
+  }
+  return false
+}
+
 function serializeCapabilitiesList(caps) {
   if (!caps || caps.length === 0) return ''
   return [...caps]
@@ -613,6 +792,8 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
       ...cachedCounts,
       noop: true,
       full: false,
+      upserted: 0,
+      fallbacks_checked: 0,
       scores_written: 0,
       scores_pruned: 0,
     }
@@ -864,9 +1045,55 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
   }
 
   // 7. Determine endpoints to upsert & remove in LadybugDB
+  const prevBaseline = storeBaselines.get(store)
+  const baseline = (
+    !isFullReconcile &&
+    prevBaseline &&
+    lastSourceFingerprint &&
+    prevBaseline.sourceFingerprint === lastSourceFingerprint
+  )
+    ? prevBaseline
+    : null
+
+  // Build canonical dimension signature maps for scoped Step 9 & Step 13
+  const nextRails = new Set(expectedRails)
+  const nextProviders = new Map()
+  let provSigIdx = 0
+  for (const [name, prov] of expectedProviders.entries()) {
+    nextProviders.set(name, providerSig(prov))
+    provSigIdx += 1
+    if (provSigIdx % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
+    }
+  }
+  const nextCapabilities = new Map()
+  let capSigIdx = 0
+  for (const [slug, label] of capabilityLabels.entries()) {
+    nextCapabilities.set(slug, label)
+    capSigIdx += 1
+    if (capSigIdx % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
+    }
+  }
+  const nextHosts = new Map()
+  let hostSigIdx = 0
+  for (const [hostname, host] of hostFanoutMap.entries()) {
+    nextHosts.set(hostname, hostSig(host))
+    hostSigIdx += 1
+    if (hostSigIdx % JS_YIELD_STRIDE === 0) {
+      await yieldEventLoop()
+      checkShutdownAbort()
+    }
+  }
+
   let endpointsToUpsert = eligibleEndpoints
   let endpointsToDelete = []
   const newlyAddedEndpointIds = new Set()
+
+  // Invalidate any cached per-store baseline before the first LadybugDB mutation.
+  storeBaselines.delete(store)
 
   if (isFullReconcile) {
     // Flip fullReconciling and telemetry.ready = false BEFORE destructive clear so readers
@@ -954,13 +1181,22 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
     }
 
     // 8. Delete ineligible Endpoints in bounded batches using IN $ids
+    const deletedEndpointIdSet = endpointsToDelete.length > 0 ? new Set(endpointsToDelete) : null
     if (endpointsToDelete.length > 0) {
       await detachDeleteKeysInBatches(store, 'Endpoint', 'id', endpointsToDelete)
       endpointsToDelete = null
     }
 
     // 9. Upsert dimension nodes (Rail, Provider, Capability, Host) in bounded UNWIND batches
-    const railList = [...expectedRails].sort()
+    // On incremental runs with a verified baseline, write only new or changed dimensions.
+    const prevDims = (!isFullReconcile && baseline?.dimensions) ? baseline.dimensions : null
+
+    const railList = []
+    for (const name of [...expectedRails].sort()) {
+      if (!prevDims || !prevDims.rails.has(name)) {
+        railList.push(name)
+      }
+    }
     if (railList.length > 0) {
       await runBatchedUnwind(
         store,
@@ -971,7 +1207,18 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
       )
     }
 
-    const providerList = [...expectedProviders.values()]
+    const providerList = []
+    let provFilterIdx = 0
+    for (const [name, prov] of expectedProviders.entries()) {
+      if (!prevDims || prevDims.providers.get(name) !== nextProviders.get(name)) {
+        providerList.push(prov)
+      }
+      provFilterIdx += 1
+      if (provFilterIdx % JS_YIELD_STRIDE === 0) {
+        await yieldEventLoop()
+        checkShutdownAbort()
+      }
+    }
     if (providerList.length > 0) {
       await runBatchedUnwind(
         store,
@@ -982,7 +1229,18 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
       )
     }
 
-    const capabilityList = [...capabilityLabels.entries()].map(([slug, label]) => ({ slug, label }))
+    const capabilityList = []
+    let capFilterIdx = 0
+    for (const [slug, label] of capabilityLabels.entries()) {
+      if (!prevDims || prevDims.capabilities.get(slug) !== label) {
+        capabilityList.push({ slug, label })
+      }
+      capFilterIdx += 1
+      if (capFilterIdx % JS_YIELD_STRIDE === 0) {
+        await yieldEventLoop()
+        checkShutdownAbort()
+      }
+    }
     if (capabilityList.length > 0) {
       await runBatchedUnwind(
         store,
@@ -993,7 +1251,18 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
       )
     }
 
-    const hostList = [...hostFanoutMap.values()]
+    const hostList = []
+    let hostFilterIdx = 0
+    for (const [hostname, host] of hostFanoutMap.entries()) {
+      if (!prevDims || prevDims.hosts.get(hostname) !== nextHosts.get(hostname)) {
+        hostList.push(host)
+      }
+      hostFilterIdx += 1
+      if (hostFilterIdx % JS_YIELD_STRIDE === 0) {
+        await yieldEventLoop()
+        checkShutdownAbort()
+      }
+    }
     if (hostList.length > 0) {
       await runBatchedUnwind(
         store,
@@ -1015,18 +1284,32 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
       )
     }
 
+    // Seed nextEndpointEdges from verified baseline (minus deleted endpoints) on incremental runs
+    const nextEndpointEdges = new Map()
+    if (!isFullReconcile && baseline?.endpointEdges) {
+      let edgeSeedIdx = 0
+      for (const [eid, sig] of baseline.endpointEdges.entries()) {
+        if (!deletedEndpointIdSet || !deletedEndpointIdSet.has(eid)) {
+          nextEndpointEdges.set(eid, sig)
+        }
+        edgeSeedIdx += 1
+        if (edgeSeedIdx % JS_YIELD_STRIDE === 0) {
+          await yieldEventLoop()
+          checkShutdownAbort()
+        }
+      }
+    }
+
     // 10. Upsert Endpoints and reconcile their edges in bounded UNWIND batches, fetching text fields per batch
+    const upsertedCount = endpointsToUpsert.length
     for (let i = 0; i < endpointsToUpsert.length; i += BARRIER_BATCH_SIZE) {
       checkShutdownAbort()
       const slice = endpointsToUpsert.slice(i, i + BARRIER_BATCH_SIZE)
       const textById = readServiceTextBatch(database, slice.map((ep) => ep.id))
 
       const endpointRows = []
-      const existingIdsInSlice = []
-      const operatesRows = []
-      const implementsRows = []
-      const acceptsRows = []
-      const hostedOnRows = []
+      const slicePlans = []
+      const uncachedExistingIds = []
 
       for (const ep of slice) {
         const text = textById.get(ep.id) || {}
@@ -1055,39 +1338,125 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
           updated_at: toStr(ep.updated_at),
         })
 
-        if (!isFullReconcile && !newlyAddedEndpointIds.has(ep.id)) {
-          existingIdsInSlice.push(ep.id)
-        }
-
+        const isNew = isFullReconcile || newlyAddedEndpointIds.has(ep.id)
         const providerName = typeof ep.provider === 'string' ? ep.provider.trim() : ''
-        if (providerName) {
-          operatesRows.push({ pname: providerName, eid: ep.id })
-        }
+        const epOperatesRows = providerName ? [{ pname: providerName, eid: ep.id }] : []
 
         const caps = capabilitiesByServiceId.get(ep.id) || []
+        const epImplementsEntries = []
+        const epImplementsRows = []
         for (const cap of caps) {
-          implementsRows.push({
+          const conf = toDoubleStr(cap.confidence ?? 1.0)
+          const src = toStr(cap.source) || ''
+          epImplementsEntries.push({ slug: cap.capability_slug, conf, src })
+          epImplementsRows.push({
             eid: ep.id,
             slug: cap.capability_slug,
-            conf: String(toDouble(cap.confidence) ?? 1.0),
-            src: cap.source,
+            conf: conf ?? '1',
+            src,
           })
         }
 
         const rails = mapProtocolToRails(ep.protocol)
+        const epAcceptsEntries = []
+        const epAcceptsRows = []
         for (const railName of rails) {
-          acceptsRows.push({
+          const net = toStr(text.payment_network)
+          const asset = toStr(text.payment_asset)
+          const usd = toDoubleStr(text.price_usd)
+          const sats = toInt64(text.price_sats)
+          epAcceptsEntries.push({ rname: railName, net, asset, usd, sats })
+          epAcceptsRows.push({
             eid: ep.id,
             rname: railName,
-            net: toStr(text.payment_network),
-            asset: toStr(text.payment_asset),
-            usd: toDoubleStr(text.price_usd),
-            sats: toInt64(text.price_sats),
+            net,
+            asset,
+            usd,
+            sats,
           })
         }
 
-        if (ep.hostname) {
-          hostedOnRows.push({ eid: ep.id, host: ep.hostname })
+        const epHostedOnRows = ep.hostname ? [{ eid: ep.id, host: ep.hostname }] : []
+
+        const desiredTuple = [
+          buildOperatesSig(providerName ? [providerName] : []),
+          buildImplementsSig(epImplementsEntries),
+          buildAcceptsSig(epAcceptsEntries),
+          buildHostedOnSig(ep.hostname ? [ep.hostname] : []),
+        ]
+        const desiredPacked = JSON.stringify(desiredTuple)
+
+        if (!isNew && !baseline?.endpointEdges?.has(ep.id)) {
+          uncachedExistingIds.push(ep.id)
+        }
+
+        slicePlans.push({
+          id: ep.id,
+          isNew,
+          desiredTuple,
+          desiredPacked,
+          epOperatesRows,
+          epImplementsRows,
+          epAcceptsRows,
+          epHostedOnRows,
+        })
+      }
+
+      // Bounded cold-start / uncached live-edge lookup strictly BEFORE entering withWriteBarrier
+      const liveEdgeTuples = uncachedExistingIds.length > 0
+        ? await fetchLiveEndpointEdgeTuples(store, uncachedExistingIds)
+        : null
+
+      const operatesDeleteIds = []
+      const implementsDeleteIds = []
+      const acceptsDeleteIds = []
+      const hostedOnDeleteIds = []
+      const operatesRows = []
+      const implementsRows = []
+      const acceptsRows = []
+      const hostedOnRows = []
+
+      for (const plan of slicePlans) {
+        let operatesDirty = false
+        let implementsDirty = false
+        let acceptsDirty = false
+        let hostedOnDirty = false
+
+        if (!plan.isNew) {
+          if (baseline?.endpointEdges?.has(plan.id)) {
+            const prevPacked = baseline.endpointEdges.get(plan.id)
+            if (plan.desiredPacked !== prevPacked) {
+              const prevTuple = JSON.parse(prevPacked)
+              operatesDirty = prevTuple[0] !== plan.desiredTuple[0]
+              implementsDirty = prevTuple[1] !== plan.desiredTuple[1]
+              acceptsDirty = prevTuple[2] !== plan.desiredTuple[2]
+              hostedOnDirty = prevTuple[3] !== plan.desiredTuple[3]
+            }
+          } else {
+            const liveTuple = liveEdgeTuples.get(plan.id) || ['', '', '', '']
+            operatesDirty = liveTuple[0] !== plan.desiredTuple[0]
+            implementsDirty = liveTuple[1] !== plan.desiredTuple[1]
+            acceptsDirty = liveTuple[2] !== plan.desiredTuple[2]
+            hostedOnDirty = liveTuple[3] !== plan.desiredTuple[3]
+          }
+
+          if (operatesDirty) operatesDeleteIds.push(plan.id)
+          if (implementsDirty) implementsDeleteIds.push(plan.id)
+          if (acceptsDirty) acceptsDeleteIds.push(plan.id)
+          if (hostedOnDirty) hostedOnDeleteIds.push(plan.id)
+        }
+
+        if (plan.isNew || operatesDirty) {
+          for (const row of plan.epOperatesRows) operatesRows.push(row)
+        }
+        if (plan.isNew || implementsDirty) {
+          for (const row of plan.epImplementsRows) implementsRows.push(row)
+        }
+        if (plan.isNew || acceptsDirty) {
+          for (const row of plan.epAcceptsRows) acceptsRows.push(row)
+        }
+        if (plan.isNew || hostedOnDirty) {
+          for (const row of plan.epHostedOnRows) hostedOnRows.push(row)
         }
       }
 
@@ -1115,12 +1484,18 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
           { rows: endpointRows }
         )
 
-        // On incremental updates for existing endpoints, clear old rels before re-creating to stay 100% idempotent
-        if (existingIdsInSlice.length > 0) {
-          await tx.exec('MATCH (:Provider)-[r:OPERATES]->(e:Endpoint) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
-          await tx.exec('MATCH (e:Endpoint)-[r:IMPLEMENTS]->(:Capability) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
-          await tx.exec('MATCH (e:Endpoint)-[r:ACCEPTS]->(:Rail) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
-          await tx.exec('MATCH (e:Endpoint)-[r:HOSTED_ON]->(:Host) WHERE e.id IN $ids DELETE r', { ids: existingIdsInSlice })
+        // Symmetric per-endpoint, per-edge-type DELETE before CREATE to stay 100% idempotent with zero duplicates
+        if (operatesDeleteIds.length > 0) {
+          await tx.exec('MATCH (:Provider)-[r:OPERATES]->(e:Endpoint) WHERE e.id IN $ids DELETE r', { ids: operatesDeleteIds })
+        }
+        if (implementsDeleteIds.length > 0) {
+          await tx.exec('MATCH (e:Endpoint)-[r:IMPLEMENTS]->(:Capability) WHERE e.id IN $ids DELETE r', { ids: implementsDeleteIds })
+        }
+        if (acceptsDeleteIds.length > 0) {
+          await tx.exec('MATCH (e:Endpoint)-[r:ACCEPTS]->(:Rail) WHERE e.id IN $ids DELETE r', { ids: acceptsDeleteIds })
+        }
+        if (hostedOnDeleteIds.length > 0) {
+          await tx.exec('MATCH (e:Endpoint)-[r:HOSTED_ON]->(:Host) WHERE e.id IN $ids DELETE r', { ids: hostedOnDeleteIds })
         }
 
         if (operatesRows.length > 0) {
@@ -1148,6 +1523,10 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
           )
         }
       })
+
+      for (const plan of slicePlans) {
+        nextEndpointEdges.set(plan.id, plan.desiredPacked)
+      }
 
       if (i + BARRIER_BATCH_SIZE < endpointsToUpsert.length) {
         await yieldEventLoop()
@@ -1256,102 +1635,134 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
       src: edge.source,
     })
 
+    // Compute per-primary canonical fallback digests on both full and incremental runs so the next incremental tick has a verified baseline
+    const nextFallbackDigests = await computeFallbackDigests(eligibleById, desiredFallbacks)
+    let fallbacksChecked = 0
+
     if (isFullReconcile) {
+      fallbacksChecked = eligibleEndpoints.length
       if (desiredFallbacks.length > 0) {
         await runBatchedUnwind(store, desiredFallbacks, FALLBACK_BATCH_SIZE, fallbackCreateCypher, mapFallbackEdge)
       }
       desiredFallbacks = null
     } else {
-      const desiredByPrimary = new Map()
-      for (let i = 0; i < desiredFallbacks.length; i++) {
-        const edge = desiredFallbacks[i]
-        let map = desiredByPrimary.get(edge.from_service_id)
-        if (!map) {
-          map = new Map()
-          desiredByPrimary.set(edge.from_service_id, map)
+      let primariesToReconcile
+      if (baseline?.fallbackDigests) {
+        primariesToReconcile = []
+        let fbScanIdx = 0
+        for (const pid of eligibleById.keys()) {
+          if (nextFallbackDigests.get(pid) !== baseline.fallbackDigests.get(pid)) {
+            primariesToReconcile.push(pid)
+          }
+          fbScanIdx += 1
+          if (fbScanIdx % JS_YIELD_STRIDE === 0) {
+            await yieldEventLoop()
+            checkShutdownAbort()
+          }
         }
-        map.set(`${edge.to_service_id}\0${edge.capability_slug}`, edge)
-        if ((i + 1) % JS_YIELD_STRIDE === 0) {
-          await yieldEventLoop()
+      } else {
+        primariesToReconcile = [...eligibleById.keys()]
+      }
+      fallbacksChecked = primariesToReconcile.length
+
+      if (primariesToReconcile.length === 0) {
+        desiredFallbacks = null
+      } else {
+        const primariesToReconcileSet = new Set(primariesToReconcile)
+        const desiredByPrimary = new Map()
+        for (let i = 0; i < desiredFallbacks.length; i++) {
+          const edge = desiredFallbacks[i]
+          if (primariesToReconcileSet.has(edge.from_service_id)) {
+            let map = desiredByPrimary.get(edge.from_service_id)
+            if (!map) {
+              map = new Map()
+              desiredByPrimary.set(edge.from_service_id, map)
+            }
+            map.set(`${edge.to_service_id}\0${edge.capability_slug}`, edge)
+          }
+          if ((i + 1) % JS_YIELD_STRIDE === 0) {
+            await yieldEventLoop()
+            checkShutdownAbort()
+          }
+        }
+        desiredFallbacks = null
+
+        for (let i = 0; i < primariesToReconcile.length; i += FALLBACK_RECONCILE_PRIMARY_CHUNK) {
           checkShutdownAbort()
-        }
-      }
-      desiredFallbacks = null
-
-      const primaryIds = [...eligibleById.keys()]
-      for (let i = 0; i < primaryIds.length; i += FALLBACK_RECONCILE_PRIMARY_CHUNK) {
-        checkShutdownAbort()
-        const chunkIds = primaryIds.slice(i, i + FALLBACK_RECONCILE_PRIMARY_CHUNK)
-        const existingChunkRows = await store.query(
-          'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(e:Endpoint) WHERE e.id IN $primaryIds RETURN fb.id AS to_id, e.id AS from_id, r.capability AS cap, r.priority AS prio, r.source AS src',
-          { primaryIds: chunkIds }
-        )
-
-        const existingByPrimary = new Map()
-        for (const r of existingChunkRows) {
-          let map = existingByPrimary.get(r.from_id)
-          if (!map) {
-            map = new Map()
-            existingByPrimary.set(r.from_id, map)
-          }
-          map.set(`${r.to_id}\0${r.cap}`, r)
-        }
-
-        const fbToDelete = []
-        const fbToCreate = []
-
-        for (const pid of chunkIds) {
-          const existingMap = existingByPrimary.get(pid)
-          const desiredMap = desiredByPrimary.get(pid)
-
-          if (existingMap) {
-            for (const [subKey, r] of existingMap.entries()) {
-              const desired = desiredMap?.get(subKey)
-              if (!desired || Number(r.prio) !== desired.priority || r.src !== desired.source) {
-                fbToDelete.push({ fromId: r.from_id, toId: r.to_id, cap: r.cap })
-              }
-            }
-          }
-
-          if (desiredMap) {
-            for (const [subKey, desired] of desiredMap.entries()) {
-              const existing = existingMap?.get(subKey)
-              if (!existing || Number(existing.prio) !== desired.priority || existing.src !== desired.source) {
-                fbToCreate.push(desired)
-              }
-            }
-          }
-        }
-
-        if (fbToDelete.length > 0) {
-          await runBatchedUnwind(
-            store,
-            fbToDelete,
-            FALLBACK_BATCH_SIZE,
-            'UNWIND $rows AS row MATCH (fb:Endpoint {id: row.toId})-[r:FALLBACK_FOR]->(e:Endpoint {id: row.fromId}) WHERE r.capability = row.cap DELETE r'
+          const chunkIds = primariesToReconcile.slice(i, i + FALLBACK_RECONCILE_PRIMARY_CHUNK)
+          const existingChunkRows = await store.query(
+            'MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(e:Endpoint) WHERE e.id IN $primaryIds RETURN fb.id AS to_id, e.id AS from_id, r.capability AS cap, r.priority AS prio, r.source AS src',
+            { primaryIds: chunkIds }
           )
-        }
-        if (fbToCreate.length > 0) {
-          await runBatchedUnwind(store, fbToCreate, FALLBACK_BATCH_SIZE, fallbackCreateCypher, mapFallbackEdge)
-        }
 
-        if (i + FALLBACK_RECONCILE_PRIMARY_CHUNK < primaryIds.length) {
-          await yieldEventLoop()
+          const existingByPrimary = new Map()
+          for (const r of existingChunkRows) {
+            let map = existingByPrimary.get(r.from_id)
+            if (!map) {
+              map = new Map()
+              existingByPrimary.set(r.from_id, map)
+            }
+            map.set(`${r.to_id}\0${r.cap}`, r)
+          }
+
+          const fbToDelete = []
+          const fbToCreate = []
+
+          for (const pid of chunkIds) {
+            const existingMap = existingByPrimary.get(pid)
+            const desiredMap = desiredByPrimary.get(pid)
+
+            if (existingMap) {
+              for (const [subKey, r] of existingMap.entries()) {
+                const desired = desiredMap?.get(subKey)
+                if (!desired || Number(r.prio) !== desired.priority || r.src !== desired.source) {
+                  fbToDelete.push({ fromId: r.from_id, toId: r.to_id, cap: r.cap })
+                }
+              }
+            }
+
+            if (desiredMap) {
+              for (const [subKey, desired] of desiredMap.entries()) {
+                const existing = existingMap?.get(subKey)
+                if (!existing || Number(existing.prio) !== desired.priority || existing.src !== desired.source) {
+                  fbToCreate.push(desired)
+                }
+              }
+            }
+          }
+
+          if (fbToDelete.length > 0) {
+            await runBatchedUnwind(
+              store,
+              fbToDelete,
+              FALLBACK_BATCH_SIZE,
+              'UNWIND $rows AS row MATCH (fb:Endpoint {id: row.toId})-[r:FALLBACK_FOR]->(e:Endpoint {id: row.fromId}) WHERE r.capability = row.cap DELETE r'
+            )
+          }
+          if (fbToCreate.length > 0) {
+            await runBatchedUnwind(store, fbToCreate, FALLBACK_BATCH_SIZE, fallbackCreateCypher, mapFallbackEdge)
+          }
+
+          if (i + FALLBACK_RECONCILE_PRIMARY_CHUNK < primariesToReconcile.length) {
+            await yieldEventLoop()
+          }
         }
+        desiredByPrimary.clear()
       }
-      desiredByPrimary.clear()
     }
 
     // 13. Prune orphaned Provider, Capability, Host, Rail nodes on incremental runs using batched IN $ids deletes
     if (!isFullReconcile) {
       const pruneTargets = [
-        { label: 'Provider', pk: 'name', expected: expectedProviders },
-        { label: 'Capability', pk: 'slug', expected: capabilityLabels },
-        { label: 'Host', pk: 'hostname', expected: hostFanoutMap },
-        { label: 'Rail', pk: 'name', expected: expectedRails },
+        { label: 'Provider', pk: 'name', expected: expectedProviders, baselineKeys: prevDims ? prevDims.providers.keys() : null },
+        { label: 'Capability', pk: 'slug', expected: capabilityLabels, baselineKeys: prevDims ? prevDims.capabilities.keys() : null },
+        { label: 'Host', pk: 'hostname', expected: hostFanoutMap, baselineKeys: prevDims ? prevDims.hosts.keys() : null },
+        { label: 'Rail', pk: 'name', expected: expectedRails, baselineKeys: prevDims ? prevDims.rails : null },
       ]
-      for (const { label, pk, expected } of pruneTargets) {
+      for (const { label, pk, expected, baselineKeys } of pruneTargets) {
         checkShutdownAbort()
+        const needsPrune = !baselineKeys || await hasMissingBaselineKey(baselineKeys, expected)
+        if (!needsPrune) continue
         const rows = await store.query(`MATCH (n:${label}) RETURN n.${pk} AS k`)
         const stale = rows.map((r) => r.k).filter((k) => k !== null && k !== undefined && !expected.has(k))
         if (stale.length > 0) {
@@ -1464,8 +1875,28 @@ async function executeProjection({ database, store, forceFull, chunkSize }) {
       }
     })()
 
+    storeBaselines.set(store, {
+      sourceFingerprint,
+      dimensions: {
+        rails: nextRails,
+        providers: nextProviders,
+        capabilities: nextCapabilities,
+        hosts: nextHosts,
+      },
+      endpointEdges: nextEndpointEdges,
+      fallbackDigests: nextFallbackDigests,
+    })
+
     const counts = await queryGraphCounts(store)
-    return { ...counts, full: isFullReconcile, scores_written: scoresToUpsert.length, scores_pruned: scoresToDelete.length }
+    return {
+      ...counts,
+      noop: false,
+      full: isFullReconcile,
+      upserted: upsertedCount,
+      fallbacks_checked: fallbacksChecked,
+      scores_written: scoresToUpsert.length,
+      scores_pruned: scoresToDelete.length,
+    }
   } finally {
     if (isFullReconcile) {
       fullReconciling = false
@@ -1591,6 +2022,10 @@ export async function syncGraphOnce({
         telemetry.outcomes = result.outcomes
         telemetry.fallback_edges = result.fallback_edges
 
+        console.log(
+          `[graph-sync] Done duration_ms=${durationMs} noop=${Boolean(result.noop)} full=${Boolean(result.full)} upserted=${result.upserted ?? 0} fallbacks_checked=${result.fallbacks_checked ?? 0}`
+        )
+
         return {
           ok: true,
           duration_ms: durationMs,
@@ -1616,19 +2051,14 @@ export async function syncGraphOnce({
 
 // ─── Scheduler ───────────────────────────────────────────────────────────────
 
-let graphInitialTimer = null
-let graphIntervalTimer = null
+let graphNextTimer = null
 let graphGeneration = 0
 
 export function stopGraphSyncScheduler() {
   graphGeneration += 1
-  if (graphInitialTimer) {
-    clearTimeout(graphInitialTimer)
-    graphInitialTimer = null
-  }
-  if (graphIntervalTimer) {
-    clearInterval(graphIntervalTimer)
-    graphIntervalTimer = null
+  if (graphNextTimer) {
+    clearTimeout(graphNextTimer)
+    graphNextTimer = null
   }
 }
 
@@ -1653,24 +2083,23 @@ export function startGraphSyncScheduler({
     : config.initialDelayMs
   const myGen = graphGeneration
 
-  const runTick = () => {
-    Promise.resolve()
-      .then(() => tickFn({ env, database, graphStore }))
-      .catch((err) => console.error(`[graph-sync] Scheduled tick failed: ${sanitizeGraphError(err)}`))
+  const scheduleNext = (waitMs) => {
+    if (myGen !== graphGeneration || shutdownRequested) return
+    graphNextTimer = setTimeout(() => {
+      graphNextTimer = null
+      if (myGen !== graphGeneration || shutdownRequested) return
+      Promise.resolve()
+        .then(() => tickFn({ env, database, graphStore }))
+        .catch((err) => console.error(`[graph-sync] Scheduled tick failed: ${sanitizeGraphError(err)}`))
+        .finally(() => {
+          if (myGen !== graphGeneration || shutdownRequested) return
+          scheduleNext(config.intervalMs)
+        })
+    }, waitMs)
+    graphNextTimer.unref?.()
   }
 
-  graphInitialTimer = setTimeout(() => {
-    graphInitialTimer = null
-    if (myGen !== graphGeneration) return
-    runTick()
-    if (myGen !== graphGeneration) return
-    graphIntervalTimer = setInterval(() => {
-      if (myGen !== graphGeneration) return
-      runTick()
-    }, config.intervalMs)
-    graphIntervalTimer.unref?.()
-  }, delay)
-  graphInitialTimer.unref?.()
+  scheduleNext(delay)
 
   return {
     started: true,
