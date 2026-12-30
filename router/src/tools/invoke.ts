@@ -18,6 +18,7 @@ import {
   deriveUpstreamPaymentProof,
   type AppendedReceiptSummary
 } from '../receipts.js';
+import { VendorError } from '../vendors/safe-fetch.js';
 
 // The MRTR state machine, multirail edition. Cold call: pick a candidate from
 // the live index, quote it over the configured routes (direct first — cheaper,
@@ -106,6 +107,9 @@ interface JobMaterial {
   route: string;
   rail: string;
   network: string;
+  asset: string;
+  amount: string;
+  amountUsd: number | null;
   quotedSats: number;
   chargedUsd: number;
   btcUsd: number;
@@ -114,6 +118,7 @@ interface JobMaterial {
   redeemUrl: string;
   httpMethod: string;
   body: string | null;
+  headers: Record<string, string> | null;
   candidatesConsidered: number;
   paymentIntentId: string;
   stageTimings: Record<string, number>;
@@ -208,6 +213,23 @@ function parseStoredCapabilities(raw: string | null | undefined): string[] | und
   return undefined;
 }
 
+function parseStoredHeaders(raw: string | null | undefined): Record<string, string> | null {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'string') out[k] = v;
+      }
+      return Object.keys(out).length > 0 ? out : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 // clientInfo-derived identity is a dev-mode convenience only. It is
 // self-asserted, so it never names a principal when auth is required (D3) —
 // there the bearer token decides and this function is not consulted.
@@ -223,16 +245,20 @@ function principalOf(mcpReq: McpReqSurface): string {
 // OpenAI-style chat body for POST endpoints, a prompt query param for GET.
 // max_tokens sizes the job (llm402.ai: ~100 sats/1000 tokens fable-tier);
 // jobs under the 333-sat Boltz floor cannot settle over Lightning at all.
-function buildUpstreamRequest(candidate: Candidate, input: string): { url: string; method: string; body?: string } {
+function buildUpstreamRequest(
+  candidate: Candidate,
+  input: string
+): { url: string; method: string; body?: string; rawInput: string } {
   if (candidate.httpMethod.toUpperCase() === 'POST') {
     return {
       url: candidate.url,
       method: 'POST',
-      body: JSON.stringify({ messages: [{ role: 'user', content: input }], max_tokens: 4000 })
+      body: JSON.stringify({ messages: [{ role: 'user', content: input }], max_tokens: 4000 }),
+      rawInput: input
     };
   }
   const sep = candidate.url.includes('?') ? '&' : '?';
-  return { url: `${candidate.url}${sep}prompt=${encodeURIComponent(input)}`, method: 'GET' };
+  return { url: `${candidate.url}${sep}prompt=${encodeURIComponent(input)}`, method: 'GET', rawInput: input };
 }
 
 function getMandate(db: Database, principal: string): { budgetUsd: number; spentUsd: number } | null {
@@ -366,11 +392,16 @@ async function prepareJob(
         failures.push(`${candidate.url} via ${route.name}: firm quote ${pr.amountSats} sats is under the settlement floor (no adapter can settle it)`);
         continue;
       }
-      if (!adapter.movesRealFunds && deps.config.settlementAdapter !== 'mock') {
+      if (!adapter.movesRealFunds && pr.rail !== 'reseller' && deps.config.settlementAdapter !== 'mock') {
         failures.push(`${candidate.url} via ${route.name}: rail ${pr.rail} is designed but unfunded`);
         continue;
       }
-      const quoteUsd = pr.amountSats !== null ? Math.round((pr.amountSats / 1e8) * btcUsd * 100) / 100 : NaN;
+      const quoteUsd =
+        typeof pr.amountUsd === 'number' && Number.isFinite(pr.amountUsd)
+          ? pr.amountUsd
+          : pr.amountSats !== null
+            ? Math.round((pr.amountSats / 1e8) * btcUsd * 100) / 100
+            : NaN;
       const chargedUsd = Math.max(quoteUsd, MIN_CHARGE_USD);
       if (!(chargedUsd <= args.max_price_usd)) {
         failures.push(`${candidate.url} via ${route.name}: firm quote $${chargedUsd} exceeds budget $${args.max_price_usd}`);
@@ -396,7 +427,8 @@ async function prepareJob(
         httpMethod: quote.httpMethod,
         route: quote.route,
         capabilities: candidate.capabilities ?? [],
-        supplyTier: candidate.supplyTier ?? null
+        supplyTier: candidate.supplyTier ?? null,
+        inputSchema: quote.inputSchema ?? null
       });
       return {
         ok: true,
@@ -406,6 +438,9 @@ async function prepareJob(
           route: quote.route,
           rail: pr.rail,
           network: pr.network,
+          asset: pr.asset,
+          amount: pr.amount,
+          amountUsd: pr.amountUsd ?? null,
           quotedSats: pr.amountSats ?? 0,
           quoteUsd,
           chargedUsd,
@@ -415,6 +450,7 @@ async function prepareJob(
           redeemUrl: quote.redeemUrl,
           httpMethod: quote.httpMethod,
           body: quote.body ?? null,
+          headers: quote.headers ?? null,
           candidatesConsidered: candidates.length,
           stageTimings: stages,
           candidateCapabilities: candidate.capabilities ?? [],
@@ -572,8 +608,9 @@ async function handleColdCall(
         `INSERT INTO pending_jobs
            (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
             route, rail, network, btc_usd, stage_timings,
-            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
+            asset, amount, amount_usd, headers_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -583,7 +620,11 @@ async function handleColdCall(
         m.chargedUsd,
         JSON.stringify(m.candidateCapabilities),
         m.candidateSupplyTier,
-        m.toolSchemaHash
+        m.toolSchemaHash,
+        m.asset,
+        m.amount,
+        m.amountUsd,
+        m.headers ? JSON.stringify(m.headers) : null
       );
     blob = mintState(deps.config.stateKeyHex, payload);
   } catch (err) {
@@ -695,7 +736,8 @@ async function handleRetry(
     .prepare(
       `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
               route, rail, network, btc_usd, stage_timings, created_at,
-              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash
+              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
+              asset, amount, amount_usd, headers_json
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -707,6 +749,8 @@ async function handleRetry(
         vk_id: string | null; charged_usd: number | null;
         candidate_capabilities: string | null; candidate_supply_tier: string | null;
         tool_schema_hash: string | null;
+        asset: string | null; amount: string | null; amount_usd: number | null;
+        headers_json: string | null;
       }
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
@@ -790,6 +834,9 @@ async function handleRetry(
       route: effectiveRoute,
       rail: job.rail ?? 'l402',
       network: job.network ?? 'lightning',
+      asset: job.asset ?? 'BTC',
+      amount: job.amount ?? String(payload.quotedSats),
+      amountUsd: job.amount_usd ?? null,
       quotedSats: payload.quotedSats,
       chargedUsd: payload.quotedUsd,
       btcUsd: job.btc_usd ?? 0,
@@ -798,6 +845,7 @@ async function handleRetry(
       redeemUrl: job.wrapped_url,
       httpMethod: job.http_method,
       body: job.body,
+      headers: parseStoredHeaders(job.headers_json),
       candidatesConsidered: job.candidates_considered,
       paymentIntentId: payload.paymentIntentId,
       stageTimings: stages,
@@ -853,9 +901,10 @@ async function executeJob(
     const pr: PaymentRequest = {
       rail: m.rail as PaymentRequest['rail'],
       network: m.network,
-      asset: 'BTC',
-      amount: String(m.quotedSats),
+      asset: m.asset || 'BTC',
+      amount: m.amount || String(m.quotedSats),
       amountSats: m.quotedSats,
+      amountUsd: m.amountUsd ?? null,
       payTo: null,
       credential: m.credential,
       raw: m.invoiceRaw,
@@ -893,9 +942,10 @@ async function executeJob(
     }
     m.stageTimings.settle_ms = Date.now() - t;
 
-    // first ledger write: the money has left the wallet, outcome unknown
+    // first ledger write: the money has left the wallet (or a zero-COGS reseller
+    // delivery is underway and must emit a #439 Merkle receipt), outcome unknown
     let ledgerId: number | null = null;
-    if (adapter.movesRealFunds) {
+    if (adapter.movesRealFunds || pr.rail === 'reseller') {
       ledgerId = deps.ledger.recordSettlement({
         principal: opts.principal,
         vkId: opts.limits.vkId ?? null,
@@ -917,38 +967,52 @@ async function executeJob(
       });
     }
 
-    // The credential is ours the moment the sats leave — persist it BEFORE
-    // redeeming, so a failed delivery can never destroy an asset we bought.
-    const credentialId = deps.credentials.record({
-      ledgerId,
-      serviceId: m.serviceId,
-      upstream: m.upstream,
-      route: m.route,
-      redeemUrl: m.redeemUrl,
-      httpMethod: m.httpMethod,
-      body: m.body,
-      credential: m.credential,
-      proof: settlement.proof,
-      settledSats: settlement.paidSats + settlement.feeSats
-    });
+    // Paid L402 credentials are bearer assets — persist BEFORE redeeming so a
+    // failed delivery never destroys an asset we bought. Zero-COGS reseller calls
+    // hold no bearer credential and must NEVER enter paid_credentials.
+    let credentialId: number | null = null;
+    if (m.rail !== 'reseller') {
+      credentialId = deps.credentials.record({
+        ledgerId,
+        serviceId: m.serviceId,
+        upstream: m.upstream,
+        route: m.route,
+        redeemUrl: m.redeemUrl,
+        httpMethod: m.httpMethod,
+        body: m.body,
+        credential: m.credential,
+        proof: settlement.proof,
+        settledSats: settlement.paidSats + settlement.feeSats
+      });
+    }
 
-    const route = deps.routes.find((r) => r.name === m.route) ?? deps.routes[0];
+    const route = deps.routes.find((r) => r.name === m.route);
     let text: string | undefined;
     let failure: string | undefined;
     t = Date.now();
-    try {
-      const upstreamRes = await route.redeem(
-        { redeem_url: m.redeemUrl, http_method: m.httpMethod, body: m.body, credential: m.credential },
-        { proof: settlement.proof },
-        { timeoutMs: deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS, fetchImpl: deps.fetchImpl }
-      );
-      if (!upstreamRes.ok) {
-        failure = `upstream returned ${upstreamRes.status}`;
-      } else {
-        text = await upstreamRes.text();
+    if (!route) {
+      failure = `route "${m.route}" is not configured`;
+    } else {
+      try {
+        const upstreamRes = await route.redeem(
+          {
+            redeem_url: m.redeemUrl,
+            http_method: m.httpMethod,
+            body: m.body,
+            credential: m.credential,
+            headers: m.headers
+          },
+          { proof: settlement.proof },
+          { timeoutMs: deps.redeemTimeoutMs ?? DEFAULT_REDEEM_TIMEOUT_MS, fetchImpl: deps.fetchImpl }
+        );
+        if (!upstreamRes.ok) {
+          failure = `upstream returned ${upstreamRes.status}`;
+        } else {
+          text = await upstreamRes.text();
+        }
+      } catch (err) {
+        failure = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
       }
-    } catch (err) {
-      failure = `upstream unreachable: ${(err as Error).message}`;
     }
     m.stageTimings.redeem_ms = Date.now() - t;
 
@@ -966,7 +1030,9 @@ async function executeJob(
           stageTimings: m.stageTimings
         });
       }
-      deps.credentials.recordAttempt(credentialId, failure ?? 'unknown');
+      if (credentialId !== null) {
+        deps.credentials.recordAttempt(credentialId, failure ?? 'unknown');
+      }
       await deps.spendCapStore.release({
         runId: m.runId,
         refundReason: failure ?? 'upstream_failed',
@@ -976,7 +1042,9 @@ async function executeJob(
       reservationFinalized = true;
       const failText =
         `UPSTREAM_FAILED (${failure}) — card hold ${m.paymentIntentId} was voided and you were charged $0. ` +
-        `The candidate was marked degraded; the paid credential is retained for retry.`;
+        (credentialId !== null
+          ? 'The candidate was marked degraded; the paid credential is retained for retry.'
+          : 'The candidate was marked degraded.');
       return {
         content: [{ type: 'text' as const, text: failText }],
         isError: true,
@@ -1011,7 +1079,9 @@ async function executeJob(
         stageTimings: m.stageTimings
       });
     }
-    deps.credentials.markRedeemed(credentialId);
+    if (credentialId !== null) {
+      deps.credentials.markRedeemed(credentialId);
+    }
 
     const receipt = {
       upstream: m.upstream,

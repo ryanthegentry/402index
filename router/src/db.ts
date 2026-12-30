@@ -81,7 +81,11 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['charged_usd', 'REAL'],
   ['candidate_capabilities', 'TEXT'],
   ['candidate_supply_tier', 'TEXT'],
-  ['tool_schema_hash', 'TEXT']
+  ['tool_schema_hash', 'TEXT'],
+  ['asset', 'TEXT'],
+  ['amount', 'TEXT'],
+  ['amount_usd', 'REAL'],
+  ['headers_json', 'TEXT']
 ];
 
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table

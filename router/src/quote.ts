@@ -51,6 +51,8 @@ export interface Candidate {
   deliveryVerified?: boolean;
   capabilities?: string[];
   supplyTier?: string | null;
+  resaleTier?: string | null;
+  wrapperSlug?: string | null;
 }
 
 interface LiveServiceRow {
@@ -65,6 +67,8 @@ interface LiveServiceRow {
   category?: string | null;
   capabilities?: string | null;
   supply_tier?: string | null;
+  resale_tier?: string | null;
+  wrapper_slug?: string | null;
 }
 
 interface V2CandidateRow {
@@ -75,6 +79,8 @@ interface V2CandidateRow {
   rails?: unknown;
   capabilities?: unknown;
   supply_tier?: string | null;
+  resale_tier?: string | null;
+  wrapper_slug?: string | null;
   health_status?: string;
   http_method?: string | null;
   price_usd?: number | null;
@@ -255,6 +261,11 @@ function filterAndRankV2Rows(
       if (!rails.some((r) => wantedProtocols.has(r.toLowerCase()))) continue;
     }
 
+    const resaleTier = normalizeSupplyTier(row.resale_tier);
+    const wrapperSlug =
+      typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
+        ? row.wrapper_slug.trim()
+        : null;
     const isFallback = fallbacks.has(row.url);
     const deliveryVerified = row.delivery_verified === true;
     const lngetCompatible = normalizeLngetCompatible(row.lnget_compatible);
@@ -262,7 +273,9 @@ function filterAndRankV2Rows(
     const isL402Only = lowerRails.length > 0 && lowerRails.every((r) => r === 'l402');
     const requiresDirectL402Only =
       wantedProtocols !== null && wantedProtocols.size === 1 && wantedProtocols.has('l402');
-    const needsLngetCheck = isL402Only || (requiresDirectL402Only && lowerRails.includes('l402'));
+    const needsLngetCheck =
+      resaleTier !== 'zero_cogs_public' &&
+      (isL402Only || (requiresDirectL402Only && lowerRails.includes('l402')));
     if (needsLngetCheck && !isFallback && !deliveryVerified && lngetCompatible !== true) {
       continue;
     }
@@ -321,7 +334,9 @@ function filterAndRankV2Rows(
         deliveryRate,
         deliveryVerified,
         capabilities: normalizeCandidateCapabilities(row.capabilities),
-        supplyTier: normalizeSupplyTier(row.supply_tier)
+        supplyTier: normalizeSupplyTier(row.supply_tier),
+        ...(resaleTier ? { resaleTier } : {}),
+        ...(wrapperSlug ? { wrapperSlug } : {})
       },
       isHopFallback,
       orderIndex: i
@@ -460,7 +475,11 @@ async function fetchCandidatesLegacy(
       degradedRoutes: degradedRoutes ? [...degradedRoutes] : [],
       belowCatalogFloor: priceSats < opts.minSats,
       capabilities: normalizeCandidateCapabilities(row.capabilities),
-      supplyTier: normalizeSupplyTier(row.supply_tier)
+      supplyTier: normalizeSupplyTier(row.supply_tier),
+      ...(normalizeSupplyTier(row.resale_tier) ? { resaleTier: normalizeSupplyTier(row.resale_tier) } : {}),
+      ...(typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
+        ? { wrapperSlug: row.wrapper_slug.trim() }
+        : {})
     });
   }
   candidates.sort(

@@ -83,7 +83,13 @@ export async function retryUnredeemed(deps: {
 }): Promise<{ id: number; upstream: string; settledSats: number; delivered: boolean; detail: string }[]> {
   const out: { id: number; upstream: string; settledSats: number; delivered: boolean; detail: string }[] = [];
   for (const row of deps.creds.unredeemed()) {
-    const route = deps.routes.find((r) => r.name === row.route) ?? deps.routes[0];
+    const route = deps.routes.find((r) => r.name === row.route);
+    if (!route) {
+      const detail = `route "${row.route}" is not configured; skipping redemption`;
+      deps.creds.recordAttempt(row.id, detail);
+      out.push({ id: row.id, upstream: row.upstream, settledSats: row.settled_sats, delivered: false, detail });
+      continue;
+    }
     let delivered = false;
     let detail = '';
     try {

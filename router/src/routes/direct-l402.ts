@@ -12,6 +12,9 @@ export function createDirectL402Route(): Route {
   return {
     name: 'direct-l402',
     supports(candidate: Candidate): boolean {
+      if (candidate.resaleTier?.toLowerCase() === 'zero_cogs_public') {
+        return false;
+      }
       if (Array.isArray(candidate.rails) && candidate.rails.length > 0) {
         return candidate.rails.some((r) => typeof r === 'string' && r.trim().toLowerCase() === 'l402');
       }
