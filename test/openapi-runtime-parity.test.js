@@ -292,6 +292,7 @@ describe('OpenAPI runtime schema parity', () => {
     assert.ok(body.candidates.length >= 1, 'Expected at least 1 discovery candidate')
     const itemSchema = spec.components.schemas.DiscoveryCandidate
     assert.ok(itemSchema, 'OpenAPI spec must declare DiscoveryCandidate schema')
+    assert.deepEqual(itemSchema.properties.input_schema, { type: ['object', 'null'] })
     assert.deepEqual(
       sortedKeys(body.candidates[0]),
       sortedKeys(itemSchema.properties),

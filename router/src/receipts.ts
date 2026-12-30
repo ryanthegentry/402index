@@ -245,6 +245,7 @@ export function computeToolSchemaHash(params: {
   capabilities?: string[] | null;
   supplyTier?: string | null;
   inputSchema?: Record<string, unknown> | null;
+  requestShape?: string | null;
 }): string {
   const upperMethod = String(params.httpMethod || 'GET').trim().toUpperCase();
   const slugSet = new Set<string>();
@@ -262,18 +263,31 @@ export function computeToolSchemaHash(params: {
       : null;
   const route =
     typeof params.route === 'string' && params.route.trim().length > 0 ? params.route.trim() : null;
+  const requestShape =
+    typeof params.requestShape === 'string' && params.requestShape.trim().length > 0
+      ? params.requestShape.trim()
+      : upperMethod === 'POST'
+        ? 'openai_chat_completions_v1'
+        : 'query_prompt_v1';
 
   const schemaDoc: Record<string, unknown> = {
     capabilities: sortedUniqueSlugs,
     http_method: upperMethod,
-    request_shape: upperMethod === 'POST' ? 'openai_chat_completions_v1' : 'query_prompt_v1',
+    request_shape: requestShape,
     route,
     service_id: params.serviceId,
     supply_tier: supplyTier,
     upstream: normalizeReceiptUpstream(params.upstream)
   };
   if (params.inputSchema && typeof params.inputSchema === 'object' && !Array.isArray(params.inputSchema)) {
-    schemaDoc.input_schema = params.inputSchema;
+    try {
+      const safeSchema: unknown = JSON.parse(JSON.stringify(params.inputSchema));
+      if (safeSchema && typeof safeSchema === 'object' && !Array.isArray(safeSchema)) {
+        schemaDoc.input_schema = safeSchema;
+      }
+    } catch {
+      // Omit unserializable inputSchema so computeToolSchemaHash never throws
+    }
   }
   return createHash('sha256').update(canonicalJson(schemaDoc), 'utf8').digest('hex');
 }

@@ -192,6 +192,7 @@ export function createRouterApp(
     btcUsd: overrides.btcUsd ?? (() => btcUsdRate()),
     redeemTimeoutMs: overrides.redeemTimeoutMs,
     nowMs: overrides.nowMs,
+    resolveDns: overrides.resolveDns,
     registration:
       overrides.registration ??
       (overrides.checkoutUrlFactory

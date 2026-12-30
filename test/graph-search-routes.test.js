@@ -1826,3 +1826,86 @@ describe('Discovery 30s LRU cache and single-flight coalescing (#516)', () => {
     clearDiscoveryCache()
   })
 })
+
+describe('input_schema hydration on discovery, capability routes, and fallbacks (#525)', () => {
+  it('hydrates valid plain-object input_schema, coerces malformed/oversized/non-object to null, and handles missing column on both SQLite and real :memory: LadybugDB', async (t) => {
+    // 1. Minimal DB WITHOUT input_schema column degrades cleanly to input_schema: null
+    const minDb = createMinimalSqliteDb()
+    try {
+      insertSvc(minDb, { id: 'min-no-col', name: 'No Col API', category: 'web-search' })
+      const minDisc = await discoverServicesV2({ graphStore: null, db: minDb, capability: 'web-search' })
+      assert.equal(minDisc.candidates.length, 1)
+      assert.equal(minDisc.candidates[0].input_schema, null)
+    } finally {
+      minDb.close()
+    }
+
+    // 2. Full DB WITH input_schema column across valid, malformed, non-object, and >32 KiB cases
+    const testDb = createFullTestSqliteDb()
+    testDb.exec('ALTER TABLE services ADD COLUMN input_schema TEXT')
+    const validSchema = {
+      type: 'object',
+      properties: { q: { type: 'string' } },
+      required: ['q'],
+      queryParams: { q: 'bitcoin' },
+    }
+    const oversizedSchema = JSON.stringify({
+      type: 'object',
+      properties: { payload: { type: 'string', description: 'x'.repeat(33 * 1024) } },
+    })
+
+    insertSvc(testDb, { id: 'sch-valid', name: 'Valid Schema API', url: 'https://valid.example.com/search', category: 'web-search', protocol: 'x402' })
+    insertSvc(testDb, { id: 'sch-bad-json', name: 'Bad JSON API', url: 'https://badjson.example.com/search', category: 'web-search', protocol: 'L402' })
+    insertSvc(testDb, { id: 'sch-array', name: 'Array Schema API', url: 'https://array.example.com/search', category: 'web-search', protocol: 'MPP' })
+    insertSvc(testDb, { id: 'sch-huge', name: 'Huge Schema API', url: 'https://huge.example.com/search', category: 'web-search', protocol: 'x402' })
+
+    testDb.prepare('UPDATE services SET input_schema = ? WHERE id = ?').run(JSON.stringify(validSchema), 'sch-valid')
+    testDb.prepare('UPDATE services SET input_schema = ? WHERE id = ?').run('{not-valid-json', 'sch-bad-json')
+    testDb.prepare('UPDATE services SET input_schema = ? WHERE id = ?').run(JSON.stringify(['not', 'an', 'object']), 'sch-array')
+    testDb.prepare('UPDATE services SET input_schema = ? WHERE id = ?').run(oversizedSchema, 'sch-huge')
+
+    const verifyResults = (disc, routes, fallbacks) => {
+      const byId = new Map(disc.candidates.map((c) => [c.id, c]))
+      assert.deepEqual(byId.get('sch-valid').input_schema, validSchema)
+      assert.equal(byId.get('sch-bad-json').input_schema, null)
+      assert.equal(byId.get('sch-array').input_schema, null)
+      assert.equal(byId.get('sch-huge').input_schema, null)
+
+      const routeValid = routes.routes.find((r) => r.id === 'sch-valid')
+      assert.deepEqual(routeValid.input_schema, validSchema)
+      const fbValid = fallbacks.fallbacks.find((f) => f.id === 'sch-valid')
+      assert.ok(fbValid, 'expected sch-valid in fallbacks for sch-bad-json')
+      assert.deepEqual(fbValid.input_schema, validSchema)
+    }
+
+    try {
+      clearDiscoveryCache()
+      const sqlDisc = await discoverServicesV2({ graphStore: null, db: testDb, capability: 'web-search', limit: 20 })
+      const sqlRoutes = await getCapabilityRoutes({ graphStore: null, db: testDb, slug: 'web-search', limit: 20 })
+      const sqlFb = await getServiceFallbacks({ graphStore: null, db: testDb, serviceId: 'sch-bad-json', limit: 20 })
+      assert.equal(sqlDisc.source, 'sqlite-fallback')
+      verifyResults(sqlDisc, sqlRoutes, sqlFb)
+
+      // 3. Real :memory: LadybugDB graph mode
+      if (!assertLadybugOrSkip(t)) return
+      const store = createGraphStore({ dbPath: ':memory:', env: { GRAPH_ENABLED: 'true', GRAPH_SEARCH_ENABLED: 'true' } })
+      try {
+        await store.applySchema()
+        await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env: { GRAPH_ENABLED: 'true' } })
+        clearDiscoveryCache()
+        const gDisc = await discoverServicesV2({ graphStore: store, db: testDb, capability: 'web-search', limit: 20 })
+        const gRoutes = await getCapabilityRoutes({ graphStore: store, db: testDb, slug: 'web-search', limit: 20 })
+        const gFb = await getServiceFallbacks({ graphStore: store, db: testDb, serviceId: 'sch-bad-json', limit: 20 })
+        assert.equal(gDisc.source, 'graph')
+        assert.equal(gRoutes.source, 'graph')
+        assert.equal(gFb.source, 'graph')
+        verifyResults(gDisc, gRoutes, gFb)
+      } finally {
+        if (!store.closed) await store.close()
+      }
+    } finally {
+      clearDiscoveryCache()
+      testDb.close()
+    }
+  })
+})

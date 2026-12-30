@@ -9,16 +9,19 @@ import { GuardError, type createGuards, type PrincipalLimits } from '../guards.j
 import { authContext, isCredentialRevoked, type AuthPrincipal } from '../auth.js';
 import { SqliteSpendCapStore, type SpendCapStore } from '../spend-caps.js';
 import { SettlementError, type AdapterRegistry, type PaymentRequest, type Settlement } from '../settlement/index.js';
-import type { Route, RouteQuote } from '../routes/index.js';
+import type { Route, RouteQuote, UpstreamRequest } from '../routes/index.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
 import type { Registration } from '../registration.js';
+import { clearDegradedCandidate, recordDegradedCandidate } from '../db.js';
 import {
   computeToolSchemaHash,
   deriveUpstreamPaymentProof,
   type AppendedReceiptSummary
 } from '../receipts.js';
-import { VendorError } from '../vendors/safe-fetch.js';
+import { buildUpstreamRequest, RequestBuildError } from '../request-builder.js';
+import { readAndValidateResponse } from '../response-validator.js';
+import { VendorError, type ResolveDnsFn } from '../vendors/safe-fetch.js';
 
 // The MRTR state machine, multirail edition. Cold call: pick a candidate from
 // the live index, quote it over the configured routes (direct first — cheaper,
@@ -53,6 +56,7 @@ export interface InvokeDeps {
   registration?: Registration;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
+  resolveDns?: ResolveDnsFn;
 }
 
 type EffectiveInvokeDeps = InvokeDeps & { spendCapStore: SpendCapStore };
@@ -65,7 +69,8 @@ interface McpReqSurface {
 
 const invokeArgs = z.object({
   capability: z.string(),
-  input: z.string(),
+  input: z.string().optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
   max_price_usd: z.number().positive()
 });
 type InvokeArgs = z.infer<typeof invokeArgs>;
@@ -271,26 +276,6 @@ function principalOf(mcpReq: McpReqSurface): string {
   return info?.name ?? 'unknown-client';
 }
 
-// The router only knows how to phrase one capability family for now: an
-// OpenAI-style chat body for POST endpoints, a prompt query param for GET.
-// max_tokens sizes the job (llm402.ai: ~100 sats/1000 tokens fable-tier);
-// jobs under the 333-sat Boltz floor cannot settle over Lightning at all.
-function buildUpstreamRequest(
-  candidate: Candidate,
-  input: string
-): { url: string; method: string; body?: string; rawInput: string } {
-  if (candidate.httpMethod.toUpperCase() === 'POST') {
-    return {
-      url: candidate.url,
-      method: 'POST',
-      body: JSON.stringify({ messages: [{ role: 'user', content: input }], max_tokens: 4000 }),
-      rawInput: input
-    };
-  }
-  const sep = candidate.url.includes('?') ? '&' : '?';
-  return { url: `${candidate.url}${sep}prompt=${encodeURIComponent(input)}`, method: 'GET', rawInput: input };
-}
-
 function getMandate(db: Database, principal: string): { budgetUsd: number; spentUsd: number } | null {
   const row = db
     .prepare("SELECT budget_usd, spent_usd FROM mandates WHERE principal = ? AND expires_at > datetime('now')")
@@ -333,6 +318,9 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
       };
       if (isTokenExpired(auth, currentNowMs(effectiveDeps))) {
         return errResult('TOKEN_EXPIRED: delegated token has expired');
+      }
+      if (args.input !== undefined && args.params !== undefined) {
+        return errResult('VALIDATION_ERROR: provide either "input" or "params", not both');
       }
       const argsDigest = canonicalArgsDigest(args);
       const rawState = mcpReq.requestState?.<string>();
@@ -379,6 +367,7 @@ async function prepareJob(
     apiBase: deps.config.indexApiBase,
     provenFallbacks: deps.config.provenFallbacks,
     routeNames: deps.routes.map((r) => r.name),
+    nowMs: currentNowMs(deps),
     ...(directOnly ? { protocols: ['L402'] } : {})
   });
   stages.candidates_ms = Date.now() - t;
@@ -401,8 +390,36 @@ async function prepareJob(
   }
 
   const failures: string[] = [];
+  const isStructuredParamsMode = args.input === undefined;
   for (const candidate of candidates.slice(0, MAX_DEAD_CANDIDATES)) {
-    const upstream = buildUpstreamRequest(candidate, args.input);
+    let upstream: UpstreamRequest;
+    const isZeroCogs = candidate.resaleTier?.toLowerCase() === 'zero_cogs_public';
+    if (isZeroCogs) {
+      upstream = {
+        url: candidate.url,
+        method: (candidate.httpMethod || 'GET').toUpperCase(),
+        ...(args.input !== undefined ? { rawInput: args.input } : {}),
+        ...(args.params !== undefined
+          ? { params: args.params }
+          : args.input === undefined
+            ? { params: {} }
+            : {})
+      };
+    } else {
+      try {
+        upstream = await buildUpstreamRequest(
+          candidate,
+          args.input !== undefined ? { input: args.input } : { params: args.params ?? {} },
+          { resolveDns: deps.resolveDns }
+        );
+      } catch (err) {
+        if (err instanceof RequestBuildError) {
+          failures.push(`${candidate.url}: ${err.code}: ${err.message}`);
+          continue;
+        }
+        throw err;
+      }
+    }
     for (const route of deps.routes.filter(
       (r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name)
     )) {
@@ -458,7 +475,8 @@ async function prepareJob(
         route: quote.route,
         capabilities: candidate.capabilities ?? [],
         supplyTier: candidate.supplyTier ?? null,
-        inputSchema: quote.inputSchema ?? null
+        inputSchema: quote.inputSchema ?? candidate.inputSchema ?? null,
+        requestShape: !isZeroCogs && isStructuredParamsMode ? 'schema_params_v1' : undefined
       });
       return {
         ok: true,
@@ -1013,6 +1031,7 @@ async function executeJob(
         redeemUrl: m.redeemUrl,
         httpMethod: m.httpMethod,
         body: m.body,
+        headers: m.headers,
         credential: m.credential,
         proof: settlement.proof,
         settledSats: settlement.paidSats + settlement.feeSats
@@ -1043,7 +1062,13 @@ async function executeJob(
         if (!upstreamRes.ok) {
           failure = `upstream returned ${upstreamRes.status}`;
         } else {
-          text = await upstreamRes.text();
+          const validated = await readAndValidateResponse(upstreamRes);
+          if (!validated.ok) {
+            failure = validated.code;
+            degradeCandidate = !validated.isClientInputError;
+          } else {
+            text = validated.text;
+          }
         }
       } catch (err) {
         degradeCandidate = shouldDegradeOnRedeemError(err);
@@ -1055,9 +1080,12 @@ async function executeJob(
     if (failure || text === undefined) {
       await safeVoid(deps.billing, m.paymentIntentId);
       if (degradeCandidate) {
-        deps.routerDb
-          .prepare('INSERT OR REPLACE INTO degraded_candidates (service_id, route, reason) VALUES (?, ?, ?)')
-          .run(m.serviceId, m.route, failure ?? 'unknown');
+        recordDegradedCandidate(deps.routerDb, {
+          serviceId: m.serviceId,
+          route: m.route,
+          reason: failure ?? 'unknown',
+          nowMs: currentNowMs(deps)
+        });
       }
       let failedReceiptSummary: AppendedReceiptSummary | null = null;
       if (ledgerId !== null) {
@@ -1122,6 +1150,7 @@ async function executeJob(
     if (credentialId !== null) {
       deps.credentials.markRedeemed(credentialId);
     }
+    clearDegradedCandidate(deps.routerDb, m.serviceId, m.route);
 
     const receipt = {
       upstream: m.upstream,
