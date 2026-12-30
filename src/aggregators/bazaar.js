@@ -38,30 +38,30 @@ const upsert = () => stmt('upsert', `
       THEN 1
       ELSE 0
     END,
-    name = CASE WHEN services.domain_verified = 1 THEN services.name ELSE excluded.name END,
-    description = CASE WHEN services.domain_verified = 1 THEN services.description ELSE excluded.description END,
+    name = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END,
+    description = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE excluded.description END,
     price_usd = CASE
-      WHEN services.domain_verified = 1 AND services.price_usd IS NOT NULL THEN services.price_usd
+      WHEN (services.domain_verified = 1 AND services.price_usd IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.price_usd
       ELSE COALESCE(excluded.price_usd, services.price_usd)
     END,
     payment_asset = CASE
-      WHEN services.domain_verified = 1 AND services.payment_asset IS NOT NULL THEN services.payment_asset
+      WHEN (services.domain_verified = 1 AND services.payment_asset IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.payment_asset
       ELSE COALESCE(excluded.payment_asset, services.payment_asset)
     END,
     payment_network = CASE
-      WHEN services.domain_verified = 1 AND services.payment_network IS NOT NULL THEN services.payment_network
+      WHEN (services.domain_verified = 1 AND services.payment_network IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.payment_network
       ELSE COALESCE(excluded.payment_network, services.payment_network)
     END,
-    category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE excluded.category END,
-    input_schema = excluded.input_schema,
-    output_schema = excluded.output_schema,
-    -- Verified owners control http_method; otherwise a declared method wins (#353).
+    category = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE excluded.category END,
+    input_schema = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.input_schema ELSE excluded.input_schema END,
+    output_schema = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.output_schema ELSE excluded.output_schema END,
+    -- Verified owners and tier1_curated entries control http_method; otherwise a declared method wins (#353).
     http_method = CASE
-      WHEN services.domain_verified = 1 AND services.http_method IS NOT NULL THEN services.http_method
+      WHEN (services.domain_verified = 1 AND services.http_method IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.http_method
       ELSE COALESCE(@http_method, services.http_method)
     END,
-    provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE excluded.provider END,
-    source_id = excluded.source_id,
+    provider = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE excluded.provider END,
+    source_id = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.source_id ELSE excluded.source_id END,
     hostname = COALESCE(excluded.hostname, services.hostname),
     provider_deleted = 0,
     approval_reason = CASE WHEN services.provider_deleted = 1 THEN 'bazaar-relisted' ELSE services.approval_reason END,

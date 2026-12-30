@@ -1,0 +1,25 @@
+slug: telnyx
+name: "Telnyx Text-to-Speech"
+description: "Low-latency neural voice synthesis and telephony audio speech generation via MPP."
+url: "https://x402.telnyx.com/v2/ai/audio/speech"
+protocol: "MPP"
+http_method: "POST"
+provider: "Telnyx"
+supply_tier: "tier1_curated"
+resale_tier: "open_mpp"
+probe_status: "probeable"
+payment_asset: "USDC"
+payment_network: "Tempo"
+category: "voice-speech"
+capabilities:
+  - voice-speech
+probe_body: '{"text":"hello"}'
+input_schema:
+  type: object
+  properties:
+    text:
+      type: string
+    voice:
+      type: string
+  required:
+    - text

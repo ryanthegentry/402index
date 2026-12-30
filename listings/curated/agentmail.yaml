@@ -1,0 +1,23 @@
+slug: agentmail
+name: "AgentMail Inboxes"
+description: "Create and manage programmatic email inboxes built for autonomous AI agents via MPP."
+url: "https://mpp.api.agentmail.to/v0/inboxes"
+protocol: "MPP"
+http_method: "POST"
+provider: "AgentMail"
+supply_tier: "tier1_curated"
+resale_tier: "open_mpp"
+probe_status: "probeable"
+payment_asset: "USDC"
+payment_network: "Tempo"
+category: "agent-email"
+capabilities:
+  - agent-email
+probe_body: '{}'
+input_schema:
+  type: object
+  properties:
+    username:
+      type: string
+    display_name:
+      type: string

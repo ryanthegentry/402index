@@ -65,7 +65,9 @@ export function createTestDb() {
       l402_format TEXT,
       consecutive_latency_spikes INTEGER DEFAULT 0,
       lnget_compatible INTEGER,
-      probe_status TEXT DEFAULT 'probeable'
+      probe_status TEXT DEFAULT 'probeable',
+      supply_tier TEXT,
+      resale_tier TEXT
     );
 
     CREATE INDEX idx_services_protocol ON services(protocol);

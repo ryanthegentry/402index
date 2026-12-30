@@ -1,4 +1,4 @@
-import { loadListings, loadFeatured } from './listings.js'
+import { loadListings, loadCuratedListings, loadFeatured } from './listings.js'
 import { pollBazaar } from './aggregators/bazaar.js'
 import { pollSatring } from './aggregators/satring.js'
 import { pollL402Apps } from './aggregators/l402apps.js'
@@ -29,6 +29,12 @@ import {
   requestJanitorShutdown,
   JANITOR_JOB_NAME,
 } from './ops/janitor.js'
+import {
+  startCuratedClaimCheckScheduler,
+  stopCuratedClaimCheckScheduler,
+  requestCuratedClaimCheckShutdown,
+  CURATED_CLAIM_CHECK_JOB_NAME,
+} from './aggregators/curated-top10.js'
 
 export { runExclusive, isJobRunning }
 
@@ -239,7 +245,7 @@ function runDailySnapshot() {
 
 /** Call once after the HTTP server is listening. */
 export function startScheduler() {
-  runJob('boot.listings', () => { loadListings(); loadFeatured() })
+  runJob('boot.listings', () => { loadListings(); loadCuratedListings(); loadFeatured() })
   runPolls()
   runL402AppsPoll()
   runSpongePoll()
@@ -302,6 +308,9 @@ export function startScheduler() {
 
   // Opt-in deterministic tree-order cursor janitor (JANITOR_MODE=off by default)
   startJanitorScheduler({ env: process.env, database: db, runExclusiveFn: runExclusive })
+
+  // Opt-in curated Group A Claim -> Check refresher (CURATED_CLAIM_CHECK_ENABLED=false by default)
+  startCuratedClaimCheckScheduler({ env: process.env, database: db, runExclusiveFn: runExclusive })
 }
 
 let shutdownPromise = null
@@ -324,6 +333,8 @@ export function shutdown(
     closeGraphStore = closeManagedGraphStore,
     isJanitorRunning = () => isJobRunning(JANITOR_JOB_NAME),
     requestJanitorAbort = requestJanitorShutdown,
+    isCuratedClaimCheckRunning = () => isJobRunning(CURATED_CLAIM_CHECK_JOB_NAME),
+    requestCuratedClaimCheckAbort = requestCuratedClaimCheckShutdown,
     closeDatabase = exit === process.exit ? () => { if (db?.open) db.close() } : null,
   } = {}
 ) {
@@ -339,6 +350,8 @@ export function shutdown(
   requestGraphAbort()
   stopJanitorScheduler()
   requestJanitorAbort()
+  stopCuratedClaimCheckScheduler()
+  requestCuratedClaimCheckAbort()
 
   let exited = false
   let pollTimer = null
@@ -390,11 +403,11 @@ export function shutdown(
   })
 
   const waitForJobs = () => new Promise((resolve) => {
-    if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning()) {
+    if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning() && !isCuratedClaimCheckRunning()) {
       resolve()
       return
     }
-    console.log('[scheduler] Waiting for in-flight health/graph/janitor jobs to finish...')
+    console.log('[scheduler] Waiting for in-flight health/graph/janitor/curated jobs to finish...')
     pollTimer = setInterval(() => {
       if (exited) {
         clearInterval(pollTimer)
@@ -402,7 +415,7 @@ export function shutdown(
         resolve()
         return
       }
-      if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning()) {
+      if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning() && !isCuratedClaimCheckRunning()) {
         clearInterval(pollTimer)
         pollTimer = null
         resolve()
