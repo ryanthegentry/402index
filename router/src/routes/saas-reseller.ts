@@ -97,6 +97,10 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
     return undefined;
   }
 
+  function allowedBaseUrls(spec: ZeroCogsWrapperSpec): string[] {
+    return [spec.upstreamBaseUrl, ...(spec.allowedBaseUrls ?? [])];
+  }
+
   return {
     name: 'saas-reseller',
 
@@ -118,15 +122,17 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         });
       }
 
+      const wrapperParams = isPlainObject(parsed.data) ? parsed.data : undefined;
       const built = spec.buildRequest(parsed.data);
       const method = (built.method ?? spec.httpMethod).toUpperCase();
-      const validatedUrl = await validateUpstreamUrl(built.url, spec.upstreamBaseUrl, { resolveDns });
+      const validatedUrl = await validateUpstreamUrl(built.url, allowedBaseUrls(spec), { resolveDns });
       const headers = sanitizeHeaders(built.headers);
 
       const canonicalReqJson = canonicalJson({
         body: built.body ?? null,
         headers: headers ?? null,
         method,
+        params: wrapperParams ?? null,
         slug: spec.slug,
         url: validatedUrl.toString()
       });
@@ -150,6 +156,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         body: built.body,
         headers,
         inputSchema: spec.inputSchema,
+        ...(wrapperParams !== undefined ? { wrapperParams } : {}),
         credentialKind: 'token'
       };
     },
@@ -160,15 +167,17 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         throw new VendorError('UNKNOWN_WRAPPER', `Unknown zero-COGS wrapper "${job.credential}"`);
       }
 
-      const validatedUrl = await validateUpstreamUrl(job.redeem_url, spec.upstreamBaseUrl, {
+      const validatedUrl = await validateUpstreamUrl(job.redeem_url, allowedBaseUrls(spec), {
         resolveDns
       });
+      const wrapperParams = isPlainObject(job.wrapper_params) ? job.wrapper_params : undefined;
       const cacheTtlMs = spec.cacheTtlMs ?? 0;
       const cacheKey = buildCacheKey({
         slug: spec.slug,
         method: job.http_method,
         url: validatedUrl.toString(),
-        body: job.body
+        body: job.body,
+        ...(wrapperParams !== undefined ? { params: wrapperParams } : {})
       });
 
       // Cache check MUST happen BEFORE rate limiting so cache hits bypass the limiter
@@ -182,8 +191,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         }
       }
 
-      const bucketKey =
-        spec.rateLimit.bucketKey ?? new URL(spec.upstreamBaseUrl).hostname.toLowerCase();
+      const bucketKey = spec.rateLimit.bucketKey ?? validatedUrl.hostname.toLowerCase();
       await rateLimiter.acquire(bucketKey, spec.rateLimit);
 
       const wrapperTimeoutMs = spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -193,7 +201,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           : wrapperTimeoutMs;
 
       const res = await safeFetch(validatedUrl.toString(), {
-        baseUrl: spec.upstreamBaseUrl,
+        baseUrl: validatedUrl.origin,
         method: job.http_method,
         headers: sanitizeHeaders(job.headers),
         body: job.body ?? undefined,
@@ -214,9 +222,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       try {
         parsed = spec.parseResponse(
           { status: res.status, headers: res.headers, url: res.url },
-          res.bodyText
+          res.bodyText,
+          wrapperParams
         );
-      } catch {
+      } catch (err) {
+        if (err instanceof VendorError) throw err;
         throw new VendorError('PARSE_ERROR', `Failed to parse upstream response for "${spec.slug}"`);
       }
 
