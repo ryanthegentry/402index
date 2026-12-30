@@ -1429,6 +1429,42 @@ describe('3. Lua Static Checks & Localhost TCP RESP2 Client', () => {
     t.after(() => client3.close());
     await assert.rejects(() => client3.get('hang'), /timed out/i);
     await client3.close();
+
+    // 4) Concurrent callers during slow AUTH + SELECT never pipeline ahead of handshake
+    const raceSeen = [];
+    const srv4 = await startFakeRespServer(t, (args, socket) => {
+      raceSeen.push(args);
+      const cmd = args[0].toUpperCase();
+      if (cmd === 'AUTH' || cmd === 'SELECT') {
+        setTimeout(() => socket.write('+OK\r\n'), 25);
+        return;
+      }
+      if (cmd === 'GET') {
+        socket.write(`$${args[1].length}\r\n${args[1]}\r\n`);
+        return;
+      }
+      socket.write('-ERR unknown command\r\n');
+    });
+    const client4 = createRedisClient(`redis://acluser:race-pass@127.0.0.1:${srv4.port}/3`, { commandTimeoutMs: 2000 });
+    t.after(() => client4.close());
+    const pA = client4.get('first');
+    // Fire concurrent calls while AUTH/SELECT handshake is in flight
+    await new Promise((r) => setTimeout(r, 10));
+    const pB = client4.get('second');
+    const pC = client4.get('third');
+    const [vA, vB, vC] = await Promise.all([pA, pB, pC]);
+    assert.deepEqual([vA, vB, vC], ['first', 'second', 'third']);
+    assert.deepEqual(raceSeen[0], ['AUTH', 'acluser', 'race-pass']);
+    assert.deepEqual(raceSeen[1], ['SELECT', '3']);
+    assert.deepEqual(raceSeen.slice(2).map((c) => c[0]), ['GET', 'GET', 'GET']);
+    await client4.close();
+
+    // 5) Redis RESERVE_LUA & EXTEND_LUA both attach PEXPIRE to resKey so abandoned reservations never leak
+    const spendCapsSrc = readFileSync(join(__dirname, '..', 'src', 'spend-caps.ts'), 'utf8');
+    const reserveBlock = spendCapsSrc.slice(spendCapsSrc.indexOf('const RESERVE_LUA ='), spendCapsSrc.indexOf('const EXTEND_LUA ='));
+    const extendBlock = spendCapsSrc.slice(spendCapsSrc.indexOf('const EXTEND_LUA ='), spendCapsSrc.indexOf('const COMMIT_LUA ='));
+    assert.match(reserveBlock, /redis\.call\('PEXPIRE',\s*resKey,/);
+    assert.match(extendBlock, /redis\.call\('PEXPIRE',\s*resKey,/);
   });
 });
 
