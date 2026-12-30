@@ -9,12 +9,25 @@ import {
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
 } from './service-params.js'
+import {
+  setVecClock,
+  vecNow,
+  getVecKnnCache,
+  setVecKnnCache,
+  resetVecKnnCache,
+  isVecCircuitOpen,
+  recordVecScanTiming,
+  resetVecCircuitState,
+} from './vec-cache.js'
 
 export {
   VALID_SOURCE,
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
+  setVecClock,
+  resetVecKnnCache,
+  resetVecCircuitState,
 }
 
 // Replicates SQLite's default NOCASE collation: folds only ASCII A-Z → a-z.
@@ -517,79 +530,100 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
     if (typeof s.related_protocols === 'string') s.related_protocols = JSON.parse(s.related_protocols)
   }
 
-  // ─── Attempt semantic path ───────────────────────────────────────────────
-  const { embedQueryForRead } = await import('../services/embeddings.js')
-  const { embedding, degradedReason } = await embedQueryForRead(qNormalized, 1500)
-
-  if (degradedReason || !embedding) {
-    // Semantic failed — return LIKE-only
+  const returnLikeOnly = (reason) => {
     const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
     const paged = likeServices.slice(offset, offset + limit)
     enrichApiServiceRows(db, paged, columns, hasGraphScores)
-    return { services: paged, total, limit, offset, degradedReason: degradedReason || 'embed-error', semantic_cap: false }
+    return { services: paged, total, limit, offset, degradedReason: reason, semantic_cap: false }
   }
 
-  // ─── Get cosine scores from embeddings ─────────────────────────────────
+  // ─── Attempt semantic path ───────────────────────────────────────────────
+  // 1. Preserve 'no-api-key' whenever OPENAI_API_KEY is unset (even if breaker is open or cache is warm).
+  if (!process.env.OPENAI_API_KEY) {
+    return returnLikeOnly('no-api-key')
+  }
+
   let semanticScores = new Map() // service_id → cosine score
   let vecDegraded = null
   let vecRowCount = 0
   const K = Math.max(50, limit) // top-K semantic window; semantic_cap = true when saturated
+  let knnCacheHit = false
 
-  // better-sqlite3 is synchronous. The old code raced the query against a
-  // setTimeout, but the Promise executor ran the query to completion before the
-  // timer was even created, so the deadline could never fire: it aborted nothing
-  // and reported nothing. Time the call and judge it afterwards instead — that is
-  // the only honest option while the driver is synchronous.
+  // 2. When sqlite-vec is available: serve KNN cache hits even while the slow-vec breaker is open;
+  //    on a miss, check the slow-vec breaker BEFORE calling embedQueryForRead().
   if (SQLITE_VEC_AVAILABLE) {
-    const started = Date.now()
-    try {
-      const blob = Buffer.from(embedding.buffer)
-      const rows = db.prepare(
-        `SELECT service_id, distance FROM vec_service_embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?`
-      ).all(blob, K)
-      const elapsed = Date.now() - started
-      vecRowCount = rows.length
-
-      if (rows.length === 0) {
-        // Separate "index not populated yet" from "no neighbours for this query".
-        // Only reached when KNN returns nothing, so this COUNT stays off the hot path.
-        const indexed = db.prepare('SELECT COUNT(*) as c FROM vec_service_embeddings').get().c
-        if (indexed === 0) vecDegraded = 'vec-unbuilt'
-      }
-
-      for (const row of rows) {
-        // vec0 uses default L2 distance; skip corrupt non-finite/negative rows
-        // (e.g. NaN vectors produce distance: null) before converting to cosine.
-        if (typeof row.distance !== 'number' || !Number.isFinite(row.distance) || row.distance < 0) continue
-        semanticScores.set(row.service_id, l2DistanceToCosineSimilarity(row.distance))
-      }
-
-      // A slow-but-complete scan still produced correct results, so it is logged
-      // rather than flagged — degradedReason means "semantic results are missing",
-      // and blurring that would make the degraded rate useless as a signal.
-      if (!vecDegraded && elapsed > VEC_SCAN_BUDGET_MS) {
-        console.warn(`[search] slow vec scan: ${elapsed}ms for k=${K} (budget ${VEC_SCAN_BUDGET_MS}ms)`)
-      }
-    } catch (err) {
-      // A thrown error is not a deadline. Calling it `vec-deadline` is precisely how
-      // the missing-index bug hid: the log blamed a timeout that never happened while
-      // the real message — `no such table: vec_service_embeddings` — was swallowed.
-      console.warn(`[search] vec query failed: ${err.message}`)
-      vecDegraded = 'vec-error'
+    const cachedKnn = getVecKnnCache(db, qNormalized, K)
+    if (cachedKnn) {
+      semanticScores = cachedKnn.semanticScores
+      vecRowCount = cachedKnn.rawRowCount
+      knnCacheHit = true
+    } else if (isVecCircuitOpen()) {
+      return returnLikeOnly('vec-slow-circuit')
     }
-  } else {
-    // There is no second vector store to fall back to: service_embeddings stopped holding
-    // vectors on 2026-10-27, and the pure-JS cosine scan over it refused to run above
-    // 5,000 rows anyway. Say so rather than return LIKE results that look semantic.
-    vecDegraded = 'vec-unavailable'
   }
 
-  if (vecDegraded) {
-    // Vec path failed — return LIKE-only with reason
-    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
-    const paged = likeServices.slice(offset, offset + limit)
-    enrichApiServiceRows(db, paged, columns, hasGraphScores)
-    return { services: paged, total, limit, offset, degradedReason: vecDegraded, semantic_cap: false }
+  if (!knnCacheHit) {
+    // 3. Embed query via OpenAI (with its own query embedding cache + OpenAI circuit breaker).
+    const { embedQueryForRead } = await import('../services/embeddings.js')
+    const { embedding, degradedReason } = await embedQueryForRead(qNormalized, 1500)
+
+    if (degradedReason || !embedding) {
+      return returnLikeOnly(degradedReason || 'embed-error')
+    }
+
+    // 4. Execute synchronous sqlite-vec KNN scan, cache clean results, and trip slow-vec breaker if slow.
+    if (SQLITE_VEC_AVAILABLE) {
+      const startedAt = vecNow()
+      try {
+        const blob = Buffer.from(embedding.buffer)
+        const rows = db.prepare(
+          `SELECT service_id, distance FROM vec_service_embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?`
+        ).all(blob, K)
+        const finishedAt = vecNow()
+        vecRowCount = rows.length
+
+        if (rows.length === 0) {
+          // Separate "index not populated yet" from "no neighbours for this query".
+          // Only reached when KNN returns nothing, so this COUNT stays off the hot path.
+          const indexed = db.prepare('SELECT COUNT(*) as c FROM vec_service_embeddings').get().c
+          if (indexed === 0) vecDegraded = 'vec-unbuilt'
+        }
+
+        for (const row of rows) {
+          // vec0 uses default L2 distance; skip corrupt non-finite/negative rows
+          // (e.g. NaN vectors produce distance: null) before converting to cosine.
+          if (typeof row.distance !== 'number' || !Number.isFinite(row.distance) || row.distance < 0) continue
+          semanticScores.set(row.service_id, l2DistanceToCosineSimilarity(row.distance))
+        }
+
+        if (!vecDegraded) {
+          setVecKnnCache(db, qNormalized, K, semanticScores, vecRowCount, { now: finishedAt })
+          const timing = recordVecScanTiming(startedAt, finishedAt)
+          if (timing.tripped) {
+            console.warn(
+              `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${K} (trip ${timing.tripMs}ms, cooldown ${timing.cooldownMs}ms)`
+            )
+          } else if (timing.elapsedMs > VEC_SCAN_BUDGET_MS) {
+            console.warn(`[search] slow vec scan: ${timing.elapsedMs}ms for k=${K} (budget ${VEC_SCAN_BUDGET_MS}ms)`)
+          }
+        }
+      } catch (err) {
+        // A thrown error is not a deadline. Calling it `vec-deadline` is precisely how
+        // the missing-index bug hid: the log blamed a timeout that never happened while
+        // the real message — `no such table: vec_service_embeddings` — was swallowed.
+        console.warn(`[search] vec query failed: ${err.message}`)
+        vecDegraded = 'vec-error'
+      }
+    } else {
+      // There is no second vector store to fall back to: service_embeddings stopped holding
+      // vectors on 2026-10-27, and the pure-JS cosine scan over it refused to run above
+      // 5,000 rows anyway. Say so rather than return LIKE results that look semantic.
+      vecDegraded = 'vec-unavailable'
+    }
+
+    if (vecDegraded) {
+      return returnLikeOnly(vecDegraded)
+    }
   }
 
   // ─── Union candidates ────────────────────────────────────────────────────

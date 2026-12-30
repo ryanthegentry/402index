@@ -5,7 +5,7 @@ import { normalizeServices } from './l402directory-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
 import { writeInBatches } from '../util/batch-writes.js'
-import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
+import { recordAggregatorSuccess, recordAggregatorFailure, isEnvDisabled } from './watchdog.js'
 
 const L402DIR_URL = 'https://l402.directory/api/services'
 
@@ -46,6 +46,11 @@ const upsert = () => stmt('l402dirUpsert', `
 const findExisting = () => stmt('l402dirFind', "SELECT id FROM services WHERE url = ? AND protocol = 'L402'")
 
 export async function pollL402Directory() {
+  if (isEnvDisabled(process.env.L402DIRECTORY_ENABLED)) {
+    console.log('[l402directory] Skipping poll (L402DIRECTORY_ENABLED=false)')
+    return { new: 0, updated: 0, errors: 0, skipped: true }
+  }
+
   console.log('[l402directory] Starting poll...')
 
   await fetchBtcUsdRate()

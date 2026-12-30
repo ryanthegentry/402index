@@ -204,6 +204,28 @@ describe('sanitizeAggregatorError and getAggregatorsHealth resilience', () => {
     assert.equal(byName.mppscan.in_backoff, true)
     assert.equal(byName.satring.status, 'disabled')
     assert.equal(byName.satring.in_backoff, false)
+
+    // Opt-out disabled classification for mppscan and l402directory
+    recordAggregatorFailure('l402directory', { httpStatus: 503, error: 'HTTP 503' }, mem2, nowMs)
+    const s3 = getAggregatorsHealth(mem2, {
+      now: nowMs + 1000,
+      env: { SATRING_ENABLED: 'false', MPPSCAN_ENABLED: 'false', L402DIRECTORY_ENABLED: ' FALSE ' },
+    })
+    assert.equal(s3.total, 4)
+    assert.equal(s3.ok, 1)
+    assert.equal(s3.failing, 0, 'disabled sources must be excluded from failing count')
+    assert.equal(s3.backed_off, 0, 'disabled sources must be excluded from backed_off count')
+    const byName3 = Object.fromEntries(s3.sources.map(s => [s.source, s]))
+    assert.equal(byName3.mppscan.status, 'disabled')
+    assert.equal(byName3.mppscan.in_backoff, false)
+    assert.equal(byName3.l402directory.status, 'disabled')
+    assert.equal(byName3.l402directory.in_backoff, false)
+
+    // Unset env vars keep mppscan and l402directory enabled (opt-out semantics)
+    const s4 = getAggregatorsHealth(mem2, { now: nowMs + 1000, env: { SATRING_ENABLED: 'false' } })
+    const byName4 = Object.fromEntries(s4.sources.map(s => [s.source, s]))
+    assert.equal(byName4.mppscan.status, 'backed_off')
+    assert.equal(byName4.l402directory.status, 'backed_off')
     mem2.close()
 
     // SQLITE_FULL / broken DB handle never throws in any watchdog function
@@ -504,7 +526,7 @@ describe('poller watchdog recording (mppscan, l402directory, satring, bazaar)', 
     db.prepare("DELETE FROM services WHERE url LIKE 'https://watchdog-bazaar-%'").run()
   })
 
-  it('pollMppscan records HTTP 405 failure with backoff without changing POST method or URL', async () => {
+  it('pollMppscan records HTTP 405 failure with backoff using GET and encoded tRPC input', async () => {
     let seenUrl = null
     let seenMethod = null
     globalThis.fetch = async (url, opts) => {
@@ -516,8 +538,8 @@ describe('poller watchdog recording (mppscan, l402directory, satring, bazaar)', 
     const { pollMppscan } = await import('../src/aggregators/mppscan.js')
     const res = await pollMppscan()
     assert.deepEqual(res, { new: 0, updated: 0, errors: 0, swept: 0 })
-    assert.equal(seenUrl, 'https://mppscan.com/api/trpc/servers.list')
-    assert.equal(seenMethod, 'POST')
+    assert.equal(seenUrl, 'https://mppscan.com/api/trpc/servers.list?input=%7B%22json%22%3A%7B%7D%7D')
+    assert.equal(seenMethod, 'GET')
 
     const row = db.prepare("SELECT * FROM aggregator_health WHERE source = 'mppscan'").get()
     assert.ok(row)
@@ -525,6 +547,23 @@ describe('poller watchdog recording (mppscan, l402directory, satring, bazaar)', 
     assert.equal(row.last_error, 'HTTP 405')
     assert.equal(row.consecutive_failures, 1)
     assert.ok(row.backoff_until && Date.parse(row.backoff_until) > Date.now())
+  })
+
+  it('pollL402Directory disabled via L402DIRECTORY_ENABLED=false skips BTC rate + API fetch and leaves aggregator_health untouched', async () => {
+    process.env.L402DIRECTORY_ENABLED = 'false'
+    let fetchCalls = 0
+    globalThis.fetch = async () => {
+      fetchCalls++
+      throw new Error('fetch must not be called when L402DIRECTORY_ENABLED=false')
+    }
+
+    const { pollL402Directory } = await import('../src/aggregators/l402directory.js')
+    const res = await pollL402Directory()
+    assert.deepEqual(res, { new: 0, updated: 0, errors: 0, skipped: true })
+    assert.equal(fetchCalls, 0, 'must skip both fetchBtcUsdRate() and l402.directory fetch()')
+
+    const row = db.prepare("SELECT * FROM aggregator_health WHERE source = 'l402directory'").get()
+    assert.equal(row, undefined, 'disabled l402directory must not write to aggregator_health')
   })
 
   it('pollL402Directory records HTTP 503 failure with backoff and clears on direct recovery call', async () => {
