@@ -6,7 +6,8 @@
 import { describe, it, before, after, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import db from '../src/db.js'
-import { orderForSweep, runHealthChecks } from '../src/health/checker.js'
+import { createTestDb } from './helpers/test-db.js'
+import { orderForSweep, runHealthChecks, SWEEP_SQL } from '../src/health/checker.js'
 
 describe('orderForSweep', () => {
   it('self-registered and domain-verified rows first, then oldest last_checked (never-checked first)', () => {
@@ -28,6 +29,42 @@ describe('orderForSweep', () => {
     const order = orderForSweep(rows).map(r => r.id)
     assert.notEqual(order[1].slice(0, 3), 'big', `two big-host rows back to back at the head: ${order}`)
     assert.equal(order.length, 8)
+  })
+
+  it('places tier1_curated rows in Tier 0 ahead of unverified aggregator rows', () => {
+    const rows = [
+      { id: 'agg-never', source: 'bazaar', domain_verified: 0, supply_tier: null, last_checked: null, hostname: 'agg1' },
+      { id: 'agg-old', source: 'mpp', domain_verified: 0, supply_tier: null, last_checked: '2026-10-26 01:00:00', hostname: 'agg2' },
+      { id: 'cur-recent', source: 'curated', domain_verified: 0, supply_tier: 'tier1_curated', last_checked: '2026-10-27 12:00:00', hostname: 'cur1' },
+      { id: 'cur-never', source: 'curated,mpp', domain_verified: 0, supply_tier: 'tier1_curated', last_checked: null, hostname: 'cur2' },
+      { id: 'self-reg', source: 'self-registered', domain_verified: 0, supply_tier: null, last_checked: '2026-10-27 11:00:00', hostname: 'sr1' },
+    ]
+    assert.deepEqual(
+      orderForSweep(rows).map(r => r.id),
+      ['cur-never', 'self-reg', 'cur-recent', 'agg-never', 'agg-old'],
+    )
+  })
+
+  it('SWEEP_SQL selects supply_tier and orders tier1_curated rows ahead of unverified aggregator rows on :memory: SQLite', () => {
+    const testDb = createTestDb()
+    try {
+      testDb.prepare(`
+        INSERT INTO services (id, name, url, hostname, protocol, source, status, probe_status, domain_verified, supply_tier, last_checked)
+        VALUES
+          ('agg-1', 'Bazaar Churn', 'https://agg1.example.com/api', 'agg1.example.com', 'x402', 'bazaar', 'active', 'probeable', 0, NULL, NULL),
+          ('cur-1', 'Curated MPP', 'https://cur1.example.com/api', 'cur1.example.com', 'MPP', 'curated', 'active', 'probeable', 0, 'tier1_curated', '2026-10-27 10:00:00')
+      `).run()
+
+      const rows = testDb.prepare(SWEEP_SQL).all()
+      assert.equal(rows.length, 2)
+      const curatedRow = rows.find(r => r.id === 'cur-1')
+      assert.equal(curatedRow.supply_tier, 'tier1_curated')
+
+      const ordered = orderForSweep(rows)
+      assert.deepEqual(ordered.map(r => r.id), ['cur-1', 'agg-1'])
+    } finally {
+      testDb.close()
+    }
   })
 })
 

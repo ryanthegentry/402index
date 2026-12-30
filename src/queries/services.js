@@ -1,7 +1,7 @@
 import { SQLITE_VEC_AVAILABLE } from '../db.js'
 import { ACTIVE, LISTED } from '../services/visibility.js'
 import { isGraphSearchEnabled } from '../graph/sync.js'
-import { queryGraphServiceRanking } from './graph-search.js'
+import { queryGraphServiceRanking, scalarParam } from './graph-search.js'
 
 // Replicates SQLite's default NOCASE collation: folds only ASCII A-Z → a-z.
 // Non-ASCII characters (accented letters, etc.) are left untouched, matching
@@ -56,6 +56,95 @@ function wantsExcludeTemplatesFlag(raw) {
   return val === true || val === 'true' || val === '1'
 }
 
+/**
+ * Pure option normalizer for service queries:
+ * - Coerces string/filter options through scalarParam() (prevents Express 5 repeated-param array crashes)
+ * - Resolves `q` with canonical precedence over `search` (non-empty trimmed `q` wins, including `q=*`), stripping `search`
+ * - Resolves `health` with canonical precedence over `health_status`, stripping `health_status`
+ */
+export function normalizeServiceQueryOpts(opts = {}) {
+  const input = opts && typeof opts === 'object' ? opts : {}
+  const {
+    search,
+    health_status,
+    q,
+    health,
+    protocol,
+    category,
+    source,
+    probe_status,
+    featured,
+    max_price_usd,
+    payment_asset,
+    payment_valid,
+    verified,
+    l402_compliant,
+    l402_format,
+    lnget_compatible,
+    exclude_templates,
+    sort,
+    order,
+    rawLimit,
+    rawOffset,
+    quarantined,
+    _hasGraphScores,
+    _useGraphDemotion,
+    _useGraphJoin,
+    ...rest
+  } = input
+
+  const rawQ = scalarParam(q)
+  const rawSearch = scalarParam(search)
+  const resolvedQ = (rawQ !== undefined && rawQ.trim() !== '')
+    ? rawQ
+    : (rawSearch !== undefined && rawSearch.trim() !== '' ? rawSearch : undefined)
+
+  const rawHealth = scalarParam(health)
+  const rawHealthStatus = scalarParam(health_status)
+  const resolvedHealth = (rawHealth !== undefined && rawHealth.trim() !== '')
+    ? rawHealth
+    : (rawHealthStatus !== undefined && rawHealthStatus.trim() !== '' ? rawHealthStatus : undefined)
+
+  const out = {}
+  for (const [k, v] of Object.entries(rest)) {
+    const coerced = scalarParam(v)
+    if (coerced !== undefined) out[k] = coerced
+  }
+
+  const scalarFields = {
+    protocol,
+    category,
+    source,
+    probe_status,
+    featured,
+    max_price_usd,
+    payment_asset,
+    payment_valid,
+    verified,
+    l402_compliant,
+    l402_format,
+    lnget_compatible,
+    exclude_templates,
+    sort,
+    order,
+    rawLimit,
+    rawOffset,
+    quarantined,
+  }
+  for (const [k, v] of Object.entries(scalarFields)) {
+    const coerced = scalarParam(v)
+    if (coerced !== undefined) out[k] = coerced
+  }
+
+  if (resolvedQ !== undefined) out.q = resolvedQ
+  if (resolvedHealth !== undefined) out.health = resolvedHealth
+  if (_hasGraphScores !== undefined) out._hasGraphScores = _hasGraphScores
+  if (_useGraphDemotion !== undefined) out._useGraphDemotion = _useGraphDemotion
+  if (_useGraphJoin !== undefined) out._useGraphJoin = _useGraphJoin
+
+  return out
+}
+
 function hasGraphEndpointScoresTable(database) {
   try {
     return Boolean(
@@ -78,7 +167,7 @@ function hasGraphEndpointScoresTable(database) {
  * @param {string} [opts.featured] - 'true' or '1' to filter featured only
  * @param {string} [opts.max_price_usd] - Maximum price in USD (ignored if not a valid number)
  * @param {string} [opts.payment_asset]
- * @param {string} [opts.payment_valid] - 'true' or '1' to filter x402 services with valid payment requirements
+ * @param {string} [opts.payment_valid] - 'true'/'1' (valid paywall: x402 payment_valid=1 or L402/MPP healthy) or 'false'/'0' (complement)
  * @param {string} [opts.verified] - 'true' or '1' to filter verified services (x402: payment_valid, L402+MPP: healthy)
  * @param {string} [opts.sort] - Sort column: 'name', 'price', 'latency', 'uptime'
  * @param {string} [opts.order] - Sort direction: 'asc' or 'desc'
@@ -87,6 +176,7 @@ function hasGraphEndpointScoresTable(database) {
  * @returns {{ where: string, params: object, orderBy: string, limit: number, offset: number }}
  */
 export function buildServiceQuery(opts = {}) {
+  const normalized = normalizeServiceQueryOpts(opts)
   const {
     protocol,
     category,
@@ -111,7 +201,7 @@ export function buildServiceQuery(opts = {}) {
     _hasGraphScores,
     _useGraphDemotion,
     _useGraphJoin,
-  } = opts
+  } = normalized
 
   const useJoin = Boolean(_useGraphJoin && _hasGraphScores !== false)
   const join = useJoin ? GRAPH_SCORES_LEFT_JOIN : ''
@@ -168,9 +258,9 @@ export function buildServiceQuery(opts = {}) {
     conditions.push('featured = 1')
   }
   if (payment_valid === 'true' || payment_valid === '1') {
-    conditions.push("((protocol = 'x402' AND x402_payment_valid = 1) OR (protocol = 'L402' AND health_status = 'healthy'))")
+    conditions.push("((protocol = 'x402' AND x402_payment_valid = 1) OR (protocol = 'L402' AND health_status = 'healthy') OR (protocol = 'MPP' AND health_status = 'healthy'))")
   } else if (payment_valid === 'false' || payment_valid === '0') {
-    conditions.push("((protocol = 'x402' AND (x402_payment_valid = 0 OR x402_payment_valid IS NULL)) OR (protocol = 'L402' AND health_status != 'healthy'))")
+    conditions.push("((protocol = 'x402' AND (x402_payment_valid = 0 OR x402_payment_valid IS NULL)) OR (protocol = 'L402' AND (health_status != 'healthy' OR health_status IS NULL)) OR (protocol = 'MPP' AND (health_status != 'healthy' OR health_status IS NULL)))")
   }
   if (verified === 'true' || verified === '1') {
     conditions.push(`(
@@ -219,12 +309,13 @@ export function buildServiceQuery(opts = {}) {
 
 /** Run a paginated service query with COUNT + SELECT. */
 export function queryServices(db, opts = {}, columns = API_COLUMNS) {
+  const normalized = normalizeServiceQueryOpts(opts)
   const hasGraphScores = hasGraphEndpointScoresTable(db)
   const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
-  const wantsExcludeTemplates = wantsExcludeTemplatesFlag(opts?.exclude_templates)
+  const wantsExcludeTemplates = wantsExcludeTemplatesFlag(normalized?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
   const { join, where, params, orderBy, limit, offset } = buildServiceQuery({
-    ...opts,
+    ...normalized,
     _hasGraphScores: hasGraphScores,
     _useGraphDemotion: useGraphDemotion,
     _useGraphJoin: useGraphJoin,
@@ -309,18 +400,19 @@ export function buildHybridComparator({ q, likeNameIdSet, likeDescIdSet, semanti
  * Returns { services, total, limit, offset, degradedReason }.
  */
 export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
-  const { q, sort } = opts
+  const baseOpts = normalizeServiceQueryOpts(opts)
+  const { q, sort } = baseOpts
 
   // No q → delegate to existing queryServices
-  if (!q) return { ...queryServices(db, opts, columns), degradedReason: null, semantic_cap: false }
+  if (!q) return { ...queryServices(db, baseOpts, columns), degradedReason: null, semantic_cap: false }
 
   // q=* → match-all shortcut (no semantic)
-  if (q === '*') return { ...queryServices(db, opts, columns), degradedReason: null, semantic_cap: false }
+  if (q === '*') return { ...queryServices(db, baseOpts, columns), degradedReason: null, semantic_cap: false }
 
   // NFC-normalize q at entry: unifies decomposed (NFD) input with NFC-stored service names,
   // and ensures all downstream JS comparisons operate on the same normalization form as SQL.
   const qNormalized = (typeof q === 'string' && q) ? q.normalize('NFC') : q
-  const normalizedOpts = qNormalized !== q ? { ...opts, q: qNormalized } : opts
+  const normalizedOpts = qNormalized !== q ? { ...baseOpts, q: qNormalized } : baseOpts
 
   // Explicit sort → skip re-rank, run LIKE-only with requested sort
   if (sort && SORT_COLUMNS[sort]) {
@@ -425,8 +517,9 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   let semanticOnlyServices = []
   if (semanticIds.length > 0) {
     const noQOpts = {
-      ...opts,
+      ...normalizedOpts,
       q: undefined,
+      search: undefined,
       rawLimit: undefined,
       rawOffset: undefined,
       _hasGraphScores: hasGraphScores,

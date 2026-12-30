@@ -207,17 +207,18 @@ function stmt(key, sql) {
 }
 
 // Quarantined hosts are excluded (LISTED): evaluateQuarantine() probes them once per run instead.
-export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, input_schema, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, source, domain_verified, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
+export const SWEEP_SQL = `SELECT id, url, protocol, http_method, probe_body, input_schema, latency_p50_ms, consecutive_failures, consecutive_latency_spikes, registered_at, x402_payment_valid, source, domain_verified, supply_tier, last_checked, hostname FROM services WHERE ${LISTED} AND (probe_status = 'probeable' OR probe_status IS NULL)`
 const getServices = () => stmt('getServices', SWEEP_SQL)
 
 /**
- * Substitute :param or {param} path template segments using example values from
- * input_schema.pathParams (e.g. Bazaar template rows like /cpi/:id with pathParams.id="US").
- * Returns the original URL unchanged if not a template or no matching examples exist.
+ * Resolve a probe URL by substituting :param or {param} path template segments
+ * from input_schema.pathParams and appending scalar input_schema.queryParams
+ * (string/number/boolean only, ignoring JSON-Schema descriptor objects and
+ * preserving any query keys already present on url).
+ * Returns the original URL unchanged if nothing was substituted or appended.
  */
 export function resolveProbeUrl(url, inputSchema) {
   if (!url || !inputSchema) return url
-  if (!url.includes(':') && !url.includes('{')) return url
 
   let parsedSchema
   try {
@@ -225,26 +226,55 @@ export function resolveProbeUrl(url, inputSchema) {
   } catch {
     return url
   }
-  const pathParams = parsedSchema?.pathParams
-  if (!pathParams || typeof pathParams !== 'object') return url
+  if (!parsedSchema || typeof parsedSchema !== 'object') return url
+
+  const pathParams = parsedSchema.pathParams
+  const queryParams = parsedSchema.queryParams
+  const hasPathParams = Boolean(pathParams && typeof pathParams === 'object' && !Array.isArray(pathParams))
+  const hasQueryParams = Boolean(queryParams && typeof queryParams === 'object' && !Array.isArray(queryParams))
+  if (!hasPathParams && !hasQueryParams) return url
 
   try {
     const parsedUrl = new URL(url)
-    const replacedPath = parsedUrl.pathname
-      .replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (match, name) => {
-        const val = pathParams[name]
-        if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
-        if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
-        return match
-      })
-      .replace(/(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_]*)(?:\}|%7[Dd])/g, (match, name) => {
-        const val = pathParams[name]
-        if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
-        if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
-        return match
-      })
-    if (replacedPath === parsedUrl.pathname) return url
-    parsedUrl.pathname = replacedPath
+    let changed = false
+
+    if (hasPathParams && (parsedUrl.pathname.includes(':') || parsedUrl.pathname.includes('{') || /%7[Bb]/.test(parsedUrl.pathname))) {
+      const replacedPath = parsedUrl.pathname
+        .replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, (match, name) => {
+          const val = pathParams[name]
+          if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
+          if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
+          return match
+        })
+        .replace(/(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_]*)(?:\}|%7[Dd])/g, (match, name) => {
+          const val = pathParams[name]
+          if (typeof val === 'string' && val.trim() !== '') return encodeURIComponent(val.trim())
+          if (typeof val === 'number' && Number.isFinite(val)) return encodeURIComponent(String(val))
+          return match
+        })
+      if (replacedPath !== parsedUrl.pathname) {
+        parsedUrl.pathname = replacedPath
+        changed = true
+      }
+    }
+
+    if (hasQueryParams) {
+      for (const [key, val] of Object.entries(queryParams)) {
+        if (!key || parsedUrl.searchParams.has(key)) continue
+        if (typeof val === 'string' && val.trim() !== '') {
+          parsedUrl.searchParams.set(key, val.trim())
+          changed = true
+        } else if (typeof val === 'number' && Number.isFinite(val)) {
+          parsedUrl.searchParams.set(key, String(val))
+          changed = true
+        } else if (typeof val === 'boolean') {
+          parsedUrl.searchParams.set(key, String(val))
+          changed = true
+        }
+      }
+    }
+
+    if (!changed) return url
     return parsedUrl.toString()
   } catch {
     return url
@@ -927,12 +957,12 @@ const getFreshProbeConfig = () => stmt('getFreshProbeConfig',
 )
 
 /**
- * Sweep order: self-registered and domain-verified rows first (providers who came to us), then
+ * Sweep order: self-registered, domain-verified, and tier1_curated rows first, then
  * the longest-unchecked (never-checked first). Within that order, rows are dealt round-robin by
  * host so the workers spread across hosts instead of queueing on one host's per-host delay.
  */
 export function orderForSweep(rows) {
-  const tier = r => ((r.source || '').includes('self-registered') || r.domain_verified === 1 ? 0 : 1)
+  const tier = r => ((r.source || '').includes('self-registered') || r.domain_verified === 1 || r.supply_tier === 'tier1_curated' ? 0 : 1)
   const sorted = [...rows].sort((a, b) =>
     tier(a) - tier(b) ||
     (a.last_checked === b.last_checked ? 0 : a.last_checked == null ? -1 : b.last_checked == null ? 1 : a.last_checked < b.last_checked ? -1 : 1))

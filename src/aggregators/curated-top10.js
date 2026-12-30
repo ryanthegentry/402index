@@ -20,6 +20,7 @@ import {
   recordAggregatorSuccess,
   recordAggregatorFailure,
 } from './watchdog.js'
+import { ensureBazaarPresenceSchema } from './bazaar-presence.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -32,7 +33,7 @@ export const DEFAULT_CURATED_CLAIM_CHECK_INTERVAL_MS = 21_600_000 // 6 hours
 const MAX_TIMER_MS = 2_147_483_647
 const ALLOWED_PROTOCOLS = new Set(['L402', 'x402', 'both', 'MPP'])
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE'])
-const ALLOWED_RESALE_TIERS = new Set(['open_mpp', 'open_x402', 'commercial_self_serve'])
+const ALLOWED_RESALE_TIERS = new Set(['open_mpp', 'open_x402', 'open_l402', 'commercial_self_serve'])
 const ALLOWED_PROBE_STATUSES = new Set(['probeable', 'unprobeable'])
 const CANONICAL_CAPABILITY_SET = new Set(CANONICAL_CAPABILITIES)
 const VALID_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -459,7 +460,10 @@ function getStmts(database) {
           resale_tier = excluded.resale_tier,
           is_template = 0,
           is_demo = 0,
-          status = CASE WHEN services.status IS NULL OR services.status = 'pending' THEN 'active' ELSE services.status END,
+          status = CASE WHEN services.status IS NULL OR services.status IN ('pending', 'retired') THEN 'active' ELSE services.status END,
+          retired_batch = CASE WHEN services.status = 'retired' THEN NULL ELSE services.retired_batch END,
+          retired_at = CASE WHEN services.status = 'retired' THEN NULL ELSE services.retired_at END,
+          upstream_missing_since = NULL,
           source = CASE
             WHEN services.source = 'curated' THEN services.source
             WHEN instr(',' || services.source || ',', ',curated,') > 0 THEN services.source
@@ -469,6 +473,19 @@ function getStmts(database) {
           updated_at = datetime('now')
         WHERE services.provider_deleted = 0 OR services.provider_deleted IS NULL
         RETURNING *
+      `),
+      listCuratedTaggedServices: database.prepare(
+        "SELECT id, url, protocol, source, status FROM services WHERE source_id LIKE 'curated/%'"
+      ),
+      reconcileOrphanedCurated: database.prepare(`
+        UPDATE services
+        SET supply_tier = NULL,
+            resale_tier = NULL,
+            source_id = NULL,
+            source = @source,
+            status = @status,
+            updated_at = datetime('now')
+        WHERE id = @id
       `),
       upsertCapability: database.prepare(`
         INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source, updated_at)
@@ -519,18 +536,21 @@ export function syncCuratedManifests({
 
   ensureCuratedColumnsSchema(database)
   ensureGraphTablesSchema(database)
+  ensureBazaarPresenceSchema(database)
 
   const stmts = getStmts(database)
 
   let created = 0
   let updated = 0
   let skippedTombstones = 0
+  let orphansReconciled = 0
   let capabilitiesUpserted = 0
   let capabilitiesPruned = 0
   let fallbacksUpserted = 0
   let fallbacksPruned = 0
   const activeServiceBySlug = new Map()
   const activeServiceIds = []
+  const manifestUrlProtocolKeys = new Set(manifests.map(m => `${m.url}\0${m.protocol}`))
 
   const txn = database.transaction(() => {
     for (const manifest of manifests) {
@@ -572,6 +592,27 @@ export function syncCuratedManifests({
 
       activeServiceBySlug.set(manifest.slug, { id: row.id, manifest, row })
       activeServiceIds.push(row.id)
+    }
+
+    // Reconcile orphaned curated/* rows whose (url, protocol) is absent from loaded manifests
+    const existingCuratedTagged = stmts.listCuratedTaggedServices.all()
+    for (const row of existingCuratedTagged) {
+      const key = `${row.url}\0${row.protocol}`
+      if (manifestUrlProtocolKeys.has(key)) continue
+      const remainingTokens = String(row.source || '')
+        .split(',')
+        .map(t => t.trim())
+        .filter(t => t && t !== 'curated')
+      const nextSource = remainingTokens.length > 0 ? remainingTokens.join(',') : 'curated'
+      const nextStatus = remainingTokens.length > 0
+        ? row.status
+        : (row.status === 'rejected' ? 'rejected' : 'retired')
+      const res = stmts.reconcileOrphanedCurated.run({
+        id: row.id,
+        source: nextSource,
+        status: nextStatus,
+      })
+      orphansReconciled += res.changes
     }
 
     // Reconcile endpoint_capabilities (source = 'curated')
@@ -645,6 +686,7 @@ export function syncCuratedManifests({
     created,
     updated,
     skippedTombstones,
+    orphansReconciled,
     capabilitiesUpserted,
     capabilitiesPruned,
     fallbacksUpserted,

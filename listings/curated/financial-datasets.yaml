@@ -25,3 +25,5 @@ input_schema:
       type: integer
   required:
     - ticker
+  queryParams:
+    ticker: "AAPL"
