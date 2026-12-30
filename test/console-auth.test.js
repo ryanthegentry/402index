@@ -1,16 +1,418 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import http from 'node:http'
+import { createHash, randomBytes } from 'node:crypto'
 import { startServer, stopServer } from './helpers/server.js'
 
-const TEST_STATE_KEY = '22'.repeat(32)
 const TEST_INTERNAL_SECRET = 'test-internal-console-secret-value'
 const TEST_SESSION_SECRET = 'test-console-session-secret-value'
 const TEST_GH_CLIENT_ID = 'test-gh-client-id'
 const TEST_GH_CLIENT_SECRET = 'test-gh-client-secret-value'
 const TEST_RESEND_KEY = 'test-resend-api-key-value'
+
+const DEVICE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
+
+function sha256Hex(raw) {
+  return createHash('sha256').update(String(raw), 'utf8').digest('hex')
+}
+
+function generateUserCode() {
+  const chars = []
+  while (chars.length < 8) {
+    const buf = randomBytes(16)
+    for (let i = 0; i < buf.length && chars.length < 8; i++) {
+      if (buf[i] < 248) chars.push(DEVICE_ALPHABET[buf[i] % DEVICE_ALPHABET.length])
+    }
+  }
+  return `${chars.slice(0, 4).join('')}-${chars.slice(4).join('')}`
+}
+
+function normalizeUserCode(raw) {
+  const compact = String(raw || '').replace(/[\s-]+/g, '').toUpperCase()
+  if (compact.length !== 8) return null
+  return `${compact.slice(0, 4)}-${compact.slice(4)}`
+}
+
+function parseOptionalList(raw) {
+  if (raw === undefined || raw === null) return null
+  const items = typeof raw === 'string'
+    ? raw.split(',').map((s) => s.trim()).filter(Boolean)
+    : Array.isArray(raw)
+      ? raw.map((s) => String(s).trim()).filter(Boolean)
+      : []
+  return items.length > 0 ? items : null
+}
+
+function parseOptionalNumber(raw) {
+  if (raw === undefined || raw === null) return null
+  const s = String(raw).trim()
+  if (!s) return null
+  const n = Number(s)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+/**
+ * Self-contained loopback stub of the router's /internal/* accounts/sessions/auth
+ * contract so root `npm test` runs cleanly without building `router/dist`.
+ * Real SQLite + createRouterApp tests live in router/test/ws6-accounts-auth.test.js.
+ */
+function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
+  const accountsById = new Map()
+  const accountsByEmail = new Map()
+  const accountsByGithubId = new Map()
+  const sessionsByHash = new Map()
+  const magicByHash = new Map()
+  const devicesByHash = new Map()
+  const devicesByUserCode = new Map()
+  const keysByVkId = new Map()
+  const tokenMeta = new Map()
+  const requests = []
+
+  function makeBalance(accountId) {
+    return {
+      account_id: accountId,
+      paid_micros: 0,
+      trial_paid_micros: 0,
+      trial_zero_cogs_micros: 0,
+      total_micros: 0,
+    }
+  }
+
+  function createSession(accountId) {
+    const now = nowMs()
+    const token = randomBytes(32).toString('base64url')
+    const session = {
+      token_hash: sha256Hex(token),
+      account_id: accountId,
+      created_at_ms: now,
+      expires_at_ms: now + 7 * 24 * 60 * 60 * 1000,
+      revoked_at_ms: null,
+    }
+    sessionsByHash.set(session.token_hash, session)
+    return { token, created_at_ms: session.created_at_ms, expires_at_ms: session.expires_at_ms }
+  }
+
+  function upsertEmailAccount(rawEmail) {
+    const email = String(rawEmail || '').trim().toLowerCase()
+    const existing = accountsByEmail.get(email)
+    if (existing) return existing
+    const now = nowMs()
+    const account = {
+      account_id: `acct_${randomBytes(16).toString('hex')}`,
+      email,
+      github_id: null,
+      github_login: null,
+      created_at_ms: now,
+      updated_at_ms: now,
+    }
+    accountsById.set(account.account_id, account)
+    accountsByEmail.set(email, account)
+    return account
+  }
+
+  function mintKeyFor(accountId, bounds = {}) {
+    const vkId = `vk_${randomBytes(16).toString('hex')}`
+    const token = `${vkId}.${randomBytes(24).toString('base64url')}`
+    const record = {
+      vk_id: vkId,
+      principal: accountId,
+      max_usd_per_run: parseOptionalNumber(bounds.max_usd_per_run),
+      max_usd_daily: parseOptionalNumber(bounds.max_usd_daily),
+      expires_at: typeof bounds.expires_at === 'string' && bounds.expires_at.trim() ? bounds.expires_at.trim() : null,
+      allowed_capabilities: parseOptionalList(bounds.allowed_capabilities),
+      allowed_tiers: parseOptionalList(bounds.allowed_tiers),
+      reputation_weight: 1,
+      revoked_at: null,
+      created_at: new Date(nowMs()).toISOString(),
+    }
+    keysByVkId.set(vkId, record)
+    tokenMeta.set(token, { vk_id: vkId, principal: accountId })
+    return { vk_id: vkId, token, principal: accountId }
+  }
+
+  function sendJson(res, status, payload) {
+    res.writeHead(status, {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+    })
+    res.end(JSON.stringify(payload))
+  }
+
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8')
+      let body = {}
+      if (rawBody.trim().length > 0) {
+        try { body = JSON.parse(rawBody) } catch {
+          return sendJson(res, 400, { ok: false, error: 'Invalid JSON' })
+        }
+      }
+      requests.push({ method: req.method, url: req.url, body })
+
+      if (req.headers.authorization !== `Bearer ${internalSecret}`) {
+        return sendJson(res, 401, { ok: false, error: 'Unauthorized' })
+      }
+
+      const parsedUrl = new URL(req.url, 'http://127.0.0.1')
+      const pathname = parsedUrl.pathname
+      const now = nowMs()
+
+      if (req.method === 'POST' && pathname === '/internal/accounts/oauth/github') {
+        const githubId = String(body.github_id || '')
+        const githubLogin = String(body.github_login || '')
+        const email = String(body.email || '').trim().toLowerCase()
+        let account = accountsByGithubId.get(githubId)
+        if (account) {
+          account.github_login = githubLogin
+          account.updated_at_ms = now
+        } else {
+          const byEmail = accountsByEmail.get(email)
+          if (byEmail) {
+            if (byEmail.github_id !== null && byEmail.github_id !== githubId) {
+              return sendJson(res, 409, { ok: false, error: 'Email already linked to another GitHub account' })
+            }
+            byEmail.github_id = githubId
+            byEmail.github_login = githubLogin
+            byEmail.updated_at_ms = now
+            accountsByGithubId.set(githubId, byEmail)
+            account = byEmail
+          } else {
+            account = {
+              account_id: `acct_${randomBytes(16).toString('hex')}`,
+              email,
+              github_id: githubId,
+              github_login: githubLogin,
+              created_at_ms: now,
+              updated_at_ms: now,
+            }
+            accountsById.set(account.account_id, account)
+            accountsByEmail.set(email, account)
+            accountsByGithubId.set(githubId, account)
+          }
+        }
+        return sendJson(res, 200, { ok: true, account, session: createSession(account.account_id) })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/sessions/resolve') {
+        const hash = sha256Hex(body.session_token || '')
+        const sess = sessionsByHash.get(hash)
+        if (!sess || sess.revoked_at_ms !== null || sess.expires_at_ms <= now) {
+          return sendJson(res, 401, { ok: false, error: 'Session invalid or expired' })
+        }
+        const account = accountsById.get(sess.account_id)
+        if (!account) return sendJson(res, 401, { ok: false, error: 'Account not found' })
+        return sendJson(res, 200, {
+          ok: true,
+          account,
+          balance: makeBalance(account.account_id),
+          session: { created_at_ms: sess.created_at_ms, expires_at_ms: sess.expires_at_ms },
+        })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/sessions/revoke') {
+        const hash = sha256Hex(body.session_token || '')
+        const sess = sessionsByHash.get(hash)
+        if (sess && sess.revoked_at_ms === null) {
+          sess.revoked_at_ms = now
+          return sendJson(res, 200, { ok: true, revoked: true })
+        }
+        return sendJson(res, 200, { ok: true, revoked: false })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/auth/magic/start') {
+        const email = String(body.email || '').trim().toLowerCase()
+        const rawToken = randomBytes(32).toString('base64url')
+        const expiresAtMs = now + 15 * 60 * 1000
+        magicByHash.set(sha256Hex(rawToken), {
+          email,
+          created_at_ms: now,
+          expires_at_ms: expiresAtMs,
+          used_at_ms: null,
+        })
+        return sendJson(res, 200, { ok: true, token: rawToken, email, expires_at_ms: expiresAtMs })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/auth/magic/consume') {
+        const row = magicByHash.get(sha256Hex(body.token || ''))
+        if (!row || row.used_at_ms !== null || row.expires_at_ms <= now) {
+          return sendJson(res, 401, { ok: false, error: 'Magic link is invalid, expired, or already used' })
+        }
+        row.used_at_ms = now
+        const account = upsertEmailAccount(row.email)
+        return sendJson(res, 200, { ok: true, account, session: createSession(account.account_id) })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/auth/device/start') {
+        const deviceCode = randomBytes(32).toString('base64url')
+        const userCode = generateUserCode()
+        const hash = sha256Hex(deviceCode)
+        const rec = {
+          device_code_hash: hash,
+          user_code: userCode,
+          status: 'pending',
+          account_id: null,
+          caveats: null,
+          interval_sec: 5,
+          created_at_ms: now,
+          expires_at_ms: now + 10 * 60 * 1000,
+          last_polled_at_ms: null,
+        }
+        devicesByHash.set(hash, rec)
+        devicesByUserCode.set(userCode, rec)
+        return sendJson(res, 200, {
+          device_code: deviceCode,
+          user_code: userCode,
+          verification_uri: `${consolePublicUrl}/console/device`,
+          verification_uri_complete: `${consolePublicUrl}/console/device?user_code=${encodeURIComponent(userCode)}`,
+          expires_in: 600,
+          interval: 5,
+        })
+      }
+
+      if (req.method === 'GET' && pathname === '/internal/auth/device/lookup') {
+        const code = normalizeUserCode(parsedUrl.searchParams.get('user_code'))
+        if (!code) return sendJson(res, 400, { ok: false, error: 'Invalid user_code' })
+        const rec = devicesByUserCode.get(code)
+        if (!rec) return sendJson(res, 404, { ok: false, error: 'Device code not found' })
+        return sendJson(res, 200, {
+          ok: true,
+          device: {
+            user_code: rec.user_code,
+            status: rec.expires_at_ms <= now ? 'expired' : rec.status,
+            expires_at_ms: rec.expires_at_ms,
+            created_at_ms: rec.created_at_ms,
+          },
+        })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/auth/device/approve') {
+        const code = normalizeUserCode(body.user_code)
+        const rec = code ? devicesByUserCode.get(code) : null
+        if (!rec || rec.status !== 'pending' || rec.expires_at_ms <= now) {
+          return sendJson(res, 404, { ok: false, error: 'Pending device code not found' })
+        }
+        rec.status = 'approved'
+        rec.account_id = body.account_id
+        rec.caveats = body
+        return sendJson(res, 200, { ok: true, user_code: rec.user_code, status: 'approved' })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/auth/device/deny') {
+        const code = normalizeUserCode(body.user_code)
+        const rec = code ? devicesByUserCode.get(code) : null
+        if (!rec || rec.status !== 'pending' || rec.expires_at_ms <= now) {
+          return sendJson(res, 404, { ok: false, error: 'Pending device code not found' })
+        }
+        rec.status = 'denied'
+        rec.account_id = body.account_id
+        return sendJson(res, 200, { ok: true, user_code: rec.user_code, status: 'denied' })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/auth/device/poll') {
+        const rec = devicesByHash.get(sha256Hex(body.device_code || ''))
+        if (!rec || rec.status === 'consumed') {
+          return sendJson(res, 400, { error: 'invalid_grant', error_description: 'Device code invalid or consumed' })
+        }
+        if (rec.status === 'denied') {
+          return sendJson(res, 400, { error: 'access_denied', error_description: 'Authorization denied' })
+        }
+        if (rec.status === 'expired' || rec.expires_at_ms <= now) {
+          rec.status = 'expired'
+          return sendJson(res, 400, { error: 'expired_token', error_description: 'Device code expired' })
+        }
+        if (rec.last_polled_at_ms !== null && now - rec.last_polled_at_ms < rec.interval_sec * 1000) {
+          rec.last_polled_at_ms = now
+          return sendJson(res, 400, {
+            error: 'slow_down',
+            error_description: 'Polling too frequently',
+            interval: rec.interval_sec,
+          })
+        }
+        if (rec.status === 'pending') {
+          rec.last_polled_at_ms = now
+          return sendJson(res, 400, { error: 'authorization_pending', error_description: 'Waiting for approval' })
+        }
+        if (rec.status === 'approved') {
+          rec.status = 'consumed'
+          rec.last_polled_at_ms = now
+          const minted = mintKeyFor(rec.account_id, rec.caveats || {})
+          return sendJson(res, 200, {
+            ok: true,
+            access_token: minted.token,
+            token_type: 'Bearer',
+            vk_id: minted.vk_id,
+            account_id: rec.account_id,
+          })
+        }
+        return sendJson(res, 400, { error: 'invalid_grant', error_description: 'Invalid device code' })
+      }
+
+      const acctDashMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})$/.exec(pathname)
+      if (req.method === 'GET' && acctDashMatch) {
+        const account = accountsById.get(acctDashMatch[1])
+        if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
+        const keys = Array.from(keysByVkId.values()).filter((k) => k.principal === account.account_id)
+        return sendJson(res, 200, {
+          ok: true,
+          account,
+          balance: makeBalance(account.account_id),
+          keys,
+          history: [],
+        })
+      }
+
+      const acctKeysMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/keys$/.exec(pathname)
+      if (req.method === 'POST' && acctKeysMatch) {
+        const account = accountsById.get(acctKeysMatch[1])
+        if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
+        return sendJson(res, 200, { ok: true, ...mintKeyFor(account.account_id, body) })
+      }
+
+      const attenMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/keys\/attenuate$/.exec(pathname)
+      if (req.method === 'POST' && attenMatch) {
+        const accountId = attenMatch[1]
+        const meta = tokenMeta.get(String(body.token || ''))
+        if (!meta) return sendJson(res, 400, { ok: false, error: 'Invalid token' })
+        const keyRec = keysByVkId.get(meta.vk_id)
+        if (!keyRec || keyRec.revoked_at !== null) {
+          return sendJson(res, 400, { ok: false, error: 'Token revoked' })
+        }
+        if (meta.principal !== accountId) {
+          return sendJson(res, 403, { ok: false, error: 'Token belongs to another account' })
+        }
+        const attenuated = `${meta.vk_id}.${randomBytes(24).toString('base64url')}`
+        tokenMeta.set(attenuated, { vk_id: meta.vk_id, principal: accountId })
+        return sendJson(res, 200, { ok: true, vk_id: meta.vk_id, token: attenuated })
+      }
+
+      const revokeMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/keys\/([^/]+)\/revoke$/.exec(pathname)
+      if (req.method === 'POST' && revokeMatch) {
+        const [, accountId, vkId] = revokeMatch
+        const keyRec = keysByVkId.get(vkId)
+        if (!keyRec || keyRec.principal !== accountId || keyRec.revoked_at !== null) {
+          return sendJson(res, 404, { ok: false, error: 'Verification key not found or already revoked' })
+        }
+        keyRec.revoked_at = new Date(now).toISOString()
+        return sendJson(res, 200, { ok: true, vk_id: vkId, revoked: true })
+      }
+
+      return sendJson(res, 404, { ok: false, error: `Unhandled stub route ${req.method} ${pathname}` })
+    })
+  })
+
+  return {
+    requests,
+    getAccounts: () => Array.from(accountsById.values()),
+    start: () => new Promise((resolve) => {
+      server.listen(0, '127.0.0.1', () => {
+        resolve(`http://127.0.0.1:${server.address().port}`)
+      })
+    }),
+    stop: () => new Promise((resolve) => server.close(resolve)),
+  }
+}
 
 function extractCookies(res) {
   const setCookies = typeof res.headers.getSetCookie === 'function'
@@ -38,8 +440,7 @@ function extractCsrfToken(html) {
 
 describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered', () => {
   let baseUrl
-  let routerInstance
-  let routerServer
+  let stubRouter
   let routerBaseUrl
   let routerClock = 1_700_000_000_000
   const savedEnv = {}
@@ -62,23 +463,13 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
 
     baseUrl = await startServer()
 
-    // Spin up a real router instance on loopback
-    const { loadConfig } = await import('../router/dist/config.js')
-    const { createRouterApp } = await import('../router/dist/index.js')
-    const dataDir = mkdtempSync(join(tmpdir(), 'ws6-console-router-'))
-    const cfg = loadConfig({
-      ROUTER_DATA_DIR: dataDir,
-      ROUTER_STATE_KEY: TEST_STATE_KEY,
-      ROUTER_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
-      SETTLEMENT_ADAPTER: 'mock',
-      ROUTER_AUTH_MODE: 'required',
-      CONSOLE_PUBLIC_URL: 'https://402index.io',
+    // Spin up self-contained loopback stub router implementing /internal/* contract
+    stubRouter = createStubConsoleRouter({
+      internalSecret: TEST_INTERNAL_SECRET,
+      consolePublicUrl: 'https://402index.io',
+      nowMs: () => routerClock,
     })
-    routerInstance = createRouterApp(cfg, { nowMs: () => routerClock })
-    routerServer = await new Promise((resolve) => {
-      const s = routerInstance.app.listen(0, '127.0.0.1', () => resolve(s))
-    })
-    routerBaseUrl = `http://127.0.0.1:${routerServer.address().port}`
+    routerBaseUrl = await stubRouter.start()
   })
 
   after(async () => {
@@ -88,8 +479,7 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     consoleMod?.resetConsoleRateLimits?.()
     emailMod?.resetMagicLinkEmailTransport?.()
 
-    if (routerInstance) await routerInstance.shutdown()
-    if (routerServer) await new Promise((resolve) => routerServer.close(resolve))
+    if (stubRouter) await stubRouter.stop()
     await stopServer()
     for (const k of ENV_KEYS) {
       if (savedEnv[k] === undefined) delete process.env[k]
@@ -251,9 +641,9 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.match(sessionLine, /HttpOnly/i)
     assert.match(sessionLine, /SameSite=Lax/i)
 
-    // Verify access_token is NOT persisted in router SQLite
-    const acctRows = routerInstance.routerDb.prepare('SELECT * FROM accounts').all()
-    assert.ok(!JSON.stringify(acctRows).includes('test-gh-access-tok-verified'))
+    // Verify access_token is NEVER transmitted to or persisted by the router
+    assert.ok(!JSON.stringify(stubRouter.getAccounts()).includes('test-gh-access-tok-verified'))
+    assert.ok(!JSON.stringify(stubRouter.requests).includes('test-gh-access-tok-verified'))
 
     // Dashboard escapes XSS payload including single quote &#39;
     const dashRes = await fetch(`${baseUrl}/console`, {
