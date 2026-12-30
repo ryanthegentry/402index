@@ -216,11 +216,10 @@ export function createRouterApp(
     if (config.authMode === 'required') {
       let auth = null;
       try {
-        auth = resolveToken(
-          routerDb,
-          req.headers.authorization,
-          overrides.nowMs ? { nowMs: overrides.nowMs() } : undefined
-        );
+        auth = resolveToken(routerDb, req.headers.authorization, {
+          ...(overrides.nowMs ? { nowMs: overrides.nowMs() } : {}),
+          encryptionKeyHex: config.stateKeyHex
+        });
       } catch {
         auth = null;
       }

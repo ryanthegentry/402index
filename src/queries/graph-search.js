@@ -5,12 +5,36 @@ import {
   isGraphSearchEnabled,
   getReadableGraphStore,
   sanitizeGraphError,
+  computeSupplyTier,
 } from '../graph/sync.js'
 
 export { isGraphSearchEnabled }
 
 const HYDRATION_COLUMNS =
   'id, name, description, url, protocol, category, provider, source, health_status, http_method, price_usd, price_sats, payment_asset, payment_network, latency_p50_ms, reliability_score, featured, domain_verified, verified, is_template, is_demo, x402_payment_valid, lnget_compatible, hostname'
+
+const SERVICE_COLUMNS_CACHE = new WeakMap()
+
+function getServiceColumnSet(database) {
+  let cols = SERVICE_COLUMNS_CACHE.get(database)
+  if (!cols) {
+    try {
+      cols = new Set(database.prepare('PRAGMA table_info(services)').all().map((c) => c.name))
+    } catch {
+      cols = new Set()
+    }
+    SERVICE_COLUMNS_CACHE.set(database, cols)
+  }
+  return cols
+}
+
+function getHydrationColumns(database) {
+  const cols = getServiceColumnSet(database)
+  const extra = []
+  if (cols.has('supply_tier')) extra.push('supply_tier')
+  if (cols.has('status')) extra.push('status')
+  return extra.length > 0 ? `${HYDRATION_COLUMNS}, ${extra.join(', ')}` : HYDRATION_COLUMNS
+}
 
 const INVALID_PROTOCOL = Symbol('INVALID_PROTOCOL')
 const ALLOWED_DEGRADED_REASONS = new Set([
@@ -212,12 +236,13 @@ function hydrateServicesByIds(database, ids, { includeTemplates = false, minReli
     extraParams.push(minReliability)
   }
 
+  const selectCols = getHydrationColumns(database)
   const map = new Map()
   for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
     const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
     const placeholders = chunk.map(() => '?').join(', ')
     const rows = database
-      .prepare(`SELECT ${HYDRATION_COLUMNS} FROM services WHERE id IN (${placeholders}) AND ${extraConditions.join(' AND ')}`)
+      .prepare(`SELECT ${selectCols} FROM services WHERE id IN (${placeholders}) AND ${extraConditions.join(' AND ')}`)
       .all(...chunk, ...extraParams)
     for (const row of rows) {
       map.set(row.id, row)
@@ -272,7 +297,7 @@ function fetchSqliteOutcomes(database, ids) {
   return map
 }
 
-function fetchSqliteCapabilities(database, hydratedRows) {
+export function fetchSqliteCapabilities(database, hydratedRows) {
   const map = new Map()
   const ids = []
   for (const row of hydratedRows) {
@@ -415,7 +440,7 @@ async function fetchGraphCapabilities(store, ids, hydratedMap) {
 
 // ─── Response Formatters ─────────────────────────────────────────────────────
 
-function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities }) {
+function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities, supplyTier }) {
   const stats = outcomes || buildOutcomeStats(null)
   return {
     id: row.id,
@@ -426,6 +451,7 @@ function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities 
     rails: protocolToRails(row.protocol),
     category: row.category ?? null,
     capabilities: capabilities || [],
+    supply_tier: supplyTier || computeSupplyTier(row, false, false),
     provider: row.provider ?? null,
     source: row.source ?? null,
     health_status: row.health_status ?? 'unknown',
@@ -449,7 +475,7 @@ function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities 
   }
 }
 
-function formatFallbackCandidate(row, { authorityScore, outcomes, hops, priority, fallbackSource }) {
+function formatFallbackCandidate(row, { authorityScore, outcomes, capabilities, supplyTier, hops, priority, fallbackSource }) {
   const stats = outcomes || buildOutcomeStats(null)
   return {
     id: row.id,
@@ -458,6 +484,8 @@ function formatFallbackCandidate(row, { authorityScore, outcomes, hops, priority
     protocol: row.protocol,
     rails: protocolToRails(row.protocol),
     category: row.category ?? null,
+    capabilities: capabilities || [],
+    supply_tier: supplyTier || computeSupplyTier(row, false, false),
     provider: row.provider ?? null,
     health_status: row.health_status ?? 'unknown',
     http_method: row.http_method ?? null,
@@ -591,16 +619,20 @@ async function discoverViaGraph(store, database, opts) {
     OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
     WITH e, h
     WHERE h IS NULL OR h.quarantined = false
-    RETURN e.id AS id, e.authority_score AS authority_score
+    RETURN e.id AS id, e.authority_score AS authority_score, e.supply_tier AS supply_tier
     ORDER BY e.authority_score DESC, e.id ASC
     LIMIT ${fetchLimit}
   `
   const rawRows = await store.query(cypher, Object.keys(params).length > 0 ? params : undefined)
   let candidateIds = []
   const authById = new Map()
+  const tierById = new Map()
   for (const r of rawRows) {
     if (!r.id || authById.has(r.id)) continue
     authById.set(r.id, Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null)
+    if (typeof r.supply_tier === 'string' && r.supply_tier.trim()) {
+      tierById.set(r.id, r.supply_tier.trim())
+    }
     candidateIds.push(r.id)
   }
 
@@ -638,6 +670,7 @@ async function discoverViaGraph(store, database, opts) {
       authorityScore: authById.get(id),
       outcomes: outcomesMap.get(id),
       capabilities: capsMap.get(id),
+      supplyTier: tierById.get(id),
     })
   )
   formatted.sort(compareRankedCandidates)
@@ -698,9 +731,10 @@ function discoverViaSqlite(database, opts, degradedReason) {
       price_usd ASC,
       services.id ASC
   `
+  const baseCols = getHydrationColumns(database)
   const selectCols = hasScores
-    ? `${HYDRATION_COLUMNS}, ges.authority_score AS _ges_authority_score`
-    : HYDRATION_COLUMNS
+    ? `${baseCols}, ges.authority_score AS _ges_authority_score, ges.is_template_cluster AS _ges_is_template_cluster`
+    : baseCols
 
   const rows = database
     .prepare(`SELECT ${selectCols} FROM services ${joinSql} WHERE ${conditions.join(' AND ')} ${orderSql} LIMIT @_fetchLimit`)
@@ -726,10 +760,12 @@ function discoverViaSqlite(database, opts, degradedReason) {
       rawAuth !== null && rawAuth !== undefined && Number.isFinite(Number(rawAuth))
         ? Number(rawAuth)
         : undefined
+    const isTemplateCluster = hasScores ? row._ges_is_template_cluster === 1 : false
     return formatDiscoveryCandidate(row, {
       authorityScore,
       outcomes: outcomesMap.get(row.id),
       capabilities: capsMap.get(row.id),
+      supplyTier: computeSupplyTier(row, isTemplateCluster, false),
     })
   })
   formatted.sort(compareRankedCandidates)
@@ -805,7 +841,7 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
   const byPrimary = new Map()
   if (!primaryIds || primaryIds.length === 0) return byPrimary
 
-  const addEntry = (primaryId, fbId, hops, priority, source, authScore) => {
+  const addEntry = (primaryId, fbId, hops, priority, source, authScore, supplyTier) => {
     if (!primaryId || !fbId || primaryId === fbId) return
     let map = byPrimary.get(primaryId)
     if (!map) {
@@ -814,7 +850,14 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
     }
     const prev = map.get(fbId)
     if (!prev || hops < prev.hops || (hops === prev.hops && priority < prev.priority)) {
-      map.set(fbId, { id: fbId, hops, priority, source, authority_score: authScore })
+      map.set(fbId, {
+        id: fbId,
+        hops,
+        priority,
+        source,
+        authority_score: authScore,
+        supply_tier: typeof supplyTier === 'string' && supplyTier.trim() ? supplyTier.trim() : null,
+      })
     }
   }
 
@@ -826,7 +869,7 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
        AND (r.capability = $capability OR r.source = 'exact_url')
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS src
+     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r.priority AS priority, r.source AS src
      LIMIT ${hopLimit}`,
     { ids: primaryIds, capability }
   )
@@ -837,7 +880,8 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
       1,
       Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
       r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+      r.supply_tier
     )
   }
 
@@ -849,7 +893,7 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
        AND (r2.capability = $capability OR r2.source = 'exact_url')
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS src
+     RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r1.priority AS p1, r2.priority AS p2, r1.source AS src
      LIMIT ${hopLimit}`,
     { ids: primaryIds, capability }
   )
@@ -862,7 +906,8 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
       2,
       p1 + p2,
       r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+      r.supply_tier
     )
   }
 
@@ -900,7 +945,13 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
   const fbIdList = [...allFbIds]
   const hydratedFb = hydrateServicesByIds(database, fbIdList, { includeTemplates: false })
   const hydratedFbIds = fbIdList.filter((id) => hydratedFb.has(id))
-  const fbOutcomes = hydratedFbIds.length > 0 ? await fetchGraphOutcomes(store, hydratedFbIds) : new Map()
+  const [fbOutcomes, fbCaps] =
+    hydratedFbIds.length > 0
+      ? await Promise.all([
+          fetchGraphOutcomes(store, hydratedFbIds),
+          fetchGraphCapabilities(store, hydratedFbIds, hydratedFb),
+        ])
+      : [new Map(), new Map()]
 
   const routes = disc.candidates.map((cand) => {
     const fbEntries = rawFallbacksByPrimary.get(cand.id) || []
@@ -915,6 +966,8 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
         formatFallbackCandidate(row, {
           authorityScore: entry.authority_score,
           outcomes: fbOutcomes.get(entry.id),
+          capabilities: fbCaps.get(entry.id),
+          supplyTier: entry.supply_tier,
           hops: entry.hops,
           priority: entry.priority,
           fallbackSource: entry.source,
@@ -994,6 +1047,7 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
   const allIds = [...hydratedMap.keys()]
   const scoresMap = fetchSqliteScores(database, allIds)
   const outcomesMap = fetchSqliteOutcomes(database, allIds)
+  const capsMap = fetchSqliteCapabilities(database, [...hydratedMap.values()])
 
   const routes = disc.candidates.map((cand) => {
     const primaryRow = hydratedMap.get(cand.id)
@@ -1006,10 +1060,13 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
       const row = hydratedMap.get(entry.id)
       if (!row) continue
       seen.add(entry.id)
+      const scoreInfo = scoresMap.get(entry.id)
       fallbacks.push(
         formatFallbackCandidate(row, {
-          authorityScore: scoresMap.get(entry.id)?.authority_score,
+          authorityScore: scoreInfo?.authority_score,
           outcomes: outcomesMap.get(entry.id),
+          capabilities: capsMap.get(entry.id),
+          supplyTier: computeSupplyTier(row, scoreInfo?.is_template_cluster === true, false),
           hops: entry.hops,
           priority: entry.priority,
           fallbackSource: entry.source,
@@ -1026,10 +1083,13 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
         const otherHost = row.hostname || extractHostname(row.url)
         if (primaryHost && otherHost && primaryHost === otherHost && row.protocol === primaryRow?.protocol) continue
         seen.add(other.id)
+        const scoreInfo = scoresMap.get(other.id)
         fallbacks.push(
           formatFallbackCandidate(row, {
-            authorityScore: scoresMap.get(other.id)?.authority_score,
+            authorityScore: scoreInfo?.authority_score,
             outcomes: outcomesMap.get(other.id),
+            capabilities: capsMap.get(other.id),
+            supplyTier: computeSupplyTier(row, scoreInfo?.is_template_cluster === true, false),
             hops: 1,
             priority: 200,
             fallbackSource: 'capability_sibling',
@@ -1114,11 +1174,18 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
   const primaryHost = primaryRow.hostname || extractHostname(primaryRow.url)
   const rawMap = new Map()
 
-  const recordCandidate = (id, hops, priority, source, authorityScore) => {
+  const recordCandidate = (id, hops, priority, source, authorityScore, supplyTier) => {
     if (!id || id === serviceId) return
     const prev = rawMap.get(id)
     if (!prev || hops < prev.hops || (hops === prev.hops && priority < prev.priority)) {
-      rawMap.set(id, { id, hops, priority, source, authority_score: authorityScore })
+      rawMap.set(id, {
+        id,
+        hops,
+        priority,
+        source,
+        authority_score: authorityScore,
+        supply_tier: typeof supplyTier === 'string' && supplyTier.trim() ? supplyTier.trim() : null,
+      })
     }
   }
 
@@ -1129,7 +1196,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
      WHERE fb.id <> $serviceId
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN fb.id AS id, fb.authority_score AS authority_score, r.priority AS priority, r.source AS src
+     RETURN fb.id AS id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r.priority AS priority, r.source AS src
      LIMIT ${hopLimit}`,
     { serviceId }
   )
@@ -1139,7 +1206,8 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
       1,
       Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
       r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+      r.supply_tier
     )
   }
 
@@ -1149,7 +1217,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
      WHERE fb.id <> $serviceId AND mid.id <> $serviceId
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false
-     RETURN fb.id AS id, fb.authority_score AS authority_score, r1.priority AS p1, r2.priority AS p2, r1.source AS src
+     RETURN fb.id AS id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r1.priority AS p1, r2.priority AS p2, r1.source AS src
      LIMIT ${hopLimit}`,
     { serviceId }
   )
@@ -1161,7 +1229,8 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
       2,
       p1 + p2,
       r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+      r.supply_tier
     )
   }
 
@@ -1184,7 +1253,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
          OPTIONAL MATCH (sib)-[:HOSTED_ON]->(h:Host)
          WITH DISTINCT sib, h
          WHERE h IS NULL OR h.quarantined = false
-         RETURN sib.id AS id, sib.authority_score AS authority_score, sib.hostname AS hostname, sib.protocol AS protocol
+         RETURN sib.id AS id, sib.authority_score AS authority_score, sib.supply_tier AS supply_tier, sib.hostname AS hostname, sib.protocol AS protocol
          ORDER BY sib.authority_score DESC, sib.id ASC
          LIMIT ${hopLimit}`,
         { slugs, serviceId }
@@ -1198,7 +1267,8 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
           1,
           200,
           'capability_sibling',
-          Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null
+          Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+          r.supply_tier
         )
       }
     }
@@ -1211,13 +1281,21 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
 
   const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false })
   const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
-  const outcomesMap = hydratedIds.length > 0 ? await fetchGraphOutcomes(store, hydratedIds) : new Map()
+  const [outcomesMap, capsMap] =
+    hydratedIds.length > 0
+      ? await Promise.all([
+          fetchGraphOutcomes(store, hydratedIds),
+          fetchGraphCapabilities(store, hydratedIds, hydratedMap),
+        ])
+      : [new Map(), new Map()]
 
   const fallbacks = hydratedIds.map((id) => {
     const meta = rawMap.get(id)
     return formatFallbackCandidate(hydratedMap.get(id), {
       authorityScore: meta.authority_score,
       outcomes: outcomesMap.get(id),
+      capabilities: capsMap.get(id),
+      supplyTier: meta.supply_tier,
       hops: meta.hops,
       priority: meta.priority,
       fallbackSource: meta.source,
@@ -1350,12 +1428,17 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason) 
   const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
   const scoresMap = fetchSqliteScores(database, hydratedIds)
   const outcomesMap = fetchSqliteOutcomes(database, hydratedIds)
+  const capsMap = fetchSqliteCapabilities(database, [...hydratedMap.values()])
 
   const fallbacks = hydratedIds.map((id) => {
     const meta = rawMap.get(id)
-    return formatFallbackCandidate(hydratedMap.get(id), {
-      authorityScore: scoresMap.get(id)?.authority_score,
+    const row = hydratedMap.get(id)
+    const scoreInfo = scoresMap.get(id)
+    return formatFallbackCandidate(row, {
+      authorityScore: scoreInfo?.authority_score,
       outcomes: outcomesMap.get(id),
+      capabilities: capsMap.get(id),
+      supplyTier: computeSupplyTier(row, scoreInfo?.is_template_cluster === true, false),
       hops: meta.hops,
       priority: meta.priority,
       fallbackSource: meta.source,

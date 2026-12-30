@@ -584,6 +584,7 @@ test('Auth: issueVerificationKey hardcodes reputation_weight=0, never returns ro
     maxUsdDaily: 10.0,
     allowedCapabilities: ['AI/LLM'],
     allowedTiers: ['Verified'],
+    encryptionKeyHex: STATE_KEY,
     // Attempting to smuggle reputationWeight must have no effect
     reputationWeight: 999
   });
@@ -594,9 +595,11 @@ test('Auth: issueVerificationKey hardcodes reputation_weight=0, never returns ro
 
   const row = db.prepare('SELECT reputation_weight, root_secret FROM verification_keys WHERE vk_id = ?').get(issued.vkId);
   assert.equal(row.reputation_weight, 0);
-  assert.match(row.root_secret, /^[0-9a-f]{64}$/);
+  assert.ok(row.root_secret.startsWith('enc:v1:'), 'root_secret must be encrypted at rest when key is provided');
 
-  const resolved = resolveToken(db, `Bearer ${issued.token}`);
+  // Wrong key fails closed; matching key resolves cleanly
+  assert.equal(resolveToken(db, `Bearer ${issued.token}`, { encryptionKeyHex: 'ee'.repeat(32) }), null);
+  const resolved = resolveToken(db, `Bearer ${issued.token}`, { encryptionKeyHex: STATE_KEY });
   assert.ok(resolved);
   assert.equal(resolved.authKind, 'vk_macaroon');
   assert.equal(resolved.principal, 'alice');
@@ -607,20 +610,31 @@ test('Auth: issueVerificationKey hardcodes reputation_weight=0, never returns ro
   assert.deepEqual(resolved.allowedTiers, ['verified']);
   assert.equal(resolved.reputationWeight, 0);
 
+  // Swapping encrypted root_secret onto another vk_id fails GCM AAD check
+  const other = issueVerificationKey(db, 'bob', { encryptionKeyHex: STATE_KEY });
+  db.prepare('UPDATE verification_keys SET root_secret = ? WHERE vk_id = ?').run(row.root_secret, other.vkId);
+  assert.equal(resolveToken(db, `Bearer ${other.token}`, { encryptionKeyHex: STATE_KEY }), null);
+
+  // Backward-compatible plaintext hex row still verifies when encryptionKeyHex is null
+  const legacyPlain = issueVerificationKey(db, 'charlie', { encryptionKeyHex: null });
+  const plainRow = db.prepare('SELECT root_secret FROM verification_keys WHERE vk_id = ?').get(legacyPlain.vkId);
+  assert.match(plainRow.root_secret, /^[0-9a-f]{64}$/);
+  assert.equal(resolveToken(db, `Bearer ${legacyPlain.token}`, { encryptionKeyHex: STATE_KEY })?.principal, 'charlie');
+
   // Corrupt DB JSON fails closed to null
   db.prepare('UPDATE verification_keys SET allowed_capabilities = ? WHERE vk_id = ?').run('{not-json', issued.vkId);
-  assert.equal(resolveToken(db, `Bearer ${issued.token}`), null);
+  assert.equal(resolveToken(db, `Bearer ${issued.token}`, { encryptionKeyHex: STATE_KEY }), null);
 
   // Non-string entry in DB JSON fails closed
   db.prepare('UPDATE verification_keys SET allowed_capabilities = ? WHERE vk_id = ?').run('[123]', issued.vkId);
-  assert.equal(resolveToken(db, `Bearer ${issued.token}`), null);
+  assert.equal(resolveToken(db, `Bearer ${issued.token}`, { encryptionKeyHex: STATE_KEY }), null);
 
   // Restore valid JSON, then revoke
   db.prepare('UPDATE verification_keys SET allowed_capabilities = ? WHERE vk_id = ?').run('["ai-llm"]', issued.vkId);
-  assert.ok(resolveToken(db, `Bearer ${issued.token}`));
+  assert.ok(resolveToken(db, `Bearer ${issued.token}`, { encryptionKeyHex: STATE_KEY }));
   assert.equal(revokeVerificationKey(db, issued.vkId), true);
   assert.equal(revokeVerificationKey(db, issued.vkId), false);
-  assert.equal(resolveToken(db, `Bearer ${issued.token}`), null);
+  assert.equal(resolveToken(db, `Bearer ${issued.token}`, { encryptionKeyHex: STATE_KEY }), null);
 });
 
 // =========================================================================
@@ -802,7 +816,7 @@ test('MCP e2e: max_usd_per_run rejects below $0.50 Stripe floor even when quoteU
   r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
 
   // At 50,000 BTC/USD, 580 sats = $0.29 quoteUsd, floored to $0.50 chargedUsd
-  const { token: tightTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.4 });
+  const { token: tightTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.4, encryptionKeyHex: STATE_KEY });
   const denied = await callMcp(
     r.baseUrl,
     { capability: 'ai-llm', input: 'ping', max_price_usd: 100 },
@@ -813,7 +827,7 @@ test('MCP e2e: max_usd_per_run rejects below $0.50 Stripe floor even when quoteU
   assert.match(denied.body.result.content[0].text, /USD_RUN_CAP/);
   assert.equal(r.billing.calls.authorize.length, 0);
 
-  const { token: okTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.5 });
+  const { token: okTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.5, encryptionKeyHex: STATE_KEY });
   const allowed = await callMcp(
     r.baseUrl,
     { capability: 'ai-llm', input: 'ping', max_price_usd: 100 },
@@ -831,8 +845,8 @@ test('MCP e2e: max_usd_daily tracks settlements and active pending_jobs per vk_i
     .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
     .run();
 
-  const { vkId: vk1, token: tok1 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 1.0 });
-  const { token: tok2 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 1.0 });
+  const { vkId: vk1, token: tok1 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 1.0, encryptionKeyHex: STATE_KEY });
+  const { token: tok2 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 1.0, encryptionKeyHex: STATE_KEY });
 
   // First settled call ($0.50) under vk1 succeeds
   const res1 = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '1', max_price_usd: 2 }, { token: tok1 });
@@ -866,7 +880,7 @@ test('MCP e2e: active pending_jobs hold counts against max_usd_daily for same vk
   r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
 
   // No mandate -> cold call stops at consent and inserts pending_jobs row with charged_usd=0.50
-  const { token: tok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 0.5 });
+  const { token: tok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 0.5, encryptionKeyHex: STATE_KEY });
   const first = await callMcp(r.baseUrl, { capability: 'ai-llm', input: 'first', max_price_usd: 2 }, { token: tok });
   assert.equal(first.status, 200);
   assert.equal(first.body.result.resultType, 'input_required');
@@ -902,12 +916,12 @@ test('MCP e2e: capabilities and tiers allowlists succeed on match and fail close
   });
   rMissing.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
 
-  const { token: capTok } = issueVerificationKey(rMissing.routerDb, 'alice', { allowedCapabilities: ['ai-llm'] });
+  const { token: capTok } = issueVerificationKey(rMissing.routerDb, 'alice', { allowedCapabilities: ['ai-llm'], encryptionKeyHex: STATE_KEY });
   const resMissingCap = await callMcp(rMissing.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: capTok });
   assert.equal(resMissingCap.body.result.isError, true);
   assert.match(resMissingCap.body.result.content[0].text, /CAPABILITY_DENIED/);
 
-  const { token: tierTok } = issueVerificationKey(rMissing.routerDb, 'alice', { allowedTiers: ['verified'] });
+  const { token: tierTok } = issueVerificationKey(rMissing.routerDb, 'alice', { allowedTiers: ['verified'], encryptionKeyHex: STATE_KEY });
   const resMissingTier = await callMcp(rMissing.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: tierTok });
   assert.equal(resMissingTier.body.result.isError, true);
   assert.match(resMissingTier.body.result.content[0].text, /TIER_DENIED/);
@@ -922,17 +936,18 @@ test('MCP e2e: capabilities and tiers allowlists succeed on match and fail close
 
   const { token: matchTok } = issueVerificationKey(rTagged.routerDb, 'alice', {
     allowedCapabilities: ['ai-llm'],
-    allowedTiers: ['verified']
+    allowedTiers: ['verified'],
+    encryptionKeyHex: STATE_KEY
   });
   const ok = await callMcp(rTagged.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: matchTok });
   assert.equal(ok.body.result.resultType, 'input_required');
 
-  const { token: wrongCapTok } = issueVerificationKey(rTagged.routerDb, 'alice', { allowedCapabilities: ['web-search'] });
+  const { token: wrongCapTok } = issueVerificationKey(rTagged.routerDb, 'alice', { allowedCapabilities: ['web-search'], encryptionKeyHex: STATE_KEY });
   const badCap = await callMcp(rTagged.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: wrongCapTok });
   assert.equal(badCap.body.result.isError, true);
   assert.match(badCap.body.result.content[0].text, /CAPABILITY_DENIED/);
 
-  const { token: wrongTierTok } = issueVerificationKey(rTagged.routerDb, 'alice', { allowedTiers: ['curated'] });
+  const { token: wrongTierTok } = issueVerificationKey(rTagged.routerDb, 'alice', { allowedTiers: ['curated'], encryptionKeyHex: STATE_KEY });
   const badTier = await callMcp(rTagged.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: wrongTierTok });
   assert.equal(badTier.body.result.isError, true);
   assert.match(badTier.body.result.content[0].text, /TIER_DENIED/);
@@ -953,7 +968,8 @@ test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), an
   });
   rPreAuth.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
   const { token: tokA } = issueVerificationKey(rPreAuth.routerDb, 'alice', {
-    expiresAt: clockA + 10_000
+    expiresAt: clockA + 10_000,
+    encryptionKeyHex: STATE_KEY
   });
   const resA = await callMcp(rPreAuth.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: tokA });
   assert.equal(resA.status, 200);
@@ -987,7 +1003,8 @@ test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), an
     .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
     .run();
   const { token: tokB } = issueVerificationKey(rPrePay.routerDb, 'alice', {
-    expiresAt: clockB + 10_000
+    expiresAt: clockB + 10_000,
+    encryptionKeyHex: STATE_KEY
   });
   const resB = await callMcp(rPrePay.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: tokB });
   assert.equal(resB.status, 200);
@@ -1015,7 +1032,8 @@ test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), an
   });
   // No card on file for 'nocard' -> would hit registration if tool-entry expiry did not trigger first
   const { token: tokEntry } = issueVerificationKey(rEntry.routerDb, 'nocard', {
-    expiresAt: baseEntryClock + 10_000
+    expiresAt: baseEntryClock + 10_000,
+    encryptionKeyHex: STATE_KEY
   });
   const resEntry = await callMcp(rEntry.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: tokEntry });
   assert.equal(resEntry.status, 200);
@@ -1037,9 +1055,10 @@ test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and 
   const { token: tok1 } = issueVerificationKey(r.routerDb, 'alice', {
     maxUsdPerRun: 5.0,
     allowedCapabilities: ['ai-llm', 'web-search'],
-    allowedTiers: ['verified', 'curated']
+    allowedTiers: ['verified', 'curated'],
+    encryptionKeyHex: STATE_KEY
   });
-  const { token: tok2 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 5.0 });
+  const { token: tok2 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 5.0, encryptionKeyHex: STATE_KEY });
   const args = { capability: 'ai-llm', input: 'hello', max_price_usd: 2 };
 
   // 1) vk_macaroon retry attempting standing_budget_usd -> MANDATE_DENIED, voids hold, mandates untouched
@@ -1212,7 +1231,7 @@ test('MCP e2e: malformed tokens & corrupt DB return HTTP 401 (never 500) with ze
   const { issueVerificationKey, issueToken } = await import('../dist/auth.js');
   r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
 
-  const { vkId, token } = issueVerificationKey(r.routerDb, 'alice');
+  const { vkId, token } = issueVerificationKey(r.routerDb, 'alice', { encryptionKeyHex: STATE_KEY });
   const rootSecret = r.routerDb.prepare('SELECT root_secret FROM verification_keys WHERE vk_id = ?').get(vkId).root_secret;
   const sig = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8')).sig;
 

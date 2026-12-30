@@ -294,7 +294,7 @@ function mapProtocolToRails(protocol) {
   }
 }
 
-function computeSupplyTier(ep, isTemplateCluster, isQuarantined) {
+export function computeSupplyTier(ep, isTemplateCluster, isQuarantined) {
   if (isQuarantined) return 'quarantined'
   if (ep.supply_tier === 'tier1_curated') return 'tier1_curated'
   if (ep.is_template === 1 || ep.is_demo === 1 || isTemplateCluster) return 'template'

@@ -1,7 +1,7 @@
 import { SQLITE_VEC_AVAILABLE } from '../db.js'
 import { ACTIVE, LISTED } from '../services/visibility.js'
-import { isGraphSearchEnabled } from '../graph/sync.js'
-import { queryGraphServiceRanking, scalarParam } from './graph-search.js'
+import { isGraphSearchEnabled, computeSupplyTier } from '../graph/sync.js'
+import { queryGraphServiceRanking, fetchSqliteCapabilities, scalarParam } from './graph-search.js'
 
 // Replicates SQLite's default NOCASE collation: folds only ASCII A-Z → a-z.
 // Non-ASCII characters (accented letters, etc.) are left untouched, matching
@@ -307,6 +307,58 @@ export function buildServiceQuery(opts = {}) {
   return { join, where, params, orderBy, limit, offset }
 }
 
+function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
+  if (columns !== API_COLUMNS || !Array.isArray(rows) || rows.length === 0) return rows
+
+  let colNames
+  try {
+    colNames = new Set(db.prepare('PRAGMA table_info(services)').all().map((c) => c.name))
+  } catch {
+    colNames = new Set()
+  }
+
+  const ids = rows.map((r) => r.id).filter(Boolean)
+  const metaById = new Map()
+  if (ids.length > 0) {
+    const metaCols = ['id']
+    for (const c of ['supply_tier', 'is_template', 'is_demo', 'verified', 'status']) {
+      if (colNames.has(c)) metaCols.push(c)
+    }
+    const placeholders = ids.map(() => '?').join(', ')
+    try {
+      const metaRows = db
+        .prepare(`SELECT ${metaCols.join(', ')} FROM services WHERE id IN (${placeholders})`)
+        .all(...ids)
+      for (const m of metaRows) metaById.set(m.id, m)
+    } catch {
+      // Minimal test DB fallback
+    }
+  }
+
+  const tplClusterById = new Map()
+  if (hasGraphScores && ids.length > 0) {
+    const placeholders = ids.map(() => '?').join(', ')
+    try {
+      const scoreRows = db
+        .prepare(`SELECT service_id, is_template_cluster FROM graph_endpoint_scores WHERE service_id IN (${placeholders})`)
+        .all(...ids)
+      for (const r of scoreRows) {
+        if (r.is_template_cluster === 1) tplClusterById.set(r.service_id, true)
+      }
+    } catch {
+      // Minimal test DB fallback
+    }
+  }
+
+  const capsMap = fetchSqliteCapabilities(db, rows)
+  for (const s of rows) {
+    const meta = metaById.get(s.id) || {}
+    s.supply_tier = computeSupplyTier({ ...s, ...meta }, tplClusterById.get(s.id) === true, false)
+    s.capabilities = capsMap.get(s.id) || []
+  }
+  return rows
+}
+
 /** Run a paginated service query with COUNT + SELECT. */
 export function queryServices(db, opts = {}, columns = API_COLUMNS) {
   const normalized = normalizeServiceQueryOpts(opts)
@@ -330,6 +382,7 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
       s.related_protocols = JSON.parse(s.related_protocols)
     }
   }
+  enrichApiServiceRows(db, services, columns, hasGraphScores)
   return { services, total, limit, offset }
 }
 
@@ -448,6 +501,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
     // Semantic failed — return LIKE-only
     const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
     const paged = likeServices.slice(offset, offset + limit)
+    enrichApiServiceRows(db, paged, columns, hasGraphScores)
     return { services: paged, total, limit, offset, degradedReason: degradedReason || 'embed-error', semantic_cap: false }
   }
 
@@ -506,6 +560,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
     // Vec path failed — return LIKE-only with reason
     const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
     const paged = likeServices.slice(offset, offset + limit)
+    enrichApiServiceRows(db, paged, columns, hasGraphScores)
     return { services: paged, total, limit, offset, degradedReason: vecDegraded, semantic_cap: false }
   }
 
@@ -580,6 +635,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
 
   // Apply pagination
   const paged = allCandidates.slice(offset, offset + limit)
+  enrichApiServiceRows(db, paged, columns, hasGraphScores)
   // semantic_cap is true only when the sqlite-vec ANN query saturated its K budget.
   // JS-fallback never truncates (loads all embeddings), so semantic_cap is always false in that path.
   const vecTruncated = SQLITE_VEC_AVAILABLE && semanticScores.size === K

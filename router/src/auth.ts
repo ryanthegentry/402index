@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import {
   mintMacaroon,
@@ -38,6 +38,74 @@ export interface IssueVerificationKeyOptions {
   allowedCapabilities?: string[] | null;
   allowedTiers?: string[] | null;
   caveats?: MacaroonCaveat[];
+  // Optional 64-hex key for AES-256-GCM at-rest encryption of root_secret.
+  // Defaults to process.env.ROUTER_STATE_KEY when set; pass null to disable in isolated tests.
+  encryptionKeyHex?: string | null;
+}
+
+const ROOT_SECRET_ENC_PREFIX = 'enc:v1:';
+const ROOT_SECRET_IV_BYTES = 12;
+const ROOT_SECRET_TAG_BYTES = 16;
+const HEX64_RE = /^[0-9a-fA-F]{64}$/;
+
+function deriveRootSecretWrappingKey(encryptionKeyHex: string): Buffer {
+  if (typeof encryptionKeyHex !== 'string' || !HEX64_RE.test(encryptionKeyHex)) {
+    throw new Error('encryptionKeyHex must be 64 hex characters (32 bytes)');
+  }
+  return createHmac('sha256', Buffer.from(encryptionKeyHex, 'hex'))
+    .update('402index-router:vk-root-secret:v1', 'utf8')
+    .digest();
+}
+
+export function encryptRootSecret(rootSecretHex: string, vkId: string, encryptionKeyHex: string): string {
+  if (typeof rootSecretHex !== 'string' || !HEX64_RE.test(rootSecretHex)) {
+    throw new Error('rootSecretHex must be 64 hex characters');
+  }
+  const key = deriveRootSecretWrappingKey(encryptionKeyHex);
+  const iv = randomBytes(ROOT_SECRET_IV_BYTES);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(vkId, 'utf8'));
+  const ciphertext = Buffer.concat([cipher.update(Buffer.from(rootSecretHex, 'hex')), cipher.final()]);
+  const packed = Buffer.concat([iv, ciphertext, cipher.getAuthTag()]).toString('base64url');
+  return `${ROOT_SECRET_ENC_PREFIX}${packed}`;
+}
+
+export function decryptRootSecret(stored: string, vkId: string, encryptionKeyHex?: string | null): string {
+  if (typeof stored !== 'string' || stored.length === 0) {
+    throw new Error('stored root_secret must be a non-empty string');
+  }
+  if (!stored.startsWith(ROOT_SECRET_ENC_PREFIX)) {
+    if (!HEX64_RE.test(stored)) {
+      throw new Error('stored plaintext root_secret must be 64 hex characters');
+    }
+    return stored;
+  }
+  if (!encryptionKeyHex) {
+    throw new Error('encryptionKeyHex is required to decrypt encrypted root_secret');
+  }
+  const key = deriveRootSecretWrappingKey(encryptionKeyHex);
+  const raw = Buffer.from(stored.slice(ROOT_SECRET_ENC_PREFIX.length), 'base64url');
+  if (raw.length <= ROOT_SECRET_IV_BYTES + ROOT_SECRET_TAG_BYTES) {
+    throw new Error('encrypted root_secret payload is truncated');
+  }
+  const iv = raw.subarray(0, ROOT_SECRET_IV_BYTES);
+  const tag = raw.subarray(raw.length - ROOT_SECRET_TAG_BYTES);
+  const ciphertext = raw.subarray(ROOT_SECRET_IV_BYTES, raw.length - ROOT_SECRET_TAG_BYTES);
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from(vkId, 'utf8'));
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  if (plain.length !== 32) {
+    throw new Error('decrypted root_secret must be 32 bytes');
+  }
+  return plain.toString('hex');
+}
+
+function resolveDefaultEncryptionKey(explicit: string | null | undefined): string | null {
+  if (explicit === null) return null;
+  if (explicit !== undefined) return explicit;
+  const envKey = process.env.ROUTER_STATE_KEY;
+  return typeof envKey === 'string' && HEX64_RE.test(envKey) ? envKey : null;
 }
 
 interface VerificationKeyRow {
@@ -131,6 +199,11 @@ export function issueVerificationKey(
     { nowMs: 0 }
   );
 
+  const wrappingKeyHex = resolveDefaultEncryptionKey(opts.encryptionKeyHex);
+  const storedRootSecret = wrappingKeyHex
+    ? encryptRootSecret(rootSecretHex, vkId, wrappingKeyHex)
+    : rootSecretHex;
+
   db.prepare(
     `INSERT INTO verification_keys
       (vk_id, principal, root_secret, max_usd_per_run, max_usd_daily, expires_at,
@@ -139,7 +212,7 @@ export function issueVerificationKey(
   ).run(
     vkId,
     normalizedPrincipal,
-    rootSecretHex,
+    storedRootSecret,
     maxUsdPerRun,
     maxUsdDaily,
     expiresAtIso,
@@ -170,7 +243,7 @@ function parseDbStringArrayColumn(raw: string | null, normalizer: (val: unknown)
 export function resolveToken(
   db: Database,
   authorization: string | undefined,
-  opts: { nowMs?: number } = {}
+  opts: { nowMs?: number; encryptionKeyHex?: string | null } = {}
 ): AuthPrincipal | null {
   if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) return null;
   const raw = authorization.slice('Bearer '.length).trim();
@@ -195,11 +268,13 @@ export function resolveToken(
 
       const dbCaps = parseDbStringArrayColumn(row.allowed_capabilities, normalizeCapabilitiesList);
       const dbTiers = parseDbStringArrayColumn(row.allowed_tiers, normalizeTiersList);
+      const wrappingKeyHex = resolveDefaultEncryptionKey(opts.encryptionKeyHex);
+      const rootSecretHex = decryptRootSecret(row.root_secret, row.vk_id, wrappingKeyHex);
       const verified = verifyMacaroon(
         raw,
         {
           vkId: row.vk_id,
-          rootSecretHex: row.root_secret,
+          rootSecretHex,
           maxUsdPerRun: row.max_usd_per_run,
           maxUsdDaily: row.max_usd_daily,
           expiresAt: row.expires_at,
