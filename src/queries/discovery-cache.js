@@ -42,6 +42,10 @@ export function buildDiscoveryCacheKey({ endpoint, db, store, degradedReason, pa
   return JSON.stringify([endpoint, dbId, backendKey, params])
 }
 
+export function getDiscoveryCacheGeneration() {
+  return generation
+}
+
 export function clearDiscoveryCache() {
   generation += 1
   entries.clear()

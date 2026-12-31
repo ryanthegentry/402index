@@ -28,7 +28,15 @@ const upsert = () => stmt('l402dirUpsert', `
     name = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END,
     description = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE COALESCE(excluded.description, services.description) END,
     price_sats = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_sats ELSE COALESCE(excluded.price_sats, services.price_sats) END,
-    price_usd = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE COALESCE(excluded.price_usd, services.price_usd) END,
+    price_usd = CASE
+      WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd
+      WHEN services.price_sats IS COALESCE(excluded.price_sats, services.price_sats)
+        AND services.price_usd IS NOT NULL
+        AND excluded.price_usd IS NOT NULL
+        AND ABS(excluded.price_usd - services.price_usd) <= ABS(services.price_usd) * 0.05
+      THEN services.price_usd
+      ELSE COALESCE(excluded.price_usd, services.price_usd)
+    END,
     category = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END,
     provider = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END,
     http_method = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.http_method ELSE COALESCE(excluded.http_method, services.http_method) END,
@@ -38,7 +46,35 @@ const upsert = () => stmt('l402dirUpsert', `
       WHEN instr(',' || services.source || ',', ',l402directory,') > 0 THEN services.source
       ELSE services.source || ',l402directory'
     END,
-    updated_at = datetime('now')
+    updated_at = CASE
+      WHEN services.name IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END)
+        OR services.description IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE COALESCE(excluded.description, services.description) END)
+        OR services.price_sats IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_sats ELSE COALESCE(excluded.price_sats, services.price_sats) END)
+        OR services.price_usd IS NOT (
+          CASE
+            WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd
+            WHEN services.price_sats IS COALESCE(excluded.price_sats, services.price_sats)
+              AND services.price_usd IS NOT NULL
+              AND excluded.price_usd IS NOT NULL
+              AND ABS(excluded.price_usd - services.price_usd) <= ABS(services.price_usd) * 0.05
+            THEN services.price_usd
+            ELSE COALESCE(excluded.price_usd, services.price_usd)
+          END
+        )
+        OR services.category IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END)
+        OR services.provider IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END)
+        OR services.http_method IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.http_method ELSE COALESCE(excluded.http_method, services.http_method) END)
+        OR services.hostname IS NOT COALESCE(excluded.hostname, services.hostname)
+        OR services.source IS NOT (
+          CASE
+            WHEN services.source = 'l402directory' THEN services.source
+            WHEN instr(',' || services.source || ',', ',l402directory,') > 0 THEN services.source
+            ELSE services.source || ',l402directory'
+          END
+        )
+      THEN datetime('now')
+      ELSE services.updated_at
+    END
     WHERE services.provider_deleted = 0 OR services.provider_deleted IS NULL
   RETURNING *
 `)

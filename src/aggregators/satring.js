@@ -37,14 +37,47 @@ const upsert = () => stmt('upsert', `
     name = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END,
     description = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE excluded.description END,
     price_sats = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_sats ELSE excluded.price_sats END,
-    price_usd = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE excluded.price_usd END,
+    price_usd = CASE
+      WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd
+      WHEN excluded.price_sats IS NOT NULL
+        AND services.price_sats IS excluded.price_sats
+        AND services.price_usd IS NOT NULL
+        AND excluded.price_usd IS NOT NULL
+        AND ABS(excluded.price_usd - services.price_usd) <= ABS(services.price_usd) * 0.05
+      THEN services.price_usd
+      ELSE excluded.price_usd
+    END,
     payment_asset = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_asset ELSE excluded.payment_asset END,
     payment_network = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE excluded.payment_network END,
     category = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE excluded.category END,
     provider = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE excluded.provider END,
     source_id = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.source_id ELSE excluded.source_id END,
     hostname = COALESCE(excluded.hostname, services.hostname),
-    updated_at = datetime('now')
+    updated_at = CASE
+      WHEN services.name IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END)
+        OR services.description IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE excluded.description END)
+        OR services.price_sats IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_sats ELSE excluded.price_sats END)
+        OR services.price_usd IS NOT (
+          CASE
+            WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd
+            WHEN excluded.price_sats IS NOT NULL
+              AND services.price_sats IS excluded.price_sats
+              AND services.price_usd IS NOT NULL
+              AND excluded.price_usd IS NOT NULL
+              AND ABS(excluded.price_usd - services.price_usd) <= ABS(services.price_usd) * 0.05
+            THEN services.price_usd
+            ELSE excluded.price_usd
+          END
+        )
+        OR services.payment_asset IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_asset ELSE excluded.payment_asset END)
+        OR services.payment_network IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE excluded.payment_network END)
+        OR services.category IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE excluded.category END)
+        OR services.provider IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE excluded.provider END)
+        OR services.source_id IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.source_id ELSE excluded.source_id END)
+        OR services.hostname IS NOT COALESCE(excluded.hostname, services.hostname)
+      THEN datetime('now')
+      ELSE services.updated_at
+    END
     WHERE services.provider_deleted = 0 OR services.provider_deleted IS NULL
   RETURNING *
 `)

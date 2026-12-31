@@ -12,6 +12,7 @@ import {
   resolveDiscoveryCacheTtlMs,
   buildDiscoveryCacheKey,
   getOrComputeDiscoveryCache,
+  getDiscoveryCacheGeneration,
   clearDiscoveryCache,
 } from './discovery-cache.js'
 
@@ -22,6 +23,10 @@ const HYDRATION_COLUMNS =
 
 const SERVICE_COLUMNS_CACHE = new WeakMap()
 const TABLE_EXISTENCE_CACHE = new WeakMap()
+const DISTINCT_CATEGORIES_CACHE = new WeakMap()
+const DISTINCT_CAPABILITY_SLUGS_CACHE = new WeakMap()
+const MAX_REBUILDING_CACHE_TTL_MS = 30_000
+const MAX_DISTINCT_CACHE_TTL_MS = 30_000
 
 export function getServiceColumnSet(database) {
   let cols = SERVICE_COLUMNS_CACHE.get(database)
@@ -307,8 +312,7 @@ function rankDiscoveryCandidates(formatted, q) {
 }
 
 function isCacheableDiscoveryResult(result) {
-  const reason = result?.degraded_reason
-  return reason !== 'graph-error' && reason !== 'graph-rebuilding'
+  return result?.degraded_reason !== 'graph-error'
 }
 
 // ─── Shared SQLite Hydration & Aggregation Helpers ───────────────────────────
@@ -429,21 +433,75 @@ export function fetchSqliteCapabilities(database, hydratedRows) {
   return out
 }
 
-function resolveRawCategoriesForSlug(database, normalizedSlug) {
-  const rows = database
+function getDistinctCategories(database, env) {
+  const ttlMs = Math.min(resolveDiscoveryCacheTtlMs(env), MAX_DISTINCT_CACHE_TTL_MS)
+  if (ttlMs <= 0 || !database || (typeof database !== 'object' && typeof database !== 'function')) {
+    return database
+      .prepare('SELECT DISTINCT category FROM services WHERE category IS NOT NULL')
+      .all()
+      .map((r) => r.category)
+      .filter((cat) => typeof cat === 'string')
+  }
+  const now = Date.now()
+  const gen = getDiscoveryCacheGeneration()
+  const cached = DISTINCT_CATEGORIES_CACHE.get(database)
+  if (cached && cached.generation === gen && now < cached.expiresAt) {
+    return cached.values
+  }
+  const values = database
     .prepare('SELECT DISTINCT category FROM services WHERE category IS NOT NULL')
     .all()
+    .map((r) => r.category)
+    .filter((cat) => typeof cat === 'string')
+  DISTINCT_CATEGORIES_CACHE.set(database, {
+    values,
+    generation: gen,
+    expiresAt: now + ttlMs,
+  })
+  return values
+}
+
+function getDistinctCapabilitySlugs(database, env) {
+  const ttlMs = Math.min(resolveDiscoveryCacheTtlMs(env), MAX_DISTINCT_CACHE_TTL_MS)
+  if (ttlMs <= 0 || !database || (typeof database !== 'object' && typeof database !== 'function')) {
+    return database
+      .prepare('SELECT DISTINCT capability_slug FROM endpoint_capabilities WHERE capability_slug IS NOT NULL')
+      .all()
+      .map((r) => r.capability_slug)
+      .filter((slug) => typeof slug === 'string')
+  }
+  const now = Date.now()
+  const gen = getDiscoveryCacheGeneration()
+  const cached = DISTINCT_CAPABILITY_SLUGS_CACHE.get(database)
+  if (cached && cached.generation === gen && now < cached.expiresAt) {
+    return cached.values
+  }
+  const values = database
+    .prepare('SELECT DISTINCT capability_slug FROM endpoint_capabilities WHERE capability_slug IS NOT NULL')
+    .all()
+    .map((r) => r.capability_slug)
+    .filter((slug) => typeof slug === 'string')
+  DISTINCT_CAPABILITY_SLUGS_CACHE.set(database, {
+    values,
+    generation: gen,
+    expiresAt: now + ttlMs,
+  })
+  return values
+}
+
+function resolveRawCategoriesForSlug(database, normalizedSlug, env) {
+  const categories = getDistinctCategories(database, env)
   const matches = []
-  for (const row of rows) {
-    if (normalizeCapabilitySlug(row.category) === normalizedSlug) {
-      matches.push(row.category)
+  for (const cat of categories) {
+    if (normalizeCapabilitySlug(cat) === normalizedSlug) {
+      matches.push(cat)
     }
   }
   return matches
 }
 
-function buildCapabilitySqlClause(database, normalizedSlug, paramPrefix = 'cap') {
-  const rawCats = resolveRawCategoriesForSlug(database, normalizedSlug)
+function buildCapabilitySqlClause(database, normalizedSlug, paramPrefix = 'cap', env = process.env) {
+  const rawCats = resolveRawCategoriesForSlug(database, normalizedSlug, env)
   const hasCapTable = hasTable(database, 'endpoint_capabilities')
   const parts = []
   const params = {}
@@ -471,9 +529,9 @@ function buildCapabilitySqlClause(database, normalizedSlug, paramPrefix = 'cap')
 function buildProtocolSqlClause(protocol) {
   if (!protocol) return null
   if (protocol === 'L402' || protocol === 'x402') {
-    return { clause: "protocol IN (@protocol, 'both') COLLATE NOCASE", params: { protocol } }
+    return { clause: "protocol IN (@protocol, 'both')", params: { protocol } }
   }
-  return { clause: 'protocol = @protocol COLLATE NOCASE', params: { protocol } }
+  return { clause: 'protocol = @protocol', params: { protocol } }
 }
 
 // ─── Graph-Mode Isolated Auxiliary Queries ───────────────────────────────────
@@ -897,7 +955,7 @@ async function discoverViaGraph(store, database, opts) {
   }
 }
 
-function discoverViaSqlite(database, opts, degradedReason) {
+function discoverViaSqlite(database, opts, degradedReason, env = process.env) {
   const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
   const hasScores = hasTable(database, 'graph_endpoint_scores')
   const hasSupplyTier = getServiceColumnSet(database).has('supply_tier')
@@ -924,12 +982,8 @@ function discoverViaSqlite(database, opts, degradedReason) {
     ]
     const qCapOrderParts = []
 
-    const catRows = database
-      .prepare('SELECT DISTINCT category FROM services WHERE category IS NOT NULL')
-      .all()
-    const matchingRawCats = catRows
-      .map((r) => r.category)
-      .filter((cat) => typeof cat === 'string' && matchesCapabilityQuery(cat, q))
+    const categories = getDistinctCategories(database, env)
+    const matchingRawCats = categories.filter((cat) => matchesCapabilityQuery(cat, q))
     if (matchingRawCats.length > 0) {
       const catKeys = matchingRawCats.map((cat, idx) => {
         const key = `qRawCat${idx}`
@@ -942,12 +996,8 @@ function discoverViaSqlite(database, opts, degradedReason) {
     }
 
     if (hasCapTable) {
-      const capRows = database
-        .prepare('SELECT DISTINCT capability_slug FROM endpoint_capabilities WHERE capability_slug IS NOT NULL')
-        .all()
-      const matchingCapSlugs = capRows
-        .map((r) => r.capability_slug)
-        .filter((slug) => typeof slug === 'string' && matchesCapabilityQuery(slug, q))
+      const capSlugs = getDistinctCapabilitySlugs(database, env)
+      const matchingCapSlugs = capSlugs.filter((slug) => matchesCapabilityQuery(slug, q))
       if (matchingCapSlugs.length > 0) {
         const slugKeys = matchingCapSlugs.map((slug, idx) => {
           const key = `qCapSlug${idx}`
@@ -981,7 +1031,7 @@ function discoverViaSqlite(database, opts, degradedReason) {
     qPriorityOrderSql = `CASE ${priorityBranches.join(' ')} ELSE 5 END ASC`
   }
   if (capability) {
-    const cap = buildCapabilitySqlClause(database, capability, 'discCap')
+    const cap = buildCapabilitySqlClause(database, capability, 'discCap', env)
     conditions.push(cap.clause)
     Object.assign(params, cap.params)
   }
@@ -1103,13 +1153,17 @@ export async function discoverServicesV2({
     limit: normalizedLimit,
   }
 
-  const ttlMs = resolveDiscoveryCacheTtlMs(env)
+  const baseTtlMs = resolveDiscoveryCacheTtlMs(env)
+  const degradedReason = store ? null : sanitizeDegradedReason(reason)
+  const ttlMs = (degradedReason === 'graph-rebuilding' && baseTtlMs > 0)
+    ? Math.min(baseTtlMs, MAX_REBUILDING_CACHE_TTL_MS)
+    : baseTtlMs
   const shouldSkip = Boolean(normalizedQ && normalizedQ.length > MAX_DISCOVERY_CACHE_QUERY_LENGTH)
   const cacheKey = buildDiscoveryCacheKey({
     endpoint: 'discover-v2',
     db: database,
     store,
-    degradedReason: store ? null : sanitizeDegradedReason(reason),
+    degradedReason,
     params: {
       q: normalizedQ ? normalizedQ.toLowerCase() : null,
       capability: normalizedCap,
@@ -1132,10 +1186,10 @@ export async function discoverServicesV2({
           return await discoverViaGraph(store, database, opts)
         } catch (err) {
           console.warn(`[graph-search] discoverServicesV2 graph error: ${sanitizeGraphError(err)}`)
-          return discoverViaSqlite(database, opts, 'graph-error')
+          return discoverViaSqlite(database, opts, 'graph-error', env)
         }
       }
-      return discoverViaSqlite(database, opts, reason)
+      return discoverViaSqlite(database, opts, reason, env)
     },
   })
 }
@@ -1292,7 +1346,7 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
   }
 }
 
-function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limit }, degradedReason) {
+function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limit }, degradedReason, env = process.env) {
   const disc = discoverViaSqlite(
     database,
     {
@@ -1304,7 +1358,8 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
       includeTemplates: false,
       limit,
     },
-    degradedReason
+    degradedReason,
+    env
   )
 
   if (disc.candidates.length === 0) {
@@ -1460,12 +1515,16 @@ export async function getCapabilityRoutes({
     limit: normalizedLimit,
   }
 
-  const ttlMs = resolveDiscoveryCacheTtlMs(env)
+  const baseTtlMs = resolveDiscoveryCacheTtlMs(env)
+  const degradedReason = store ? null : sanitizeDegradedReason(reason)
+  const ttlMs = (degradedReason === 'graph-rebuilding' && baseTtlMs > 0)
+    ? Math.min(baseTtlMs, MAX_REBUILDING_CACHE_TTL_MS)
+    : baseTtlMs
   const cacheKey = buildDiscoveryCacheKey({
     endpoint: 'capability-routes',
     db: database,
     store,
-    degradedReason: store ? null : sanitizeDegradedReason(reason),
+    degradedReason,
     params: {
       slug: normalizedSlug,
       protocol: normalizedProtocol,
@@ -1484,10 +1543,10 @@ export async function getCapabilityRoutes({
           return await capabilityRoutesViaGraph(store, database, opts)
         } catch (err) {
           console.warn(`[graph-search] getCapabilityRoutes graph error: ${sanitizeGraphError(err)}`)
-          return capabilityRoutesViaSqlite(database, opts, 'graph-error')
+          return capabilityRoutesViaSqlite(database, opts, 'graph-error', env)
         }
       }
-      return capabilityRoutesViaSqlite(database, opts, reason)
+      return capabilityRoutesViaSqlite(database, opts, reason, env)
     },
   })
 }
@@ -1638,7 +1697,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
   }
 }
 
-function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason) {
+function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, env = process.env) {
   const serviceId = primaryRow.id
   const primaryHost = primaryRow.hostname || extractHostname(primaryRow.url)
   const rawMap = new Map()
@@ -1713,7 +1772,7 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason) 
 
   const hasScores = hasTable(database, 'graph_endpoint_scores')
   for (const slug of capSlugs) {
-    const cap = buildCapabilitySqlClause(database, slug, 'fbCap')
+    const cap = buildCapabilitySqlClause(database, slug, 'fbCap', env)
     const conditions = [
       'id != @serviceId',
       LISTED,
@@ -1804,9 +1863,9 @@ export async function getServiceFallbacks({
       return await serviceFallbacksViaGraph(store, database, primaryRow, normalizedLimit)
     } catch (err) {
       console.warn(`[graph-search] getServiceFallbacks graph error: ${sanitizeGraphError(err)}`)
-      return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, 'graph-error')
+      return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, 'graph-error', env)
     }
   }
 
-  return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, reason)
+  return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, reason, env)
 }

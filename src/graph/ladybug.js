@@ -230,14 +230,18 @@ export function createGraphStore({
 
   const readConn = new lbug.Connection(db, clampedThreads)
   readConn.setQueryTimeout(clampedQueryTimeoutMs)
+  // Dedicated uncapped read connection for background graph.sync scans (no HTTP query timeout).
+  const syncReadConn = new lbug.Connection(db, clampedThreads)
   const writeConn = isReadOnly ? null : new lbug.Connection(db, clampedThreads)
 
   // Bounded per-connection prepared-statement caches (invalidated on applySchema() and close()).
   const readStmtCache = new Map()
+  const syncReadStmtCache = new Map()
   const writeStmtCache = new Map()
 
   function invalidatePreparedCaches() {
     readStmtCache.clear()
+    syncReadStmtCache.clear()
     writeStmtCache.clear()
   }
 
@@ -433,7 +437,16 @@ export function createGraphStore({
       }
     },
 
-    async withWriteBarrier(fn, { transactional = true } = {}) {
+    async syncQuery(cypher, params) {
+      await acquireRead()
+      try {
+        return await executeRaw(syncReadConn, syncReadStmtCache, cypher, params, true)
+      } finally {
+        releaseRead()
+      }
+    },
+
+    async withWriteBarrier(fn, { transactional = true, checkpoint = true } = {}) {
       if (typeof fn !== 'function') {
         throw new Error('withWriteBarrier requires a callback function')
       }
@@ -453,11 +466,15 @@ export function createGraphStore({
             }
             throw err
           }
-          await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+          if (checkpoint) {
+            await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+          }
           return result
         }
         const result = await fn(txHandle)
-        await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+        if (checkpoint) {
+          await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+        }
         return result
       } finally {
         releaseWrite()
@@ -497,15 +514,19 @@ export function createGraphStore({
           await readConn.close()
         } finally {
           try {
-            if (writeConn) {
-              await writeConn.close()
-            }
+            await syncReadConn.close()
           } finally {
             try {
-              await db.close()
+              if (writeConn) {
+                await writeConn.close()
+              }
             } finally {
-              closed = true
-              deregisterStore(canonicalPath, store)
+              try {
+                await db.close()
+              } finally {
+                closed = true
+                deregisterStore(canonicalPath, store)
+              }
             }
           }
         }
