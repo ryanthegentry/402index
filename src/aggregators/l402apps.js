@@ -71,7 +71,10 @@ const upsertNew = () => stmt('upsertNew', `
   RETURNING *
 `)
 
-const findExisting = () => stmt('findExisting', "SELECT id, source FROM services WHERE url = ? AND protocol = 'L402'")
+const findExisting = () => stmt(
+  'findExisting',
+  "SELECT id, source FROM services WHERE url = ? AND protocol = 'L402' AND (provider_deleted = 0 OR provider_deleted IS NULL)"
+)
 
 export async function pollL402Apps() {
   console.log('[l402apps] Starting poll...')
@@ -83,6 +86,7 @@ export async function pollL402Apps() {
   try {
     const res = await fetch(L402APPS_URL, { signal: AbortSignal.timeout(10000) })
     if (!res.ok) {
+      res.body?.cancel?.().catch?.(() => {})
       console.error(`[l402apps] HTTP ${res.status} fetching ${L402APPS_URL}`)
       recordAggregatorFailure('l402apps', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0 }
@@ -115,10 +119,11 @@ export async function pollL402Apps() {
       normalized.hostname = extractHostname(normalized.url)
       const existing = findExisting().get(normalized.url)
       const row = upsertNew().get(normalized)
+      if (!row) return
       if (existing) updatedCount++
       else {
         newCount++
-        if (row && row.registered_at === row.updated_at) {
+        if (row.registered_at === row.updated_at) {
           setImmediate(() => generateEmbedding(row.id).catch(() => {}))
         }
       }

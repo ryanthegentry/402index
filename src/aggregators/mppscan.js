@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto'
-import db, { deleteVecEmbedding } from '../db.js'
+import db, { hasVecIndex } from '../db.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
@@ -9,6 +9,8 @@ import { recordAggregatorSuccess, recordAggregatorFailure, isEnvDisabled } from 
 const MPPSCAN_API = 'https://mppscan.com/api/trpc/servers.list'
 const MAX_PAGES = 50
 const PAGE_TIMEOUT_MS = 15_000
+const VEC_DELETE_BATCH_SIZE = 500
+export const MPPSCAN_MIN_SWEEP_SHARE = 0.8
 
 const stmts = {}
 function stmt(key, sql) {
@@ -204,6 +206,7 @@ async function fetchMppscanPage(input, signal) {
     signal: makePageSignal(signal),
   })
   if (!res.ok) {
+    res.body?.cancel?.().catch?.(() => {})
     return { ok: false, status: res.status, error: `HTTP ${res.status}` }
   }
   const data = await res.json()
@@ -273,6 +276,7 @@ export async function pollMppscan(ctx = {}) {
     }
 
     let paginationStoppedIncomplete = false
+    let reachedEmptyPage = false
     let page = 1
 
     while (
@@ -319,15 +323,23 @@ export async function pollMppscan(ctx = {}) {
         break
       }
 
-      const nextOrigins = nextPayload.origins
-      if (nextOrigins.length === 0) {
-        console.warn(`[mppscan] Empty page ${page} — stopping pagination and skipping sweep`)
-        paginationStoppedIncomplete = true
-        break
-      }
-
       const pageTotal = parseReportedTotal(nextPayload.total)
       if (pageTotal !== null) reportedTotal = pageTotal
+
+      const nextOrigins = nextPayload.origins
+      if (nextOrigins.length === 0) {
+        nextCursor = nextPayload.nextCursor ?? null
+        if (nextCursor != null) {
+          console.warn(`[mppscan] Empty page ${page} with non-null nextCursor — stopping pagination and skipping sweep`)
+          paginationStoppedIncomplete = true
+        } else {
+          reachedEmptyPage = true
+          if (reportedTotal !== null && seenOriginKeys.size < reportedTotal) {
+            console.warn(`[mppscan] Reached empty final page ${page} (${seenOriginKeys.size} of ${reportedTotal} reported origins)`)
+          }
+        }
+        break
+      }
 
       let addedOnPage = 0
       for (const origin of nextOrigins) {
@@ -349,12 +361,17 @@ export async function pollMppscan(ctx = {}) {
       nextCursor = nextPayload.nextCursor ?? null
     }
 
+    const meetsCompleteness = reportedTotal !== null && (
+      reachedEmptyPage
+        ? (seenOriginKeys.size >= reportedTotal * MPPSCAN_MIN_SWEEP_SHARE)
+        : (seenOriginKeys.size >= reportedTotal)
+    )
     completePass = !paginationStoppedIncomplete
       && !signal?.aborted
       && nextCursor == null
       && reportedTotal !== null
       && reportedTotal > 0
-      && seenOriginKeys.size >= reportedTotal
+      && meetsCompleteness
   } else {
     servers = []
   }
@@ -431,7 +448,8 @@ export async function pollMppscan(ctx = {}) {
     return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0 }
   }
 
-  // Sweep stale rows via temp table
+  // Sweep stale rows via temp table, dropping temp table immediately before batched vec0 deletes
+  let sweptRows = []
   try {
     createSeenTable().run()
     clearSeenTable().run()
@@ -443,17 +461,33 @@ export async function pollMppscan(ctx = {}) {
       }
     })()
 
-    const sweptRows = sweepStale().all()
+    sweptRows = sweepStale().all()
     swept = sweptRows.length
-    if (swept > 0) {
-      for (const r of sweptRows) deleteVecEmbedding(r.id)
-      console.log(`[mppscan] Swept ${swept} stale rows`)
-    }
-
     dropSeenTable().run()
   } catch (err) {
     console.error(`[mppscan] Sweep error: ${err.message}`)
     try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
+  }
+
+  if (sweptRows.length > 0) {
+    if (db?.open && hasVecIndex(db)) {
+      try {
+        const delVec = db.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+        const delBatch = db.transaction((rows) => {
+          for (const r of rows) delVec.run(r.id)
+        })
+        for (let i = 0; i < sweptRows.length; i += VEC_DELETE_BATCH_SIZE) {
+          if (!db?.open) break
+          delBatch.immediate(sweptRows.slice(i, i + VEC_DELETE_BATCH_SIZE))
+          if (i + VEC_DELETE_BATCH_SIZE < sweptRows.length) {
+            await yieldToEventLoop()
+          }
+        }
+      } catch (vecErr) {
+        console.warn(`[mppscan] Batched vec delete failed: ${vecErr.message}`)
+      }
+    }
+    console.log(`[mppscan] Swept ${swept} stale rows`)
   }
 
   const totalSynced = newCount + updatedCount

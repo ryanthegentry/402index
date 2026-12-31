@@ -731,6 +731,20 @@ try {
   console.warn(`[db] Active id index note: ${err.message}`)
 }
 
+// Partial composite index for POST /api/v1/register hourly per-host rate-limit counting
+// (source = 'self-registered' AND hostname = @host AND registered_at > datetime('now', '-1 hour')).
+// Strictly partial so aggregator rows pay zero write overhead.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_selfreg_host_registered_at'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_selfreg_host_registered_at ON services(hostname, registered_at) WHERE source = 'self-registered'")
+    console.log(`[db] Created index idx_services_selfreg_host_registered_at in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Self-registered rate-limit index note: ${err.message}`)
+}
+
 // Deferred post-listen freelist draining runs via runDeferredBootTasks() in src/scheduler.js.
 
 // ─── FTS5 Full-Text Search Index (DISABLED — corrupt vtab recovery) ────────

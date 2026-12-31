@@ -19,8 +19,24 @@ const PAGE_SIZE = 20 // Satring max per page
 const PAGE_DELAY_MS = 8000 // Delay between pages to avoid rate limiting
 const RATE_LIMIT_WAIT_MS = 30000 // Wait time on 429 before retry
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms))
+function sleep(ms, signal = null) {
+  if (signal?.aborted || !Number.isFinite(ms) || ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function makeFetchSignal(signal, timeoutMs = 30_000) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
 }
 
 // Lazy-initialized prepared statements
@@ -82,21 +98,43 @@ const upsert = () => stmt('upsert', `
   RETURNING *
 `)
 
-const findExisting = () => stmt('findExisting', 'SELECT id FROM services WHERE url = ? AND protocol = ?')
+const findExisting = () => stmt(
+  'findExisting',
+  'SELECT id FROM services WHERE url = ? AND protocol = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)'
+)
 
 const FETCH_HEADERS = {
   'User-Agent': '402index/1.0 (+https://402index.io)',
   'Accept': 'application/json',
 }
 
-async function fetchPage(page) {
-  const res = await fetch(`${SATRING_URL}?page=${page}&page_size=${PAGE_SIZE}`, { headers: FETCH_HEADERS, signal: AbortSignal.timeout(30_000) })
+async function fetchPage(page, { signal = null, rateLimitWaitMs = RATE_LIMIT_WAIT_MS } = {}) {
+  if (signal?.aborted) return { ok: false, aborted: true }
+  const res = await fetch(`${SATRING_URL}?page=${page}&page_size=${PAGE_SIZE}`, {
+    headers: FETCH_HEADERS,
+    signal: makeFetchSignal(signal),
+  })
+
+  if (signal?.aborted) {
+    res.body?.cancel?.().catch?.(() => {})
+    return { ok: false, aborted: true }
+  }
 
   if (res.status === 429) {
-    console.log(`[satring] Rate limited at page ${page}, waiting ${RATE_LIMIT_WAIT_MS / 1000}s...`)
-    await sleep(RATE_LIMIT_WAIT_MS)
-    const retry = await fetch(`${SATRING_URL}?page=${page}&page_size=${PAGE_SIZE}`, { headers: FETCH_HEADERS, signal: AbortSignal.timeout(30_000) })
+    res.body?.cancel?.().catch?.(() => {})
+    console.log(`[satring] Rate limited at page ${page}, waiting ${rateLimitWaitMs / 1000}s...`)
+    await sleep(rateLimitWaitMs, signal)
+    if (signal?.aborted) return { ok: false, aborted: true }
+    const retry = await fetch(`${SATRING_URL}?page=${page}&page_size=${PAGE_SIZE}`, {
+      headers: FETCH_HEADERS,
+      signal: makeFetchSignal(signal),
+    })
+    if (signal?.aborted) {
+      retry.body?.cancel?.().catch?.(() => {})
+      return { ok: false, aborted: true }
+    }
     if (!retry.ok) {
+      retry.body?.cancel?.().catch?.(() => {})
       console.error(`[satring] Retry failed with ${retry.status} at page ${page}`)
       return { ok: false, httpStatus: retry.status, error: `HTTP ${retry.status}` }
     }
@@ -104,6 +142,7 @@ async function fetchPage(page) {
   }
 
   if (!res.ok) {
+    res.body?.cancel?.().catch?.(() => {})
     console.error(`[satring] API returned ${res.status} at page ${page}`)
     return { ok: false, httpStatus: res.status, error: `HTTP ${res.status}` }
   }
@@ -111,16 +150,32 @@ async function fetchPage(page) {
   return { ok: true, data: await res.json() }
 }
 
-export async function pollSatring() {
+export async function pollSatring(ctx = {}) {
   if (process.env.SATRING_ENABLED !== 'true') {
     console.log('[satring] Disabled (set SATRING_ENABLED=true to enable)')
     return { new: 0, updated: 0, skipped: true }
+  }
+
+  const signal = ctx?.signal || null
+  const heartbeat = typeof ctx?.heartbeat === 'function' ? ctx.heartbeat : null
+  const pageDelayMs = typeof ctx?.pageDelayMs === 'number' && Number.isFinite(ctx.pageDelayMs) && ctx.pageDelayMs >= 0
+    ? ctx.pageDelayMs
+    : PAGE_DELAY_MS
+  const rateLimitWaitMs = typeof ctx?.rateLimitWaitMs === 'number' && Number.isFinite(ctx.rateLimitWaitMs) && ctx.rateLimitWaitMs >= 0
+    ? ctx.rateLimitWaitMs
+    : RATE_LIMIT_WAIT_MS
+
+  if (signal?.aborted) {
+    return { new: 0, updated: 0, errors: 0, aborted: true }
   }
 
   console.log('[satring] Starting poll...')
 
   // Refresh BTC/USD rate before converting sats prices
   await fetchBtcUsdRate()
+  if (signal?.aborted) {
+    return { new: 0, updated: 0, errors: 0, aborted: true }
+  }
 
   let page = 1
   let totalPages = null
@@ -134,10 +189,17 @@ export async function pollSatring() {
   let stoppedOnFetchFailure = false
 
   while (totalPages === null || page <= totalPages) {
-    const pageResult = await fetchPage(page).catch(err => {
+    if (signal?.aborted) break
+
+    const pageResult = await fetchPage(page, { signal, rateLimitWaitMs }).catch(err => {
+      if (signal?.aborted) return { ok: false, aborted: true }
       console.error(`[satring] Fetch error at page ${page}:`, err.message)
       return { ok: false, httpStatus: null, error: err }
     })
+
+    if (pageResult.aborted || signal?.aborted) {
+      break
+    }
 
     if (!pageResult.ok) {
       stoppedOnFetchFailure = true
@@ -147,6 +209,7 @@ export async function pollSatring() {
     }
 
     pagesFetched++
+    heartbeat?.()
     const data = pageResult.data
 
     if (totalPages === null) {
@@ -159,9 +222,12 @@ export async function pollSatring() {
     const services = data.services || []
     if (services.length === 0) break
 
+    if (!db?.open || signal?.aborted) break
+
     // One transaction per page (one commit instead of one per row). Per-service errors are
     // still caught and skipped; see src/util/batch-writes.js.
     writeChunk(db, services, (svc) => {
+      if (signal?.aborted) return
       try {
         const rows = normalizeRawService(svc, getCachedBtcUsdRate())
 
@@ -185,12 +251,13 @@ export async function pollSatring() {
           const existing = findExisting().get(normalized.url, normalized.protocol)
 
           const row = upsert().get(normalized)
+          if (!row) continue
 
           if (existing) {
             updatedCount++
           } else {
             newCount++
-            if (row && row.registered_at === row.updated_at) {
+            if (row.registered_at === row.updated_at) {
               setImmediate(() => generateEmbedding(row.id).catch(() => {}))
             }
           }
@@ -203,12 +270,20 @@ export async function pollSatring() {
       }
     }, { label: 'satring' })
 
+    heartbeat?.()
+    if (signal?.aborted) break
+
     page++
 
     // Delay between pages to respect rate limits
     if (totalPages !== null && page <= totalPages) {
-      await sleep(PAGE_DELAY_MS)
+      await sleep(pageDelayMs, signal)
+      if (signal?.aborted) break
     }
+  }
+
+  if (signal?.aborted) {
+    return { new: newCount, updated: updatedCount, errors: errorCount, aborted: true }
   }
 
   const totalSynced = newCount + updatedCount
