@@ -1,7 +1,7 @@
 import { layout } from './layout.js'
 import { escapeHtml, healthDot, protocolBadge, formatPrice, sourceLink, verifiedBadge } from './helpers.js'
 
-export function homePage({ services, total, limit, offset, filters, stats, categories, btcUsdRate }) {
+export function homePage({ services, total, limit, offset, maxOffset, filters, stats, categories, btcUsdRate }) {
   const currentPage = Math.floor(offset / limit) + 1
   const totalPages = Math.ceil(total / limit)
 
@@ -106,7 +106,7 @@ export function homePage({ services, total, limit, offset, filters, stats, categ
         <span>
           ${offset > 0 ? `<a href="/directory?${buildQuery(filters, { offset: prevOffset, limit })}">Prev</a>` : ''}
           Page ${currentPage} of ${totalPages}
-          ${nextOffset < total ? `<a href="/directory?${buildQuery(filters, { offset: nextOffset, limit })}">Next</a>` : ''}
+          ${nextOffset < total && (maxOffset == null || nextOffset <= maxOffset) ? `<a href="/directory?${buildQuery(filters, { offset: nextOffset, limit })}">Next</a>` : ''}
         </span>
       </div>
     </div>

@@ -93,7 +93,7 @@ export function apiDocsPage() {
               <tr><th scope="col">Status</th><th scope="col">Meaning</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>200</code></td><td>Paginated list of services matching the filters. Non-cursor responses return <code>{ services, total, limit, offset }</code>; keyset cursor responses (<code>?cursor=</code>) return <code>{ services, total: null, limit, offset: 0, next_cursor }</code>.</td></tr>
+              <tr><td><code>200</code></td><td>Paginated list of services matching the filters. Non-cursor responses return <code>{ services, total, limit, offset }</code> where <code>total</code> is cached per filter set for up to 60 s (up to ~90 s at origin when layered with the 30 s response cache); keyset cursor responses (<code>?cursor=</code>) return <code>{ services, total: null, limit, offset: 0, next_cursor }</code>.</td></tr>
               <tr><td><code>400</code></td><td>Invalid query parameters: unsupported parameter(s) (returns <code>error</code>, <code>unsupported_params</code>, and <code>supported_params</code>), <code>offset</code> above cap, or invalid/incompatible <code>cursor</code> combination (returns <code>error</code>).</td></tr>
               <tr><td><code>402</code></td><td>L402 payment required (free tier rate limit exceeded or L402 challenge requested). Returns a Lightning invoice in the <code>WWW-Authenticate</code> header.</td></tr>
             </tbody>

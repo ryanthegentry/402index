@@ -4,6 +4,8 @@ import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import db, { logQuery } from '../db.js'
 import { queryServices, attachRelatedProtocols, PAGE_COLUMNS, API_COLUMNS } from '../queries/services.js'
+import { resolveMaxServicesOffset } from '../queries/service-params.js'
+import { scalarParam } from '../queries/graph-search.js'
 import { getCachedBtcUsdRate } from '../services/btc-price.js'
 import { homePage } from '../views/home.js'
 import { detailPage } from '../views/detail.js'
@@ -743,8 +745,14 @@ router.get('/directory', (req, res) => {
   const { protocol, category, health, source, q, featured, sort, payment_valid, limit: rawLimit, offset: rawOffset } = req.query
   const filters = { protocol, category, health, source, q, featured: featured === 'true', sort, payment_valid: payment_valid === 'true' }
 
+  const maxOffset = resolveMaxServicesOffset()
+  const parsedLimit = parseInt(scalarParam(rawLimit), 10)
+  const clampedLimit = Math.min(Math.max(Number.isNaN(parsedLimit) ? 50 : parsedLimit, 1), 200)
+  const parsedOffset = parseInt(scalarParam(rawOffset), 10)
+  const clampedOffset = Math.min(Math.max(Number.isNaN(parsedOffset) ? 0 : parsedOffset, 0), maxOffset)
+
   const { services, total, limit, offset } = queryServices(db, {
-    protocol, category, health, source, q, featured, sort, payment_valid, order: sort ? 'desc' : undefined, rawLimit, rawOffset,
+    protocol, category, health, source, q, featured, sort, payment_valid, order: sort ? 'desc' : undefined, rawLimit: clampedLimit, rawOffset: clampedOffset,
   }, PAGE_COLUMNS)
 
   const stats = { verified: 0, totalIndexed: 0, healthy: 0, degraded: 0, down: 0, unknown: 0 }
@@ -755,7 +763,7 @@ router.get('/directory', (req, res) => {
   res.set('Cache-Control', catEntry ? 'public, max-age=60, stale-while-revalidate=300' : 'no-store')
 
   const btcUsdRate = getCachedBtcUsdRate()
-  res.send(homePage({ services, total, limit, offset, filters, stats, categories, btcUsdRate }))
+  res.send(homePage({ services, total, limit, offset, maxOffset, filters, stats, categories, btcUsdRate }))
 
   logQuery({
     queryText: q || null,

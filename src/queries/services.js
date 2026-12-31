@@ -15,7 +15,10 @@ import {
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
+  asciiLower,
+  classifyQueryShape,
 } from './service-params.js'
+import { getOrComputeServicesCount } from './services-count-cache.js'
 import {
   FIXED_VEC_KNN_K,
   setVecClock,
@@ -35,79 +38,17 @@ export {
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
+  classifyQueryShape,
   setVecClock,
   resetVecKnnCache,
   resetVecCircuitState,
 }
-
-// Replicates SQLite's default NOCASE collation: folds only ASCII A-Z → a-z.
-// Non-ASCII characters (accented letters, etc.) are left untouched, matching
-// SQLite NOCASE which is accent-sensitive. Used in JS comparisons to stay
-// consistent with the SQL LIKE path.
-const asciiLower = (s) => s.replace(/[A-Z]/g, c => c.toLowerCase())
 
 const VALID_HEALTH = new Set(['healthy', 'degraded', 'down', 'unknown'])
 const VALID_PROBE_STATUS = new Set(['probeable', 'unprobeable'])
 const OPTIONAL_ENRICH_COLS = ['supply_tier', 'is_template', 'is_demo', 'verified', 'status']
 const SQLITE_IN_CHUNK_SIZE = 900
 const CURSOR_BASE64URL_RE = /^[A-Za-z0-9_-]+$/
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const HTTP_URL_PREFIX_RE = /^https?:\/\//i
-const RFC1123_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
-const HOSTNAME_TLD_RE = /^[a-z]{2,24}$/
-const NON_HOSTNAME_EXTENSIONS = new Set([
-  'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx',
-  'py', 'go', 'rs', 'rb', 'php', 'java', 'cpp', 'swift', 'kt', 'vue', 'svelte',
-  'md', 'json', 'yaml', 'yml', 'toml', 'proto', 'graphql', 'sql', 'css', 'html', 'xml', 'csv',
-  'pdf', 'docx', 'xlsx', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'txt', 'log', 'sh', 'env',
-  'sol', 'wasm', 'tf', 'parquet', 'gguf', 'onnx', 'zip', 'tar', 'gz', 'mp3', 'mp4', 'wav',
-])
-
-/**
- * Classify a search query string into a literal identifier shape ('uuid' | 'url' | 'hostname')
- * or free text ('text'). Used to bypass semantic/vec0 search on literal identifiers and select
- * indexed SQL fast paths.
- */
-export function classifyQueryShape(q) {
-  if (typeof q !== 'string') return { kind: 'text', trimmed: '' }
-  const trimmed = q.normalize('NFC').trim()
-  if (!trimmed || trimmed === '*' || /\s/.test(trimmed)) {
-    return { kind: 'text', trimmed }
-  }
-
-  if (UUID_RE.test(trimmed)) {
-    return { kind: 'uuid', trimmed, uuid: trimmed.toLowerCase() }
-  }
-
-  if (HTTP_URL_PREFIX_RE.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed)
-      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0) {
-        return { kind: 'url', trimmed, hostname: parsed.hostname.toLowerCase() }
-      }
-    } catch {
-      return { kind: 'text', trimmed }
-    }
-    return { kind: 'text', trimmed }
-  }
-
-  const host = trimmed.toLowerCase()
-  if (host.length <= 253 && host.includes('.')) {
-    const labels = host.split('.')
-    if (labels.length >= 2) {
-      const tld = labels[labels.length - 1]
-      if (
-        HOSTNAME_TLD_RE.test(tld) &&
-        !NON_HOSTNAME_EXTENSIONS.has(tld) &&
-        labels.every((label) => RFC1123_LABEL_RE.test(label))
-      ) {
-        return { kind: 'hostname', trimmed, hostname: host }
-      }
-    }
-  }
-
-  return { kind: 'text', trimmed }
-}
 const RESOLVE_MATCHING_SOURCES_SQL =
   "WITH RECURSIVE _ds(source) AS (SELECT MIN(source) FROM services UNION ALL SELECT (SELECT MIN(source) FROM services WHERE services.source > _ds.source) FROM _ds WHERE _ds.source IS NOT NULL) SELECT source FROM _ds WHERE source = @source OR instr(',' || source || ',', ',' || @source || ',') > 0"
 
@@ -330,10 +271,10 @@ export function buildServiceQuery(opts = {}) {
   const join = useJoin ? GRAPH_SCORES_LEFT_JOIN : ''
 
   // Fix: handle limit=0 correctly (0 is falsy but valid input)
-  const parsedLimit = parseInt(rawLimit)
+  const parsedLimit = parseInt(rawLimit, 10)
   const limit = Math.min(Math.max(Number.isNaN(parsedLimit) ? 50 : parsedLimit, 1), 200)
 
-  const parsedOffset = parseInt(rawOffset)
+  const parsedOffset = parseInt(rawOffset, 10)
   const offset = cursorMode ? 0 : Math.max(Number.isNaN(parsedOffset) ? 0 : parsedOffset, 0)
 
   // quarantined=true opts back in to rows on quarantined hosts (src/services/visibility.js).
@@ -634,7 +575,16 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
     }
 
     const countJoin = wantsExcludeTemplates ? join : ''
-    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
+    const computeCount = () => db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
+    const total = fastPath === 'uuid_id'
+      ? computeCount()
+      : getOrComputeServicesCount({
+        db,
+        countJoin,
+        where,
+        params,
+        compute: computeCount,
+      })
     if (fastPath === 'uuid_id' && total === 0) {
       return { fallback: true }
     }
@@ -795,7 +745,13 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vec
   const getLikeCount = () => (
     likeServices.length < likeCap
       ? likeServices.length
-      : db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
+      : getOrComputeServicesCount({
+        db,
+        countJoin,
+        where,
+        params,
+        compute: () => db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c,
+      })
   )
 
   const returnLikeOnly = (reason) => {
