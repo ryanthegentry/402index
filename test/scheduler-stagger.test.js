@@ -15,6 +15,14 @@ import {
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out')
+    await delay(5)
+  }
+}
+
 describe('scheduler staggered boot, poller split, and shutdown drain (#554)', () => {
   afterEach(() => {
     stopScheduler()
@@ -38,7 +46,7 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
     })
   })
 
-  it('runs only loadListings & loadCuratedListings at T=0, defers loadFeatured, staggers all 7 independent pollers, and preserves recurring stagger', async () => {
+  it('runs YAML listings + indexed loadFeatured at T=0, staggers all 7 independent pollers, and preserves recurring stagger', async () => {
     const events = []
     const record = (name) => () => {
       events.push({ name, at: Date.now() })
@@ -95,8 +103,8 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
       },
     })
 
-    // Immediately at T=0: only loadListings & loadCuratedListings should have run
-    assert.deepEqual(events.map(e => e.name), ['loadListings', 'loadCuratedListings'])
+    // Immediately at T=0: YAML listings + pre-indexed loadFeatured run synchronously
+    assert.deepEqual(events.map(e => e.name), ['loadListings', 'loadCuratedListings', 'loadFeatured'])
 
     // Wait for cycle 1 of everything + cycle 2 of mpp (15+120=135ms) and bazaar (95+120=215ms)
     await delay(260)
@@ -109,13 +117,8 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
     const firstOf = (name) => events.find(e => e.name === name)
     const allOf = (name) => events.filter(e => e.name === name)
 
-    // boot.deferred ran runDeferredBootTasks before loadFeatured
-    const deferredIdx = events.findIndex(e => e.name === 'runDeferredBootTasks')
-    const featuredIdx = events.findIndex(e => e.name === 'loadFeatured')
-    assert.ok(deferredIdx !== -1 && featuredIdx > deferredIdx, 'loadFeatured must run right after runDeferredBootTasks')
-
     // All 7 pollers + boot tasks fired independently
-    for (const name of ['mpp', 'l402directory', 'l402apps', 'sponge', 'satring', 'mppscan', 'bazaar', 'health', 'pruneBoot', 'paymentBackfill']) {
+    for (const name of ['runDeferredBootTasks', 'mpp', 'l402directory', 'l402apps', 'sponge', 'satring', 'mppscan', 'bazaar', 'health', 'pruneBoot', 'paymentBackfill']) {
       assert.ok(firstOf(name), `expected ${name} to fire`)
     }
 
@@ -180,23 +183,27 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
     assert.equal(mppCalls, 1, '0 delay override must fire promptly and idempotent restart must not double-fire')
   })
 
-  it('shutdown() stops scheduler timers and waits for in-flight stats refreshes and deferred boot tasks before closing DB', async () => {
+  it('shutdown() stops scheduler timers, signals shouldAbort to deferred boot/prune tasks, and waits for scheduled stats/boot jobs before closing DB', async () => {
     const events = []
     let releaseStats
-    let releaseBoot
+    let statsStarted = false
     const statsGate = new Promise((resolve) => { releaseStats = resolve })
-    const bootGate = new Promise((resolve) => { releaseBoot = resolve })
+    let bootShouldAbort = null
+    let pruneShouldAbort = null
+    let bootAbortObserved = false
+    let pruneAbortObserved = false
 
     const statsCache = createStatsCache({
       name: 'shutdown-drain-stats',
       compute: async () => {
         events.push('stats-start')
+        statsStarted = true
         await statsGate
         events.push('stats-end')
         return 1
       },
       ttlMs: 60_000,
-      register: false,
+      register: true,
     })
 
     const noop = () => {}
@@ -209,7 +216,7 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
         bootDeferred: 0,
         health: 5000,
         mpp: 30,
-        bootPrune: 5000,
+        bootPrune: 0,
         l402directory: 5000,
         l402apps: 5000,
         paymentBackfill: 5000,
@@ -219,13 +226,25 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
         bazaar: 5000,
       },
       tasks: {
-        runDeferredBootTasks: async () => {
+        runDeferredBootTasks: async (_db, { shouldAbort } = {}) => {
+          bootShouldAbort = shouldAbort
           events.push('boot-start')
-          await bootGate
-          events.push('boot-end')
+          // Yield until shutdown() flips shouldAbort() to true
+          while (!shouldAbort?.()) {
+            await delay(5)
+          }
+          bootAbortObserved = true
+          events.push('boot-aborted')
         },
-        loadFeatured: () => { events.push('featured-should-skip') },
-        pruneBoot: noop,
+        pruneBoot: async (_db, { shouldAbort } = {}) => {
+          pruneShouldAbort = shouldAbort
+          events.push('prune-start')
+          while (!shouldAbort?.()) {
+            await delay(5)
+          }
+          pruneAbortObserved = true
+          events.push('prune-aborted')
+        },
         paymentBackfill: noop,
         health: noop,
       },
@@ -240,14 +259,13 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
       },
     })
 
-    // Start stats refresh and wait for boot.deferred to begin
-    const statsPromise = statsCache.refresh()
-    while (!isBootTasksRunning()) {
-      await delay(2)
-    }
+    // Start scheduled stats refresh and wait for scheduled stats + boot.deferred + db.prune-boot to begin
+    statsCache.start({ delayMs: 0 })
+    await waitFor(() => statsStarted && isBootTasksRunning() && bootShouldAbort && pruneShouldAbort)
+    assert.equal(bootShouldAbort(), false, 'shouldAbort must be false before shutdown()')
+    assert.equal(pruneShouldAbort(), false, 'prune shouldAbort must be false before shutdown()')
 
     setTimeout(() => releaseStats(), 25)
-    setTimeout(() => releaseBoot(), 45)
 
     const exitCodes = []
     await shutdown(
@@ -261,14 +279,15 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
         closeDatabase: () => { events.push('db-closed') },
       },
     )
-    await statsPromise
     statsCache.unregister?.()
 
     assert.deepEqual(exitCodes, [0])
     assert.equal(unreachedPollerCalls, 0, 'shutdown() must cancel scheduled pollers via stopScheduler()')
-    assert.ok(!events.includes('featured-should-skip'), 'loadFeatured must be skipped if stopped during deferred boot')
-    assert.ok(events.indexOf('stats-end') < events.indexOf('db-closed'), 'shutdown must wait for stats refresh before closing DB')
-    assert.ok(events.indexOf('boot-end') < events.indexOf('db-closed'), 'shutdown must wait for deferred boot task before closing DB')
+    assert.equal(bootAbortObserved, true, 'shutdown() must flip shouldAbort() on in-flight boot.deferred task')
+    assert.equal(pruneAbortObserved, true, 'shutdown() must flip shouldAbort() on in-flight db.prune-boot task')
+    assert.ok(events.indexOf('stats-end') < events.indexOf('db-closed'), 'shutdown must wait for scheduled stats refresh before closing DB')
+    assert.ok(events.indexOf('boot-aborted') < events.indexOf('db-closed'), 'shutdown must wait for aborting deferred boot task before closing DB')
+    assert.ok(events.indexOf('prune-aborted') < events.indexOf('db-closed'), 'shutdown must wait for aborting boot prune task before closing DB')
     assert.ok(events.indexOf('db-closed') < events.indexOf('exit-0'))
   })
 })

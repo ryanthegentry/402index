@@ -7,8 +7,10 @@
 //
 // A cache here is never filled from a request. A timer refreshes it shortly after listen and
 // then reschedules post-completion with bounded jitter so staggered caches never re-synchronize
-// into a thundering herd. All refreshes across all caches are serialized behind a process-wide
-// queue so at most one whole-table stats computation executes at a time.
+// into a thundering herd. Scheduled background refreshes are serialized behind a process-wide
+// queue so at most one scheduled whole-table stats computation executes at a time, while
+// direct cache.refresh() calls (e.g. GET /api/v1/digest?fresh=1) run without queuing behind
+// unrelated slow background refreshes or blocking SIGTERM shutdown.
 //
 // The compute function may be a generator that yields between statements: the background refresh
 // hands the loop back to HTTP at every yield, so the longest stall is one statement instead of
@@ -79,11 +81,11 @@ export function ttlFromEnv(value, dflt) {
 
 const registry = new Set()
 let refreshQueue = Promise.resolve()
-let activeRefreshes = 0
+let activeScheduledRefreshes = 0
 
-/** True while any stats refresh is queued or executing across the process. */
+/** True while any abortable scheduled stats refresh is queued or executing across the process. */
 export function isStatsRefreshRunning() {
-  return activeRefreshes > 0
+  return activeScheduledRefreshes > 0
 }
 
 /**
@@ -108,46 +110,58 @@ export function createStatsCache({
   runJobFn = runJob,
 }) {
   let entry = null // { value, computedAt }
-  let inFlight = null // { promise, gen, cancelable }
+  let directInFlight = null
+  let scheduledInFlight = null // { promise, gen }
   let timer = null
   let started = false
   let generation = 0
 
-  function enqueueRefresh(database, { scheduled = false, gen = null } = {}) {
-    if (inFlight && !(inFlight.cancelable && (!started || inFlight.gen !== generation))) {
-      if (!scheduled) inFlight.cancelable = false
-      return inFlight.promise
+  async function executeCompute(database, shouldAbort) {
+    if (shouldAbort?.()) return entry
+    const startedAt = Date.now()
+    try {
+      const value = await runJobFn(`stats.${name}`, () =>
+        runStepsAsync(compute(database), { shouldAbort })
+      )
+      if (shouldAbort?.()) return entry
+      entry = { value, computedAt: Date.now() }
+      const ms = Date.now() - startedAt
+      if (ms >= 2000) console.log(`[stats] ${name} refreshed in ${ms}ms`)
+      return entry
+    } catch (err) {
+      console.error(`[stats] ${name} refresh failed: ${err.message}`)
+      return entry
+    }
+  }
+
+  function runDirectRefresh(database) {
+    if (directInFlight) return directInFlight
+    directInFlight = Promise.resolve()
+      .then(() => executeCompute(database))
+      .finally(() => { directInFlight = null })
+    return directInFlight
+  }
+
+  function enqueueScheduledRefresh(gen) {
+    if (scheduledInFlight && started && scheduledInFlight.gen === gen) {
+      return scheduledInFlight.promise
     }
 
-    const runState = { gen, cancelable: scheduled, promise: null }
-    activeRefreshes++
+    const runState = { gen, promise: null }
+    activeScheduledRefreshes++
 
-    const next = refreshQueue.then(async () => {
-      const shouldAbort = () => runState.cancelable && (!started || runState.gen !== generation)
-      if (shouldAbort()) return entry
-      const startedAt = Date.now()
-      try {
-        const value = await runJobFn(`stats.${name}`, () =>
-          runStepsAsync(compute(database), { shouldAbort })
-        )
-        if (shouldAbort()) return entry
-        entry = { value, computedAt: Date.now() }
-        const ms = Date.now() - startedAt
-        if (ms >= 2000) console.log(`[stats] ${name} refreshed in ${ms}ms`)
-        return entry
-      } catch (err) {
-        console.error(`[stats] ${name} refresh failed: ${err.message}`)
-        return entry
-      }
+    const next = refreshQueue.then(() => {
+      const shouldAbort = () => !started || runState.gen !== generation
+      return executeCompute(undefined, shouldAbort)
     })
 
     // Never allow a rejection to poison or deadlock the process-wide queue
     refreshQueue = next.catch(() => {})
     runState.promise = next.finally(() => {
-      activeRefreshes--
-      if (inFlight === runState) inFlight = null
+      activeScheduledRefreshes--
+      if (scheduledInFlight === runState) scheduledInFlight = null
     })
-    inFlight = runState
+    scheduledInFlight = runState
     return runState.promise
   }
 
@@ -156,7 +170,7 @@ export function createStatsCache({
     timer = setTimeout(() => {
       timer = null
       if (!started || gen !== generation) return
-      enqueueRefresh(undefined, { scheduled: true, gen }).finally(() => {
+      enqueueScheduledRefresh(gen).finally(() => {
         if (!started || gen !== generation) return
         armTimer(gen, computeNextDelayMs(ttlMs, jitterRatio, random))
       })
@@ -176,9 +190,9 @@ export function createStatsCache({
     peek() {
       return entry
     },
-    /** Recompute in the background; concurrent callers share one run. Never rejects. */
+    /** Recompute immediately without queuing behind unrelated scheduled refreshes; concurrent direct callers share one run. Never rejects. */
     refresh(database) {
-      return enqueueRefresh(database, { scheduled: false })
+      return runDirectRefresh(database)
     },
     /** First refresh after delayMs, then post-completion jittered ttlMs. No-op when ttlMs = 0 or already started. */
     start({ delayMs } = {}) {

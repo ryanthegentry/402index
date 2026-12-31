@@ -8,18 +8,16 @@ import Database from 'better-sqlite3'
 import appDb, {
   runDeferredBootTasks,
   syncVerifiedDomainFlags,
-  syncVerifiedDomainFlagsAsync,
   drainFreelistAsync,
+  pruneAll,
   pruneAllAsync,
   logDiskDiagnostics,
-  migrateServicesMppProtocol,
 } from '../src/db.js'
-import { loadFeatured } from '../src/listings.js'
 
 const REPO_ROOT = new URL('..', import.meta.url).pathname
 
 describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)', () => {
-  it('importing src/db.js does not run syncVerifiedDomainFlags, incremental_vacuum, or full-table COUNT(*)', async () => {
+  it('importing src/db.js creates idx_services_featured pre-listen without running syncVerifiedDomainFlags, incremental_vacuum, or COUNT(*)', async () => {
     const dir = mkdtempSync(join(tmpdir(), '402index-boot-test-'))
     const tempDbPath = join(dir, 'boot.db')
 
@@ -33,6 +31,13 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
 
       // 2. Seed a verified domain_claim + unflagged active service + healthy/down auto-retired services
       const seedDb = new Database(tempDbPath)
+      // Verify pre-listen partial index idx_services_featured already exists right after import
+      const preListenFeatIdx = seedDb.prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_featured'"
+      ).get()
+      assert.ok(preListenFeatIdx, 'idx_services_featured must exist immediately after src/db.js import')
+      assert.match(preListenFeatIdx.sql, /WHERE\s+featured\s*=\s*1/i)
+
       seedDb.prepare(`
         INSERT INTO domain_claims (id, domain, verification_token, token_hashed, status, expires_at, verified_at)
         VALUES ('dc-boot-1', 'boot-defer.example.test', 'deadbeef', 1, 'verified', datetime('now', '+72 hours'), datetime('now'))
@@ -76,7 +81,7 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
       // 4. Now run runDeferredBootTasks(tempDb) and verify everything completes post-listen
       const tempDb = new Database(tempDbPath)
       try {
-        await runDeferredBootTasks(tempDb, { chunkRows: 2 })
+        await runDeferredBootTasks(tempDb)
         const afterActive = tempDb.prepare("SELECT domain_verified FROM services WHERE id = 'boot-active'").get()
         const afterRetHealthy = tempDb.prepare("SELECT status, retired_batch, domain_verified FROM services WHERE id = 'boot-ret-healthy'").get()
         const afterRetDown = tempDb.prepare("SELECT status FROM services WHERE id = 'boot-ret-down'").get()
@@ -87,30 +92,45 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
         assert.equal(afterRetHealthy.domain_verified, 1)
         assert.equal(afterRetDown.status, 'retired', 'down auto-retired row must remain retired')
 
-        // Partial index idx_services_featured must exist
-        const featIdx = tempDb.prepare(
-          "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_featured'"
-        ).get()
-        assert.ok(featIdx, 'idx_services_featured must exist after runDeferredBootTasks')
-        assert.match(featIdx.sql, /WHERE\s+featured\s*=\s*1/i)
-
         // EXPLAIN QUERY PLAN for loadFeatured's unfeature UPDATE must use idx_services_featured
-        const plan = tempDb.prepare(
+        const featPlan = tempDb.prepare(
           'EXPLAIN QUERY PLAN UPDATE services SET featured = 0 WHERE featured = 1 AND url NOT IN (?, ?)'
         ).all('https://example.com/1', 'https://example.com/2')
-        const planText = plan.map(r => r.detail || '').join(' | ')
+        const featPlanText = featPlan.map(r => r.detail || '').join(' | ')
         assert.ok(
-          planText.includes('idx_services_featured'),
-          `expected EXPLAIN QUERY PLAN to use idx_services_featured, got: ${planText}`,
+          featPlanText.includes('idx_services_featured'),
+          `expected EXPLAIN QUERY PLAN to use idx_services_featured, got: ${featPlanText}`,
         )
 
-        // Verify loadFeatured(tempDb) accepts custom database parameter
-        tempDb.prepare("UPDATE services SET featured = 1 WHERE id = 'boot-active'").run()
-        loadFeatured(tempDb)
-        assert.equal(
-          tempDb.prepare("SELECT featured FROM services WHERE id = 'boot-active'").get().featured,
-          0,
-          'loadFeatured(tempDb) must unfeature URLs not in featured.yaml',
+        // EXPLAIN QUERY PLAN for BOTH syncVerifiedDomainFlags UPDATEs must use idx_services_hostname (zero full scan)
+        const flagPlan = tempDb.prepare(`
+          EXPLAIN QUERY PLAN
+          UPDATE services
+          SET domain_verified = 1, updated_at = datetime('now')
+          WHERE (domain_verified = 0 OR domain_verified IS NULL)
+            AND (status = 'active' OR status IS NULL)
+            AND (provider_deleted = 0 OR provider_deleted IS NULL)
+            AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
+        `).all().map(r => r.detail || '').join(' | ')
+        assert.ok(
+          flagPlan.includes('idx_services_hostname'),
+          `syncVerifiedDomainFlags Query 1 must use idx_services_hostname, got: ${flagPlan}`,
+        )
+
+        const restorePlan = tempDb.prepare(`
+          EXPLAIN QUERY PLAN
+          UPDATE services
+          SET status = 'active', domain_verified = 1, retired_batch = NULL,
+              retired_at = NULL, upstream_missing_since = NULL, updated_at = datetime('now')
+          WHERE status = 'retired'
+            AND retired_batch LIKE 'auto-pass-%'
+            AND +health_status = 'healthy'
+            AND (provider_deleted = 0 OR provider_deleted IS NULL)
+            AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
+        `).all().map(r => r.detail || '').join(' | ')
+        assert.ok(
+          restorePlan.includes('idx_services_hostname'),
+          `syncVerifiedDomainFlags Query 2 must use idx_services_hostname, got: ${restorePlan}`,
         )
 
         // Disk diagnostics works cleanly on both file DB and :memory: DB without warnings
@@ -144,7 +164,7 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
     )
   })
 
-  it('syncVerifiedDomainFlagsAsync and pruneAllAsync yield between chunks, preserve recent rows & boot query_log, and handle mid-yield db.close()', async () => {
+  it('syncVerifiedDomainFlags and unified pruneAll/pruneAllAsync preserve recent rows, yield between chunks, abort on shouldAbort, and handle mid-yield db.close()', async () => {
     const mem = new Database(':memory:')
     mem.exec(`
       CREATE TABLE services (
@@ -253,27 +273,46 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
     // Old query_log row (must survive when boot: true)
     mem.prepare("INSERT INTO query_log (timestamp, query_text) VALUES (datetime('now', '-60 days'), 'bitcoin')").run()
 
-    let syncYields = 0
-    const syncRes = await syncVerifiedDomainFlagsAsync(mem, {
-      chunkRows: 2,
-      pause: async () => { syncYields++ },
-    })
+    const syncRes = syncVerifiedDomainFlags(mem)
     assert.equal(syncRes.flagged, 2)
     assert.equal(syncRes.restored, 3)
-    assert.ok(syncYields >= 3, `expected chunked yields during syncVerifiedDomainFlagsAsync, got ${syncYields}`)
 
+    // Cooperative shouldAbort: abort after 1 delete chunk, leaving remaining old rows untouched
+    let aborted = false
+    const partialSummary = await pruneAllAsync(mem, {
+      boot: true,
+      deleteChunkSize: 2,
+      shouldAbort: () => aborted,
+      pause: async () => { aborted = true },
+    })
+    assert.equal(partialSummary.healthChecksDeleted, 2, 'shouldAbort must stop pruneAllAsync after chunk 1')
+    assert.equal(partialSummary.softDeletedPurged, 0, 'aborted pruneAllAsync must not advance to later phases')
+    assert.equal(mem.prepare('SELECT COUNT(*) AS c FROM health_checks').get().c, 4, '3 old + 1 recent health_checks should remain after abort')
+
+    // Unified pruneAll() delegates to yielding pruneAllAsync() and finishes the remaining old rows
     let pruneYields = 0
-    await pruneAllAsync(mem, {
+    await pruneAll({
+      database: mem,
       boot: true,
       deleteChunkSize: 2,
       pause: async () => { pruneYields++ },
     })
-    assert.ok(pruneYields >= 4, `expected chunked yields during pruneAllAsync, got ${pruneYields}`)
+    assert.ok(pruneYields >= 4, `expected chunked yields during pruneAll(), got ${pruneYields}`)
     assert.equal(mem.prepare('SELECT COUNT(*) AS c FROM health_checks').get().c, 1, 'only recent health_check should remain')
     assert.equal(mem.prepare('SELECT COUNT(*) AS c FROM registration_attempts').get().c, 1, 'only recent registration_attempt should remain')
     assert.equal(mem.prepare("SELECT COUNT(*) AS c FROM services WHERE id = 'del-old'").get().c, 0, 'old soft-deleted row should be purged')
     assert.equal(mem.prepare("SELECT COUNT(*) AS c FROM services WHERE id = 'del-recent'").get().c, 1, 'recent soft-deleted row should remain')
     assert.equal(mem.prepare('SELECT COUNT(*) AS c FROM query_log').get().c, 1, 'boot: true must preserve query_log')
+
+    // Cooperative shouldAbort on runDeferredBootTasks: aborts before sync/vacuum when flipped during pause
+    mem.prepare("UPDATE services SET domain_verified = 0 WHERE id = 'svc-1'").run()
+    let bootAborted = false
+    const abortedBoot = await runDeferredBootTasks(mem, {
+      shouldAbort: () => bootAborted,
+      pause: async () => { bootAborted = true },
+    })
+    assert.deepEqual(abortedBoot.verifiedSync, { flagged: 0, restored: 0 }, 'shouldAbort must skip remaining deferred boot phases')
+    assert.equal(mem.prepare("SELECT domain_verified FROM services WHERE id = 'svc-1'").get().domain_verified, 0)
 
     // Mid-yield close safety: close DB during pause and verify clean non-rejecting exit
     mem.prepare("INSERT INTO health_checks (service_id, checked_at, status) VALUES ('svc-1', datetime('now', '-10 days'), 'healthy')").run()
@@ -292,13 +331,12 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
     })
     assert.equal(closedMidYield, true)
 
-    // Calling runDeferredBootTasks & syncVerifiedDomainFlagsAsync on already-closed DB must not throw/reject
+    // Calling runDeferredBootTasks & syncVerifiedDomainFlags on already-closed DB must not throw/reject
     await assert.doesNotReject(() => runDeferredBootTasks(mem))
-    await assert.doesNotReject(() => syncVerifiedDomainFlagsAsync(mem))
     assert.deepEqual(syncVerifiedDomainFlags(mem), { flagged: 0, restored: 0 })
   })
 
-  it('drainFreelistAsync runs bounded incremental_vacuum steps and yields on a real file DB', async () => {
+  it('drainFreelistAsync runs bounded incremental_vacuum steps, yields, and stops early on shouldAbort', async () => {
     const dir = mkdtempSync(join(tmpdir(), '402index-vac-test-'))
     const filePath = join(dir, 'vac.db')
     try {
@@ -314,6 +352,15 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
 
       const freelistBefore = fileDb.pragma('freelist_count', { simple: true })
       assert.ok(freelistBefore > 5, `expected freelist pages > 5, got ${freelistBefore}`)
+
+      let abortAfterOne = false
+      const abortedSteps = await drainFreelistAsync(fileDb, {
+        pages: 2,
+        maxSteps: 5,
+        shouldAbort: () => abortAfterOne,
+        pause: async () => { abortAfterOne = true },
+      })
+      assert.equal(abortedSteps, 1, 'shouldAbort must stop drainFreelistAsync after 1 step')
 
       let yields = 0
       const steps = await drainFreelistAsync(fileDb, {
@@ -331,47 +378,15 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
     }
   })
 
-  it('MPP table-rebuild migration preserves idx_services_hostname on real SQLite DBs', () => {
-    // 1. Default appDb (which runs MPP migration on fresh :memory: init) must have idx_services_hostname
-    const appIdx = appDb.prepare(
+  it('fresh appDb preserves idx_services_hostname and idx_services_featured after MPP migration', () => {
+    const hostIdx = appDb.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_hostname'"
     ).get()
-    assert.ok(appIdx, 'appDb must preserve idx_services_hostname after MPP migration')
+    assert.ok(hostIdx, 'appDb must preserve idx_services_hostname after MPP migration')
 
-    // 2. Standalone pre-MPP :memory: DB rebuilt by migrateServicesMppProtocol must preserve idx_services_hostname
-    const mem = new Database(':memory:')
-    mem.exec(`
-      CREATE TABLE services (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        url TEXT NOT NULL,
-        protocol TEXT NOT NULL CHECK(protocol IN ('L402', 'x402', 'both')),
-        category TEXT,
-        source TEXT NOT NULL,
-        health_status TEXT DEFAULT 'unknown',
-        hostname TEXT
-      );
-      CREATE INDEX idx_services_protocol ON services(protocol);
-      CREATE INDEX idx_services_category ON services(category);
-      CREATE INDEX idx_services_source ON services(source);
-      CREATE INDEX idx_services_health ON services(health_status);
-      CREATE INDEX idx_services_hostname ON services(hostname);
-      CREATE UNIQUE INDEX idx_services_url_protocol ON services(url, protocol);
-    `)
-    mem.prepare("INSERT INTO services (id, name, url, protocol, source, hostname) VALUES ('s1', 'S1', 'https://a.test/1', 'L402', 'satring', 'a.test')").run()
-
-    const migrated = migrateServicesMppProtocol(mem)
-    assert.equal(migrated, true)
-
-    const idx = mem.prepare(
-      "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_hostname'"
+    const featIdx = appDb.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_featured'"
     ).get()
-    assert.ok(idx, 'idx_services_hostname must be recreated during MPP table rebuild')
-    assert.match(idx.sql, /\(hostname\)/i)
-
-    // MPP insert now succeeds
-    mem.prepare("INSERT INTO services (id, name, url, protocol, source, hostname) VALUES ('s2', 'S2', 'https://b.test/2', 'MPP', 'mpp', 'b.test')").run()
-    assert.equal(mem.prepare("SELECT COUNT(*) AS c FROM services WHERE protocol = 'MPP'").get().c, 1)
-    mem.close()
+    assert.ok(featIdx, 'appDb must create idx_services_featured pre-listen')
   })
 })

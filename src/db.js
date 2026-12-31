@@ -610,51 +610,45 @@ try {
 }
 
 // Migration: expand protocol CHECK constraint to include 'MPP'
-export function migrateServicesMppProtocol(database = db) {
+try {
   const needsMppMigration = (() => {
     try {
-      database.exec("INSERT INTO services (id, name, url, protocol, source) VALUES ('__mpp_test__', 'test', 'https://test.mpp', 'MPP', 'test')")
-      database.exec("DELETE FROM services WHERE id = '__mpp_test__'")
+      db.exec("INSERT INTO services (id, name, url, protocol, source) VALUES ('__mpp_test__', 'test', 'https://test.mpp', 'MPP', 'test')")
+      db.exec("DELETE FROM services WHERE id = '__mpp_test__'")
       return false
     } catch {
       return true
     }
   })()
 
-  if (!needsMppMigration) return false
-
-  console.log('[db] Migrating: expanding protocol CHECK to include MPP...')
-  const currentSchema = database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='services'").get()
-  const newSchema = currentSchema.sql.replace(
-    /CHECK\(protocol IN \('L402', 'x402', 'both'\)\)/,
-    "CHECK(protocol IN ('L402', 'x402', 'both', 'MPP'))"
-  )
-  // Handle both quoted and unquoted table names in schema SQL
-  const tempSchema = newSchema.replace(/CREATE TABLE (?:"services"|services)/i, 'CREATE TABLE services_mpp')
-  const hasHostname = database.prepare('PRAGMA table_info(services)').all().some(c => c.name === 'hostname')
-  database.pragma('foreign_keys = OFF')
-  database.exec(`
-    BEGIN IMMEDIATE;
-    ${tempSchema};
-    INSERT INTO services_mpp SELECT * FROM services;
-    DROP TABLE services;
-    ALTER TABLE services_mpp RENAME TO services;
-    CREATE INDEX IF NOT EXISTS idx_services_protocol ON services(protocol);
-    CREATE INDEX IF NOT EXISTS idx_services_category ON services(category);
-    CREATE INDEX IF NOT EXISTS idx_services_source ON services(source);
-    CREATE INDEX IF NOT EXISTS idx_services_health ON services(health_status);
-    ${hasHostname ? 'CREATE INDEX IF NOT EXISTS idx_services_hostname ON services(hostname);' : ''}
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_services_url_protocol ON services(url, protocol);
-    COMMIT;
-  `)
-  database.pragma('foreign_keys = ON')
-  database.pragma('foreign_key_check')
-  console.log('[db] Protocol CHECK constraint updated to include MPP')
-  return true
-}
-
-try {
-  migrateServicesMppProtocol(db)
+  if (needsMppMigration) {
+    console.log('[db] Migrating: expanding protocol CHECK to include MPP...')
+    const currentSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='services'").get()
+    const newSchema = currentSchema.sql.replace(
+      /CHECK\(protocol IN \('L402', 'x402', 'both'\)\)/,
+      "CHECK(protocol IN ('L402', 'x402', 'both', 'MPP'))"
+    )
+    // Handle both quoted and unquoted table names in schema SQL
+    const tempSchema = newSchema.replace(/CREATE TABLE (?:"services"|services)/i, 'CREATE TABLE services_mpp')
+    db.pragma('foreign_keys = OFF')
+    db.exec(`
+      BEGIN IMMEDIATE;
+      ${tempSchema};
+      INSERT INTO services_mpp SELECT * FROM services;
+      DROP TABLE services;
+      ALTER TABLE services_mpp RENAME TO services;
+      CREATE INDEX IF NOT EXISTS idx_services_protocol ON services(protocol);
+      CREATE INDEX IF NOT EXISTS idx_services_category ON services(category);
+      CREATE INDEX IF NOT EXISTS idx_services_source ON services(source);
+      CREATE INDEX IF NOT EXISTS idx_services_health ON services(health_status);
+      CREATE INDEX IF NOT EXISTS idx_services_hostname ON services(hostname);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_services_url_protocol ON services(url, protocol);
+      COMMIT;
+    `)
+    db.pragma('foreign_keys = ON')
+    db.pragma('foreign_key_check')
+    console.log('[db] Protocol CHECK constraint updated to include MPP')
+  }
 } catch (err) {
   console.warn(`[db] Protocol migration note: ${err.message}`)
 }
@@ -681,6 +675,21 @@ try {
   }
 } catch (err) {
   console.warn(`[db] Soft-delete index note: ${err.message}`)
+}
+
+// Partial index for loadFeatured() unfeature UPDATE ("featured = 1 AND url NOT IN (...)").
+// Holds only the ~10 featured rows, so writes to normal rows pay nothing and loadFeatured()
+// runs in <1ms instead of scanning the full services table. Built once pre-listen under
+// healthcheckTimeout so it never takes an exclusive write lock during live traffic.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_featured'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec('CREATE INDEX IF NOT EXISTS idx_services_featured ON services(featured) WHERE featured = 1')
+    console.log(`[db] Created index idx_services_featured in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Featured index note: ${err.message}`)
 }
 
 // Deferred post-listen freelist draining runs via runDeferredBootTasks() in src/scheduler.js.
@@ -971,7 +980,7 @@ for (const col of ['rotation_token TEXT', 'rotation_expires_at TEXT']) {
 /**
  * Sync domain_verified=1 onto active services whose hostname has a verified claim,
  * and restore healthy verified rows that Bazaar presence churn auto-retired.
- * Indexed via idx_services_hostname and idx_domain_claims_status.
+ * Both statements are indexed via idx_services_hostname and idx_domain_claims_status.
  */
 export function syncVerifiedDomainFlags(database = db) {
   if (!database?.open) return { flagged: 0, restored: 0 }
@@ -984,6 +993,8 @@ export function syncVerifiedDomainFlags(database = db) {
       AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
   `).run().changes
 
+  // Unary + on health_status disqualifies low-selectivity idx_services_health so SQLite
+  // always probes via idx_services_hostname (the small verified domain_claims set).
   const restored = database.prepare(`
     UPDATE services
     SET status = 'active',
@@ -994,71 +1005,13 @@ export function syncVerifiedDomainFlags(database = db) {
         updated_at = datetime('now')
     WHERE status = 'retired'
       AND retired_batch LIKE 'auto-pass-%'
-      AND health_status = 'healthy'
+      AND +health_status = 'healthy'
       AND (provider_deleted = 0 OR provider_deleted IS NULL)
-      AND (domain_verified = 1 OR hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified'))
+      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
   `).run().changes
 
   if (flagged > 0 || restored > 0) {
     console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
-  }
-  return { flagged, restored }
-}
-
-/**
- * Post-listen async version of syncVerifiedDomainFlags(): runs the hostname-indexed claim
- * flagging step, then restores healthy auto-retired verified rows in bounded rowid chunks
- * yielding via setImmediate so HTTP requests are never blocked at boot.
- */
-export async function syncVerifiedDomainFlagsAsync(
-  database = db,
-  { chunkRows = 5000, pause = () => new Promise(r => setImmediate(r)) } = {},
-) {
-  if (!database?.open) return { flagged: 0, restored: 0 }
-  const stepSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 5000
-  let flagged = 0
-  let restored = 0
-  try {
-    flagged = database.prepare(`
-      UPDATE services
-      SET domain_verified = 1, updated_at = datetime('now')
-      WHERE (domain_verified = 0 OR domain_verified IS NULL)
-        AND (status = 'active' OR status IS NULL)
-        AND (provider_deleted = 0 OR provider_deleted IS NULL)
-        AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-    `).run().changes
-
-    await pause()
-    if (!database?.open) return { flagged, restored }
-
-    const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
-    const restoreStmt = database.prepare(`
-      UPDATE services NOT INDEXED
-      SET status = 'active',
-          domain_verified = 1,
-          retired_batch = NULL,
-          retired_at = NULL,
-          upstream_missing_since = NULL,
-          updated_at = datetime('now')
-      WHERE rowid > @from AND rowid <= @to
-        AND status = 'retired'
-        AND retired_batch LIKE 'auto-pass-%'
-        AND health_status = 'healthy'
-        AND (provider_deleted = 0 OR provider_deleted IS NULL)
-        AND (domain_verified = 1 OR hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified'))
-    `)
-    for (let from = (bounds?.lo ?? 1) - 1; bounds?.hi != null && from < bounds.hi; from += stepSize) {
-      if (!database?.open) return { flagged, restored }
-      restored += restoreStmt.run({ from, to: from + stepSize }).changes
-      await pause()
-    }
-
-    if (flagged > 0 || restored > 0) {
-      console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
-    }
-  } catch (err) {
-    if (!database?.open) return { flagged, restored }
-    console.warn(`[db] syncVerifiedDomainFlagsAsync failed: ${err.message}`)
   }
   return { flagged, restored }
 }
@@ -1402,18 +1355,19 @@ export function drainFreelist(database = db, pages = 1000, { maxSteps = Infinity
 
 /**
  * Post-listen async freelist drainer: yields between bounded incremental_vacuum(pages) steps
- * and stops cleanly if the database closes mid-yield.
+ * and stops cleanly if shouldAbort() triggers or the database closes mid-yield.
  */
 export async function drainFreelistAsync(
   database = db,
-  { pages = 1000, maxSteps = 20, pause = () => new Promise(r => setImmediate(r)) } = {},
+  { pages = 1000, maxSteps = 20, pause = () => new Promise(r => setImmediate(r)), shouldAbort = null } = {},
 ) {
-  if (!database?.open) return 0
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return 0
   const stepPages = Number.isFinite(pages) && pages >= 1 ? Math.floor(pages) : 1000
   const limit = Number.isFinite(maxSteps) && maxSteps >= 0 ? Math.floor(maxSteps) : 20
   let steps = 0
   try {
-    while (steps < limit && database?.open) {
+    while (steps < limit && !stopped()) {
       const before = database.pragma('freelist_count', { simple: true })
       if (before <= 0) break
       database.pragma(`incremental_vacuum(${stepPages})`)
@@ -1462,57 +1416,40 @@ export function logDiskDiagnostics(database = db) {
 
 /**
  * Heavy boot maintenance deferred until after HTTP app.listen() so cold boots never 502.
- * Yields via setImmediate and checks database.open before every step.
+ * Yields via setImmediate and exits cooperatively on shouldAbort() or database close.
  */
 export async function runDeferredBootTasks(
   database = db,
   {
-    chunkRows = 5000,
     vacuumPages = 1000,
     maxVacuumSteps = 20,
     pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
   } = {},
 ) {
   const result = {
     diagnostics: null,
-    featuredIndexEnsured: false,
     verifiedSync: { flagged: 0, restored: 0 },
     vacuumSteps: 0,
   }
-  if (!database?.open) return result
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return result
   try {
     result.diagnostics = logDiskDiagnostics(database)
 
     await pause()
-    if (!database?.open) return result
+    if (stopped()) return result
 
-    try {
-      const exists = database.prepare(
-        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_featured'"
-      ).get()
-      if (!exists) {
-        const started = Date.now()
-        database.exec('CREATE INDEX IF NOT EXISTS idx_services_featured ON services(featured) WHERE featured = 1')
-        console.log(`[db] Created index idx_services_featured in ${Date.now() - started}ms`)
-      }
-      result.featuredIndexEnsured = true
-    } catch (err) {
-      if (!database?.open) return result
-      console.warn(`[db] Featured index note: ${err.message}`)
-    }
+    result.verifiedSync = syncVerifiedDomainFlags(database)
 
     await pause()
-    if (!database?.open) return result
-
-    result.verifiedSync = await syncVerifiedDomainFlagsAsync(database, { chunkRows, pause })
-
-    await pause()
-    if (!database?.open) return result
+    if (stopped()) return result
 
     result.vacuumSteps = await drainFreelistAsync(database, {
       pages: vacuumPages,
       maxSteps: maxVacuumSteps,
       pause,
+      shouldAbort,
     })
   } catch (err) {
     if (database?.open) {
@@ -1523,35 +1460,6 @@ export async function runDeferredBootTasks(
 }
 
 // ─── Pruning ────────────────────────────────────────────────────────────────
-
-// Prune health_checks older than 3 days (aligned with HEALTH_CHECK_RETENTION_DAYS in checker.js)
-function pruneHealthChecks(database = db, { deleteChunkSize = 20000, maxDeleteChunks = 25, maxVacuumSteps = 10 } = {}) {
-  if (!database?.open) return 0
-  try {
-    const stmt = database.prepare(`
-      DELETE FROM health_checks
-      WHERE id IN (
-        SELECT id FROM health_checks
-        WHERE checked_at < datetime('now', '-3 days')
-        LIMIT ?
-      )
-    `)
-    let total = 0
-    for (let i = 0; i < maxDeleteChunks && database.open; i++) {
-      const changes = stmt.run(deleteChunkSize).changes
-      total += changes
-      if (changes < deleteChunkSize) break
-    }
-    if (total > 0) {
-      console.log(`[db] Pruned ${total} health checks older than 3 days`)
-      if (maxVacuumSteps > 0) drainFreelist(database, 1000, { maxSteps: maxVacuumSteps })
-    }
-    return total
-  } catch (err) {
-    if (database?.open) console.warn(`[db] Prune failed: ${err.message}`)
-    return 0
-  }
-}
 
 /**
  * Hard-delete services soft-deleted more than `retentionDays` ago.
@@ -1614,52 +1522,14 @@ export function purgeSoftDeleted(database = db, retentionDays = 30, { maxVacuumS
   }
 }
 
-function pruneRegistrationAttempts(database = db, { deleteChunkSize = 5000, maxDeleteChunks = 20, maxVacuumSteps = 10 } = {}) {
-  if (!database?.open) return 0
-  try {
-    const stmt = database.prepare(`
-      DELETE FROM registration_attempts
-      WHERE rowid IN (
-        SELECT rowid FROM registration_attempts
-        WHERE attempted_at < datetime('now', '-7 days')
-        LIMIT ?
-      )
-    `)
-    let total = 0
-    for (let i = 0; i < maxDeleteChunks && database.open; i++) {
-      const changes = stmt.run(deleteChunkSize).changes
-      total += changes
-      if (changes < deleteChunkSize) break
-    }
-    if (total > 0) {
-      console.log(`[db] Pruned ${total} registration attempts older than 7 days`)
-      if (maxVacuumSteps > 0) drainFreelist(database, 1000, { maxSteps: maxVacuumSteps })
-    }
-    return total
-  } catch (err) {
-    if (database?.open) console.warn(`[db] Registration attempts prune failed: ${err.message}`)
-    return 0
-  }
-}
-
-/** Hourly synchronous prune (db.js interval). */
-export function pruneAll({ boot = false, database = db } = {}) {
-  if (!database?.open) return
-  pruneHealthChecks(database)
-  // Not at boot: a deploy must never start deleting query_log rows before an operator has
-  // taken a snapshot, and boot work delays the listener (the site 502s until it is up).
-  if (!boot) pruneQueryLog(database)
-  purgeSoftDeleted(database)
-  pruneRegistrationAttempts(database)
-  try {
-    if (database.open) pruneSchedulerEvents(database)
-  } catch (err) {
-    if (database?.open) console.warn(`[db] Scheduler events prune failed: ${err.message}`)
-  }
+/** Unified yielding prune entry point (delegates to pruneAllAsync). */
+export function pruneAll({ boot = false, database = db, ...rest } = {}) {
+  return pruneAllAsync(database, { boot, ...rest })
 }
 
 /**
- * Post-listen async prune for db.prune-boot: yields between bounded delete and vacuum chunks
+ * Yielding prune for both boot (db.prune-boot) and hourly maintenance (db.prune):
+ * yields between bounded delete and vacuum chunks, aborts cooperatively on shouldAbort(),
  * and guards every step with database.open so SIGTERM shutdown never rejects.
  */
 export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
@@ -1679,6 +1549,7 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
     vacuumPages = 1000,
     maxVacuumSteps = 10,
     pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
   } = options
 
   const summary = {
@@ -1687,7 +1558,8 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
     softDeletedPurged: 0,
     registrationAttemptsDeleted: 0,
   }
-  if (!database?.open) return summary
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return summary
 
   const chunkLimit = Number.isFinite(deleteChunkSize) && deleteChunkSize >= 1 ? Math.floor(deleteChunkSize) : 20000
   const maxChunks = Number.isFinite(maxDeleteChunks) && maxDeleteChunks >= 1 ? Math.floor(maxDeleteChunks) : 25
@@ -1703,54 +1575,54 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
           LIMIT ?
         )
       `)
-      for (let i = 0; i < maxChunks && database?.open; i++) {
+      for (let i = 0; i < maxChunks && !stopped(); i++) {
         const changes = delHealthStmt.run(chunkLimit).changes
         summary.healthChecksDeleted += changes
         if (changes < chunkLimit) break
         await pause()
       }
-      if (summary.healthChecksDeleted > 0 && database?.open) {
+      if (summary.healthChecksDeleted > 0 && !stopped()) {
         console.log(`[db] Pruned ${summary.healthChecksDeleted} health checks older than 3 days`)
-        await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause })
+        await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
       }
     } catch (err) {
-      if (!database?.open) return summary
+      if (stopped()) return summary
       console.warn(`[db] Prune failed: ${err.message}`)
     }
 
     await pause()
-    if (!database?.open) return summary
+    if (stopped()) return summary
 
     // 2. Roll up query_log (skipped when boot: true)
     if (!boot) {
       try {
-        for (let i = 0; i < 10 && database?.open; i++) {
+        for (let i = 0; i < 10 && !stopped(); i++) {
           const { rolled } = rollupQueryLog(database, { maxChunks: 1 })
           summary.queryLogRolled += rolled
           if (rolled === 0) break
           await pause()
         }
-        if (summary.queryLogRolled > 0 && database?.open) {
+        if (summary.queryLogRolled > 0 && !stopped()) {
           console.log(`[db] Rolled up ${summary.queryLogRolled} query log entries older than ${QUERY_LOG_RETENTION_DAYS} days into query_log_daily`)
-          await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause })
+          await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
         }
       } catch (err) {
-        if (!database?.open) return summary
+        if (stopped()) return summary
         console.warn(`[db] Query log rollup failed: ${err.message}`)
       }
 
       await pause()
-      if (!database?.open) return summary
+      if (stopped()) return summary
     }
 
     // 3. Purge soft-deleted services (skipping sync vacuum so drainFreelistAsync can yield)
     summary.softDeletedPurged = purgeSoftDeleted(database, 30, { maxVacuumSteps: 0 })
-    if (summary.softDeletedPurged > 0 && database?.open) {
-      await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause })
+    if (summary.softDeletedPurged > 0 && !stopped()) {
+      await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
     }
 
     await pause()
-    if (!database?.open) return summary
+    if (stopped()) return summary
 
     // 4. Prune registration_attempts in bounded chunks
     try {
@@ -1762,23 +1634,23 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
           LIMIT ?
         )
       `)
-      for (let i = 0; i < maxChunks && database?.open; i++) {
+      for (let i = 0; i < maxChunks && !stopped(); i++) {
         const changes = delRegStmt.run(chunkLimit).changes
         summary.registrationAttemptsDeleted += changes
         if (changes < chunkLimit) break
         await pause()
       }
-      if (summary.registrationAttemptsDeleted > 0 && database?.open) {
+      if (summary.registrationAttemptsDeleted > 0 && !stopped()) {
         console.log(`[db] Pruned ${summary.registrationAttemptsDeleted} registration attempts older than 7 days`)
-        await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause })
+        await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
       }
     } catch (err) {
-      if (!database?.open) return summary
+      if (stopped()) return summary
       console.warn(`[db] Registration attempts prune failed: ${err.message}`)
     }
 
     await pause()
-    if (!database?.open) return summary
+    if (stopped()) return summary
 
     // 5. Prune scheduler_events
     try {
@@ -1796,7 +1668,10 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
 }
 
 // The boot prune runs from startScheduler() after listen (src/scheduler.js), not at import.
-setInterval(() => runJob('db.prune', () => pruneAll()), 60 * 60 * 1000).unref()
+setInterval(() => {
+  Promise.resolve(runJob('db.prune', () => pruneAllAsync()))
+    .catch(err => console.warn(`[db] Hourly prune failed: ${err.message}`))
+}, 60 * 60 * 1000).unref()
 
 // SQLite closure is coordinated by src/scheduler.js shutdown() so SIGTERM/SIGINT
 // drains HTTP and in-flight jobs before closing the database.

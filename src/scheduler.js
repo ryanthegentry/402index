@@ -456,7 +456,7 @@ export function startScheduler({
   const featuredFn = tasks.loadFeatured ?? loadFeatured
   const deferredBootFn = tasks.runDeferredBootTasks ?? runDeferredBootTasks
   const paymentBackfillFn = tasks.paymentBackfill ?? ((d) => (d === db ? runPaymentBackfill() : runPaymentBackfill(d)))
-  const bootPruneFn = tasks.pruneBoot ?? ((d) => pruneAllAsync(d, { boot: true }))
+  const bootPruneFn = tasks.pruneBoot ?? ((d, opts) => pruneAllAsync(d, { boot: true, ...opts }))
   const healthFn = tasks.health ?? runHealthCheckGuarded
 
   const bazaarFn = pollers.bazaar ?? runBazaarPoll
@@ -467,11 +467,11 @@ export function startScheduler({
   const mppFn = pollers.mpp ?? runMPPPoll
   const mppscanFn = pollers.mppscan ?? runMppscanPoll
 
-  // Keep YAML exclusive + curated listings synchronous at T=0 so immediate startup health
-  // probes (e.g. ci.yml docker-smoke) report total_endpoints > 0; loadFeatured() runs in
-  // boot.deferred right after idx_services_featured is created.
+  // Keep YAML exclusive, curated, and featured listings synchronous at T=0 so immediate
+  // startup health probes (e.g. ci.yml docker-smoke) report total_endpoints > 0.
+  // loadFeatured() is indexed via partial idx_services_featured created at schema init (<1ms).
   if (loadBootListings) {
-    runJob('boot.listings', () => { listingsFn(); curatedFn() })
+    runJob('boot.listings', () => { listingsFn(); curatedFn(); featuredFn() })
   }
 
   const bootDeferredDelay = resolveDelayMs(delays.bootDeferred, undefined, DEFAULT_SCHEDULER_DELAYS_MS.bootDeferred)
@@ -495,18 +495,14 @@ export function startScheduler({
   const mppscanInterval = resolveIntervalMs(intervals.mppscan, env.MPPSCAN_POLL_INTERVAL_MS, 86_400_000)
   const healthInterval = resolveIntervalMs(intervals.health, env.HEALTH_CHECK_INTERVAL_MS, 3_600_000)
 
-  // Deferred boot maintenance (+20s): O(1) disk diagnostics, idx_services_featured,
-  // chunked verified-domain sync, bounded freelist drain, then indexed loadFeatured().
+  const isAborted = () => gen !== schedulerGeneration
+
+  // Deferred boot maintenance (+20s): O(1) disk diagnostics, indexed verified-domain sync,
+  // and bounded freelist drain. Cooperative shouldAbort exits at next yield on SIGTERM.
   trackTimeout(() => {
-    if (gen !== schedulerGeneration) return
-    trackBootTask(async () => {
-      await runJob('boot.deferred', async () => {
-        await deferredBootFn(database)
-        if (gen === schedulerGeneration && database?.open) {
-          featuredFn(database)
-        }
-      })
-    }).catch(err => console.warn(`[scheduler] Deferred boot task failed: ${err?.message || err}`))
+    if (isAborted()) return
+    trackBootTask(() => runJob('boot.deferred', () => deferredBootFn(database, { shouldAbort: isAborted })))
+      .catch(err => console.warn(`[scheduler] Deferred boot task failed: ${err?.message || err}`))
   }, bootDeferredDelay)
 
   // Staggered independent aggregators: each recurring interval is armed INSIDE its initial
@@ -521,15 +517,16 @@ export function startScheduler({
 
   // Payment-field backfill (src/db.js): runs post-listen in rowid chunks once per version.
   trackTimeout(() => {
-    if (gen !== schedulerGeneration) return
+    if (isAborted()) return
     trackBootTask(() => runJob('boot.payment-backfill', () => paymentBackfillFn(database)))
       .catch(err => console.warn(`[db] Payment backfill note: ${err?.message || err}`))
   }, paymentBackfillDelay)
 
-  // Boot prune (src/db.js pruneAllAsync): yields between bounded delete and vacuum chunks.
+  // Boot prune (src/db.js pruneAllAsync): yields between bounded delete and vacuum chunks
+  // and aborts cleanly on SIGTERM via shouldAbort.
   trackTimeout(() => {
-    if (gen !== schedulerGeneration) return
-    trackBootTask(() => runJob('db.prune-boot', () => bootPruneFn(database)))
+    if (isAborted()) return
+    trackBootTask(() => runJob('db.prune-boot', () => bootPruneFn(database, { shouldAbort: isAborted })))
       .catch(err => console.warn(`[db] Boot prune failed: ${err?.message || err}`))
   }, bootPruneDelay)
 
