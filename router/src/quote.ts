@@ -37,6 +37,7 @@ export interface Candidate {
   name: string;
   url: string;
   priceSats: number;
+  priceUsd?: number | null;
   latencyMs: number | null;
   httpMethod: string;
   score: number;
@@ -394,6 +395,7 @@ function buildV2Candidate(
     name: row.name ?? row.url,
     url: row.url,
     priceSats,
+    ...(priceUsd !== null ? { priceUsd } : {}),
     latencyMs,
     httpMethod,
     score: authorityScore ?? 0,

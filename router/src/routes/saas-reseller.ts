@@ -23,6 +23,7 @@ import type { RedeemJob, Route, RouteQuote, UpstreamRequest } from './index.js';
 export interface SaasResellerRouteOptions {
   registry: VendorRegistry;
   vendorKeys?: Record<string, string>;
+  openMeteoCommercialApiKey?: string;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   cache?: VendorCache;
@@ -95,6 +96,14 @@ function sanitizeHeaders(
 export function createSaasResellerRoute(options: SaasResellerRouteOptions): Route {
   const { registry, resolveDns } = options;
   const vendorKeys: Record<string, string> = { ...(options.vendorKeys ?? {}) };
+  const openMeteoKey =
+    typeof options.openMeteoCommercialApiKey === 'string'
+      ? options.openMeteoCommercialApiKey.trim()
+      : '';
+  const redactionEnv: Record<string, string> = {
+    ...vendorKeys,
+    ...(openMeteoKey ? { OPEN_METEO_COMMERCIAL_API_KEY: openMeteoKey } : {})
+  };
   const defaultFetchImpl = options.fetchImpl;
   const nowFn = options.nowMs ?? (() => Date.now());
   const cache = options.cache ?? createVendorCache({ nowMs: nowFn });
@@ -115,12 +124,12 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
 
   function scrubError(err: unknown): never {
     if (err instanceof VendorError) {
-      throw new VendorError(err.code, sanitizeBackupText(err.message, vendorKeys), {
+      throw new VendorError(err.code, sanitizeBackupText(err.message, redactionEnv), {
         status: err.status,
         details: err.details
       });
     }
-    const msg = sanitizeBackupText(err instanceof Error ? err.message : String(err), vendorKeys);
+    const msg = sanitizeBackupText(err instanceof Error ? err.message : String(err), redactionEnv);
     throw new VendorError('UPSTREAM_HTTP_ERROR', msg);
   }
 
@@ -216,18 +225,21 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         }
         const canonicalReqJson = canonicalJson(canonicalReqPayload);
 
-        // Defense in depth: ensure no wholesale vendor secret ever enters quote payload or URL
-        if (wholesaleKey) {
-          const encodedKey = encodeURIComponent(wholesaleKey);
+        // Defense in depth: ensure no vendor/commercial secret ever enters quote payload or URL
+        const secretCandidates = [wholesaleKey, openMeteoKey].filter(
+          (s): s is string => typeof s === 'string' && s.length > 0
+        );
+        for (const secretVal of secretCandidates) {
+          const encodedKey = encodeURIComponent(secretVal);
           if (
-            validatedUrl.toString().includes(wholesaleKey) ||
+            validatedUrl.toString().includes(secretVal) ||
             validatedUrl.toString().includes(encodedKey) ||
-            canonicalReqJson.includes(wholesaleKey) ||
+            canonicalReqJson.includes(secretVal) ||
             canonicalReqJson.includes(encodedKey)
           ) {
             throw new VendorError(
               'VALIDATION_ERROR',
-              `Wrapper "${spec.slug}" must not embed wholesale credentials in quote URL or headers`
+              `Wrapper "${spec.slug}" must not embed credentials in quote URL or headers`
             );
           }
         }

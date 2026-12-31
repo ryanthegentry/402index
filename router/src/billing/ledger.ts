@@ -804,15 +804,16 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
         };
       }
 
-      const nextExpiresAtMs = safeAdd(nowMs, ttlMs, 'extended expiresAtMs');
-      stmtExtendReservation.run(nextExpiresAtMs, refId);
+      const candidateExpiresAtMs = safeAdd(nowMs, ttlMs, 'extended expiresAtMs');
+      const effectiveExpiresAtMs = Math.max(row.expires_at_ms, candidateExpiresAtMs);
+      stmtExtendReservation.run(effectiveExpiresAtMs, refId);
       return {
         ok: true,
         value: {
           refId,
           accountId,
           status: 'pending',
-          expiresAtMs: nextExpiresAtMs
+          expiresAtMs: effectiveExpiresAtMs
         }
       };
     }

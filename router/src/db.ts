@@ -310,6 +310,15 @@ function migrateBillingReservations(db: Database.Database): void {
   `);
 }
 
+function migrateRestIdempotencyKeys(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(rest_idempotency_keys)').all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!existing.has('claim_token')) {
+    db.exec('ALTER TABLE rest_idempotency_keys ADD COLUMN claim_token TEXT');
+  }
+}
+
 export function openRouterDb(dataDir: string): Database.Database {
   mkdirSync(dataDir, { recursive: true });
   const db = new Database(join(dataDir, 'router.db'));
@@ -618,6 +627,26 @@ export function openRouterDb(dataDir: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_x402_topup_reservations_account_pending
       ON x402_topup_reservations (account_id, status, expires_at_ms);
+    CREATE TABLE IF NOT EXISTS x402_topup_settlements (
+      settlement_id TEXT PRIMARY KEY,
+      reservation_id TEXT NOT NULL UNIQUE,
+      account_id TEXT NOT NULL,
+      pack_id TEXT NOT NULL CHECK (pack_id IN ('pack_10', 'pack_25', 'pack_100')),
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      payer TEXT NOT NULL CHECK (payer = lower(payer)),
+      nonce TEXT NOT NULL CHECK (nonce = lower(nonce) AND length(nonce) = 66),
+      valid_before_sec INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending_settlement', 'settled', 'failed', 'uncertain')),
+      tx_hash TEXT,
+      error_detail TEXT,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_x402_topup_settlements_active_nonce
+      ON x402_topup_settlements (payer, nonce)
+      WHERE status IN ('pending_settlement', 'settled', 'uncertain');
+    CREATE INDEX IF NOT EXISTS idx_x402_topup_settlements_account_status
+      ON x402_topup_settlements (account_id, status);
     CREATE TABLE IF NOT EXISTS account_subscriptions (
       subscription_id TEXT PRIMARY KEY,
       account_id TEXT NOT NULL,
@@ -712,6 +741,7 @@ export function openRouterDb(dataDir: string): Database.Database {
       status TEXT NOT NULL CHECK (status IN ('in_flight', 'completed')),
       status_code INTEGER,
       response_json TEXT,
+      claim_token TEXT,
       created_at_ms INTEGER NOT NULL,
       expires_at_ms INTEGER NOT NULL,
       PRIMARY KEY (account_id, route, idempotency_key)
@@ -744,5 +774,6 @@ export function openRouterDb(dataDir: string): Database.Database {
   migrateAccounts(db);
   migrateBillingLedgerEntries(db);
   migrateBillingReservations(db);
+  migrateRestIdempotencyKeys(db);
   return db;
 }

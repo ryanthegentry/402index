@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import express, { type Request, type Response, type Router } from 'express';
 import type { Database } from 'better-sqlite3';
 import type { RouterConfig } from '../config.js';
@@ -46,6 +46,7 @@ export interface RestV1RouterDeps {
   vendorRegistry: VendorRegistry;
   saasResellerRoute?: Route;
   rateLimit?: RestV1RateLimitConfig;
+  idempotencyInFlightLeaseMs?: number;
   nowMs?: () => number;
 }
 
@@ -54,6 +55,7 @@ const IDEMPOTENCY_KEY_RE = /^[\x21-\x7E]{1,128}$/;
 const URL_SHAPED_CAPABILITY_RE = /(?:^[a-z][a-z0-9+.-]*:\/\/)|:\/\//i;
 const CONTROL_CHARS_RE = /[\r\n\u0000-\u001F\u007F]/g;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+export const IDEMPOTENCY_IN_FLIGHT_LEASE_MS = 10 * 60 * 1000;
 const ATTRIBUTION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const ATTRIBUTION_MAX_ROWS = 100_000;
 const DISCOVER_UPSTREAM_TIMEOUT_MS = 5_000;
@@ -369,10 +371,18 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     createSaasResellerRoute({
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
+      openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       fetchImpl: invokeDeps.fetchImpl,
       resolveDns: invokeDeps.resolveDns,
       nowMs: deps.nowMs
     });
+
+  const inFlightLeaseMs =
+    typeof deps.idempotencyInFlightLeaseMs === 'number' &&
+    Number.isSafeInteger(deps.idempotencyInFlightLeaseMs) &&
+    deps.idempotencyInFlightLeaseMs > 0
+      ? Math.min(IDEMPOTENCY_IN_FLIGHT_LEASE_MS, deps.idempotencyInFlightLeaseMs)
+      : IDEMPOTENCY_IN_FLIGHT_LEASE_MS;
 
   const extraRoutes = [saasResellerRoute];
   const effectiveRouteNames = [
@@ -417,21 +427,26 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
   );
   const stmtDeleteInFlightIdem = db.prepare(
     `DELETE FROM rest_idempotency_keys
-     WHERE account_id = ? AND route = ? AND idempotency_key = ? AND status = 'in_flight'`
+     WHERE account_id = ? AND route = ? AND idempotency_key = ? AND status = 'in_flight' AND claim_token = ?`
   );
   const stmtInsertIdem = db.prepare(
     `INSERT INTO rest_idempotency_keys
-       (account_id, route, idempotency_key, request_hash, status, status_code, response_json, created_at_ms, expires_at_ms)
-     VALUES (?, ?, ?, ?, 'in_flight', NULL, NULL, ?, ?)`
+       (account_id, route, idempotency_key, request_hash, status, status_code, response_json, claim_token, created_at_ms, expires_at_ms)
+     VALUES (?, ?, ?, ?, 'in_flight', NULL, NULL, ?, ?, ?)`
+  );
+  const stmtRefreshIdemLease = db.prepare(
+    `UPDATE rest_idempotency_keys
+     SET expires_at_ms = MAX(expires_at_ms, ?)
+     WHERE account_id = ? AND route = ? AND idempotency_key = ? AND status = 'in_flight' AND claim_token = ?`
   );
   const stmtCompleteIdem = db.prepare(
     `UPDATE rest_idempotency_keys
-     SET status = 'completed', status_code = ?, response_json = ?
-     WHERE account_id = ? AND route = ? AND idempotency_key = ? AND status = 'in_flight'`
+     SET status = 'completed', status_code = ?, response_json = ?, expires_at_ms = ?
+     WHERE account_id = ? AND route = ? AND idempotency_key = ? AND status = 'in_flight' AND claim_token = ?`
   );
 
   type IdemClaimResult =
-    | { outcome: 'proceed' }
+    | { outcome: 'proceed'; claimToken: string }
     | { outcome: 'replay'; statusCode: number; responseJson: string }
     | { outcome: 'conflict'; error: 'IDEMPOTENCY_CONFLICT' | 'IDEMPOTENCY_IN_FLIGHT' };
 
@@ -470,17 +485,34 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           return { outcome: 'conflict', error: 'IDEMPOTENCY_IN_FLIGHT' };
         }
       }
+      const claimToken = randomBytes(16).toString('hex');
       stmtInsertIdem.run(
         params.accountId,
         params.route,
         params.key,
         params.requestHash,
+        claimToken,
         params.nowMs,
-        params.nowMs + IDEMPOTENCY_TTL_MS
+        params.nowMs + inFlightLeaseMs
       );
-      return { outcome: 'proceed' };
+      return { outcome: 'proceed', claimToken };
     }
   );
+
+  function startIdemLeaseRefresh(accountId: string, route: string, key: string, claimToken: string): ReturnType<typeof setInterval> {
+    const intervalMs = Math.max(1_000, Math.floor(inFlightLeaseMs / 2));
+    const timer = setInterval(() => {
+      try {
+        if (db.open) {
+          stmtRefreshIdemLease.run(currentNowMs() + inFlightLeaseMs, accountId, route, key, claimToken);
+        }
+      } catch {
+        // ignore if DB closed during shutdown
+      }
+    }, intervalMs);
+    timer.unref?.();
+    return timer;
+  }
 
   function sendUnauthorized(res: Response): null {
     res.setHeader('WWW-Authenticate', 'Bearer');
@@ -694,7 +726,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!idemParsed.ok) return;
     const idemKey = idemParsed.key;
     const idemRoute = 'POST /v1/invoke';
-    let idemClaimed = false;
+    let idemClaimToken: string | null = null;
+    let idemLeaseTimer: ReturnType<typeof setInterval> | null = null;
 
     if (idemKey) {
       const requestHash = createHash('sha256')
@@ -716,7 +749,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         res.status(409).json({ ok: false, error: claim.error });
         return;
       }
-      idemClaimed = true;
+      idemClaimToken = claim.claimToken;
+      idemLeaseTimer = startIdemLeaseRefresh(ctx.accountId, idemRoute, idemKey, idemClaimToken);
     }
 
     try {
@@ -769,9 +803,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
 
       if (!execResult.ok) {
-        if (idemClaimed && idemKey) {
-          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
-          idemClaimed = false;
+        if (idemClaimToken && idemKey) {
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
+          idemClaimToken = null;
         }
         res.status(execResult.status).json({
           ok: false,
@@ -810,15 +844,23 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       };
 
       const jsonStr = JSON.stringify(payload);
-      if (idemClaimed && idemKey) {
-        stmtCompleteIdem.run(200, jsonStr, ctx.accountId, idemRoute, idemKey);
-        idemClaimed = false;
+      if (idemClaimToken && idemKey) {
+        stmtCompleteIdem.run(
+          200,
+          jsonStr,
+          currentNowMs() + IDEMPOTENCY_TTL_MS,
+          ctx.accountId,
+          idemRoute,
+          idemKey,
+          idemClaimToken
+        );
+        idemClaimToken = null;
       }
       res.status(200).type('application/json').send(jsonStr);
     } catch (err) {
-      if (idemClaimed && idemKey) {
+      if (idemClaimToken && idemKey) {
         try {
-          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
         } catch {
           // ignore
         }
@@ -829,6 +871,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         error: 'INTERNAL_ERROR',
         detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
       });
+    } finally {
+      if (idemLeaseTimer !== null) {
+        clearInterval(idemLeaseTimer);
+        idemLeaseTimer = null;
+      }
     }
   });
 
@@ -864,7 +911,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!idemParsed.ok) return;
     const idemKey = idemParsed.key;
     const idemRoute = `POST /v1/route/${rawSlug}`;
-    let idemClaimed = false;
+    let idemClaimToken: string | null = null;
+    let idemLeaseTimer: ReturnType<typeof setInterval> | null = null;
 
     if (idemKey) {
       const requestHash = createHash('sha256')
@@ -886,7 +934,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         res.status(409).json({ ok: false, error: claim.error });
         return;
       }
-      idemClaimed = true;
+      idemClaimToken = claim.claimToken;
+      idemLeaseTimer = startIdemLeaseRefresh(ctx.accountId, idemRoute, idemKey, idemClaimToken);
     }
 
     try {
@@ -916,9 +965,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
 
       if (!execResult.ok) {
-        if (idemClaimed && idemKey) {
-          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
-          idemClaimed = false;
+        if (idemClaimToken && idemKey) {
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
+          idemClaimToken = null;
         }
         res.status(execResult.status).json({
           ok: false,
@@ -950,15 +999,23 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       };
 
       const jsonStr = JSON.stringify(payload);
-      if (idemClaimed && idemKey) {
-        stmtCompleteIdem.run(200, jsonStr, ctx.accountId, idemRoute, idemKey);
-        idemClaimed = false;
+      if (idemClaimToken && idemKey) {
+        stmtCompleteIdem.run(
+          200,
+          jsonStr,
+          currentNowMs() + IDEMPOTENCY_TTL_MS,
+          ctx.accountId,
+          idemRoute,
+          idemKey,
+          idemClaimToken
+        );
+        idemClaimToken = null;
       }
       res.status(200).type('application/json').send(jsonStr);
     } catch (err) {
-      if (idemClaimed && idemKey) {
+      if (idemClaimToken && idemKey) {
         try {
-          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
         } catch {
           // ignore
         }
@@ -969,6 +1026,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         error: 'INTERNAL_ERROR',
         detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
       });
+    } finally {
+      if (idemLeaseTimer !== null) {
+        clearInterval(idemLeaseTimer);
+        idemLeaseTimer = null;
+      }
     }
   });
 

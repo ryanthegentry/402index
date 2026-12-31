@@ -34,16 +34,22 @@ export interface ZeroCogsCatalogResponse {
   wrappers: ZeroCogsCatalogEntry[];
 }
 
+export interface DefaultZeroCogsRegistryOptions {
+  openMeteoCommercialApiKey?: string;
+}
+
 /**
- * Creates a fresh VendorRegistry populated with all 47 $0-COGS wrappers
- * across Waves 1A (11), 1B (15), 1C (11), and 1D (10). Performs zero network
- * or filesystem I/O.
+ * Creates a fresh VendorRegistry populated with $0-COGS wrappers across
+ * Waves 1A (11), 1B (15), 1C (8 default, or 11 when OPEN_METEO_COMMERCIAL_API_KEY
+ * is configured), and 1D (10). Performs zero network or filesystem I/O.
  */
-export function createDefaultZeroCogsRegistry(): VendorRegistry {
+export function createDefaultZeroCogsRegistry(
+  opts?: DefaultZeroCogsRegistryOptions
+): VendorRegistry {
   const registry = createVendorRegistry();
   registerComplianceFinanceWrappers(registry);
   registerCryptoMarketWrappers(registry);
-  registerWeatherSecurityDomainWrappers(registry);
+  registerWeatherSecurityDomainWrappers(registry, opts);
   registerAcademicHealthWrappers(registry);
   return registry;
 }

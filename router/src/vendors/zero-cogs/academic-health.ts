@@ -433,13 +433,17 @@ function findOpenTag(xml: string, tagName: string, fromIndex: number): number {
   return -1;
 }
 
-function parseXmlAttributes(attrStr: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
+const MAX_XML_ATTRIBUTES = 64;
+
+export function parseXmlAttributes(attrStr: string): Record<string, string> {
+  const attrs: Record<string, string> = Object.create(null);
   let i = 0;
+  let attrCount = 0;
   const len = attrStr.length;
 
-  while (i < len) {
-    while (i < len && (isXmlWhitespace(attrStr[i]) || attrStr[i] === '/')) i++;
+  while (i < len && attrCount < MAX_XML_ATTRIBUTES) {
+    const iterStart = i;
+    while (i < len && (isXmlWhitespace(attrStr[i]) || attrStr[i] === '/' || attrStr[i] === '>')) i++;
     if (i >= len) break;
 
     const nameStart = i;
@@ -455,6 +459,10 @@ function parseXmlAttributes(attrStr: string): Record<string, string> {
     const name = attrStr.slice(nameStart, i).toLowerCase();
     while (i < len && isXmlWhitespace(attrStr[i])) i++;
     if (i >= len || attrStr[i] !== '=') {
+      if (i < len && (attrStr[i] === '>' || attrStr[i] === '/')) {
+        i++;
+      }
+      if (i <= iterStart) i = iterStart + 1;
       continue;
     }
     i++; // skip '='
@@ -469,6 +477,7 @@ function parseXmlAttributes(attrStr: string): Record<string, string> {
       if (valEnd === -1) break;
       if (name) {
         attrs[name] = decodeXmlEntitiesOnce(attrStr.slice(valStart, valEnd));
+        attrCount++;
       }
       i = valEnd + 1;
     } else {
@@ -476,8 +485,11 @@ function parseXmlAttributes(attrStr: string): Record<string, string> {
       while (i < len && !isXmlWhitespace(attrStr[i]) && attrStr[i] !== '>') i++;
       if (name) {
         attrs[name] = decodeXmlEntitiesOnce(attrStr.slice(valStart, i));
+        attrCount++;
       }
     }
+
+    if (i <= iterStart) i = iterStart + 1;
   }
 
   return attrs;

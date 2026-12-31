@@ -371,8 +371,38 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
        AND expires_at_ms > ?
        AND reservation_id != ?`
   );
+  const stmtSumActiveX402Settlements = db.prepare(
+    `SELECT COALESCE(SUM(s.amount_micros), 0) AS total
+     FROM x402_topup_settlements s
+     WHERE s.account_id = ?
+       AND s.status IN ('pending_settlement', 'uncertain')
+       AND NOT EXISTS (
+         SELECT 1 FROM x402_topup_reservations r
+         WHERE r.reservation_id = s.reservation_id
+           AND r.status = 'pending'
+           AND r.expires_at_ms > ?
+       )`
+  );
+  const stmtSumActiveX402SettlementsExcludingReservation = db.prepare(
+    `SELECT COALESCE(SUM(s.amount_micros), 0) AS total
+     FROM x402_topup_settlements s
+     WHERE s.account_id = ?
+       AND s.status IN ('pending_settlement', 'uncertain')
+       AND s.reservation_id != ?
+       AND NOT EXISTS (
+         SELECT 1 FROM x402_topup_reservations r
+         WHERE r.reservation_id = s.reservation_id
+           AND r.status = 'pending'
+           AND r.expires_at_ms > ?
+       )`
+  );
   const stmtGetPaidBalance = db.prepare(
     'SELECT paid_micros FROM account_balances WHERE account_id = ?'
+  );
+  const stmtSumPendingPaidReservations = db.prepare(
+    `SELECT COALESCE(SUM(paid_debited_micros), 0) AS total
+     FROM billing_reservations
+     WHERE account_id = ? AND status = 'pending' AND expires_at_ms > ?`
   );
   const stmtInsertCheckoutReservation = db.prepare(
     `INSERT INTO stripe_checkout_sessions
@@ -463,7 +493,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
           }
         ).total
       : (stmtSumOpenCheckouts.get(accountId, nowMs) as { total: number }).total;
-    const openX402TopupLoadsMicros = excludeX402ReservationId
+    const openX402ReservationsMicros = excludeX402ReservationId
       ? (
           stmtSumOpenX402TopupsExcludingReservation.get(
             accountId,
@@ -472,14 +502,27 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
           ) as { total: number }
         ).total
       : (stmtSumOpenX402Topups.get(accountId, nowMs) as { total: number }).total;
+    const activeX402SettlementsMicros = excludeX402ReservationId
+      ? (
+          stmtSumActiveX402SettlementsExcludingReservation.get(
+            accountId,
+            excludeX402ReservationId,
+            nowMs
+          ) as { total: number }
+        ).total
+      : (stmtSumActiveX402Settlements.get(accountId, nowMs) as { total: number }).total;
+    const openX402TopupLoadsMicros = openX402ReservationsMicros + activeX402SettlementsMicros;
     const openLoadsMicros = openCheckoutLoadsMicros + openX402TopupLoadsMicros;
     const balRow = stmtGetPaidBalance.get(accountId) as { paid_micros: number } | undefined;
+    const pendingPaidMicros = (
+      stmtSumPendingPaidReservations.get(accountId, nowMs) as { total: number }
+    ).total;
     return {
       completedLoads24hMicros,
       openCheckoutLoadsMicros,
       openX402TopupLoadsMicros,
       openLoadsMicros,
-      currentPaidMicros: balRow?.paid_micros ?? 0
+      currentPaidMicros: (balRow?.paid_micros ?? 0) + pendingPaidMicros
     };
   }
 
@@ -568,16 +611,14 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
         );
       }
 
-      if (params.kind === 'credit_pack') {
-        const projectedBalanceMicros =
-          currentPaidMicros + openLoadsMicros + params.requestedMicros;
-        if (projectedBalanceMicros > CLOSED_LOOP_MAX_BALANCE_MICROS) {
-          throw new StripeBillingError(
-            'CLOSED_LOOP_BALANCE_CAP_EXCEEDED',
-            409,
-            'Requested credit pack would exceed the $2,000 closed-loop stored-value balance cap'
-          );
-        }
+      const projectedBalanceMicros =
+        currentPaidMicros + openLoadsMicros + params.requestedMicros;
+      if (projectedBalanceMicros > CLOSED_LOOP_MAX_BALANCE_MICROS) {
+        throw new StripeBillingError(
+          'CLOSED_LOOP_BALANCE_CAP_EXCEEDED',
+          409,
+          'Requested load would exceed the $2,000 closed-loop stored-value balance cap'
+        );
       }
 
       const reservationId = `chkres_${randomBytes(16).toString('hex')}`;
@@ -817,7 +858,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
   }
 
   function getActiveSubscription(accountId: string): ActiveSubscriptionInfo | null {
-    if (!isStripeBillingActive(config)) return null;
+    if (!isStripeBillingActive(config) || config.stripePriceOverage.length === 0) return null;
     if (typeof accountId !== 'string' || !ACCOUNT_ID_RE.test(accountId)) return null;
     const row = stmtGetActiveSub.get(accountId) as ActiveSubscriptionInfo | undefined;
     return row ?? null;
@@ -937,23 +978,29 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     }
   }
 
-  async function flushPendingOverageEvents(optsFlush: { limit?: number; nowMs?: number } = {}) {
+  async function flushPendingOverageEvents(
+    optsFlush: { limit?: number; nowMs?: number; shouldStop?: () => boolean } = {}
+  ) {
     const limit =
       typeof optsFlush.limit === 'number' && Number.isSafeInteger(optsFlush.limit) && optsFlush.limit > 0
         ? Math.min(200, optsFlush.limit)
         : 50;
     const rows = stmtListPendingOverages.all(limit) as OverageEventRow[];
+    let processed = 0;
     let reported = 0;
     let failed = 0;
     for (let i = 0; i < rows.length; i += 1) {
+      if (optsFlush.shouldStop?.()) break;
       if (i > 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
+        if (optsFlush.shouldStop?.()) break;
       }
       const res = await reportOverageEvent(rows[i].run_id, optsFlush.nowMs);
+      processed += 1;
       if (res.reported) reported += 1;
       else failed += 1;
     }
-    return { processed: rows.length, reported, failed };
+    return { processed, reported, failed };
   }
 
   function startOverageRetryScheduler(intervalMs: number): { stop: () => Promise<void> } | null {
@@ -962,7 +1009,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     let inFlight: Promise<unknown> | null = null;
     const tick = () => {
       if (stopped || inFlight) return;
-      inFlight = flushPendingOverageEvents({ limit: 50 })
+      inFlight = flushPendingOverageEvents({ limit: 50, shouldStop: () => stopped })
         .catch(() => {})
         .finally(() => {
           inFlight = null;

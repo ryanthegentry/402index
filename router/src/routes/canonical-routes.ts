@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
+import { computeSpreadPriceMicros, satsToMicrosCeil } from '../billing/pricing.js';
 import { formatSqliteUtc } from '../db.js';
 import { fetchCandidates, isLocusProxyHost, type Candidate } from '../quote.js';
 import { usdToMicros } from '../spend-caps.js';
@@ -838,6 +839,45 @@ export type CanonicalRoutePlanResult =
   | CanonicalRoutePlan
   | { ok: false; status: number; code: string; error: string };
 
+function computeCatalogReserveFloorMicros(
+  ranked: Candidate[],
+  maxPriceUsd: number,
+  btcUsd: number,
+  spreadBps: number
+): number {
+  const maxPriceMicros = usdToMicros(maxPriceUsd);
+  let maxCatalogMicros = 0;
+  const inspectCandidate = (c: Candidate) => {
+    let baseMicros = 0;
+    if (typeof c.priceUsd === 'number' && Number.isFinite(c.priceUsd) && c.priceUsd > 0) {
+      baseMicros = usdToMicros(c.priceUsd, { allowZero: true });
+    } else if (
+      typeof c.priceSats === 'number' &&
+      Number.isSafeInteger(c.priceSats) &&
+      c.priceSats > 0 &&
+      btcUsd > 0
+    ) {
+      baseMicros = satsToMicrosCeil(c.priceSats, btcUsd);
+    }
+    if (baseMicros > 0) {
+      const withSpread = computeSpreadPriceMicros(baseMicros, spreadBps);
+      if (withSpread > maxCatalogMicros) maxCatalogMicros = withSpread;
+    }
+  };
+  for (const c of ranked) {
+    inspectCandidate(c);
+    if (Array.isArray(c.fallbacks)) {
+      for (const fb of c.fallbacks) {
+        inspectCandidate(fb);
+      }
+    }
+  }
+  if (maxCatalogMicros > 0) {
+    return Math.min(maxCatalogMicros, maxPriceMicros);
+  }
+  return Math.min(maxPriceMicros, usdToMicros(DEFAULT_CANONICAL_MAX_PRICE_USD));
+}
+
 export async function planCanonicalRoute(
   slug: CanonicalRouteSlug,
   rawBody: unknown,
@@ -992,6 +1032,12 @@ export async function planCanonicalRoute(
       maxPriceUsd,
       candidatesOverride: ranked,
       resolveCandidateRequest,
+      reserveFloorMicros: computeCatalogReserveFloorMicros(
+        ranked,
+        maxPriceUsd,
+        btcUsd,
+        ctx.deps.config.spreadBps
+      ),
       normalizeResponse: (rawText) => normalizeWebSearchResponse(rawText, query)
     };
   }
@@ -1071,6 +1117,12 @@ export async function planCanonicalRoute(
       maxPriceUsd,
       candidatesOverride: ranked,
       resolveCandidateRequest,
+      reserveFloorMicros: computeCatalogReserveFloorMicros(
+        ranked,
+        maxPriceUsd,
+        btcUsd,
+        ctx.deps.config.spreadBps
+      ),
       normalizeResponse: (rawText) => normalizeWebScrapeResponse(rawText, url)
     };
   }

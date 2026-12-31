@@ -107,6 +107,10 @@ export interface RouterConfig {
   indexApiBase: string;
   // Optional Redis URL for multi-replica SpendCapStore (default '' -> SQLite)
   redisUrl: string;
+  // Optional commercial Open-Meteo API key (omits Open-Meteo wrappers when empty)
+  openMeteoCommercialApiKey: string;
+  // Per-job absorbed USD COGS loss ceiling across failover hops (default 1.0, range 0..2000)
+  maxFailoverLossUsd: number;
   // Rolling-24h per-principal refund-abuse count cap (default 10)
   maxDailyRefundCount: number;
   // Rolling-24h per-principal refund-abuse USD cap (default 25, max 2000)
@@ -169,6 +173,9 @@ const DEFAULT_MAX_DAILY_REFUND_COUNT = 10;
 const DEFAULT_MAX_DAILY_REFUND_USD = 25;
 const DEFAULT_RESERVATION_TTL_MS = 300_000;
 const MAX_DAILY_REFUND_USD_CEILING = 2000;
+export const DEFAULT_MAX_FAILOVER_LOSS_USD = 1.0;
+export const MAX_FAILOVER_LOSS_USD_CEILING = 2000;
+export const DEFAULT_STRIPE_OVERAGE_RETRY_INTERVAL_MS = 60_000;
 const MAX_RESERVATION_TTL_MS = 86_400_000;
 export const DEFAULT_PRIVY_SIGNER_TIMEOUT_MS = 20_000;
 export const MAX_PRIVY_SIGNER_TIMEOUT_MS = 120_000;
@@ -297,6 +304,21 @@ function parseStrictPositiveUsd(
   const n = Number(trimmed);
   if (!Number.isFinite(n) || n <= 0 || n > maxValue) {
     throw new Error(`${envName} must be a positive finite number <= ${maxValue}`);
+  }
+  return n;
+}
+
+function parseNonNegativeUsdRange(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: number,
+  maxValue: number
+): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > maxValue) {
+    throw new Error(`${envName} must be a finite number between 0 and ${maxValue}`);
   }
   return n;
 }
@@ -449,12 +471,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   const stripePriceOverage = (env.STRIPE_PRICE_OVERAGE ?? '').trim();
   const stripeOverageMeterEventName =
     (env.STRIPE_OVERAGE_METER_EVENT_NAME ?? '').trim() || DEFAULT_STRIPE_OVERAGE_METER_EVENT_NAME;
+  const stripeBillingActive = stripeLiveBillingEnabled || stripeTestBillingEnabled;
+  const defaultOverageRetryIntervalMs =
+    stripeBillingActive && stripePriceOverage.length > 0
+      ? DEFAULT_STRIPE_OVERAGE_RETRY_INTERVAL_MS
+      : 0;
   const stripeOverageRetryIntervalMs = parseStrictIntRange(
     env.STRIPE_OVERAGE_RETRY_INTERVAL_MS,
     'STRIPE_OVERAGE_RETRY_INTERVAL_MS',
-    0,
+    defaultOverageRetryIntervalMs,
     0,
     86_400_000
+  );
+  const openMeteoCommercialApiKey = (env.OPEN_METEO_COMMERCIAL_API_KEY ?? '').trim();
+  const maxFailoverLossUsd = parseNonNegativeUsdRange(
+    env.ROUTER_MAX_FAILOVER_LOSS_USD,
+    'ROUTER_MAX_FAILOVER_LOSS_USD',
+    DEFAULT_MAX_FAILOVER_LOSS_USD,
+    MAX_FAILOVER_LOSS_USD_CEILING
   );
   const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
   const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
@@ -502,6 +536,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     internalSecret: env.ROUTER_INTERNAL_SECRET || '',
     indexApiBase: parseIndexApiBase(env.ROUTER_INDEX_API_BASE),
     redisUrl: parseRedisUrl(env.REDIS_URL),
+    openMeteoCommercialApiKey,
+    maxFailoverLossUsd,
     maxDailyRefundCount: parseStrictPositiveInt(
       env.ROUTER_MAX_DAILY_REFUND_COUNT,
       'ROUTER_MAX_DAILY_REFUND_COUNT',

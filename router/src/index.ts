@@ -24,6 +24,7 @@ import {
   assertStripeBootSafety,
   createStripePlansService,
   isLiveStripeKey,
+  isStripeBillingActive,
   StripeBillingError,
   type StripeBillingLike,
   type StripePlansService
@@ -115,6 +116,7 @@ export interface RouterOverrides {
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   x402TopupRateLimit?: X402TopupRateLimitConfig;
   restV1RateLimit?: RestV1RateLimitConfig;
+  idempotencyInFlightLeaseMs?: number;
   mcpRateLimit?: RestV1RateLimitConfig;
   mcpDiscoverTimeoutMs?: number;
   vendorRegistry?: VendorRegistry;
@@ -242,7 +244,11 @@ export function createRouterApp(
         ? new RedisSpendCapStore(createRedisClient(config.redisUrl), spendCapStoreConfig)
         : new SqliteSpendCapStore(routerDb, spendCapStoreConfig));
 
-  const vendorRegistry = overrides.vendorRegistry ?? createDefaultZeroCogsRegistry();
+  const vendorRegistry =
+    overrides.vendorRegistry ??
+    createDefaultZeroCogsRegistry({
+      openMeteoCommercialApiKey: config.openMeteoCommercialApiKey
+    });
 
   const stripePlans = createStripePlansService(routerDb, {
     config,
@@ -252,6 +258,8 @@ export function createRouterApp(
     nowMs: overrides.nowMs
   });
   const overageRetryScheduler =
+    isStripeBillingActive(config) &&
+    config.stripePriceOverage.length > 0 &&
     config.stripeOverageRetryIntervalMs > 0
       ? stripePlans.startOverageRetryScheduler(config.stripeOverageRetryIntervalMs)
       : null;
@@ -280,6 +288,7 @@ export function createRouterApp(
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry,
       vendorKeys: config.vendorKeys,
+      openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs
@@ -310,6 +319,7 @@ export function createRouterApp(
     createSaasResellerRoute({
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
+      openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs
@@ -1675,6 +1685,7 @@ export function createRouterApp(
       vendorRegistry,
       saasResellerRoute,
       rateLimit: overrides.restV1RateLimit,
+      idempotencyInFlightLeaseMs: overrides.idempotencyInFlightLeaseMs,
       nowMs: overrides.nowMs
     })
   );
