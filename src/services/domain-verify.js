@@ -266,22 +266,27 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
       }
     }
 
-    // Flag already-active, non-deleted, unflagged services without overwriting approval_reason
+    // Flag already-active, non-deleted services and clear stale template flags without overwriting approval_reason
     stmt('flagVerifiedActiveServices',
       `UPDATE services
-       SET domain_verified = 1, updated_at = datetime('now')
+       SET domain_verified = 1,
+           is_template = 0,
+           janitor_flagged_template = 0,
+           updated_at = datetime('now')
        WHERE hostname = ?
          AND (status = 'active' OR status IS NULL)
          AND (provider_deleted = 0 OR provider_deleted IS NULL)
-         AND (domain_verified = 0 OR domain_verified IS NULL)`
+         AND (domain_verified = 0 OR domain_verified IS NULL OR COALESCE(is_template, 0) = 1 OR COALESCE(janitor_flagged_template, 0) = 1)`
     ).run(normalizedDomain)
 
-    // Retroactively approve pending, non-deleted services with domain_verified = 1 directly
+    // Retroactively approve pending, non-deleted services with domain_verified = 1 and clear template flags
     const retroApproved = stmt('retroApprovePendingServices',
       `UPDATE services
        SET status = 'active',
            approval_reason = 'domain-verified',
            domain_verified = 1,
+           is_template = 0,
+           janitor_flagged_template = 0,
            updated_at = datetime('now')
        WHERE status = 'pending'
          AND (provider_deleted = 0 OR provider_deleted IS NULL)

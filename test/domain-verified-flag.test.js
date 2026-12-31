@@ -38,15 +38,18 @@ function seedService({
   domain_verified = 0,
   provider_deleted = 0,
   approval_reason = null,
+  is_template = 0,
+  janitor_flagged_template = 0,
   updated_at = STALE_TS,
 }) {
   const id = randomUUID()
   db.prepare(`
     INSERT INTO services (
       id, name, url, protocol, source, status, hostname,
-      domain_verified, provider_deleted, approval_reason, updated_at
+      domain_verified, provider_deleted, approval_reason,
+      is_template, janitor_flagged_template, updated_at
     )
-    VALUES (?, ?, ?, 'x402', 'manual', ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, 'x402', 'manual', ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     `Service ${path}`,
@@ -56,6 +59,8 @@ function seedService({
     domain_verified,
     provider_deleted,
     approval_reason,
+    is_template,
+    janitor_flagged_template,
     updated_at,
   )
   return id
@@ -63,7 +68,7 @@ function seedService({
 
 function getService(id) {
   return db.prepare(
-    'SELECT status, domain_verified, provider_deleted, approval_reason, updated_at FROM services WHERE id = ?'
+    'SELECT status, domain_verified, provider_deleted, approval_reason, is_template, janitor_flagged_template, updated_at FROM services WHERE id = ?'
   ).get(id)
 }
 
@@ -394,5 +399,147 @@ describe('verifyClaim() atomic domain_verified updates and race protection (#300
       const claim = db.prepare('SELECT * FROM domain_claims WHERE domain = ?').get(host)
       assert.equal(claim, undefined)
     })
+  })
+
+  it('clears is_template and janitor_flagged_template on active and retro-approved rows without touching clean verified or inactive/deleted/other-host rows (#562)', async () => {
+    const host = `${TEST_PREFIX}-tpl-${randomUUID().slice(0, 8)}.example.com`
+    const otherHost = `${TEST_PREFIX}-tpl-other-${randomUUID().slice(0, 8)}.example.com`
+    const { hash } = seedPendingClaim(host)
+
+    // Active unverified row with both template flags set
+    const idActiveUnverified = seedService({
+      hostname: host,
+      path: '/active-unverified',
+      status: 'active',
+      domain_verified: 0,
+      is_template: 1,
+      janitor_flagged_template: 1,
+    })
+
+    // Already-verified active row with is_template=1 only
+    const idVerifiedTemplate = seedService({
+      hostname: host,
+      path: '/verified-template',
+      status: 'active',
+      domain_verified: 1,
+      is_template: 1,
+      janitor_flagged_template: 0,
+    })
+
+    // Already-verified active row with janitor_flagged_template=1 only
+    const idVerifiedJanitor = seedService({
+      hostname: host,
+      path: '/verified-janitor',
+      status: 'active',
+      domain_verified: 1,
+      is_template: 0,
+      janitor_flagged_template: 1,
+    })
+
+    // Already-verified clean row — updated_at MUST NOT change
+    const idVerifiedClean = seedService({
+      hostname: host,
+      path: '/verified-clean',
+      status: 'active',
+      domain_verified: 1,
+      is_template: 0,
+      janitor_flagged_template: 0,
+    })
+
+    // Pending row with both template flags set — retroactively approved + cleared
+    const idPendingTemplate = seedService({
+      hostname: host,
+      path: '/pending-template',
+      status: 'pending',
+      domain_verified: 0,
+      is_template: 1,
+      janitor_flagged_template: 1,
+    })
+
+    // Rows that MUST remain completely untouched
+    const idSoftDeleted = seedService({
+      hostname: host,
+      path: '/soft-deleted',
+      status: 'active',
+      provider_deleted: 1,
+      domain_verified: 0,
+      is_template: 1,
+      janitor_flagged_template: 1,
+    })
+    const idRejected = seedService({
+      hostname: host,
+      path: '/rejected',
+      status: 'rejected',
+      domain_verified: 0,
+      is_template: 1,
+      janitor_flagged_template: 1,
+    })
+    const idRetired = seedService({
+      hostname: host,
+      path: '/retired',
+      status: 'retired',
+      domain_verified: 0,
+      is_template: 1,
+      janitor_flagged_template: 1,
+    })
+    const idOtherHost = seedService({
+      hostname: otherHost,
+      path: '/other-host',
+      status: 'active',
+      domain_verified: 0,
+      is_template: 1,
+      janitor_flagged_template: 1,
+    })
+
+    const result = await verifyClaim(host, {
+      fetchFn: async () => ({
+        status: 200,
+        headers: new Map(),
+        text: async () => `${hash}\n`,
+      }),
+    })
+
+    assert.equal(result.status, 200)
+    assert.equal(result.data.retroactively_approved, 1)
+    assert.equal(result.data.services_count, 5)
+
+    for (const [label, id] of [
+      ['active unverified', idActiveUnverified],
+      ['already verified with is_template=1', idVerifiedTemplate],
+      ['already verified with janitor_flagged_template=1', idVerifiedJanitor],
+    ]) {
+      const row = getService(id)
+      assert.equal(row.domain_verified, 1, `${label}: domain_verified=1`)
+      assert.equal(row.is_template, 0, `${label}: is_template cleared to 0`)
+      assert.equal(row.janitor_flagged_template, 0, `${label}: janitor_flagged_template cleared to 0`)
+      assert.notEqual(row.updated_at, STALE_TS, `${label}: updated_at refreshed`)
+    }
+
+    const rowClean = getService(idVerifiedClean)
+    assert.equal(rowClean.domain_verified, 1)
+    assert.equal(rowClean.is_template, 0)
+    assert.equal(rowClean.janitor_flagged_template, 0)
+    assert.equal(rowClean.updated_at, STALE_TS, 'already-verified clean row must keep updated_at unchanged')
+
+    const rowPending = getService(idPendingTemplate)
+    assert.equal(rowPending.status, 'active')
+    assert.equal(rowPending.approval_reason, 'domain-verified')
+    assert.equal(rowPending.domain_verified, 1)
+    assert.equal(rowPending.is_template, 0)
+    assert.equal(rowPending.janitor_flagged_template, 0)
+    assert.notEqual(rowPending.updated_at, STALE_TS)
+
+    for (const [label, id] of [
+      ['soft-deleted', idSoftDeleted],
+      ['rejected', idRejected],
+      ['retired', idRetired],
+      ['other-host', idOtherHost],
+    ]) {
+      const row = getService(id)
+      assert.equal(row.domain_verified, 0, `${label}: domain_verified untouched`)
+      assert.equal(row.is_template, 1, `${label}: is_template untouched`)
+      assert.equal(row.janitor_flagged_template, 1, `${label}: janitor_flagged_template untouched`)
+      assert.equal(row.updated_at, STALE_TS, `${label}: updated_at untouched`)
+    }
   })
 })
