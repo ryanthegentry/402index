@@ -65,6 +65,21 @@ export interface CreditAccountParams {
   bucket: LedgerBucket;
   amountMicros: number;
   refId: string;
+  nowMs?: number;
+}
+
+export interface RecordOverageMeterEntriesParams {
+  accountId: string;
+  amountMicros: number;
+  refId: string;
+  nowMs?: number;
+}
+
+export interface RecordOverageMeterEntriesResult {
+  accountId: string;
+  refId: string;
+  amountMicros: number;
+  idempotent: boolean;
 }
 
 export interface CreditAccountResult {
@@ -267,8 +282,8 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
     'SELECT entry_id, account_id, kind, bucket, amount_micros, ref_id FROM billing_ledger_entries WHERE ref_id = ?'
   );
   const stmtInsertEntry = db.prepare(
-    `INSERT INTO billing_ledger_entries (account_id, kind, bucket, amount_micros, ref_id)
-     VALUES (?, ?, ?, ?, ?)`
+    `INSERT INTO billing_ledger_entries (account_id, kind, bucket, amount_micros, ref_id, created_at_ms)
+     VALUES (?, ?, ?, ?, ?, ?)`
   );
   const stmtGetReservation = db.prepare('SELECT * FROM billing_reservations WHERE ref_id = ?');
   const stmtInsertReservation = db.prepare(
@@ -347,7 +362,8 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
   function restoreReservationBucketsInTx(
     row: ReservationRow,
     kind: 'release',
-    refId: string
+    refId: string,
+    nowMs: number
   ): void {
     const bal = stmtGetBalance.get(row.account_id) as AccountBalanceRow | undefined;
     if (!bal) {
@@ -365,20 +381,20 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
     stmtUpdateBalances.run(nextPaid, nextTrialPaid, nextTrialZero, row.account_id);
 
     if (row.paid_debited_micros > 0) {
-      stmtInsertEntry.run(row.account_id, kind, 'paid', row.paid_debited_micros, refId);
+      stmtInsertEntry.run(row.account_id, kind, 'paid', row.paid_debited_micros, refId, nowMs);
     }
     if (row.trial_paid_debited_micros > 0) {
-      stmtInsertEntry.run(row.account_id, kind, 'paid_trial', row.trial_paid_debited_micros, refId);
+      stmtInsertEntry.run(row.account_id, kind, 'paid_trial', row.trial_paid_debited_micros, refId, nowMs);
     }
     if (row.trial_zero_cogs_debited_micros > 0) {
-      stmtInsertEntry.run(row.account_id, kind, 'zero_cogs_trial', row.trial_zero_cogs_debited_micros, refId);
+      stmtInsertEntry.run(row.account_id, kind, 'zero_cogs_trial', row.trial_zero_cogs_debited_micros, refId, nowMs);
     }
   }
 
   function expireSingleReservationInTx(row: ReservationRow, nowMs: number): boolean {
     const res = stmtMarkExpired.run(nowMs, row.ref_id);
     if (res.changes !== 1) return false;
-    restoreReservationBucketsInTx(row, 'release', row.ref_id);
+    restoreReservationBucketsInTx(row, 'release', row.ref_id, nowMs);
     return true;
   }
 
@@ -472,76 +488,125 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
     return updated ? toAccountBalance(updated) : null;
   });
 
+  function creditAccountInTx(
+    accountId: string,
+    kind: CreditKind,
+    bucket: LedgerBucket,
+    amountMicros: number,
+    refId: string,
+    nowMs: number
+  ): CreditAccountResult {
+    const existingEntries = stmtEntriesByRef.all(refId) as LedgerEntryRow[];
+    if (existingEntries.length > 0) {
+      if (
+        existingEntries.length === 1 &&
+        existingEntries[0].account_id === accountId &&
+        existingEntries[0].kind === kind &&
+        existingEntries[0].bucket === bucket &&
+        existingEntries[0].amount_micros === amountMicros
+      ) {
+        const balRow = stmtGetBalance.get(accountId) as AccountBalanceRow | undefined;
+        if (!balRow) {
+          throw new LedgerError('ACCOUNT_NOT_FOUND', `account "${accountId}" missing for existing credit`);
+        }
+        return {
+          accountId,
+          refId,
+          kind,
+          bucket,
+          amountMicros,
+          idempotent: true,
+          balance: toAccountBalance(balRow)
+        };
+      }
+      throw new LedgerError('IDEMPOTENCY_CONFLICT', `refId "${refId}" already used with different ledger attributes`);
+    }
+
+    stmtEnsureAccount.run(accountId);
+    const bal = stmtGetBalance.get(accountId) as AccountBalanceRow;
+
+    let nextPaid = bal.paid_micros;
+    let nextTrialPaid = bal.trial_paid_micros;
+    let nextTrialZero = bal.trial_zero_cogs_micros;
+
+    if (bucket === 'paid') {
+      nextPaid = safeAdd(bal.paid_micros, amountMicros, 'credit paid_micros');
+    } else if (bucket === 'paid_trial') {
+      nextTrialPaid = safeAdd(bal.trial_paid_micros, amountMicros, 'credit trial_paid_micros');
+    } else {
+      nextTrialZero = safeAdd(bal.trial_zero_cogs_micros, amountMicros, 'credit trial_zero_cogs_micros');
+    }
+
+    const totalMicros = safeAdd(nextPaid, safeAdd(nextTrialPaid, nextTrialZero, 'credit total'), 'credit total');
+
+    stmtInsertEntry.run(accountId, kind, bucket, amountMicros, refId, nowMs);
+    stmtUpdateBalances.run(nextPaid, nextTrialPaid, nextTrialZero, accountId);
+
+    return {
+      accountId,
+      refId,
+      kind,
+      bucket,
+      amountMicros,
+      idempotent: false,
+      balance: {
+        accountId,
+        paidMicros: nextPaid,
+        trialPaidMicros: nextTrialPaid,
+        trialZeroCogsMicros: nextTrialZero,
+        totalMicros
+      }
+    };
+  }
+
   const creditAccountTxn = db.transaction(
     (
       accountId: string,
       kind: CreditKind,
       bucket: LedgerBucket,
       amountMicros: number,
-      refId: string
-    ): CreditAccountResult => {
-      const existingEntries = stmtEntriesByRef.all(refId) as LedgerEntryRow[];
-      if (existingEntries.length > 0) {
-        if (
-          existingEntries.length === 1 &&
-          existingEntries[0].account_id === accountId &&
-          existingEntries[0].kind === kind &&
-          existingEntries[0].bucket === bucket &&
-          existingEntries[0].amount_micros === amountMicros
-        ) {
-          const balRow = stmtGetBalance.get(accountId) as AccountBalanceRow | undefined;
-          if (!balRow) {
-            throw new LedgerError('ACCOUNT_NOT_FOUND', `account "${accountId}" missing for existing credit`);
-          }
-          return {
-            accountId,
-            refId,
-            kind,
-            bucket,
-            amountMicros,
-            idempotent: true,
-            balance: toAccountBalance(balRow)
-          };
-        }
-        throw new LedgerError('IDEMPOTENCY_CONFLICT', `refId "${refId}" already used with different ledger attributes`);
+      refId: string,
+      nowMs: number
+    ): CreditAccountResult => creditAccountInTx(accountId, kind, bucket, amountMicros, refId, nowMs)
+  );
+
+  function recordOverageMeterEntriesInTx(
+    accountId: string,
+    amountMicros: number,
+    refId: string,
+    nowMs: number
+  ): RecordOverageMeterEntriesResult {
+    const existingEntries = stmtEntriesByRef.all(refId) as LedgerEntryRow[];
+    if (existingEntries.length > 0) {
+      const hasMeter = existingEntries.some(
+        (e) =>
+          e.account_id === accountId &&
+          e.kind === 'overage_meter' &&
+          e.bucket === 'paid' &&
+          e.amount_micros === amountMicros
+      );
+      const hasCommit = existingEntries.some(
+        (e) =>
+          e.account_id === accountId &&
+          e.kind === 'commit' &&
+          e.bucket === 'paid' &&
+          e.amount_micros === -amountMicros
+      );
+      if (existingEntries.length === 2 && hasMeter && hasCommit) {
+        return { accountId, refId, amountMicros, idempotent: true };
       }
-
-      stmtEnsureAccount.run(accountId);
-      const bal = stmtGetBalance.get(accountId) as AccountBalanceRow;
-
-      let nextPaid = bal.paid_micros;
-      let nextTrialPaid = bal.trial_paid_micros;
-      let nextTrialZero = bal.trial_zero_cogs_micros;
-
-      if (bucket === 'paid') {
-        nextPaid = safeAdd(bal.paid_micros, amountMicros, 'credit paid_micros');
-      } else if (bucket === 'paid_trial') {
-        nextTrialPaid = safeAdd(bal.trial_paid_micros, amountMicros, 'credit trial_paid_micros');
-      } else {
-        nextTrialZero = safeAdd(bal.trial_zero_cogs_micros, amountMicros, 'credit trial_zero_cogs_micros');
-      }
-
-      const totalMicros = safeAdd(nextPaid, safeAdd(nextTrialPaid, nextTrialZero, 'credit total'), 'credit total');
-
-      stmtInsertEntry.run(accountId, kind, bucket, amountMicros, refId);
-      stmtUpdateBalances.run(nextPaid, nextTrialPaid, nextTrialZero, accountId);
-
-      return {
-        accountId,
-        refId,
-        kind,
-        bucket,
-        amountMicros,
-        idempotent: false,
-        balance: {
-          accountId,
-          paidMicros: nextPaid,
-          trialPaidMicros: nextTrialPaid,
-          trialZeroCogsMicros: nextTrialZero,
-          totalMicros
-        }
-      };
+      throw new LedgerError('IDEMPOTENCY_CONFLICT', `refId "${refId}" already used with different overage attributes`);
     }
+
+    stmtEnsureAccount.run(accountId);
+    stmtInsertEntry.run(accountId, 'overage_meter', 'paid', amountMicros, refId, nowMs);
+    stmtInsertEntry.run(accountId, 'commit', 'paid', -amountMicros, refId, nowMs);
+    return { accountId, refId, amountMicros, idempotent: false };
+  }
+
+  const recordOverageMeterEntriesTxn = db.transaction(
+    (accountId: string, amountMicros: number, refId: string, nowMs: number): RecordOverageMeterEntriesResult =>
+      recordOverageMeterEntriesInTx(accountId, amountMicros, refId, nowMs)
   );
 
   const reserveFundsTxn = db.transaction(
@@ -682,13 +747,13 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
       stmtUpdateBalances.run(nextPaid, nextTrialPaid, nextTrialZero, accountId);
 
       if (trialZeroDebited > 0) {
-        stmtInsertEntry.run(accountId, 'reserve', 'zero_cogs_trial', -trialZeroDebited, refId);
+        stmtInsertEntry.run(accountId, 'reserve', 'zero_cogs_trial', -trialZeroDebited, refId, nowMs);
       }
       if (trialPaidDebited > 0) {
-        stmtInsertEntry.run(accountId, 'reserve', 'paid_trial', -trialPaidDebited, refId);
+        stmtInsertEntry.run(accountId, 'reserve', 'paid_trial', -trialPaidDebited, refId, nowMs);
       }
       if (paidDebited > 0) {
-        stmtInsertEntry.run(accountId, 'reserve', 'paid', -paidDebited, refId);
+        stmtInsertEntry.run(accountId, 'reserve', 'paid', -paidDebited, refId, nowMs);
       }
 
       return {
@@ -843,16 +908,16 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
             : row.trial_paid_debited_micros > 0
               ? 'paid_trial'
               : 'paid';
-        stmtInsertEntry.run(row.account_id, 'commit', firstDebitedBucket, 0, refId);
+        stmtInsertEntry.run(row.account_id, 'commit', firstDebitedBucket, 0, refId, nowMs);
       } else {
         if (paidRefund > 0) {
-          stmtInsertEntry.run(row.account_id, 'commit', 'paid', paidRefund, refId);
+          stmtInsertEntry.run(row.account_id, 'commit', 'paid', paidRefund, refId, nowMs);
         }
         if (trialPaidRefund > 0) {
-          stmtInsertEntry.run(row.account_id, 'commit', 'paid_trial', trialPaidRefund, refId);
+          stmtInsertEntry.run(row.account_id, 'commit', 'paid_trial', trialPaidRefund, refId, nowMs);
         }
         if (trialZeroRefund > 0) {
-          stmtInsertEntry.run(row.account_id, 'commit', 'zero_cogs_trial', trialZeroRefund, refId);
+          stmtInsertEntry.run(row.account_id, 'commit', 'zero_cogs_trial', trialZeroRefund, refId, nowMs);
         }
       }
 
@@ -890,7 +955,7 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
       }
 
       stmtMarkReleased.run(nowMs, refId);
-      restoreReservationBucketsInTx(row, 'release', refId);
+      restoreReservationBucketsInTx(row, 'release', refId, nowMs);
       return {
         refId,
         released: true,
@@ -912,17 +977,53 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
       return getBalanceTxn.immediate(validAccount, nowMs);
     },
 
-    creditAccount(params: CreditAccountParams): CreditAccountResult {
+    creditAccountInTx(params: CreditAccountParams): CreditAccountResult {
       const accountId = validateNonEmptyString(params.accountId, 'accountId');
       const refId = validateNonEmptyString(params.refId, 'refId');
       const amountMicros = validatePositiveSafeInt(params.amountMicros, 'amountMicros');
+      const nowMs = resolveNowMs(params.nowMs);
       if (!VALID_CREDIT_KINDS.has(params.kind)) {
         throw new LedgerError('INVALID_AMOUNT', `invalid credit kind "${String(params.kind)}"`);
       }
       if (!VALID_BUCKETS.has(params.bucket)) {
         throw new LedgerError('INVALID_AMOUNT', `invalid bucket "${String(params.bucket)}"`);
       }
-      return creditAccountTxn.immediate(accountId, params.kind, params.bucket, amountMicros, refId);
+      return creditAccountInTx(accountId, params.kind, params.bucket, amountMicros, refId, nowMs);
+    },
+
+    creditAccount(params: CreditAccountParams): CreditAccountResult {
+      const accountId = validateNonEmptyString(params.accountId, 'accountId');
+      const refId = validateNonEmptyString(params.refId, 'refId');
+      const amountMicros = validatePositiveSafeInt(params.amountMicros, 'amountMicros');
+      const nowMs = resolveNowMs(params.nowMs);
+      if (!VALID_CREDIT_KINDS.has(params.kind)) {
+        throw new LedgerError('INVALID_AMOUNT', `invalid credit kind "${String(params.kind)}"`);
+      }
+      if (!VALID_BUCKETS.has(params.bucket)) {
+        throw new LedgerError('INVALID_AMOUNT', `invalid bucket "${String(params.bucket)}"`);
+      }
+      return creditAccountTxn.immediate(accountId, params.kind, params.bucket, amountMicros, refId, nowMs);
+    },
+
+    recordOverageMeterEntriesInTx(params: RecordOverageMeterEntriesParams): RecordOverageMeterEntriesResult {
+      const accountId = validateNonEmptyString(params.accountId, 'accountId');
+      const refId = validateNonEmptyString(params.refId, 'refId');
+      const amountMicros = validatePositiveSafeInt(params.amountMicros, 'amountMicros');
+      const nowMs = resolveNowMs(params.nowMs);
+      return recordOverageMeterEntriesInTx(accountId, amountMicros, refId, nowMs);
+    },
+
+    recordOverageMeterEntries(params: RecordOverageMeterEntriesParams): RecordOverageMeterEntriesResult {
+      const accountId = validateNonEmptyString(params.accountId, 'accountId');
+      const refId = validateNonEmptyString(params.refId, 'refId');
+      const amountMicros = validatePositiveSafeInt(params.amountMicros, 'amountMicros');
+      const nowMs = resolveNowMs(params.nowMs);
+      return recordOverageMeterEntriesTxn.immediate(accountId, amountMicros, refId, nowMs);
+    },
+
+    reapAllForAccountInTx(accountId: string, nowMs?: number): void {
+      const validAccount = validateNonEmptyString(accountId, 'accountId');
+      reapAllForAccountInTx(validAccount, resolveNowMs(nowMs));
     },
 
     reapExpiredReservations(nowMs?: number, opts?: ReapExpiredOptions): ReapExpiredResult {

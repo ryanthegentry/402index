@@ -196,7 +196,7 @@ function formatIsoTimestamp(ms) {
   }
 }
 
-function renderTrialAndWaitlistBlock({ account, trial, liveBillingEnabled, csrfToken }) {
+function renderTrialAndWaitlistBlock({ account, trial, billing, liveBillingEnabled, csrfToken }) {
   const parts = []
   const isTrialGranted = trial?.granted === true || account?.trial_granted_at_ms != null
   const grantMethod = trial?.grant_method || account?.trial_grant_method || null
@@ -256,8 +256,79 @@ function renderTrialAndWaitlistBlock({ account, trial, liveBillingEnabled, csrfT
       )
     }
   } else {
+    const sub = billing?.subscription || null
+    const remainingDailyMicros = billing?.remaining_daily_cap_micros ?? 2_000_000_000
+    const subSummary = sub
+      ? `<div class="console-kv" style="margin-top:8px;">
+          <span class="console-kv-label">Subscription</span>
+          <span class="console-kv-val">${escConsoleHtml(sub.plan_id)} (${escConsoleHtml(sub.status)})${sub.current_period_end_ms ? ` · renews ${escConsoleHtml(formatIsoTimestamp(sub.current_period_end_ms))}` : ''}</span>
+        </div>`
+      : `<div class="console-kv" style="margin-top:8px;">
+          <span class="console-kv-label">Subscription</span>
+          <span class="console-kv-val">None (Pay-as-you-go credit packs)</span>
+        </div>`
+
     parts.push(
-      `<p class="console-sub" style="margin-top:12px;">Live USD billing is enabled for this deployment.</p>`
+      `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+        <p class="console-sub" style="margin-bottom:8px;">Live USD billing is enabled for this deployment.</p>
+        ${subSummary}
+        <div class="console-kv">
+          <span class="console-kv-label">Remaining 24h Closed-Loop Cap ($2,000/day)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(remainingDailyMicros))}</span>
+        </div>
+
+        <h3 style="margin-top:14px;">Monthly Plans (with metered overages)</h3>
+        <div class="console-actions-row">
+          <form method="POST" action="/console/billing/checkout" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <input type="hidden" name="kind" value="plan">
+            <input type="hidden" name="item_id" value="starter">
+            <button type="submit" class="console-btn">Starter $25/mo</button>
+          </form>
+          <form method="POST" action="/console/billing/checkout" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <input type="hidden" name="kind" value="plan">
+            <input type="hidden" name="item_id" value="builder">
+            <button type="submit" class="console-btn">Builder $100/mo</button>
+          </form>
+          <form method="POST" action="/console/billing/checkout" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <input type="hidden" name="kind" value="plan">
+            <input type="hidden" name="item_id" value="scale">
+            <button type="submit" class="console-btn">Scale $500/mo</button>
+          </form>
+        </div>
+
+        <h3 style="margin-top:14px;">Closed-Loop Prepaid USD Credit Packs</h3>
+        <p class="console-sub">Prepaid API credits are closed-loop, non-withdrawable, non-transferable, and capped at $2,000/day and $2,000 stored balance.</p>
+        <div class="console-actions-row">
+          <form method="POST" action="/console/billing/checkout" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <input type="hidden" name="kind" value="credit_pack">
+            <input type="hidden" name="item_id" value="pack_10">
+            <button type="submit" class="console-btn console-btn-secondary">Buy $10 Pack</button>
+          </form>
+          <form method="POST" action="/console/billing/checkout" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <input type="hidden" name="kind" value="credit_pack">
+            <input type="hidden" name="item_id" value="pack_25">
+            <button type="submit" class="console-btn console-btn-secondary">Buy $25 Pack</button>
+          </form>
+          <form method="POST" action="/console/billing/checkout" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <input type="hidden" name="kind" value="credit_pack">
+            <input type="hidden" name="item_id" value="pack_100">
+            <button type="submit" class="console-btn console-btn-secondary">Buy $100 Pack</button>
+          </form>
+        </div>
+
+        <div class="console-actions-row" style="margin-top:14px;">
+          <form method="POST" action="/console/billing/portal" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <button type="submit" class="console-btn console-btn-secondary">Manage Billing</button>
+          </form>
+        </div>
+      </div>`
     )
   }
 
@@ -268,6 +339,7 @@ export function consoleDashboardPage({
   account,
   balance,
   trial = null,
+  billing = null,
   liveBillingEnabled = false,
   keys = [],
   history = [],
@@ -278,6 +350,11 @@ export function consoleDashboardPage({
   notice = null,
   error = null,
 }) {
+  const frozenBlock = account?.frozen_at_ms != null
+    ? `<div class="console-alert console-alert-error">
+        <strong>Account Frozen</strong> — Billing and API access are suspended${account.frozen_reason ? `: ${escConsoleHtml(account.frozen_reason)}` : '.'}
+      </div>`
+    : ''
   const errorBlock = error
     ? `<div class="console-alert console-alert-error">${escConsoleHtml(error)}</div>`
     : ''
@@ -371,6 +448,7 @@ export function consoleDashboardPage({
       </div>
     </div>
 
+    ${frozenBlock}
     ${errorBlock}
     ${noticeBlock}
     ${tokenRevealBlock}
@@ -410,7 +488,7 @@ export function consoleDashboardPage({
           <span class="console-kv-label">Zero-COGS Trial (Track 1 public wrappers)</span>
           <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.trial_zero_cogs_micros ?? 0))}</span>
         </div>
-        ${renderTrialAndWaitlistBlock({ account, trial, liveBillingEnabled, csrfToken })}
+        ${renderTrialAndWaitlistBlock({ account, trial, billing, liveBillingEnabled, csrfToken })}
       </section>
     </div>
 

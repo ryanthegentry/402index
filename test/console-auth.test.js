@@ -69,6 +69,8 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
   const balancesByAcct = new Map()
   const requests = []
   let stripeLiveBillingEnabled = false
+  let checkoutUrlOverride = null
+  let portalUrlOverride = null
 
   function makeBalance(accountId) {
     return balancesByAcct.get(accountId) || {
@@ -380,10 +382,51 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
           account,
           balance: makeBalance(account.account_id),
           trial: makeTrialSummary(account),
+          billing: {
+            billing_enabled: stripeLiveBillingEnabled,
+            subscription: account.subscription ?? null,
+            remaining_daily_cap_micros: 2_000_000_000,
+            daily_cap_micros: 2_000_000_000,
+            used_24h_micros: 0,
+            completed_loads_24h_micros: 0,
+            open_checkout_loads_micros: 0,
+            has_stripe_customer: Boolean(account.stripe_customer_id),
+          },
           stripe_live_billing_enabled: stripeLiveBillingEnabled,
           keys,
           history: [],
         })
+      }
+
+      const billingCheckoutMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/billing\/checkout$/.exec(pathname)
+      if (req.method === 'POST' && billingCheckoutMatch) {
+        const account = accountsById.get(billingCheckoutMatch[1])
+        if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
+        if (!stripeLiveBillingEnabled) {
+          return sendJson(res, 403, { ok: false, code: 'BILLING_NOT_LIVE', error: 'Live USD billing is not enabled' })
+        }
+        if (account.frozen_at_ms != null) {
+          return sendJson(res, 403, { ok: false, code: 'ACCOUNT_FROZEN', error: 'Account is frozen' })
+        }
+        const url = checkoutUrlOverride ?? `https://checkout.stripe.com/c/pay/cs_stub_${body.item_id || 'item'}`
+        return sendJson(res, 200, { ok: true, session_id: 'cs_stub_1', url })
+      }
+
+      const billingPortalMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/billing\/portal$/.exec(pathname)
+      if (req.method === 'POST' && billingPortalMatch) {
+        const account = accountsById.get(billingPortalMatch[1])
+        if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
+        if (!stripeLiveBillingEnabled) {
+          return sendJson(res, 403, { ok: false, code: 'BILLING_NOT_LIVE', error: 'Live USD billing is not enabled' })
+        }
+        if (account.frozen_at_ms != null) {
+          return sendJson(res, 403, { ok: false, code: 'ACCOUNT_FROZEN', error: 'Account is frozen' })
+        }
+        if (!account.stripe_customer_id) {
+          return sendJson(res, 404, { ok: false, code: 'NO_STRIPE_CUSTOMER', error: 'No Stripe customer on file' })
+        }
+        const url = portalUrlOverride ?? 'https://billing.stripe.com/p/session/bps_stub_1'
+        return sendJson(res, 200, { ok: true, url })
       }
 
       const trialClaimMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/trial\/claim$/.exec(pathname)
@@ -478,6 +521,12 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
     requests,
     getAccounts: () => Array.from(accountsById.values()),
     setStripeLiveBillingEnabled: (v) => { stripeLiveBillingEnabled = Boolean(v) },
+    setCheckoutUrlOverride: (v) => { checkoutUrlOverride = v },
+    setPortalUrlOverride: (v) => { portalUrlOverride = v },
+    setAccountBillingMeta: (email, patch) => {
+      const acct = accountsByEmail.get(String(email).toLowerCase())
+      if (acct) Object.assign(acct, patch)
+    },
     setAccountIneligible: (email, code, reason) => {
       const acct = accountsByEmail.get(String(email).toLowerCase())
       if (acct) {
@@ -1289,5 +1338,184 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     const bothEnabled = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
     assert.match(bothEnabled, /Live USD billing is enabled/i)
     stubRouter.setStripeLiveBillingEnabled(false)
+  })
+
+  it('WS6-4 /console/billing/checkout & /portal enforce auth, CSRF, dual-flag gating, rate limit, strict Stripe redirect URL allowlist, and escape frozen/subscription UI', async () => {
+    enableConsoleEnv()
+    const { setMagicLinkEmailTransport } = await import('../src/services/console-email.js')
+    const { resetConsoleRateLimits } = await import('../src/routes/console.js')
+    resetConsoleRateLimits()
+
+    const sent = []
+    setMagicLinkEmailTransport(async (msg) => {
+      sent.push(msg)
+      return { ok: true, id: 'email_ws64' }
+    })
+
+    // Unauthenticated POST -> 303 redirect to /console
+    const unauthChk = await fetch(`${baseUrl}/console/billing/checkout`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'kind=credit_pack&item_id=pack_10',
+      redirect: 'manual',
+    })
+    assert.equal(unauthChk.status, 303)
+    assert.equal(unauthChk.headers.get('location'), '/console')
+
+    const unauthPortal = await fetch(`${baseUrl}/console/billing/portal`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: '',
+      redirect: 'manual',
+    })
+    assert.equal(unauthPortal.status, 303)
+    assert.equal(unauthPortal.headers.get('location'), '/console')
+
+    // Sign in via magic link
+    await fetch(`${baseUrl}/console/auth/magic`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'email=ws64-billing@example.com',
+    })
+    const tok = new URL(sent[0].magicUrl).searchParams.get('token')
+    const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(tok)}`,
+      redirect: 'manual',
+    })
+    const sessionCookie = `c402_session=${extractCookies(verifyRes).map.c402_session}`
+
+    // Enable live billing on BOTH services
+    stubRouter.setStripeLiveBillingEnabled(true)
+    stubRouter.setAccountBillingMeta('ws64-billing@example.com', {
+      stripe_customer_id: 'cus_console_1',
+      subscription: { plan_id: 'builder', status: 'active', current_period_end_ms: 1_800_000_000_000 },
+    })
+    process.env.STRIPE_LIVE_BILLING_ENABLED = 'true'
+
+    // GET /console renders plans, packs, portal, notices, and active subscription
+    const dashHtml = await (await fetch(`${baseUrl}/console?notice=billing_success`, {
+      headers: { Cookie: sessionCookie },
+    })).text()
+    const csrf = extractCsrfToken(dashHtml)
+    assert.ok(csrf)
+    assert.match(dashHtml, /Live USD billing is enabled/i)
+    assert.match(dashHtml, /Starter.*\$25/i)
+    assert.match(dashHtml, /Builder.*\$100/i)
+    assert.match(dashHtml, /Scale.*\$500/i)
+    assert.match(dashHtml, /\$10/)
+    assert.match(dashHtml, /\$25/)
+    assert.match(dashHtml, /\$100/)
+    assert.match(dashHtml, /non-withdrawable/i)
+    assert.match(dashHtml, /\$2,000\/day/i)
+    assert.match(dashHtml, /action="\/console\/billing\/checkout"/)
+    assert.match(dashHtml, /action="\/console\/billing\/portal"/)
+    assert.match(dashHtml, /Manage Billing/i)
+    assert.match(dashHtml, /Payment completed/i)
+
+    const cancelHtml = await (await fetch(`${baseUrl}/console?notice=billing_canceled`, {
+      headers: { Cookie: sessionCookie },
+    })).text()
+    assert.match(cancelHtml, /Checkout canceled/i)
+
+    // Missing CSRF -> 403
+    const noCsrfChk = await fetch(`${baseUrl}/console/billing/checkout`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'kind=credit_pack&item_id=pack_10',
+    })
+    assert.equal(noCsrfChk.status, 403)
+
+    const noCsrfPortal = await fetch(`${baseUrl}/console/billing/portal`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: '',
+    })
+    assert.equal(noCsrfPortal.status, 403)
+
+    // Dual-flag gating: local STRIPE_LIVE_BILLING_ENABLED unset -> 403 even if router=true
+    delete process.env.STRIPE_LIVE_BILLING_ENABLED
+    const halfOffChk = await fetch(`${baseUrl}/console/billing/checkout`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(csrf)}&kind=credit_pack&item_id=pack_10`,
+    })
+    assert.equal(halfOffChk.status, 403)
+    process.env.STRIPE_LIVE_BILLING_ENABLED = 'true'
+
+    // Valid checkout redirect -> 303 to https://checkout.stripe.com/...
+    const okChk = await fetch(`${baseUrl}/console/billing/checkout`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(csrf)}&kind=credit_pack&item_id=pack_25`,
+      redirect: 'manual',
+    })
+    assert.equal(okChk.status, 303)
+    assert.match(okChk.headers.get('location'), /^https:\/\/checkout\.stripe\.com\//)
+
+    // Valid portal redirect -> 303 to https://billing.stripe.com/...
+    const okPortal = await fetch(`${baseUrl}/console/billing/portal`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(csrf)}`,
+      redirect: 'manual',
+    })
+    assert.equal(okPortal.status, 303)
+    assert.match(okPortal.headers.get('location'), /^https:\/\/billing\.stripe\.com\//)
+
+    // Open-redirect protection: malicious checkout/portal URLs MUST be blocked (502, no redirect)
+    stubRouter.setCheckoutUrlOverride('https://evil.example/checkout.stripe.com/phish')
+    const badChk = await fetch(`${baseUrl}/console/billing/checkout`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(csrf)}&kind=plan&item_id=starter`,
+      redirect: 'manual',
+    })
+    assert.equal(badChk.status, 502)
+    assert.equal(badChk.headers.get('location'), null)
+    stubRouter.setCheckoutUrlOverride(null)
+
+    stubRouter.setPortalUrlOverride('https://checkout.stripe.com/wrong-host-for-portal')
+    const badPortal = await fetch(`${baseUrl}/console/billing/portal`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(csrf)}`,
+      redirect: 'manual',
+    })
+    assert.equal(badPortal.status, 502)
+    assert.equal(badPortal.headers.get('location'), null)
+    stubRouter.setPortalUrlOverride(null)
+
+    // Frozen banner + XSS escaping
+    stubRouter.setAccountBillingMeta('ws64-billing@example.com', {
+      frozen_at_ms: 1_700_000_000_000,
+      frozen_reason: `<img src=x onerror=alert('frozen')>`,
+    })
+    const frozenHtml = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
+    assert.match(frozenHtml, /Account Frozen/i)
+    assert.ok(!frozenHtml.includes(`<img src=x onerror=alert('frozen')>`))
+    assert.ok(frozenHtml.includes('&lt;img'))
+
+    // Rate limiting -> 429 with Retry-After after burst
+    resetConsoleRateLimits()
+    let hit429 = false
+    for (let i = 0; i < 15; i += 1) {
+      const r = await fetch(`${baseUrl}/console/billing/checkout`, {
+        method: 'POST',
+        headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+        body: `csrf_token=${encodeURIComponent(csrf)}&kind=credit_pack&item_id=pack_10`,
+        redirect: 'manual',
+      })
+      if (r.status === 429) {
+        assert.ok(Number(r.headers.get('retry-after')) >= 1)
+        hit429 = true
+        break
+      }
+    }
+    assert.equal(hit429, true, 'expected 429 rate limit on /console/billing/checkout')
+
+    stubRouter.setStripeLiveBillingEnabled(false)
+    delete process.env.STRIPE_LIVE_BILLING_ENABLED
   })
 })

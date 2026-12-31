@@ -650,9 +650,18 @@ describe('WS6-3.3 $0 Stripe SetupIntent security & card_fingerprint dedup', () =
       }
     };
 
-    // Case A: STRIPE_LIVE_BILLING_ENABLED=false with sk_live_* -> rejected
+    // Case A: Live Stripe key without BOTH STRIPE_LIVE_BILLING_ENABLED=true AND FINTECH_COUNSEL_SIGNED_OFF=true
+    // refuses to boot (WS6-4 fail-closed boot guard), and non-live mode rejects SetupIntent claims with 403.
+    assert.throws(
+      () => makeConfig({ STRIPE_LIVE_BILLING_ENABLED: 'false', STRIPE_SECRET_KEY: SYNTHETIC_LIVE_KEY }),
+      /FINTECH_COUNSEL_SIGNED_OFF|STRIPE_LIVE_BILLING_ENABLED/i
+    );
+    assert.throws(
+      () => makeConfig({ STRIPE_LIVE_BILLING_ENABLED: 'true', STRIPE_SECRET_KEY: SYNTHETIC_LIVE_KEY }),
+      /FINTECH_COUNSEL_SIGNED_OFF/i
+    );
     const rDisabled = await startRouter(
-      { STRIPE_LIVE_BILLING_ENABLED: 'false', STRIPE_SECRET_KEY: SYNTHETIC_LIVE_KEY },
+      { STRIPE_LIVE_BILLING_ENABLED: 'false', STRIPE_SECRET_KEY: SYNTHETIC_TEST_KEY },
       { nowMs: () => BASE_NOW_MS, trialStripeImpl: stripeStub }
     );
     t.after(rDisabled.close);
@@ -692,9 +701,13 @@ describe('WS6-3.3 $0 Stripe SetupIntent security & card_fingerprint dedup', () =
     assert.equal(resTestKey.status, 403);
     assert.equal((await resTestKey.json()).code, 'STRIPE_LIVE_BILLING_DISABLED');
 
-    // Case C: Live enabled + sk_live_*
+    // Case C: Live enabled + counsel signed off + sk_live_*
     const rLive = await startRouter(
-      { STRIPE_LIVE_BILLING_ENABLED: 'true', STRIPE_SECRET_KEY: SYNTHETIC_LIVE_KEY },
+      {
+        STRIPE_LIVE_BILLING_ENABLED: 'true',
+        FINTECH_COUNSEL_SIGNED_OFF: 'true',
+        STRIPE_SECRET_KEY: SYNTHETIC_LIVE_KEY
+      },
       { nowMs: () => BASE_NOW_MS, trialStripeImpl: stripeStub }
     );
     t.after(rLive.close);

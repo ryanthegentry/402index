@@ -16,7 +16,14 @@ import {
   MAX_SPREAD_BPS,
   MAX_ZERO_COGS_FEE_MICROS
 } from './billing/pricing.js';
+import {
+  assertStripeBootSafety,
+  DEFAULT_STRIPE_OVERAGE_METER_EVENT_NAME,
+  isLiveStripeKey
+} from './billing/stripe-plans.js';
 import { usdToMicros } from './spend-caps.js';
+
+export { assertStripeBootSafety, isLiveStripeKey };
 
 export interface BackupConfig {
   enabled: boolean;
@@ -118,6 +125,21 @@ export interface RouterConfig {
   zeroCogsFeeMicros: number;
   // Opt-in flag enabling live Stripe billing & live SetupIntent verification (default false)
   stripeLiveBillingEnabled: boolean;
+  // Explicit fintech counsel sign-off required alongside STRIPE_LIVE_BILLING_ENABLED=true for live Stripe keys
+  fintechCounselSignedOff: boolean;
+  // Non-production test-mode Stripe billing flag (default false; forbidden in NODE_ENV=production or with live keys)
+  stripeTestBillingEnabled: boolean;
+  // Stripe webhook endpoint signing secret (trimmed; empty fails closed 503)
+  stripeWebhookSecret: string;
+  // Optional Stripe Price IDs for monthly plans and metered overages
+  stripePriceStarter: string;
+  stripePriceBuilder: string;
+  stripePriceScale: string;
+  stripePriceOverage: string;
+  // Stripe Billing Meter event name for micro-USD overage reporting
+  stripeOverageMeterEventName: string;
+  // Opt-in retry interval (ms) for failed overage meter events; 0 disables background timer
+  stripeOverageRetryIntervalMs: number;
   // Global UTC-day paid-trial COGS circuit breaker cap in USD (default 25, range 0..50)
   trialDailyCogsCapUsd: number;
   // Integer micro-USD equivalent of trialDailyCogsCapUsd
@@ -263,14 +285,6 @@ function parseConsolePublicUrl(raw: string | undefined): string {
 }
 
 export function loadPrivyConfig(env: NodeJS.ProcessEnv = process.env): PrivyConfig {
-  const stripeLiveBillingEnabled = parseStrictBooleanFlag(
-    env.STRIPE_LIVE_BILLING_ENABLED,
-    'STRIPE_LIVE_BILLING_ENABLED',
-    false
-  );
-  const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
-  const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
-
   return {
     appId: (env.PRIVY_APP_ID ?? '').trim(),
     appSecret: (env.PRIVY_APP_SECRET ?? '').trim(),
@@ -372,14 +386,39 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     'STRIPE_LIVE_BILLING_ENABLED',
     false
   );
+  const fintechCounselSignedOff = parseStrictBooleanFlag(
+    env.FINTECH_COUNSEL_SIGNED_OFF,
+    'FINTECH_COUNSEL_SIGNED_OFF',
+    false
+  );
+  const stripeTestBillingEnabled = parseStrictBooleanFlag(
+    env.STRIPE_TEST_BILLING_ENABLED,
+    'STRIPE_TEST_BILLING_ENABLED',
+    false
+  );
+  const stripeSecretKey = (env.STRIPE_SECRET_KEY ?? '').trim();
+  const stripeWebhookSecret = (env.STRIPE_WEBHOOK_SECRET ?? '').trim();
+  const stripePriceStarter = (env.STRIPE_PRICE_STARTER ?? '').trim();
+  const stripePriceBuilder = (env.STRIPE_PRICE_BUILDER ?? '').trim();
+  const stripePriceScale = (env.STRIPE_PRICE_SCALE ?? '').trim();
+  const stripePriceOverage = (env.STRIPE_PRICE_OVERAGE ?? '').trim();
+  const stripeOverageMeterEventName =
+    (env.STRIPE_OVERAGE_METER_EVENT_NAME ?? '').trim() || DEFAULT_STRIPE_OVERAGE_METER_EVENT_NAME;
+  const stripeOverageRetryIntervalMs = parseStrictIntRange(
+    env.STRIPE_OVERAGE_RETRY_INTERVAL_MS,
+    'STRIPE_OVERAGE_RETRY_INTERVAL_MS',
+    0,
+    0,
+    86_400_000
+  );
   const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
   const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
 
-  return {
+  const cfg: RouterConfig = {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
     dataDir: env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data'),
     stateKeyHex,
-    stripeSecretKey: env.STRIPE_SECRET_KEY || '',
+    stripeSecretKey,
     settlementAdapter,
     golemHttpUrl,
     golemHttpApiKey,
@@ -440,7 +479,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
       MAX_ZERO_COGS_FEE_MICROS
     ),
     stripeLiveBillingEnabled,
+    fintechCounselSignedOff,
+    stripeTestBillingEnabled,
+    stripeWebhookSecret,
+    stripePriceStarter,
+    stripePriceBuilder,
+    stripePriceScale,
+    stripePriceOverage,
+    stripeOverageMeterEventName,
+    stripeOverageRetryIntervalMs,
     trialDailyCogsCapUsd,
     trialDailyCogsCapMicros
   };
+  assertStripeBootSafety(cfg, env);
+  return cfg;
 }

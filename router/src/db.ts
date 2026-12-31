@@ -97,7 +97,8 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['billing_mode', 'TEXT'],
   ['reserved_micros', 'INTEGER'],
   ['used_zero_cogs_trial', 'INTEGER'],
-  ['used_paid_trial', 'INTEGER']
+  ['used_paid_trial', 'INTEGER'],
+  ['overage_authorized_micros', 'INTEGER NOT NULL DEFAULT 0']
 ];
 
 const ACCOUNT_COLUMNS: [string, string][] = [
@@ -110,7 +111,10 @@ const ACCOUNT_COLUMNS: [string, string][] = [
   ['github_public_gists', 'INTEGER'],
   ['github_has_public_events', 'INTEGER'],
   ['github_account_type', 'TEXT'],
-  ['github_eligibility_checked_at_ms', 'INTEGER']
+  ['github_eligibility_checked_at_ms', 'INTEGER'],
+  ['stripe_customer_id', 'TEXT'],
+  ['frozen_at_ms', 'INTEGER'],
+  ['frozen_reason', 'TEXT']
 ];
 
 const BILLING_RESERVATION_COLUMNS: [string, string][] = [
@@ -269,6 +273,23 @@ function migrateAccounts(db: Database.Database): void {
       db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${type}`);
     }
   }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_stripe_customer_id
+      ON accounts (stripe_customer_id) WHERE stripe_customer_id IS NOT NULL
+  `);
+}
+
+function migrateBillingLedgerEntries(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(billing_ledger_entries)').all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!existing.has('created_at_ms')) {
+    db.exec('ALTER TABLE billing_ledger_entries ADD COLUMN created_at_ms INTEGER');
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_kind_time_ms
+      ON billing_ledger_entries (account_id, kind, created_at_ms)
+  `);
 }
 
 function migrateBillingReservations(db: Database.Database): void {
@@ -472,7 +493,8 @@ export function openRouterDb(dataDir: string): Database.Database {
       bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial')),
       amount_micros INTEGER NOT NULL,
       ref_id TEXT NOT NULL CHECK (length(trim(ref_id)) > 0),
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at_ms INTEGER
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_ledger_ref_kind_bucket
       ON billing_ledger_entries (ref_id, kind, bucket);
@@ -519,6 +541,9 @@ export function openRouterDb(dataDir: string): Database.Database {
       github_has_public_events INTEGER,
       github_account_type TEXT,
       github_eligibility_checked_at_ms INTEGER,
+      stripe_customer_id TEXT,
+      frozen_at_ms INTEGER,
+      frozen_reason TEXT,
       created_at_ms INTEGER NOT NULL,
       updated_at_ms INTEGER NOT NULL
     );
@@ -526,6 +551,70 @@ export function openRouterDb(dataDir: string): Database.Database {
       ON accounts (email);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_github_id
       ON accounts (github_id) WHERE github_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS processed_stripe_events (
+      stripe_event_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      livemode INTEGER NOT NULL CHECK (livemode IN (0, 1)),
+      account_id TEXT,
+      status TEXT NOT NULL,
+      processed_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stripe_customers (
+      stripe_customer_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_stripe_customers_account
+      ON stripe_customers (account_id);
+    CREATE TABLE IF NOT EXISTS stripe_payment_refs (
+      ref_key TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      stripe_customer_id TEXT,
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stripe_checkout_sessions (
+      reservation_id TEXT PRIMARY KEY,
+      stripe_session_id TEXT,
+      account_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('credit_pack', 'plan')),
+      item_id TEXT NOT NULL,
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      status TEXT NOT NULL CHECK (status IN ('pending_create', 'open', 'completed', 'expired', 'failed', 'over_cap_review')),
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      completed_at_ms INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_stripe_checkout_sessions_session_id
+      ON stripe_checkout_sessions (stripe_session_id) WHERE stripe_session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_stripe_checkout_sessions_account_open
+      ON stripe_checkout_sessions (account_id, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_stripe_checkout_sessions_account_completed
+      ON stripe_checkout_sessions (account_id, status, completed_at_ms);
+    CREATE TABLE IF NOT EXISTS account_subscriptions (
+      subscription_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      stripe_customer_id TEXT NOT NULL,
+      plan_id TEXT NOT NULL CHECK (plan_id IN ('starter', 'builder', 'scale')),
+      status TEXT NOT NULL,
+      current_period_end_ms INTEGER,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_account_subscriptions_account_status
+      ON account_subscriptions (account_id, status);
+    CREATE TABLE IF NOT EXISTS stripe_overage_meter_events (
+      run_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      stripe_customer_id TEXT NOT NULL,
+      meter_event_name TEXT NOT NULL,
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'reported', 'failed')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at_ms INTEGER NOT NULL,
+      reported_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_stripe_overage_meter_events_status_time
+      ON stripe_overage_meter_events (status, created_at_ms);
     CREATE TABLE IF NOT EXISTS trial_grants (
       grant_id INTEGER PRIMARY KEY AUTOINCREMENT,
       account_id TEXT NOT NULL UNIQUE,
@@ -594,6 +683,7 @@ export function openRouterDb(dataDir: string): Database.Database {
   migratePaidCredentials(db);
   migrateCards(db);
   migrateAccounts(db);
+  migrateBillingLedgerEntries(db);
   migrateBillingReservations(db);
   return db;
 }
