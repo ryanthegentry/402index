@@ -1335,25 +1335,25 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         }
       }
 
-      if (!topRow && localSpecs.length > 0) {
-        const eligibleLocal = localSpecs.filter(
-          (s) => checkCandidateCaveats(auth, [s.capability], 'tier1_curated').ok
-        );
-        if (eligibleLocal.length > 0) {
-          inputSchema = structuredClone(eligibleLocal[0].inputSchema);
-          fallbackChain = eligibleLocal.slice(1, 6).map((s, idx) => fallbackDescriptorFromSpec(s, idx));
-          quote = {
-            firm: false,
-            price_usd: eligibleLocal[0].priceUsd,
-            protocol: 'reseller'
-          };
-        }
+      const eligibleLocal =
+        localSpecs.length > 0
+          ? localSpecs.filter((s) => checkCandidateCaveats(auth, [s.capability], 'tier1_curated').ok)
+          : [];
+
+      if (!topRow && eligibleLocal.length > 0) {
+        inputSchema = structuredClone(eligibleLocal[0].inputSchema);
+        fallbackChain = eligibleLocal.slice(1, 6).map((s, idx) => fallbackDescriptorFromSpec(s, idx));
+        quote = {
+          firm: false,
+          price_usd: eligibleLocal[0].priceUsd,
+          protocol: 'reseller'
+        };
       }
 
       const topCandidate = topRow ? catalogRowToCandidate(topRow, deps.routerDb, nowMs) : null;
       const fallbackLocalCandidates =
-        !topCandidate && localSpecs.length > 0
-          ? localSpecs.map((s) => buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs)))
+        !topCandidate && eligibleLocal.length > 0
+          ? eligibleLocal.map((s) => buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs)))
           : undefined;
       const shouldLiveQuote =
         args.params !== undefined ||
@@ -1392,7 +1392,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         target: {
           kind: 'capability',
           capability: capSlug,
-          service_id: topCandidate?.id ?? localSpecs[0]?.slug ?? null
+          service_id: topCandidate?.id ?? eligibleLocal[0]?.slug ?? null
         },
         input_schema: inputSchema,
         quote,

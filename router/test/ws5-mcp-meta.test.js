@@ -1205,4 +1205,78 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     assert.equal(authHeader.isRequired, true);
     assert.equal(authHeader.isSecret, true);
   });
+
+  test('executeDirectLedgerCall records degraded_candidates backoff on quote-stage 5xx while read-only describe_and_quote does not', async (t) => {
+    const fetchImpl = async (url) => {
+      const s = String(url);
+      if (s.includes('/api/v1/services/svc-broken-quote/fallbacks')) {
+        return new Response(JSON.stringify({ service_id: 'svc-broken-quote', fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (s.includes('/api/v1/services/svc-broken-quote')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-broken-quote',
+            name: 'Broken Quote Upstream',
+            url: 'https://broken.example.com/api',
+            http_method: 'POST',
+            protocol: 'x402',
+            health_status: 'healthy',
+            supply_tier: 'tier1_curated',
+            capabilities: JSON.stringify(['data-api']),
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (s.startsWith('https://broken.example.com/api')) {
+        return new Response('upstream unavailable', { status: 503 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, {
+      accountId: 'acct_' + '55'.repeat(16),
+      email: 'degrade-test@example.com',
+      paidMicros: 5_000_000
+    });
+
+    // 1. Read-only describe_and_quote must NOT mutate degraded_candidates
+    const dqRes = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-broken-quote', params: { q: 'test' } },
+      { token: user.token }
+    );
+    assert.equal(dqRes.status, 200);
+    assert.equal(
+      router.routerDb.prepare('SELECT COUNT(*) AS n FROM degraded_candidates WHERE service_id = ?').get('svc-broken-quote').n,
+      0,
+      'describe_and_quote must stay read-only and never degrade candidates'
+    );
+
+    // 2. Live invoke (executeDirectLedgerCall) MUST record degraded_candidates on quote-stage 503
+    const invRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-broken-quote', params: { q: 'test' } },
+      { token: user.token }
+    );
+    assert.equal(invRes.status, 200);
+    assert.equal(invRes.body.result.isError, true);
+    assert.ok(
+      router.routerDb.prepare('SELECT COUNT(*) AS n FROM degraded_candidates WHERE service_id = ?').get('svc-broken-quote').n >= 1,
+      'executeDirectLedgerCall must record quote-stage 5xx in degraded_candidates'
+    );
+  });
 });

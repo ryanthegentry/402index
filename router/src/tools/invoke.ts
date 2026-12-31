@@ -2896,7 +2896,7 @@ export async function executeDirectLedgerCall(
   const prepared = await prepareJob(effectiveDeps, args, limits, 'ledger', auth, {
     candidatesOverride: options.candidatesOverride,
     resolveCandidateRequest: options.resolveCandidateRequest,
-    skipDegrade: options.skipDegrade ?? true
+    skipDegrade: options.skipDegrade ?? false
   });
   if (!prepared.ok) {
     const { code, status } = parseErrorCodeAndStatus(prepared.error);
