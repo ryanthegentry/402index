@@ -43,9 +43,10 @@ describe('buildServiceQuery', () => {
     assert.equal(buildServiceQuery({ rawOffset: '5' }).offset, 5)
   })
 
-  it('builds protocol filter with COLLATE NOCASE', () => {
-    const result = buildServiceQuery({ protocol: 'L402' })
-    assert.ok(result.where.includes('protocol = @protocol COLLATE NOCASE'))
+  it('builds canonicalized protocol filter without COLLATE NOCASE', () => {
+    const result = buildServiceQuery({ protocol: 'l402' })
+    assert.ok(result.where.includes('protocol = @protocol'))
+    assert.ok(!result.where.includes('COLLATE NOCASE'))
     assert.equal(result.params.protocol, 'L402')
   })
 
@@ -415,8 +416,9 @@ describe('source filtering, loose index scan, and service-params helpers (#336)'
     'well-known',
   ]
 
-  const EXPECTED_23_PARAMS = [
+  const EXPECTED_24_PARAMS = [
     'category',
+    'cursor',
     'exclude_templates',
     'featured',
     'health',
@@ -578,10 +580,10 @@ describe('source filtering, loose index scan, and service-params helpers (#336)'
     }
   })
 
-  it('SUPPORTED_SERVICE_QUERY_PARAMS has exactly the 23 public params and excludes internal options', () => {
+  it('SUPPORTED_SERVICE_QUERY_PARAMS has exactly the 24 public params and excludes internal options', () => {
     assert.ok(SUPPORTED_SERVICE_QUERY_PARAMS instanceof Set)
-    assert.equal(SUPPORTED_SERVICE_QUERY_PARAMS.size, 23)
-    assert.deepEqual([...SUPPORTED_SERVICE_QUERY_PARAMS].sort(), EXPECTED_23_PARAMS)
+    assert.equal(SUPPORTED_SERVICE_QUERY_PARAMS.size, 24)
+    assert.deepEqual([...SUPPORTED_SERVICE_QUERY_PARAMS].sort(), EXPECTED_24_PARAMS)
     for (const internal of ['_hasGraphScores', '_useGraphDemotion', '_useGraphJoin', 'rawLimit', 'rawOffset']) {
       assert.ok(!SUPPORTED_SERVICE_QUERY_PARAMS.has(internal), `Internal option ${internal} must not be in SUPPORTED_SERVICE_QUERY_PARAMS`)
     }

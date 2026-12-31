@@ -4,11 +4,20 @@ import {
   queryServicesHybrid,
   buildServiceQuery,
   normalizeServiceQueryOpts,
+  decodeServiceCursor,
   API_COLUMNS,
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
 } from '../../queries/services.js'
+import { SORT_COLUMNS } from '../../queries/service-params.js'
+import { isGraphSearchEnabled } from '../../graph/sync.js'
+import {
+  MAX_SERVICES_SEARCH_CACHE_QUERY_LENGTH,
+  resolveServicesSearchCacheTtlMs,
+  buildServicesSearchCacheKey,
+  getOrComputeServicesSearchCache,
+} from '../../queries/services-search-cache.js'
 import { getServiceFallbacks, scalarParam } from '../../queries/graph-search.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { getProvider } from '../../services/l402-provider.js'
@@ -17,40 +26,156 @@ import { sendGatewayUnavailable } from '../../services/l402-degraded.js'
 const router = Router()
 
 const SORTED_SUPPORTED_SERVICE_QUERY_PARAMS = [...SUPPORTED_SERVICE_QUERY_PARAMS].sort()
+const DEFAULT_MAX_SERVICES_OFFSET = 10_000
+const MAX_HYBRID_SEARCH_OFFSET = 1_000
 
-function sendUnsupportedQueryParams(res, unsupported) {
-  return res.status(400).json({
-    error: `Unsupported query parameter(s): ${unsupported.join(', ')}`,
-    unsupported_params: unsupported,
-    supported_params: SORTED_SUPPORTED_SERVICE_QUERY_PARAMS,
-  })
+export function resolveMaxServicesOffset(env = process.env) {
+  const raw = env === process.env ? process.env.MAX_SERVICES_OFFSET : env?.MAX_SERVICES_OFFSET
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return DEFAULT_MAX_SERVICES_OFFSET
+  const trimmed = String(raw).trim()
+  if (trimmed === '') return DEFAULT_MAX_SERVICES_OFFSET
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_MAX_SERVICES_OFFSET
+  return Math.trunc(parsed)
+}
+
+function validateServicesRequestQuery(query, env = process.env) {
+  const unsupported = findUnsupportedServiceQueryParams(query)
+  if (unsupported.length > 0) {
+    return {
+      status: 400,
+      body: {
+        error: `Unsupported query parameter(s): ${unsupported.join(', ')}`,
+        unsupported_params: unsupported,
+        supported_params: SORTED_SUPPORTED_SERVICE_QUERY_PARAMS,
+      },
+    }
+  }
+
+  const normalized = normalizeServiceQueryOpts(query)
+  const rawOffset = scalarParam(query?.offset)
+  const parsedOffsetRaw = parseInt(rawOffset, 10)
+  const parsedOffset = Number.isNaN(parsedOffsetRaw) ? 0 : Math.max(0, parsedOffsetRaw)
+
+  const hasCursor = Boolean(query && Object.prototype.hasOwnProperty.call(query, 'cursor'))
+  if (hasCursor) {
+    const rawCursor = scalarParam(query.cursor) ?? ''
+    if (rawCursor !== '' && !decodeServiceCursor(rawCursor)) {
+      return {
+        status: 400,
+        body: {
+          error: 'Invalid cursor token. Pass ?cursor= to start keyset pagination and follow next_cursor.',
+        },
+      }
+    }
+    if (parsedOffset > 0) {
+      return {
+        status: 400,
+        body: {
+          error: 'Cannot combine cursor with offset > 0. Use ?cursor= alone for keyset pagination.',
+        },
+      }
+    }
+    if (normalized.q && normalized.q !== '*') {
+      return {
+        status: 400,
+        body: {
+          error: 'Cannot combine cursor with text search (?q= or ?search=). Use offset pagination (offset <= 1000) or omit q/search.',
+        },
+      }
+    }
+    const rawSort = scalarParam(query.sort)?.trim()
+    const rawOrder = scalarParam(query.order)?.trim()
+    if (rawSort || rawOrder) {
+      return {
+        status: 400,
+        body: {
+          error: 'Cannot combine cursor with explicit sort or order. Cursor pagination uses deterministic id ASC order.',
+        },
+      }
+    }
+  }
+
+  const maxOffset = resolveMaxServicesOffset(env)
+  if (parsedOffset > maxOffset) {
+    return {
+      status: 400,
+      body: {
+        error: `offset exceeds maximum (${maxOffset}). Use keyset pagination with ?cursor= (following next_cursor) or bulk download /api/v1/catalog.jsonl.gz.`,
+      },
+    }
+  }
+
+  const hasTextSearch = Boolean(normalized.q && normalized.q !== '*')
+  const hasValidSort = Boolean(normalized.sort && SORT_COLUMNS[normalized.sort])
+  if (hasTextSearch && !hasValidSort && parsedOffset > MAX_HYBRID_SEARCH_OFFSET) {
+    return {
+      status: 400,
+      body: {
+        error: `offset exceeds maximum (${MAX_HYBRID_SEARCH_OFFSET}) for hybrid text/semantic search. Refine ?q= or specify an explicit ?sort= parameter.`,
+      },
+    }
+  }
+
+  return null
 }
 
 export function validateServicesQueryParams(req, res, next) {
   if ((req.method !== 'GET' && req.method !== 'HEAD') || req.path !== '/') {
     return next()
   }
-  const unsupported = findUnsupportedServiceQueryParams(req.query)
-  if (unsupported.length > 0) {
-    return sendUnsupportedQueryParams(res, unsupported)
+  const validationError = validateServicesRequestQuery(req.query)
+  if (validationError) {
+    return res.status(validationError.status).json(validationError.body)
   }
   return next()
 }
 
 router.get('/services', async (req, res) => {
-  const unsupported = findUnsupportedServiceQueryParams(req.query)
-  if (unsupported.length > 0) {
-    return sendUnsupportedQueryParams(res, unsupported)
+  const validationError = validateServicesRequestQuery(req.query)
+  if (validationError) {
+    return res.status(validationError.status).json(validationError.body)
   }
   const startTime = Date.now()
   try {
     const filters = pickPublicServiceFilters(req.query)
     const normalizedFilters = normalizeServiceQueryOpts(filters)
-    const result = await queryServicesHybrid(
-      db,
-      { ...normalizedFilters, rawLimit: scalarParam(req.query.limit), rawOffset: scalarParam(req.query.offset) },
-      API_COLUMNS
-    )
+    const rawLimit = scalarParam(req.query.limit)
+    const rawOffset = scalarParam(req.query.offset)
+    const hasCursor = Object.prototype.hasOwnProperty.call(req.query, 'cursor')
+    const queryOpts = {
+      ...normalizedFilters,
+      rawLimit,
+      rawOffset,
+      ...(hasCursor ? { cursor: scalarParam(req.query.cursor) ?? '' } : {}),
+    }
+
+    let result
+    if (!hasCursor && normalizedFilters.q && normalizedFilters.q !== '*') {
+      const qNfc = normalizedFilters.q.normalize('NFC')
+      const parsedLimit = parseInt(rawLimit, 10)
+      const clampedLimit = Math.min(Math.max(Number.isNaN(parsedLimit) ? 50 : parsedLimit, 1), 200)
+      const parsedOffset = parseInt(rawOffset, 10)
+      const clampedOffset = Math.max(Number.isNaN(parsedOffset) ? 0 : parsedOffset, 0)
+      const cacheKey = buildServicesSearchCacheKey({
+        db,
+        q: qNfc,
+        filters: normalizedFilters,
+        limit: clampedLimit,
+        offset: clampedOffset,
+        graphSearchEnabled: isGraphSearchEnabled(),
+        hasOpenAiKey: Boolean(process.env.OPENAI_API_KEY),
+      })
+      result = await getOrComputeServicesSearchCache({
+        key: cacheKey,
+        ttlMs: resolveServicesSearchCacheTtlMs(),
+        shouldSkip: qNfc.length > MAX_SERVICES_SEARCH_CACHE_QUERY_LENGTH,
+        compute: () => queryServicesHybrid(db, queryOpts, API_COLUMNS),
+        isCacheable: (value) => Boolean(value && !value.degradedReason),
+      })
+    } else {
+      result = await queryServicesHybrid(db, queryOpts, API_COLUMNS)
+    }
 
     // Set degraded header if semantic path failed
     const { degradedReason, semantic_cap, ...responseBody } = result

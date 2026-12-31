@@ -692,6 +692,31 @@ try {
   console.warn(`[db] Featured index note: ${err.message}`)
 }
 
+// Partial indexes matching ACTIVE in src/services/visibility.js literally, so
+// GET /api/v1/services?protocol=... and keyset ?cursor= queries use indexed scans
+// over only active rows (skipping ~345k retired rows) with zero temp B-tree sorts.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_active_protocol_id'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_active_protocol_id ON services(protocol, id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
+    console.log(`[db] Created index idx_services_active_protocol_id in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Active protocol+id index note: ${err.message}`)
+}
+
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_active_id'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_active_id ON services(id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
+    console.log(`[db] Created index idx_services_active_id in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Active id index note: ${err.message}`)
+}
+
 // Deferred post-listen freelist draining runs via runDeferredBootTasks() in src/scheduler.js.
 
 // ─── FTS5 Full-Text Search Index (DISABLED — corrupt vtab recovery) ────────
@@ -1302,13 +1327,88 @@ try {
   // Column already exists
 }
 
-const logQueryStmt = db.prepare(
-  'INSERT INTO query_log (query_text, filters, result_count, response_time_ms, user_agent, degraded_reason) VALUES (@queryText, @filters, @resultCount, @responseTimeMs, @userAgent, @degradedReason)'
-)
+const LOG_QUERY_INSERT_SQL =
+  'INSERT INTO query_log (timestamp, query_text, filters, result_count, response_time_ms, user_agent, degraded_reason) VALUES (@timestamp, @queryText, @filters, @resultCount, @responseTimeMs, @userAgent, @degradedReason)'
+const logQueryStmt = db.prepare(LOG_QUERY_INSERT_SQL)
+
+export const MAX_QUERY_LOG_BUFFER = 5000
+const QUERY_LOG_FLUSH_INTERVAL_MS = 5000
+const QUERY_LOG_WATERMARK = 100
+
+let queryLogBuffer = []
+let queryLogFlushTimer = null
+let queryLogImmediate = null
+
+function formatSqliteUtcNow() {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ')
+}
+
+export function stopQueryLogFlusher() {
+  if (queryLogFlushTimer) {
+    clearInterval(queryLogFlushTimer)
+    queryLogFlushTimer = null
+  }
+  if (queryLogImmediate) {
+    clearImmediate(queryLogImmediate)
+    queryLogImmediate = null
+  }
+}
+
+export function flushQueryLog(database = db) {
+  if (queryLogImmediate) {
+    clearImmediate(queryLogImmediate)
+    queryLogImmediate = null
+  }
+  if (queryLogBuffer.length === 0) return 0
+  if (!database?.open) return 0
+
+  const batch = queryLogBuffer
+  queryLogBuffer = []
+
+  try {
+    const stmt = database === db ? logQueryStmt : database.prepare(LOG_QUERY_INSERT_SQL)
+    const insertAll = database.transaction((rows) => {
+      for (const row of rows) {
+        stmt.run(row)
+      }
+    })
+    insertAll(batch)
+    return batch.length
+  } catch (err) {
+    console.warn(`[db] flushQueryLog failed (dropped ${batch.length} entries): ${err.message}`)
+    return 0
+  }
+}
 
 export function logQuery({ queryText = null, filters = null, resultCount = null, responseTimeMs = null, userAgent = null, degradedReason = null } = {}) {
   try {
-    logQueryStmt.run({ queryText, filters, resultCount, responseTimeMs, userAgent, degradedReason })
+    if (queryLogBuffer.length >= MAX_QUERY_LOG_BUFFER) {
+      queryLogBuffer.shift()
+    }
+    queryLogBuffer.push({
+      timestamp: formatSqliteUtcNow(),
+      queryText,
+      filters,
+      resultCount,
+      responseTimeMs,
+      userAgent,
+      degradedReason,
+    })
+
+    if (!queryLogFlushTimer) {
+      queryLogFlushTimer = setInterval(() => {
+        flushQueryLog()
+      }, QUERY_LOG_FLUSH_INTERVAL_MS)
+      queryLogFlushTimer.unref?.()
+    }
+
+    if (queryLogBuffer.length >= QUERY_LOG_WATERMARK && !queryLogImmediate) {
+      queryLogImmediate = setImmediate(() => {
+        queryLogImmediate = null
+        flushQueryLog()
+      })
+      queryLogImmediate.unref?.()
+    }
   } catch (err) {
     console.warn(`[db] logQuery failed: ${err.message}`)
   }
@@ -1661,6 +1761,215 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
   } catch (err) {
     if (database?.open) {
       console.warn(`[db] pruneAllAsync failed: ${err.message}`)
+    }
+  }
+
+  return summary
+}
+
+const VEC_PRUNE_CURSOR_KEY = 'vec_prune_last_rowid'
+
+/**
+ * Chunked, cooperative stale-vector pruner for vec_service_embeddings (#555).
+ * Scans vec_service_embeddings_rowids in yielded rowid-cursored sub-batches (never scanning
+ * vec_service_embeddings directly), deletes vectors whose service is missing, retired,
+ * provider-deleted, or flagged is_template_cluster=1 via DELETE FROM vec_service_embeddings,
+ * persists the exact last-processed rowid in sync_state (resetting to '0' only on EOF), and
+ * drains freed pages via drainFreelistAsync.
+ */
+export async function pruneStaleVecEmbeddingsAsync(
+  database = db,
+  {
+    scanBatchSize = 500,
+    maxScanRows = 5000,
+    maxDeletes = 500,
+    deleteTxSize = 50,
+    vacuumPages = 1000,
+    maxVacuumSteps = 10,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const summary = {
+    scanned: 0,
+    deleted: 0,
+    vacuumSteps: 0,
+    resetCursor: false,
+    aborted: false,
+  }
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) {
+    summary.aborted = Boolean(shouldAbort?.())
+    return summary
+  }
+  if (!hasVecIndex(database)) return summary
+
+  const hasRowids = Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_service_embeddings_rowids'"
+  ).get())
+  if (!hasRowids) return summary
+
+  const scanBatch = Number.isFinite(scanBatchSize) && scanBatchSize >= 1 ? Math.floor(scanBatchSize) : 500
+  const maxScan = Number.isFinite(maxScanRows) && maxScanRows >= 1 ? Math.floor(maxScanRows) : 5000
+  const maxDel = Number.isFinite(maxDeletes) && maxDeletes >= 1 ? Math.floor(maxDeletes) : 500
+  const delTx = Number.isFinite(deleteTxSize) && deleteTxSize >= 1 ? Math.floor(deleteTxSize) : 50
+
+  const hasGraphScores = Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_endpoint_scores'"
+  ).get())
+
+  const cursorRow = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(VEC_PRUNE_CURSOR_KEY)
+  const parsedCursor = cursorRow ? parseInt(cursorRow.value, 10) : 0
+  let cursorRowid = Number.isFinite(parsedCursor) && parsedCursor >= 0 ? parsedCursor : 0
+  const initialCursorRowid = cursorRowid
+
+  const saveCursor = (val) => {
+    if (!database?.open) return
+    database.prepare(`
+      INSERT INTO sync_state (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `).run(VEC_PRUNE_CURSOR_KEY, String(val))
+  }
+
+  const selectRowidsStmt = database.prepare(
+    'SELECT rowid, id FROM vec_service_embeddings_rowids WHERE rowid > ? ORDER BY rowid ASC LIMIT ?'
+  )
+  const deleteVecStmt = database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+  const deleteBatchTx = database.transaction((ids) => {
+    for (const id of ids) {
+      deleteVecStmt.run(id)
+    }
+  })
+
+  let eof = false
+  try {
+    while (!stopped() && summary.scanned < maxScan && summary.deleted < maxDel) {
+      const batchLimit = Math.min(scanBatch, maxScan - summary.scanned)
+      if (batchLimit <= 0) break
+
+      const batch = selectRowidsStmt.all(cursorRowid, batchLimit)
+      if (batch.length === 0) {
+        eof = true
+        break
+      }
+
+      const ids = batch.map((r) => r.id)
+      const serviceById = new Map()
+      const templateClusterIds = new Set()
+      const IN_CHUNK = 900
+      for (let i = 0; i < ids.length; i += IN_CHUNK) {
+        const chunk = ids.slice(i, i + IN_CHUNK)
+        const placeholders = chunk.map(() => '?').join(', ')
+        const svcRows = database
+          .prepare(`SELECT id, status, provider_deleted FROM services WHERE id IN (${placeholders})`)
+          .all(...chunk)
+        for (const r of svcRows) {
+          serviceById.set(r.id, r)
+        }
+        if (hasGraphScores) {
+          const tplRows = database
+            .prepare(`SELECT service_id FROM graph_endpoint_scores WHERE service_id IN (${placeholders}) AND is_template_cluster = 1`)
+            .all(...chunk)
+          for (const r of tplRows) {
+            templateClusterIds.add(r.service_id)
+          }
+        }
+      }
+
+      let staleChunkIds = []
+      let pendingRowid = cursorRowid
+      let hitDeleteLimit = false
+      let completedFullBatch = true
+
+      const flushStaleChunk = async () => {
+        if (staleChunkIds.length === 0) return true
+        if (stopped()) return false
+        deleteBatchTx(staleChunkIds)
+        summary.deleted += staleChunkIds.length
+        cursorRowid = pendingRowid
+        staleChunkIds = []
+        await pause()
+        return !stopped()
+      }
+
+      for (let i = 0; i < batch.length; i++) {
+        if (stopped()) {
+          completedFullBatch = false
+          break
+        }
+        const entry = batch[i]
+        const svc = serviceById.get(entry.id)
+        const isStale = !svc || svc.status === 'retired' || svc.provider_deleted === 1 || templateClusterIds.has(entry.id)
+
+        if (!isStale) {
+          summary.scanned++
+          pendingRowid = entry.rowid
+          if (staleChunkIds.length === 0) {
+            cursorRowid = pendingRowid
+          }
+          continue
+        }
+
+        if (summary.deleted + staleChunkIds.length >= maxDel) {
+          hitDeleteLimit = true
+          completedFullBatch = false
+          break
+        }
+
+        summary.scanned++
+        staleChunkIds.push(entry.id)
+        pendingRowid = entry.rowid
+
+        if (staleChunkIds.length >= delTx || summary.deleted + staleChunkIds.length >= maxDel) {
+          const ok = await flushStaleChunk()
+          if (!ok) {
+            completedFullBatch = false
+            break
+          }
+          if (summary.deleted >= maxDel) {
+            hitDeleteLimit = i < batch.length - 1
+            completedFullBatch = i === batch.length - 1
+            break
+          }
+        }
+      }
+
+      if (staleChunkIds.length > 0 && !stopped()) {
+        await flushStaleChunk()
+      } else if (staleChunkIds.length === 0 && !stopped() && pendingRowid > cursorRowid) {
+        cursorRowid = pendingRowid
+      }
+
+      if (completedFullBatch && !hitDeleteLimit && !stopped() && batch.length < batchLimit) {
+        eof = true
+        break
+      }
+      if (hitDeleteLimit || summary.deleted >= maxDel || summary.scanned >= maxScan || stopped()) {
+        break
+      }
+      await pause()
+    }
+
+    if (eof && !stopped()) {
+      saveCursor(0)
+      summary.resetCursor = true
+    } else if (cursorRowid !== initialCursorRowid && database?.open) {
+      saveCursor(cursorRowid)
+    }
+
+    if (summary.deleted > 0 && !stopped()) {
+      console.log(`[db] Pruned ${summary.deleted} stale vec_service_embeddings entries (scanned=${summary.scanned}, eof=${eof})`)
+      summary.vacuumSteps = await drainFreelistAsync(database, {
+        pages: vacuumPages,
+        maxSteps: maxVacuumSteps,
+        pause,
+        shouldAbort,
+      })
+    }
+    summary.aborted = Boolean(shouldAbort?.())
+  } catch (err) {
+    if (database?.open) {
+      console.warn(`[db] pruneStaleVecEmbeddingsAsync failed: ${err.message}`)
     }
   }
 

@@ -76,6 +76,8 @@ export function createTestDb() {
     CREATE INDEX idx_services_health ON services(health_status);
     CREATE UNIQUE INDEX idx_services_url_protocol ON services(url, protocol);
     CREATE INDEX idx_services_hostname ON services(hostname);
+    CREATE INDEX idx_services_active_protocol_id ON services(protocol, id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL);
+    CREATE INDEX idx_services_active_id ON services(id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL);
 
     CREATE TABLE health_checks (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,7 +161,8 @@ export function createTestDb() {
       filters TEXT,
       result_count INTEGER,
       response_time_ms INTEGER,
-      user_agent TEXT
+      user_agent TEXT,
+      degraded_reason TEXT
     );
     CREATE INDEX idx_query_log_timestamp ON query_log(timestamp);
 

@@ -1,7 +1,5 @@
 import db, { syncVecEmbedding } from '../db.js'
 
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY
-const EMBEDDINGS_ENABLED = Boolean(OPENAI_API_KEY)
 export const OPENAI_EMBEDDINGS_URL = 'https://api.openai.com/v1/embeddings'
 const MODEL = 'text-embedding-3-small'
 const DIMENSIONS = 1536
@@ -9,7 +7,7 @@ const TIMEOUT_MS = 10000
 const MAX_CONCURRENT = 20
 const MAX_PENDING = 500
 
-if (!EMBEDDINGS_ENABLED) {
+if (!process.env.OPENAI_API_KEY) {
   console.log('[embeddings] disabled — OPENAI_API_KEY not set')
 } else {
   console.log('[embeddings] enabled')
@@ -59,6 +57,9 @@ export function composeEmbeddingInput(service) {
  * Returns Float32Array(1536) on success, null on any failure.
  */
 async function callOpenAI(text, { signal } = {}) {
+  const apiKey = process.env.OPENAI_API_KEY
+  if (!apiKey) return null
+
   const controller = new AbortController()
   const onCallerAbort = () => controller.abort()
   if (signal) {
@@ -75,7 +76,7 @@ async function callOpenAI(text, { signal } = {}) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENAI_API_KEY}`,
+        'Authorization': `Bearer ${apiKey}`,
       },
       body: JSON.stringify({ model: MODEL, input: text }),
       signal: controller.signal,
@@ -113,7 +114,7 @@ async function callOpenAI(text, { signal } = {}) {
  * Never throws. No-op if embeddings disabled or service not found.
  */
 export async function generateEmbedding(serviceId) {
-  if (!EMBEDDINGS_ENABLED) return
+  if (!process.env.OPENAI_API_KEY) return
 
   const slot = acquireSlot()
   if (slot === null) {
@@ -278,7 +279,7 @@ export function embedQueryForRead(text, timeoutMs = 1500) {
     return Promise.resolve({ embedding: null, degradedReason: 'no-api-key' })
   }
 
-  const key = typeof text === 'string' ? text.normalize('NFC') : text
+  const key = typeof text === 'string' ? text.normalize('NFC').trim().toLowerCase() : text
 
   const cached = cacheGet(key)
   if (cached) {

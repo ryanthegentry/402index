@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import db from '../src/db.js'
+import db, { flushQueryLog } from '../src/db.js'
 import { resetProvider } from '../src/services/l402-provider.js'
 import { SUPPORTED_SERVICE_QUERY_PARAMS } from '../src/queries/service-params.js'
 import { startServer, stopServer } from './helpers/server.js'
@@ -210,6 +210,7 @@ describe('GET /api/v1/services query validation and source filtering (#336)', ()
       })
       assert.equal(res200.status, 200, 'L402-verified ?l402=require should return 200')
 
+      flushQueryLog()
       const lastLog = db.prepare('SELECT filters FROM query_log ORDER BY id DESC LIMIT 1').get()
       assert.ok(lastLog, 'Expected a query_log entry for the 200 request')
       const loggedFilters = JSON.parse(lastLog.filters)

@@ -209,7 +209,7 @@ describe('sqlite-vec bounded KNN cache (#517)', () => {
     }
   })
 
-  it('keys by (dbHandleId, qNormalized, K) so distinct K and distinct DB handles do not collide', async (t) => {
+  it('keys by (dbHandleId, normalized q) so distinct DB handles do not collide while distinct limits reuse fixed-K=200 cache', async (t) => {
     if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
 
     const dbA = createIsolatedVecDb()
@@ -234,11 +234,11 @@ describe('sqlite-vec bounded KNN cache (#517)', () => {
       assert.equal(openAiCalls, 2)
 
       resetQueryEmbeddingCache()
-      // Same DB handle and q, different K (rawLimit=200 => K=200 vs K=50) -> must miss KNN cache
+      // Same DB handle and q, different limit (rawLimit=200 vs 50) -> reuses fixed-K=200 cached entry
       const a200 = await queryServicesHybrid(dbA, { q: 'shared query', rawLimit: 200 }, API_COLUMNS)
       assert.deepEqual(a200.services.map(s => s.id), ['dba-1'])
-      assert.equal(openAiCalls, 3)
-      assert.equal(getVecKnnCacheStats().size, 3)
+      assert.equal(openAiCalls, 2)
+      assert.equal(getVecKnnCacheStats().size, 2)
     } finally {
       dbA.close()
       dbB.close()
@@ -892,6 +892,169 @@ describe('consecutive slow-scan breaker and post-await concurrency (#551)', () =
       assert.equal(r2.degradedReason, 'vec-slow-circuit')
       assert.equal(r2.semantic_cap, false)
       assert.equal(getVecKnnCacheStats().misses, 2, 'each distinct cold query must count exactly 1 miss')
+    } finally {
+      mem.close()
+    }
+  })
+})
+
+describe('vec-cache fixed-K=200, key normalization, and half-open single-flight trial lock (#555)', () => {
+  it('exports raised defaults (15m TTL, 5m cooldown, FIXED_VEC_KNN_K=200), normalizes case/whitespace/NFC, and reuses fixed-K=200 across limit=10/50/200 with effectiveK filtering & semantic_cap', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const vecCache = await import('../src/queries/vec-cache.js')
+    assert.equal(vecCache.DEFAULT_VEC_KNN_CACHE_TTL_MS, 900_000)
+    assert.equal(vecCache.DEFAULT_VEC_CIRCUIT_COOLDOWN_MS, 300_000)
+    assert.equal(vecCache.FIXED_VEC_KNN_K, 200)
+
+    const mem = createIsolatedVecDb()
+    try {
+      // Insert 120 services: rank 0..24 are x402 (cos 0.99..0.90), rank 25 is L402 (cos 0.85), rank 26..119 are x402 (cos 0.80..0.50)
+      for (let i = 0; i < 120; i++) {
+        const isL402 = i === 25
+        const cos = 0.99 - i * 0.004
+        insertService(mem, `fk-${String(i).padStart(3, '0')}`, `FixedK ${i}`, {
+          protocol: isL402 ? 'L402' : 'x402',
+          description: `FixedK vector item ${i}`,
+        })
+        syncVecEmbedding(`fk-${String(i).padStart(3, '0')}`, Buffer.from(makeUnitVectorWithCosine(cos).buffer), mem)
+      }
+
+      let openAiCalls = 0
+      stubOpenAI(makeUnitQueryVector(), () => { openAiCalls++ })
+
+      let knnQueries = 0
+      let lastKnnLimit = null
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        const stmt = origPrepare(sql)
+        if (String(sql).includes('vec_service_embeddings WHERE embedding MATCH')) {
+          const origAll = stmt.all.bind(stmt)
+          stmt.all = (...args) => {
+            knnQueries++
+            lastKnnLimit = args[1]
+            return origAll(...args)
+          }
+        }
+        return stmt
+      }
+
+      // 1. Query with limit=10 -> must scan vec0 with FIXED_VEC_KNN_K=200, slice to effectiveK=50 (so L402 at rank 25 is found!), semantic_cap=true (120 >= 50)
+      const r10 = await queryServicesHybrid(mem, { q: '  Caf\u0065\u0301 Signals  ', protocol: 'L402', rawLimit: 10 }, API_COLUMNS)
+      assert.equal(r10.degradedReason, null)
+      assert.equal(knnQueries, 1)
+      assert.equal(lastKnnLimit, 200, 'vec0 must always be queried with FIXED_VEC_KNN_K = 200')
+      assert.equal(r10.semantic_cap, true, '120 raw rows >= effectiveK(50) => semantic_cap=true')
+      assert.deepEqual(r10.services.map(s => s.id), ['fk-025'], 'effectiveK=max(50,10)=50 must include rank 25 before protocol filter')
+
+      // 2. Query with normalized case/whitespace/NFC variant & limit=50 -> cache HIT (0 extra OpenAI or KNN calls)
+      resetQueryEmbeddingCache()
+      const r50 = await queryServicesHybrid(mem, { q: 'caf\u00e9 signals', rawLimit: 50 }, API_COLUMNS)
+      assert.equal(r50.degradedReason, null)
+      assert.equal(openAiCalls, 1, 'Case/whitespace/NFC equivalent query must hit KNN cache')
+      assert.equal(knnQueries, 1)
+      assert.equal(r50.semantic_cap, true, '120 raw rows >= effectiveK(50) => semantic_cap=true')
+      assert.equal(r50.services.length, 50)
+
+      // 3. Query with limit=200 -> STILL cache HIT (K dropped from cache key), returns all 120, semantic_cap=false (120 < 200)
+      resetQueryEmbeddingCache()
+      const r200 = await queryServicesHybrid(mem, { q: 'CAF\u00c9 SIGNALS', rawLimit: 200 }, API_COLUMNS)
+      assert.equal(r200.degradedReason, null)
+      assert.equal(openAiCalls, 1, 'Different limit=200 must reuse fixed-K=200 cache entry')
+      assert.equal(knnQueries, 1)
+      assert.equal(r200.semantic_cap, false, '120 raw rows < effectiveK(200) => semantic_cap=false')
+      assert.equal(r200.services.length, 120)
+    } finally {
+      mem.close()
+    }
+  })
+
+  it('enforces single-flight half-open trial lock after cooldown, releases on embed/vec errors without deadlock, clears cooldown only on clean scan, and ignores stale tokens after reset', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const vecCache = await import('../src/queries/vec-cache.js')
+    assert.equal(typeof vecCache.tryAcquireVecCircuitTrial, 'function', 'tryAcquireVecCircuitTrial must be exported')
+    assert.equal(typeof vecCache.releaseVecCircuitTrial, 'function', 'releaseVecCircuitTrial must be exported')
+
+    const mem = createIsolatedVecDb()
+    try {
+      insertService(mem, 'ho-1', 'HalfOpen Target')
+      syncVecEmbedding('ho-1', Buffer.from(makeUnitVectorWithCosine(0.95).buffer), mem)
+
+      let now = 10_000_000
+      setVecClock(() => now)
+
+      // Trip the breaker
+      recordVecScanTiming(now, now + 3000)
+      assert.equal(getVecCircuitState().state, 'open')
+
+      // Advance past cooldown (60_000ms in beforeEach) -> half-open!
+      now += 60_000 + 3000
+      assert.equal(getVecCircuitState().state, 'closed')
+      assert.deepEqual(
+        Object.keys(getVecCircuitState()).sort(),
+        ['cooldown_ms', 'cooldown_until', 'last_slow_ms', 'opened_at', 'state', 'trip_ms', 'trips'],
+      )
+
+      // 1. Two concurrent cold callers after cooldown: caller 1 acquires trial, caller 2 fast-fails BEFORE OpenAI
+      let openAiCalls = 0
+      let resolveGate
+      const gate = new Promise(r => { resolveGate = r })
+      const realFetch = originalFetch
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('openai.com')) {
+          openAiCalls++
+          await gate
+          return { ok: false, status: 500, json: async () => ({ error: { message: 'embed failed' } }) }
+        }
+        return realFetch(url, opts)
+      }
+
+      const p1 = queryServicesHybrid(mem, { q: 'half-open-trial-1', rawLimit: 50 }, API_COLUMNS)
+      const p2 = queryServicesHybrid(mem, { q: 'half-open-trial-2', rawLimit: 50 }, API_COLUMNS)
+
+      const r2 = await p2
+      assert.equal(r2.degradedReason, 'vec-slow-circuit', '2nd concurrent caller during half-open must fast-fail with vec-slow-circuit')
+
+      // Release caller 1 -> fails with embed-error -> must release trial lock (no deadlock) without clearing cooldownUntil
+      resolveGate()
+      const r1 = await p1
+      assert.equal(r1.degradedReason, 'embed-error')
+      assert.equal(openAiCalls, 1, 'Only trial caller 1 must reach OpenAI; 2nd concurrent caller must fast-fail before OpenAI')
+
+      // 2. Trial failure via vec-error also releases lock cleanly (no deadlock)
+      mem.exec('ALTER TABLE vec_service_embeddings RENAME TO vec_hidden_ho')
+      stubOpenAI(makeUnitQueryVector(), () => { openAiCalls++ })
+      const rVecErr = await queryServicesHybrid(mem, { q: 'half-open-vec-err', rawLimit: 50 }, API_COLUMNS)
+      assert.equal(rVecErr.degradedReason, 'vec-error')
+      mem.exec('ALTER TABLE vec_hidden_ho RENAME TO vec_service_embeddings')
+
+      // 3. Clean recovery scan clears cooldownUntil so subsequent concurrent callers both run freely
+      resetQueryEmbeddingCache()
+      const rClean = await queryServicesHybrid(mem, { q: 'half-open-clean', rawLimit: 50 }, API_COLUMNS)
+      assert.equal(rClean.degradedReason, null)
+      assert.equal(getVecCircuitState().cooldown_until, null, 'Clean half-open scan must clear cooldown_until')
+
+      // 4. Stale trial token released after resetVecCircuitState() must be ignored
+      recordVecScanTiming(now, now + 3000)
+      now += 65_000
+      const stale = vecCache.tryAcquireVecCircuitTrial()
+      assert.equal(stale.allowed, true)
+      assert.equal(stale.isTrial, true)
+
+      resetVecCircuitState()
+      recordVecScanTiming(now, now + 3000)
+      now += 65_000
+      const fresh = vecCache.tryAcquireVecCircuitTrial()
+      assert.equal(fresh.allowed, true)
+      assert.equal(fresh.isTrial, true)
+
+      // Releasing stale token must NOT release fresh trial or clear cooldownUntil
+      vecCache.releaseVecCircuitTrial(stale.trialToken, true)
+      const blocked = vecCache.tryAcquireVecCircuitTrial()
+      assert.equal(blocked.allowed, false, 'Stale trial release must not unlock a newer trial')
+      vecCache.releaseVecCircuitTrial(fresh.trialToken, true)
+      assert.equal(getVecCircuitState().cooldown_until, null)
     } finally {
       mem.close()
     }

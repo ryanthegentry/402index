@@ -1,16 +1,17 @@
-// Bounded LRU KNN cache + slow-scan circuit breaker for sqlite-vec reads (#517).
+// Bounded LRU KNN cache + slow-scan circuit breaker for sqlite-vec reads (#517, #555).
 // Zero-dependency leaf module (mirrors src/queries/discovery-cache.js):
 // - Zero background timers (lazy expiration on read)
 // - WeakMap-scoped DB handle IDs so isolated DB handles never collide
 // - Dynamic env-var parsing on every call (never frozen at import time)
 
-export const DEFAULT_VEC_KNN_CACHE_TTL_MS = 60_000
+export const DEFAULT_VEC_KNN_CACHE_TTL_MS = 900_000
 export const DEFAULT_VEC_SCAN_BUDGET_MS = 500
 export const DEFAULT_VEC_CIRCUIT_CONSECUTIVE_SLOW = 5
 export const DEFAULT_VEC_CIRCUIT_TRIP_MS = 2_000
-export const DEFAULT_VEC_CIRCUIT_COOLDOWN_MS = 60_000
+export const DEFAULT_VEC_CIRCUIT_COOLDOWN_MS = 300_000
 export const MAX_VEC_KNN_CACHE_ENTRIES = 200
 export const MAX_VEC_KNN_QUERY_LENGTH = 256
+export const FIXED_VEC_KNN_K = 200
 
 const knnCache = new Map() // key -> { entries: Array<[serviceId, cosine]>, rawRowCount: number, expiresAt: number }
 const dbIds = new WeakMap()
@@ -24,6 +25,8 @@ let cooldownUntil = null
 let lastSlowMs = null
 let trips = 0
 let consecutiveSlow = 0
+let halfOpenTrialToken = null
+let nextTrialToken = 0
 
 let _now = () => Date.now()
 
@@ -98,17 +101,25 @@ function resolveVecCircuitConfig(env = process.env) {
   }
 }
 
-function buildKnnCacheKey(db, qNormalized, k) {
-  return JSON.stringify([getDbId(db), qNormalized, k])
+export function normalizeVecKnnQueryKey(q) {
+  if (typeof q !== 'string') return ''
+  return q.normalize('NFC').trim().toLowerCase()
 }
 
-export function getVecKnnCache(db, qNormalized, k, { env = process.env, countMiss = true } = {}) {
+function buildKnnCacheKey(db, qNorm) {
+  return JSON.stringify([getDbId(db), qNorm])
+}
+
+export function getVecKnnCache(db, q, optsOrK, maybeOpts) {
+  const opts = (optsOrK && typeof optsOrK === 'object') ? optsOrK : (maybeOpts || {})
+  const { env = process.env, countMiss = true } = opts
   const ttlMs = resolveVecKnnCacheTtlMs(env)
-  if (ttlMs <= 0 || typeof qNormalized !== 'string' || qNormalized.length > MAX_VEC_KNN_QUERY_LENGTH) {
+  const qNorm = normalizeVecKnnQueryKey(q)
+  if (ttlMs <= 0 || qNorm.length === 0 || qNorm.length > MAX_VEC_KNN_QUERY_LENGTH) {
     return null
   }
 
-  const key = buildKnnCacheKey(db, qNormalized, k)
+  const key = buildKnnCacheKey(db, qNorm)
   const entry = knnCache.get(key)
   if (entry !== undefined) {
     if (_now() < entry.expiresAt) {
@@ -117,6 +128,7 @@ export function getVecKnnCache(db, qNormalized, k, { env = process.env, countMis
       knnCache.set(key, entry)
       cacheHits += 1
       return {
+        entries: entry.entries.slice(),
         semanticScores: new Map(entry.entries),
         rawRowCount: entry.rawRowCount,
       }
@@ -130,14 +142,17 @@ export function getVecKnnCache(db, qNormalized, k, { env = process.env, countMis
   return null
 }
 
-export function setVecKnnCache(db, qNormalized, k, semanticScores, rawRowCount, { now, env = process.env } = {}) {
+export function setVecKnnCache(db, q, semanticScores, rawRowCount, { now, env = process.env } = {}) {
   const ttlMs = resolveVecKnnCacheTtlMs(env)
-  if (ttlMs <= 0 || typeof qNormalized !== 'string' || qNormalized.length > MAX_VEC_KNN_QUERY_LENGTH) {
+  const qNorm = normalizeVecKnnQueryKey(q)
+  if (ttlMs <= 0 || qNorm.length === 0 || qNorm.length > MAX_VEC_KNN_QUERY_LENGTH) {
     return
   }
 
-  const key = buildKnnCacheKey(db, qNormalized, k)
-  const entries = Array.from(semanticScores.entries())
+  const key = buildKnnCacheKey(db, qNorm)
+  const entries = Array.isArray(semanticScores)
+    ? semanticScores.slice()
+    : Array.from(semanticScores.entries())
 
   if (knnCache.has(key)) {
     knnCache.delete(key)
@@ -182,6 +197,32 @@ export function isVecCircuitOpen(env = process.env) {
   if (!enabled) return false
   if (cooldownUntil === null) return false
   return _now() < cooldownUntil
+}
+
+export function tryAcquireVecCircuitTrial(env = process.env) {
+  const { enabled } = resolveVecCircuitConfig(env)
+  if (!enabled || cooldownUntil === null) {
+    return { allowed: true, isTrial: false, trialToken: null }
+  }
+  if (_now() < cooldownUntil) {
+    return { allowed: false, isTrial: false, trialToken: null }
+  }
+  if (halfOpenTrialToken !== null) {
+    return { allowed: false, isTrial: false, trialToken: null }
+  }
+  const trialToken = ++nextTrialToken
+  halfOpenTrialToken = trialToken
+  return { allowed: true, isTrial: true, trialToken }
+}
+
+export function releaseVecCircuitTrial(trialToken, completedVecScan = false) {
+  if (trialToken === null || trialToken === undefined) return false
+  if (halfOpenTrialToken !== trialToken) return false
+  halfOpenTrialToken = null
+  if (completedVecScan === true && cooldownUntil !== null && _now() >= cooldownUntil) {
+    cooldownUntil = null
+  }
+  return true
 }
 
 export function recordVecScanTiming(startedAt, finishedAt, env = process.env) {
@@ -277,4 +318,5 @@ export function resetVecCircuitState() {
   lastSlowMs = null
   trips = 0
   consecutiveSlow = 0
+  halfOpenTrialToken = null
 }
