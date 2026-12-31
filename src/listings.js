@@ -12,14 +12,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const LISTINGS_DIR = join(__dirname, '..', 'listings')
 const FEATURED_FILE = join(LISTINGS_DIR, 'featured.yaml')
 
-// Lazy-initialized prepared statements
-const stmts = {}
-function stmt(key, sql) {
-  if (!stmts[key]) stmts[key] = db.prepare(sql)
-  return stmts[key]
-}
+// WeakMap-isolated prepared statement cache keyed by database instance
+const stmtCache = new WeakMap()
 
-const upsert = () => stmt('upsert', `
+const UPSERT_LISTING_SQL = `
   INSERT INTO services (id, name, description, url, protocol, price_sats, price_usd, payment_asset, payment_network, category, input_schema, output_schema, provider, source, source_id, hostname)
   VALUES (@id, @name, @description, @url, @protocol, @price_sats, @price_usd, @payment_asset, @payment_network, @category, @input_schema, @output_schema, @provider, 'exclusive', @source_id, @hostname)
   ON CONFLICT(url, protocol) DO UPDATE SET
@@ -35,25 +31,47 @@ const upsert = () => stmt('upsert', `
     provider = excluded.provider,
     hostname = COALESCE(excluded.hostname, services.hostname),
     updated_at = datetime('now')
-  RETURNING *
-`)
+  WHERE services.name IS NOT excluded.name
+     OR services.description IS NOT excluded.description
+     OR services.price_sats IS NOT excluded.price_sats
+     OR services.price_usd IS NOT excluded.price_usd
+     OR services.payment_asset IS NOT excluded.payment_asset
+     OR services.payment_network IS NOT excluded.payment_network
+     OR services.category IS NOT excluded.category
+     OR services.input_schema IS NOT excluded.input_schema
+     OR services.output_schema IS NOT excluded.output_schema
+     OR services.provider IS NOT excluded.provider
+     OR services.hostname IS NOT COALESCE(excluded.hostname, services.hostname)
+  RETURNING id
+`
+
+function getUpsertStmt(database) {
+  let cached = stmtCache.get(database)
+  if (!cached) {
+    cached = { upsert: database.prepare(UPSERT_LISTING_SQL) }
+    stmtCache.set(database, cached)
+  }
+  return cached.upsert
+}
 
 /**
- * Load exclusive YAML listing files from the listings/ directory and upsert into DB.
+ * Load exclusive YAML listing files from listingsDir and upsert into database in a single transaction.
+ * @param {import('better-sqlite3').Database} [database]
+ * @param {{ listingsDir?: string, embedFn?: (id: string) => Promise<any> }} [options]
  * @returns {number} Number of listings successfully loaded
  */
-export function loadListings() {
+export function loadListings(database = db, { listingsDir = LISTINGS_DIR, embedFn = generateEmbedding } = {}) {
   let files
   try {
-    files = readdirSync(LISTINGS_DIR).filter(f => (f.endsWith('.yaml') || f.endsWith('.yml')) && f !== 'featured.yaml')
+    files = readdirSync(listingsDir).filter(f => (f.endsWith('.yaml') || f.endsWith('.yml')) && f !== 'featured.yaml')
   } catch {
     return 0
   }
 
-  let loaded = 0
+  const parsedListings = []
   for (const file of files) {
     try {
-      const content = readFileSync(join(LISTINGS_DIR, file), 'utf8')
+      const content = readFileSync(join(listingsDir, file), 'utf8')
       const listing = yaml.load(content)
       if (!listing || !listing.url || !listing.protocol) {
         console.warn(`[listings] Skipping ${file}: missing required fields`)
@@ -61,30 +79,61 @@ export function loadListings() {
       }
 
       const listingUrl = normalizeUrl(listing.url)
-      const row = upsert().get({
-        id: randomUUID(),
-        name: listing.name || 'Unknown',
-        description: listing.description || null,
-        url: listingUrl,
-        protocol: listing.protocol,
-        hostname: extractHostname(listingUrl),
-        price_sats: listing.price_sats || null,
-        price_usd: listing.price_usd || null,
-        payment_asset: listing.payment_asset || null,
-        payment_network: listing.payment_network || null,
-        category: listing.category || 'uncategorized',
-        input_schema: listing.input ? JSON.stringify(listing.input) : null,
-        output_schema: listing.output ? JSON.stringify(listing.output) : null,
-        provider: listing.provider || null,
-        source_id: file,
+      parsedListings.push({
+        file,
+        params: {
+          id: randomUUID(),
+          name: listing.name || 'Unknown',
+          description: listing.description || null,
+          url: listingUrl,
+          protocol: listing.protocol,
+          hostname: extractHostname(listingUrl),
+          price_sats: listing.price_sats || null,
+          price_usd: listing.price_usd || null,
+          payment_asset: listing.payment_asset || null,
+          payment_network: listing.payment_network || null,
+          category: listing.category || 'uncategorized',
+          input_schema: listing.input ? JSON.stringify(listing.input) : null,
+          output_schema: listing.output ? JSON.stringify(listing.output) : null,
+          provider: listing.provider || null,
+          source_id: file,
+        },
       })
-      if (row && row.registered_at === row.updated_at) {
-        setImmediate(() => generateEmbedding(row.id).catch(() => {}))
-      }
-      loaded++
     } catch (err) {
       console.error(`[listings] Error loading ${file}:`, err.message)
     }
+  }
+
+  let loaded = 0
+  const newIds = []
+
+  if (parsedListings.length > 0) {
+    const upsertStmt = getUpsertStmt(database)
+    const txn = database.transaction(() => {
+      for (const { file, params } of parsedListings) {
+        try {
+          const candidateId = params.id
+          const row = upsertStmt.get(params)
+          if (row && row.id === candidateId) {
+            newIds.push(row.id)
+          }
+          loaded++
+        } catch (err) {
+          console.error(`[listings] Error loading ${file}:`, err.message)
+        }
+      }
+    })
+    txn()
+  }
+
+  for (const id of newIds) {
+    setImmediate(() => {
+      try {
+        Promise.resolve(embedFn(id)).catch(() => {})
+      } catch {
+        // ignore
+      }
+    })
   }
 
   console.log(`[listings] Loaded ${loaded} exclusive listing(s) from YAML`)
