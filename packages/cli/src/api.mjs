@@ -1,0 +1,437 @@
+import { homedir } from 'node:os'
+import { readCredentials } from './config-merge.mjs'
+
+export const DEFAULT_BASE_URL = 'https://402index.io'
+const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_MAX_BYTES = 5 * 1024 * 1024 // 5 MiB
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+
+export function validateBaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('Base URL must be a non-empty string')
+  }
+  let parsed
+  try {
+    parsed = new URL(rawUrl.trim())
+  } catch {
+    throw new Error(`Invalid base URL: ${rawUrl}`)
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Base URL must not contain embedded credentials')
+  }
+
+  if (parsed.protocol === 'https:') {
+    // allowed
+  } else if (parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase()
+    if (!LOOPBACK_HOSTS.has(host)) {
+      throw new Error(`Insecure non-HTTPS base URL rejected (only loopback HTTP is allowed): ${parsed.origin}`)
+    }
+  } else {
+    throw new Error(`Unsupported URL protocol "${parsed.protocol}" (expected https:)`)
+  }
+
+  const normalized = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+  return normalized
+}
+
+export function redactSecrets(text, extraSecret) {
+  if (typeof text !== 'string') return text
+  let out = text
+  if (typeof extraSecret === 'string' && extraSecret.length > 0) {
+    out = out.split(extraSecret).join('[REDACTED]')
+  }
+  // Redact vk_<id>.<macaroon> tokens
+  out = out.replace(/\bvk_[A-Za-z0-9_-]+\.[A-Za-z0-9_+/=-]+/g, '[REDACTED_TOKEN]')
+  // Redact Authorization Bearer values
+  out = out.replace(/(Bearer\s+)[^\s"',;}\]]+/gi, '$1[REDACTED]')
+  return out
+}
+
+function redactDeep(value, extraSecret) {
+  if (typeof value === 'string') return redactSecrets(value, extraSecret)
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, extraSecret))
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactDeep(v, extraSecret)
+    }
+    return out
+  }
+  return value
+}
+
+export function resolveCredential({ apiKey, env = process.env, homeDir = homedir() } = {}) {
+  if (typeof apiKey === 'string' && apiKey.trim()) {
+    return apiKey.trim()
+  }
+  if (typeof env?.INDEX402_API_KEY === 'string' && env.INDEX402_API_KEY.trim()) {
+    return env.INDEX402_API_KEY.trim()
+  }
+  const stored = readCredentials(homeDir)
+  if (stored && typeof stored.api_key === 'string' && stored.api_key.trim()) {
+    return stored.api_key.trim()
+  }
+  return null
+}
+
+export async function readBoundedText(response, maxBytes = DEFAULT_MAX_BYTES) {
+  const cl = response.headers?.get?.('content-length')
+  if (cl !== null && cl !== undefined && cl !== '') {
+    const expected = Number(cl)
+    if (Number.isFinite(expected) && expected > maxBytes) {
+      await response.body?.cancel?.().catch(() => {})
+      throw new Error(`Response exceeded maximum size limit (${maxBytes} bytes)`)
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const chunk = value instanceof Uint8Array ? value : Buffer.from(value)
+        total += chunk.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(`Response exceeded maximum size limit (${maxBytes} bytes)`)
+        }
+        chunks.push(chunk)
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        // ignore
+      }
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  }
+
+  const text = await response.text()
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new Error(`Response exceeded maximum size limit (${maxBytes} bytes)`)
+  }
+  return text
+}
+
+export async function apiRequest({
+  baseUrl = DEFAULT_BASE_URL,
+  method = 'GET',
+  path,
+  query,
+  body,
+  headers = {},
+  token,
+  env = process.env,
+  homeDir = homedir(),
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxBytes = DEFAULT_MAX_BYTES,
+  fetchImpl = globalThis.fetch,
+  requireAuth = true,
+}) {
+  const normalizedBase = validateBaseUrl(baseUrl)
+  const resolvedToken = token !== undefined ? token : resolveCredential({ env, homeDir })
+
+  if (requireAuth && !resolvedToken) {
+    throw new Error(
+      'Not authenticated. Run `npx 402index init` to authenticate, or set INDEX402_API_KEY.'
+    )
+  }
+
+  const url = new URL(`${normalizedBase}${path}`)
+  if (query && typeof query === 'object') {
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== null && v !== '') {
+        url.searchParams.set(k, String(v))
+      }
+    }
+  }
+
+  const reqHeaders = {
+    Accept: 'application/json',
+    'User-Agent': '402index-cli/0.1.0',
+    ...headers,
+  }
+  if (resolvedToken) {
+    reqHeaders.Authorization = `Bearer ${resolvedToken}`
+  }
+  let serializedBody
+  if (body !== undefined) {
+    reqHeaders['Content-Type'] = 'application/json'
+    serializedBody = JSON.stringify(body)
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  timer.unref?.()
+
+  let response
+  try {
+    response = await fetchImpl(url.toString(), {
+      method,
+      headers: reqHeaders,
+      ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+      redirect: 'error',
+      signal: controller.signal,
+    })
+  } catch (err) {
+    const safeMsg = redactSecrets(err?.message || String(err), resolvedToken)
+    const wrapped = new Error(`Request failed (${method} ${path}): ${safeMsg}`)
+    wrapped.code = err?.name === 'AbortError' ? 'ETIMEDOUT' : 'NETWORK_ERROR'
+    throw wrapped
+  } finally {
+    clearTimeout(timer)
+  }
+
+  let rawText
+  try {
+    rawText = await readBoundedText(response, maxBytes)
+  } catch (err) {
+    throw new Error(redactSecrets(err?.message || String(err), resolvedToken))
+  }
+
+  let parsed = null
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText)
+    } catch {
+      parsed = null
+    }
+  }
+
+  if (!response.ok) {
+    const safeBody = parsed !== null ? redactDeep(parsed, resolvedToken) : redactSecrets(rawText, resolvedToken)
+    const detail =
+      safeBody && typeof safeBody === 'object'
+        ? safeBody.detail || safeBody.error_description || safeBody.error || `HTTP ${response.status}`
+        : safeBody || `HTTP ${response.status}`
+    const err = new Error(redactSecrets(`API error ${response.status}: ${detail}`, resolvedToken))
+    err.status = response.status
+    err.body = safeBody
+    throw err
+  }
+
+  if (parsed === null) {
+    throw new Error(`Expected JSON response from ${method} ${path}`)
+  }
+  return parsed
+}
+
+export async function searchServices({
+  baseUrl = DEFAULT_BASE_URL,
+  query,
+  capability,
+  protocol,
+  maxUsd,
+  limit,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  return apiRequest({
+    baseUrl,
+    method: 'GET',
+    path: '/v1/discover',
+    query: {
+      q: query,
+      capability,
+      protocol,
+      max_price_usd: maxUsd,
+      limit,
+    },
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function quoteCapability({
+  baseUrl = DEFAULT_BASE_URL,
+  capability,
+  params,
+  input,
+  maxUsd,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  if (!capability || typeof capability !== 'string') {
+    throw new Error('quote requires a capability or slug')
+  }
+  if (params !== undefined && input !== undefined) {
+    throw new Error('Provide either --params or --input, not both')
+  }
+  if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
+    throw new Error('--params must be a JSON object')
+  }
+
+  const body = { capability }
+  if (params !== undefined) body.params = params
+  if (input !== undefined) body.input = input
+  if (maxUsd !== undefined) body.max_price_usd = maxUsd
+
+  return apiRequest({
+    baseUrl,
+    method: 'POST',
+    path: '/v1/quote',
+    body,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function routeCanonical({
+  baseUrl = DEFAULT_BASE_URL,
+  slug,
+  params,
+  maxUsd,
+  idempotencyKey,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  if (!slug || typeof slug !== 'string') {
+    throw new Error('route requires a canonical route slug')
+  }
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    throw new Error('route requires --params as a JSON object')
+  }
+
+  // Send --params FLAT at top level, merging max_price_usd when provided
+  const body = { ...params }
+  if (maxUsd !== undefined) {
+    body.max_price_usd = maxUsd
+  }
+
+  const headers = {}
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey
+  }
+
+  return apiRequest({
+    baseUrl,
+    method: 'POST',
+    path: `/v1/route/${encodeURIComponent(slug)}`,
+    body,
+    headers,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function invokeCapability({
+  baseUrl = DEFAULT_BASE_URL,
+  capability,
+  params,
+  input,
+  maxUsd,
+  idempotencyKey,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  if (!capability || typeof capability !== 'string') {
+    throw new Error('invoke requires a capability or slug')
+  }
+  if (params !== undefined && input !== undefined) {
+    throw new Error('Provide either --params or --input, not both')
+  }
+  if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
+    throw new Error('--params must be a JSON object')
+  }
+
+  const body = { capability }
+  if (params !== undefined) body.params = params
+  if (input !== undefined) body.input = input
+  if (maxUsd !== undefined) body.max_price_usd = maxUsd
+
+  const headers = {}
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey
+  }
+
+  return apiRequest({
+    baseUrl,
+    method: 'POST',
+    path: '/v1/invoke',
+    body,
+    headers,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function getBalance({
+  baseUrl = DEFAULT_BASE_URL,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  return apiRequest({
+    baseUrl,
+    method: 'GET',
+    path: '/v1/account/balance',
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function getReceiptProof({
+  baseUrl = DEFAULT_BASE_URL,
+  seq,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  if (!Number.isSafeInteger(seq) || seq < 1) {
+    throw new Error('Receipt sequence number must be a positive integer')
+  }
+  return apiRequest({
+    baseUrl,
+    method: 'GET',
+    path: `/v1/receipts/${encodeURIComponent(String(seq))}/proof`,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
