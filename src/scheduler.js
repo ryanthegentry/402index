@@ -13,8 +13,13 @@ import {
   resolveHealthHardTimeoutMs,
   requestHealthCheckShutdown,
 } from './health/checker.js'
-import { classifyServices } from './services/classify.js'
-import { captureSnapshot } from './services/daily-snapshot.js'
+import { classifyServices, classifyServicesAsync } from './services/classify.js'
+import { captureSnapshotAsync } from './services/daily-snapshot.js'
+import {
+  buildCatalogSnapshotAsync,
+  CATALOG_SNAPSHOT_JOB_NAME,
+  DEFAULT_CATALOG_SNAPSHOT_INTERVAL_MS,
+} from './services/catalog-snapshot.js'
 import db, {
   runPaymentBackfill,
   runDeferredBootTasks,
@@ -102,6 +107,27 @@ export function refreshDerivedState({ featured = loadFeatured, classify = classi
 }
 
 /**
+ * Async yielded derived-state refresh. Never rejects; returns false on error or abort.
+ */
+export async function refreshDerivedStateAsync({
+  featured = loadFeatured,
+  classify = classifyServicesAsync,
+  shouldAbort,
+} = {}) {
+  if (shouldAbort?.()) return false
+  try {
+    await featured()
+    if (shouldAbort?.()) return false
+    const result = await classify(db, { shouldAbort })
+    if (result?.aborted || shouldAbort?.()) return false
+    return true
+  } catch (err) {
+    console.error('[scheduler] Derived-state refresh failed:', err?.message || err)
+    return false
+  }
+}
+
+/**
  * Coalesce derived-state refreshes. Each aggregator used to call refreshDerivedState()
  * as soon as its poll finished, so a boot ran classification six times back to back and
  * every hour ran it three times, each one a synchronous pass over the whole services
@@ -113,22 +139,29 @@ const DERIVED_REFRESH_DELAY_MS = parseInt(process.env.DERIVED_REFRESH_DELAY_MS) 
 const DERIVED_REFRESH_MIN_INTERVAL_MS = parseInt(process.env.DERIVED_REFRESH_MIN_INTERVAL_MS) || 15 * 60_000
 let derivedRefreshTimer = null
 let lastDerivedRefreshAt = 0
+let derivedRefreshGeneration = 0
 
-export function scheduleDerivedRefresh({ refresh = refreshDerivedState, now = Date.now,
+export function scheduleDerivedRefresh({ refresh = refreshDerivedStateAsync, now = Date.now,
   delayMs = DERIVED_REFRESH_DELAY_MS, minIntervalMs = DERIVED_REFRESH_MIN_INTERVAL_MS } = {}) {
   if (derivedRefreshTimer) return false // one already pending; this poll's changes ride along
+  const gen = derivedRefreshGeneration
   const wait = Math.max(delayMs, lastDerivedRefreshAt + minIntervalMs - now())
   derivedRefreshTimer = setTimeout(() => {
     derivedRefreshTimer = null
+    if (gen !== derivedRefreshGeneration) return
     lastDerivedRefreshAt = now()
-    runJob('derived-refresh', refresh)
+    runExclusive(
+      'derived-refresh',
+      () => refresh({ shouldAbort: () => gen !== derivedRefreshGeneration }),
+    ).catch(err => console.error('[scheduler] Derived-state refresh failed:', err?.message || err))
   }, wait)
   derivedRefreshTimer.unref?.()
   return true
 }
 
-/** Test-only: forget pending and past refreshes. */
+/** Test-only: forget pending and past refreshes and signal cooperative abort to any in-flight refresh. */
 export function resetDerivedRefresh() {
+  derivedRefreshGeneration++
   if (derivedRefreshTimer) clearTimeout(derivedRefreshTimer)
   derivedRefreshTimer = null
   lastDerivedRefreshAt = 0
@@ -282,6 +315,7 @@ export function runHealthCheckGuarded({
   }
   healthCheckRunning = true
   const token = ++activeHealthRunToken
+  const gen = schedulerGeneration
   const startedAt = Date.now()
   const effectiveSafetyMs = parsePositiveMs(safetyTimeoutMs) ?? (resolveHealthHardTimeoutMs() + 60_000)
 
@@ -326,7 +360,10 @@ export function runHealthCheckGuarded({
       if (result?.aborted || activeHealthRunToken !== token) {
         return result
       }
-      return asPromise(() => runJob('daily-snapshot', () => runSnapshot()))
+      return asPromise(() => runJob('daily-snapshot', () => runSnapshot({
+        database,
+        shouldAbort: () => gen !== schedulerGeneration || activeHealthRunToken !== token,
+      })))
         .then(() => result)
         .catch((err) => {
           console.error('[scheduler] Daily snapshot failed:', err?.message || err)
@@ -344,11 +381,17 @@ export function runHealthCheckGuarded({
     })
 }
 
-function runDailySnapshot() {
+async function runDailySnapshot({ database = db, shouldAbort } = {}) {
   const today = new Date().toISOString().slice(0, 10)
   if (lastSnapshotDate === today) return
+  const gen = schedulerGeneration
+  const token = activeHealthRunToken
+  const isAborted = () => Boolean(
+    shouldAbort?.() || gen !== schedulerGeneration || token !== activeHealthRunToken
+  )
   try {
-    const result = captureSnapshot()
+    const result = await captureSnapshotAsync(database, { shouldAbort: isAborted })
+    if (result?.aborted || isAborted()) return
     lastSnapshotDate = today
     console.log(`[scheduler] Daily snapshot captured: ${result.snapshot_date} (${result.total_endpoints} endpoints)`)
   } catch (err) {
@@ -363,6 +406,7 @@ export const DEFAULT_SCHEDULER_DELAYS_MS = {
   mpp: 50_000,
   bootPrune: 75_000,
   l402directory: 85_000,
+  catalogSnapshot: 95_000,
   l402apps: 110_000,
   paymentBackfill: 135_000,
   sponge: 150_000,
@@ -476,6 +520,7 @@ export function startScheduler({
   const paymentBackfillFn = tasks.paymentBackfill ?? ((d) => (d === db ? runPaymentBackfill() : runPaymentBackfill(d)))
   const bootPruneFn = tasks.pruneBoot ?? ((d, opts) => pruneAllAsync(d, { boot: true, ...opts }))
   const vecPruneFn = tasks.vecPrune ?? pruneStaleVecEmbeddingsAsync
+  const catalogSnapshotFn = tasks.catalogSnapshot ?? buildCatalogSnapshotAsync
   const healthFn = tasks.health ?? runHealthCheckGuarded
 
   const bazaarFn = pollers.bazaar ?? runBazaarPoll
@@ -498,6 +543,7 @@ export function startScheduler({
   const mppDelay = resolveDelayMs(delays.mpp, undefined, DEFAULT_SCHEDULER_DELAYS_MS.mpp)
   const bootPruneDelay = resolveDelayMs(delays.bootPrune, env.BOOT_PRUNE_DELAY_MS, DEFAULT_SCHEDULER_DELAYS_MS.bootPrune)
   const l402dirDelay = resolveDelayMs(delays.l402directory, undefined, DEFAULT_SCHEDULER_DELAYS_MS.l402directory)
+  const catalogSnapshotDelay = resolveDelayMs(delays.catalogSnapshot, undefined, DEFAULT_SCHEDULER_DELAYS_MS.catalogSnapshot)
   const l402appsDelay = resolveDelayMs(delays.l402apps, undefined, DEFAULT_SCHEDULER_DELAYS_MS.l402apps)
   const paymentBackfillDelay = resolveDelayMs(delays.paymentBackfill, undefined, DEFAULT_SCHEDULER_DELAYS_MS.paymentBackfill)
   const spongeDelay = resolveDelayMs(delays.sponge, undefined, DEFAULT_SCHEDULER_DELAYS_MS.sponge)
@@ -515,6 +561,11 @@ export function startScheduler({
   const mppscanInterval = resolveIntervalMs(intervals.mppscan, env.MPPSCAN_POLL_INTERVAL_MS, 86_400_000)
   const healthInterval = resolveIntervalMs(intervals.health, env.HEALTH_CHECK_INTERVAL_MS, 3_600_000)
   const vecPruneInterval = resolveOptionalIntervalMs(intervals.vecPrune, env.VEC_PRUNE_INTERVAL_MS, 3_600_000)
+  const catalogSnapshotInterval = resolveOptionalIntervalMs(
+    intervals.catalogSnapshot,
+    env.CATALOG_SNAPSHOT_INTERVAL_MS,
+    DEFAULT_CATALOG_SNAPSHOT_INTERVAL_MS,
+  )
 
   const isAborted = () => gen !== schedulerGeneration
 
@@ -562,6 +613,19 @@ export function startScheduler({
       ).catch(err => console.warn(`[db] Vec prune failed: ${err?.message || err}`))
     }
     scheduleStaggeredRecurring(vecPruneDelay, vecPruneInterval, runVecPrune, gen)
+  }
+
+  // Hourly gzipped bulk catalog snapshot (src/services/catalog-snapshot.js).
+  // Disabled when CATALOG_SNAPSHOT_ENABLED=false or CATALOG_SNAPSHOT_INTERVAL_MS=0.
+  if (!isEnvDisabled(env.CATALOG_SNAPSHOT_ENABLED) && catalogSnapshotInterval > 0) {
+    const runCatalogSnapshot = () => {
+      runExclusive(
+        CATALOG_SNAPSHOT_JOB_NAME,
+        () => catalogSnapshotFn(database, { shouldAbort: isAborted, env }),
+        { database },
+      ).catch(err => console.warn(`[scheduler] Catalog snapshot failed: ${err?.message || err}`))
+    }
+    scheduleStaggeredRecurring(catalogSnapshotDelay, catalogSnapshotInterval, runCatalogSnapshot, gen)
   }
 
   // Health checks: initial sweep at +35s, recurring interval armed inside initial callback.
@@ -624,6 +688,8 @@ export function shutdown(
     isStatsRunning = isStatsRefreshRunning,
     isBootTasksRunning: checkBootTasksRunning = isBootTasksRunning,
     isVecPruneRunning = () => isJobRunning('db.vec-prune'),
+    isCatalogSnapshotRunning = () => isJobRunning(CATALOG_SNAPSHOT_JOB_NAME),
+    isDerivedRefreshRunning = () => isJobRunning('derived-refresh'),
     flushQueryLog: flushQueryLogFn = flushQueryLog,
     stopQueryLogFlusher: stopQueryLogFlusherFn = stopQueryLogFlusher,
     closeDatabase = exit === process.exit ? () => { if (db?.open) db.close() } : null,
@@ -705,7 +771,9 @@ export function shutdown(
     isCuratedClaimCheckRunning() ||
     isStatsRunning() ||
     checkBootTasksRunning() ||
-    isVecPruneRunning()
+    isVecPruneRunning() ||
+    isCatalogSnapshotRunning() ||
+    isDerivedRefreshRunning()
   )
 
   const waitForJobs = () => new Promise((resolve) => {

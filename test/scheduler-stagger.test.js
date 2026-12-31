@@ -37,6 +37,7 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
       mpp: 50_000,
       bootPrune: 75_000,
       l402directory: 85_000,
+      catalogSnapshot: 95_000,
       l402apps: 110_000,
       paymentBackfill: 135_000,
       sponge: 150_000,
