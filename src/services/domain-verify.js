@@ -236,39 +236,84 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
     return { error: 'Hash mismatch. The verification file must contain the SHA-256 hash of your verification token.', status: 422 }
   }
 
-  // Mark as verified (atomic — single UPDATE with status guard)
-  stmt('verifyClaim',
-    "UPDATE domain_claims SET status = 'verified', verified_at = datetime('now') WHERE id = ? AND status = 'pending'"
-  ).run(claim.id)
+  // Atomically mark claim verified, flag active services, retroactively approve pending services,
+  // and count non-deleted active services under this domain.
+  const commitVerify = db.transaction(() => {
+    const claimUpdate = stmt('verifyClaim',
+      "UPDATE domain_claims SET status = 'verified', verified_at = datetime('now') WHERE id = ? AND status = 'pending' AND verification_token = ?"
+    ).run(claim.id, claim.verification_token)
 
-  // Flag all services under this domain as domain-verified (protects from poller overwrites)
-  db.prepare(
-    "UPDATE services SET domain_verified = 1 WHERE hostname = ? AND (status = 'active' OR status IS NULL)"
-  ).run(normalizedDomain)
+    if (claimUpdate.changes === 0) {
+      const current = stmt('getClaimByDomain',
+        'SELECT * FROM domain_claims WHERE domain = ?'
+      ).get(normalizedDomain)
 
-  // Retroactively approve all pending services from this newly verified domain
-  const retroApproved = db.prepare(
-    `UPDATE services SET status = 'active', approval_reason = 'domain-verified', updated_at = datetime('now')
-     WHERE status = 'pending' AND (provider_deleted = 0 OR provider_deleted IS NULL) AND hostname = ?`
-  ).run(normalizedDomain)
-  if (retroApproved.changes > 0) {
-    console.log(`[domain-verify] Retroactively approved ${retroApproved.changes} pending services for ${normalizedDomain}`)
+      if (!current) {
+        return { error: 'No claim found for this domain', status: 404 }
+      }
+      if (current.status === 'verified') {
+        return { error: 'Domain already verified', status: 409 }
+      }
+      if (current.status === 'expired') {
+        return { error: 'Claim has expired. Please initiate a new claim.', status: 410 }
+      }
+      if (current.status === 'revoked') {
+        return { error: 'Domain claim has been revoked. Initiate a new claim.', status: 410 }
+      }
+      return {
+        error: 'Domain claim changed while verification was in progress. Please retry with the latest token.',
+        status: 409,
+      }
+    }
+
+    // Flag already-active, non-deleted, unflagged services without overwriting approval_reason
+    stmt('flagVerifiedActiveServices',
+      `UPDATE services
+       SET domain_verified = 1, updated_at = datetime('now')
+       WHERE hostname = ?
+         AND (status = 'active' OR status IS NULL)
+         AND (provider_deleted = 0 OR provider_deleted IS NULL)
+         AND (domain_verified = 0 OR domain_verified IS NULL)`
+    ).run(normalizedDomain)
+
+    // Retroactively approve pending, non-deleted services with domain_verified = 1 directly
+    const retroApproved = stmt('retroApprovePendingServices',
+      `UPDATE services
+       SET status = 'active',
+           approval_reason = 'domain-verified',
+           domain_verified = 1,
+           updated_at = datetime('now')
+       WHERE status = 'pending'
+         AND (provider_deleted = 0 OR provider_deleted IS NULL)
+         AND hostname = ?`
+    ).run(normalizedDomain)
+
+    // Count active, non-deleted services under this domain
+    const serviceCount = stmt('countVerifiedDomainServices',
+      `SELECT COUNT(*) as c FROM services
+       WHERE hostname = ?
+         AND (status = 'active' OR status IS NULL)
+         AND (provider_deleted = 0 OR provider_deleted IS NULL)`
+    ).get(normalizedDomain).c
+
+    return {
+      status: 200,
+      data: {
+        domain: normalizedDomain,
+        status: 'verified',
+        services_count: serviceCount,
+        retroactively_approved: retroApproved.changes,
+      },
+    }
+  })
+
+  const result = commitVerify()
+
+  if (result.status === 200 && result.data.retroactively_approved > 0) {
+    console.log(`[domain-verify] Retroactively approved ${result.data.retroactively_approved} pending services for ${normalizedDomain}`)
   }
 
-  // Count services under this domain
-  const serviceCount = db.prepare(
-    "SELECT COUNT(*) as c FROM services WHERE hostname = ? AND (status = 'active' OR status IS NULL)"
-  ).get(normalizedDomain).c
-
-  return {
-    status: 200,
-    data: {
-      domain: normalizedDomain,
-      status: 'verified',
-      services_count: serviceCount,
-      retroactively_approved: retroApproved.changes,
-    },
-  }
+  return result
 }
 
 /**
@@ -650,6 +695,10 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
     return { error: 'Maximum 25 service IDs per bulk delete request', status: 400 }
   }
 
+  if (!serviceIds.every((id) => typeof id === 'string' && id.trim().length > 0)) {
+    return { error: 'service_ids must be a non-empty array of non-empty string IDs', status: 400 }
+  }
+
   const normalizedDomain = (typeof domain === 'string' ? domain : '').trim().toLowerCase()
 
   const claim = stmt('getVerifiedClaim',
@@ -666,7 +715,7 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
 
   const deleted = []
   const skipped = []
-  const reasons = {}
+  const reasons = Object.create(null)
 
   const bulkDelete = db.transaction(() => {
     for (const id of serviceIds) {

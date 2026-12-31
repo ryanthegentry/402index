@@ -40,6 +40,7 @@ configureAutoSelectFamilyTimeout()
  * @param {boolean} options.followRedirects - Follow 3xx redirects with per-hop SSRF (default true)
  * @param {number}  options.maxRedirects - Max redirect hops (default 3)
  * @param {boolean} options.postFallback - Try POST if GET yields 405/400/200 (default false)
+ * @param {AbortSignal|null} options.signal - Optional external AbortSignal for cooperative cancellation
  * @returns {Promise<ProbeResult>}
  */
 export async function probeEndpoint(url, {
@@ -50,19 +51,25 @@ export async function probeEndpoint(url, {
   followRedirects = true,
   maxRedirects = 3,
   postFallback = false,
+  signal = null,
 } = {}) {
+  const normalizedMethod = String(method || 'GET').trim().toUpperCase()
   const empty = {
     httpStatus: null,
     responseTimeMs: null,
     errorMessage: null,
     finalUrl: url,
     redirectCount: 0,
-    methodUsed: method,
+    methodUsed: normalizedMethod,
     wwwAuthenticate: null,
     paymentRequired: null,
     responseBody: null,
     detection: [],
     postFallback: null,
+  }
+
+  if (signal?.aborted) {
+    return { ...empty, errorMessage: 'aborted' }
   }
 
   // SSRF: block non-http(s) schemes
@@ -72,12 +79,18 @@ export async function probeEndpoint(url, {
 
   // SSRF: resolve hostname and check against private IP ranges
   const blockReason = await resolveAndCheck(url)
+  if (signal?.aborted) {
+    return { ...empty, errorMessage: 'aborted' }
+  }
   if (blockReason) {
     return { ...empty, errorMessage: blockReason }
   }
 
   // ─── Primary probe ────────────────────────────────────────────────────
-  const primaryResult = await fetchWithRedirects(url, method, body, timeoutMs, followRedirects, maxRedirects)
+  const primaryResult = await fetchWithRedirects(url, normalizedMethod, body, timeoutMs, followRedirects, maxRedirects, signal)
+  if (signal?.aborted) {
+    return { ...empty, errorMessage: 'aborted' }
+  }
 
   if (primaryResult.errorMessage) {
     return {
@@ -103,7 +116,7 @@ export async function probeEndpoint(url, {
     errorMessage: null,
     finalUrl: primaryResult.finalUrl,
     redirectCount: primaryResult.redirectCount,
-    methodUsed: method,
+    methodUsed: normalizedMethod,
     wwwAuthenticate: primaryResult.wwwAuthenticate,
     paymentRequired: primaryResult.paymentRequired,
     responseBody: primaryResult.responseBody,
@@ -115,11 +128,17 @@ export async function probeEndpoint(url, {
   // Only try POST if: postFallback enabled, original method is GET,
   // and status is 405/400/200 (not 402, not 5xx)
   const shouldTryPost = postFallback &&
-    method === 'GET' &&
+    normalizedMethod === 'GET' &&
     [405, 400, 200].includes(primaryResult.httpStatus)
 
   if (shouldTryPost) {
-    const postResult = await fetchWithRedirects(url, 'POST', body, timeoutMs, followRedirects, maxRedirects)
+    if (signal?.aborted) {
+      return { ...empty, errorMessage: 'aborted' }
+    }
+    const postResult = await fetchWithRedirects(url, 'POST', body, timeoutMs, followRedirects, maxRedirects, signal)
+    if (signal?.aborted) {
+      return { ...empty, errorMessage: 'aborted' }
+    }
 
     const postDetection = postResult.errorMessage
       ? []
@@ -150,21 +169,33 @@ export async function probeEndpoint(url, {
   return result
 }
 
+function makeFetchSignal(timeoutMs, signal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
+}
+
 /**
  * Fetch a URL with optional redirect following, SSRF checks on each hop,
  * and HEAD-then-GET fallback for GET method.
  */
-async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedirects, maxRedirects) {
+async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedirects, maxRedirects, signal = null) {
   let currentUrl = startUrl
   let redirectCount = 0
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (signal?.aborted) {
+      return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
+    }
+
     // SSRF check on redirect hops (first hop already checked by caller)
     if (hop > 0) {
       if (isBlockedScheme(currentUrl)) {
         return { errorMessage: 'blocked: redirect to non-http(s) scheme' }
       }
       const blockReason = await resolveAndCheck(currentUrl)
+      if (signal?.aborted) {
+        return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
+      }
       if (blockReason) {
         return { errorMessage: blockReason }
       }
@@ -172,12 +203,19 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
 
     let result
     try {
-      result = await doFetch(currentUrl, method, body, timeoutMs)
+      result = await doFetch(currentUrl, method, body, timeoutMs, signal)
     } catch (err) {
+      if (signal?.aborted) {
+        return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
+      }
       const errorMessage = (err.name === 'TimeoutError' || err.code === 'ABORT_ERR')
         ? 'timeout'
         : err.message
       return { errorMessage, httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
+    }
+
+    if (signal?.aborted) {
+      return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
     }
 
     // Handle redirects
@@ -227,6 +265,9 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
       } catch {
         responseBody = null
       }
+      if (signal?.aborted) {
+        return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
+      }
     }
 
     return {
@@ -248,22 +289,47 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
  * Execute a single HTTP fetch. For GET method, tries HEAD first;
  * falls back to GET if HEAD doesn't return 402.
  */
-async function doFetch(url, method, body, timeoutMs) {
+async function doFetch(url, method, body, timeoutMs, signal = null) {
   const baseHeaders = { 'ngrok-skip-browser-warning': 'true' }
+  const upperMethod = String(method || 'GET').trim().toUpperCase()
 
-  if (method === 'POST') {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+  }
+
+  if (upperMethod === 'POST' || upperMethod === 'PUT') {
+    const start = Date.now()
+    const headers = {
+      ...baseHeaders,
+      'Content-Type': 'application/json',
+    }
+    if (upperMethod === 'POST') {
+      // Fresh per-attempt idempotency key for unpaid POST probes (required by Stripe-backed
+      // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
+      headers['Idempotency-Key'] = `402index-probe-${randomUUID()}`
+    }
+    const res = await fetch(url, {
+      method: upperMethod,
+      headers,
+      body: body ?? '{}',
+      signal: makeFetchSignal(timeoutMs, signal),
+      redirect: 'manual',
+    })
+    return {
+      httpStatus: res.status,
+      responseTimeMs: Date.now() - start,
+      headers: res.headers,
+      text: () => res.text(),
+      hasBody: true,
+    }
+  }
+
+  if (upperMethod === 'DELETE') {
     const start = Date.now()
     const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        ...baseHeaders,
-        'Content-Type': 'application/json',
-        // Fresh per-attempt idempotency key for unpaid POST probes (required by Stripe-backed
-        // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
-        'Idempotency-Key': `402index-probe-${randomUUID()}`,
-      },
-      body,
-      signal: AbortSignal.timeout(timeoutMs),
+      method: 'DELETE',
+      headers: baseHeaders,
+      signal: makeFetchSignal(timeoutMs, signal),
       redirect: 'manual',
     })
     return {
@@ -280,7 +346,7 @@ async function doFetch(url, method, body, timeoutMs) {
   const headRes = await fetch(url, {
     method: 'HEAD',
     headers: baseHeaders,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: makeFetchSignal(timeoutMs, signal),
     redirect: 'manual',
   })
 
@@ -295,12 +361,16 @@ async function doFetch(url, method, body, timeoutMs) {
     }
   }
 
+  if (signal?.aborted) {
+    throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+  }
+
   // HEAD didn't return 402 — fallback to GET
   const startGet = Date.now()
   const getRes = await fetch(url, {
     method: 'GET',
     headers: baseHeaders,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: makeFetchSignal(timeoutMs, signal),
     redirect: 'manual',
   })
 

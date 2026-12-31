@@ -1,0 +1,42 @@
+slug: serper-mpp-search
+name: Serper Google Web Search (MPP)
+description: Low-latency Google organic web search, knowledge graph, and related queries via Tempo MPP.
+url: https://serper.mpp.tempo.xyz/search
+protocol: MPP
+http_method: POST
+provider: Serper
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.001
+payment_asset: OUSD
+payment_network: Tempo
+category: web-search
+capabilities:
+  - web-search
+probe_body: "{\"q\":\"bitcoin\"}"
+input_schema:
+  type: object
+  properties:
+    q:
+      type: string
+    num:
+      type: integer
+  required:
+    - q
+fallback_for:
+  - target: exa
+    capability: web-search
+    priority: 50
+  - target: parallel
+    capability: web-search
+    priority: 40
+  - target: brave-search
+    capability: web-search
+    priority: 40
+  - target: tavily-search
+    capability: web-search
+    priority: 20
+  - target: tako-search
+    capability: web-search
+    priority: 10

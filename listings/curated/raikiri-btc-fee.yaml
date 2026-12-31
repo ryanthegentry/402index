@@ -1,0 +1,23 @@
+slug: raikiri-btc-fee
+name: Raikiri Bitcoin Mempool Fee Rate Oracle (L402)
+description: Real-time Bitcoin mempool and confirmation fee rate estimates served directly from a full node over Bitcoin Lightning (L402).
+url: https://raikiri.org/v1/btc/fee
+protocol: L402
+http_method: GET
+provider: Raikiri
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 10
+payment_asset: BTC
+payment_network: Lightning
+category: onchain-data
+capabilities:
+  - onchain-data
+input_schema:
+  type: object
+  properties: {}
+fallback_for:
+  - target: mycelia-gas-eth
+    capability: onchain-data
+    priority: 30

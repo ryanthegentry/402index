@@ -13,6 +13,8 @@ import {
   isGraphEnabled,
   resolveGraphDbPath,
   clampBufferPoolMb,
+  clampMaxThreads,
+  clampQueryTimeoutMs,
   createGraphStore,
   rebuildGraphStore,
 } from '../src/graph/ladybug.js'
@@ -106,17 +108,38 @@ describe('graph store unit helpers', () => {
     assert.equal(clampBufferPoolMb(2048), 1024)
   })
 
-  it('isGraphEnabled returns false only for false or 0 (case-insensitive, trimmed)', () => {
-    assert.equal(isGraphEnabled({}), true)
-    assert.equal(isGraphEnabled({ GRAPH_ENABLED: undefined }), true)
-    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '' }), true)
-    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'true' }), true)
-    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '1' }), true)
+  it('isGraphEnabled requires explicit opt-in GRAPH_ENABLED=true (case-insensitive, trimmed)', () => {
+    assert.equal(isGraphEnabled({}), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: undefined }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '1' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'yes' }), false)
     assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'false' }), false)
     assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'FALSE' }), false)
     assert.equal(isGraphEnabled({ GRAPH_ENABLED: '  False  ' }), false)
     assert.equal(isGraphEnabled({ GRAPH_ENABLED: '0' }), false)
     assert.equal(isGraphEnabled({ GRAPH_ENABLED: ' 0 ' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'true' }), true)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'TRUE' }), true)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '  True  ' }), true)
+  })
+
+  it('clampMaxThreads clamps to [1, 8] and clampQueryTimeoutMs clamps to [500, 60000]', () => {
+    const defThreads = clampMaxThreads(undefined)
+    assert.ok(defThreads >= 1 && defThreads <= 4)
+    assert.equal(clampMaxThreads(''), defThreads)
+    assert.equal(clampMaxThreads('abc'), defThreads)
+    assert.equal(clampMaxThreads(0), 1)
+    assert.equal(clampMaxThreads(-3), 1)
+    assert.equal(clampMaxThreads(3.9), 3)
+    assert.equal(clampMaxThreads(64), 8)
+
+    assert.equal(clampQueryTimeoutMs(undefined), 10000)
+    assert.equal(clampQueryTimeoutMs(''), 10000)
+    assert.equal(clampQueryTimeoutMs('abc'), 10000)
+    assert.equal(clampQueryTimeoutMs(100), 500)
+    assert.equal(clampQueryTimeoutMs(2500.7), 2500)
+    assert.equal(clampQueryTimeoutMs(120000), 60000)
   })
 
   it('resolveGraphDbPath handles memory URIs, blank overrides, and DB_PATH siblings', () => {
@@ -150,6 +173,102 @@ describe('graph store unit helpers', () => {
 })
 
 describe('LadybugDB :memory: schema, CRUD, traversal, and parameter binding', () => {
+  it('respects injected env in createGraphStore and rebuildGraphStore (#465)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    assert.equal(createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env: {} }), null)
+    assert.equal(createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env: { GRAPH_ENABLED: 'false' } }), null)
+    assert.equal(await rebuildGraphStore(':memory:', { bufferPoolMb: 32, env: {} }), null)
+
+    const store = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 32,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '2', GRAPH_QUERY_TIMEOUT_MS: '5000' },
+    })
+    assert.ok(store, 'Expected store when injected env has GRAPH_ENABLED=true')
+    assert.equal(store.maxThreads, 2)
+    assert.equal(store.queryTimeoutMs, 5000)
+    await store.close()
+
+    const rebuilt = await rebuildGraphStore(':memory:', {
+      bufferPoolMb: 32,
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    assert.ok(rebuilt, 'Expected rebuilt store when injected env has GRAPH_ENABLED=true')
+    await rebuilt.close()
+  })
+
+  it('readConn sees writeConn commits/checkpoints, caches prepared statements across writes, invalidates on DDL/close, and supports 16 concurrent reads (#465)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 32,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '2', GRAPH_QUERY_TIMEOUT_MS: '10000' },
+    })
+    assert.ok(store)
+    try {
+      await store.applySchema()
+
+      // Repeated parameterized writes exercise writeConn prepared-statement cache
+      await store.withWriteBarrier(async (tx) => {
+        for (let i = 0; i < 16; i++) {
+          await tx.exec('MERGE (r:Rail {name: $name})', { name: `rail-${i}` })
+        }
+      })
+
+      // readConn must see writeConn writes immediately after barrier
+      const allRows = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+      assert.equal(allRows.length, 16)
+
+      // 16 concurrent Promise.all reads using parameterized query on readConn
+      const concurrent = await Promise.all(
+        Array.from({ length: 16 }, (_, i) =>
+          store.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: `rail-${i}` })
+        )
+      )
+      for (let i = 0; i < 16; i++) {
+        assert.deepEqual(concurrent[i], [{ name: `rail-${i}` }])
+      }
+
+      // Invalidating prepared-statement caches on applySchema() must keep subsequent parameterized queries working
+      await store.applySchema()
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec('MERGE (r:Rail {name: $name})', { name: 'rail-post-ddl' })
+      })
+      const postDdl = await store.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'rail-post-ddl' })
+      assert.deepEqual(postDdl, [{ name: 'rail-post-ddl' }])
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('throws on corrupt .wal file replay (throwOnWalReplayFailure = true) (#465)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-corrupt-wal-')
+    try {
+      const dbPath = join(dir, 'graph.lbug')
+      const initial = createGraphStore({ dbPath, bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } })
+      await initial.applySchema()
+      await initial.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'before-wal-corrupt' })
+      })
+      await initial.close()
+
+      writeFileSync(`${dbPath}.wal`, Buffer.from('corrupt-wal-payload-that-fails-checksum-verification'))
+
+      const reopened = createGraphStore({ dbPath, bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } })
+      try {
+        await assert.rejects(
+          () => reopened.query('MATCH (r:Rail) RETURN r.name AS name'),
+          /wal|checksum|corrupt|storage exception/i
+        )
+      } finally {
+        await reopened.close().catch(() => {})
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('exposes VERSION and STORAGE_VERSION when available', (t) => {
     if (!assertLadybugOrSkip(t)) return
     assert.equal(LADYBUG_VERSION, '0.24.1')
@@ -554,11 +673,12 @@ describe('degraded fallback and zero src/db.js coupling (child-process isolation
     return JSON.parse(out.trim())
   }
 
-  for (const [label, env] of [
-    ['GRAPH_ENABLED=false', { GRAPH_ENABLED: 'false' }],
-    ['GRAPH_ENABLED=0', { GRAPH_ENABLED: '0' }],
-    ['DISABLE_LADYBUG=1', { DISABLE_LADYBUG: '1' }],
-    ['FORCE_LADYBUG_FAIL=1', { FORCE_LADYBUG_FAIL: '1' }],
+  for (const [label, env, expectAvailableFalse] of [
+    ['GRAPH_ENABLED unset', { GRAPH_ENABLED: '' }, false],
+    ['GRAPH_ENABLED=false', { GRAPH_ENABLED: 'false' }, false],
+    ['GRAPH_ENABLED=0', { GRAPH_ENABLED: '0' }, false],
+    ['DISABLE_LADYBUG=1', { DISABLE_LADYBUG: '1', GRAPH_ENABLED: 'true' }, true],
+    ['FORCE_LADYBUG_FAIL=1', { FORCE_LADYBUG_FAIL: '1', GRAPH_ENABLED: 'true' }, true],
   ]) {
     it(`degrades cleanly under ${label} without touching filesystem`, () => {
       const dir = makeTempDir('402index-degraded-')
@@ -576,9 +696,11 @@ describe('degraded fallback and zero src/db.js coupling (child-process isolation
             rebuilt,
           }));
         `)
-        assert.equal(res.available, false)
-        assert.equal(res.version, null)
-        assert.equal(res.storageVersion, null)
+        if (expectAvailableFalse) {
+          assert.equal(res.available, false)
+          assert.equal(res.version, null)
+          assert.equal(res.storageVersion, null)
+        }
         assert.equal(res.store, null)
         assert.equal(res.rebuilt, null)
         assert.equal(existsSync(dirname(missingSubdir)), false, 'Must not create parent dir when disabled/unavailable')

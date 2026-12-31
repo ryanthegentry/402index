@@ -1,0 +1,47 @@
+slug: groq-chat
+name: Groq Ultra-Fast LLM Chat (MPP)
+description: Low-latency LPU-accelerated open-weight LLM chat completions billed per token via Groq over Locus MPP.
+url: https://groq.mpp.paywithlocus.com/groq/chat
+protocol: MPP
+http_method: POST
+provider: Groq
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"openai/gpt-oss-20b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":16}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    messages:
+      type: array
+    max_completion_tokens:
+      type: integer
+    temperature:
+      type: number
+  required:
+    - model
+    - messages
+    - max_completion_tokens
+fallback_for:
+  - target: openai-mpp-chat
+    capability: ai-inference
+    priority: 60
+  - target: openrouter-mpp
+    capability: ai-inference
+    priority: 60
+  - target: blockrun-chat
+    capability: ai-inference
+    priority: 60
+  - target: mistral-chat
+    capability: ai-inference
+    priority: 20
+  - target: deepseek-chat
+    capability: ai-inference
+    priority: 20

@@ -1,0 +1,35 @@
+slug: birdeye-token-overview
+name: Birdeye Token Overview
+description: Comprehensive Solana token overview including volume, holders, liquidity, and trades via Birdeye x402.
+url: https://public-api.birdeye.so/x402/defi/token_overview
+protocol: x402
+http_method: GET
+provider: Birdeye
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.003
+payment_asset: USDC
+payment_network: Solana
+category: onchain-data
+capabilities:
+  - onchain-data
+input_schema:
+  type: object
+  properties:
+    address:
+      type: string
+  required:
+    - address
+  queryParams:
+    address: So11111111111111111111111111111111111111112
+fallback_for:
+  - target: coingecko-onchain-token-info
+    capability: onchain-data
+    priority: 30
+  - target: nansen-token-screener
+    capability: onchain-data
+    priority: 20
+  - target: nansen-tgm-flows
+    capability: onchain-data
+    priority: 10

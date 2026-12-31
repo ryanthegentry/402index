@@ -1,0 +1,39 @@
+slug: microsoft-ai-mpp-tts
+name: Microsoft AI Voice Synthesis (MPP)
+description: Microsoft MAI-Voice-2.1-Flash neural text-to-speech billed per character over Tempo MPP.
+url: https://microsoft-ai.mpp.tempo.xyz/v1/audio/speech
+protocol: MPP
+http_method: POST
+provider: Microsoft AI
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: voice-speech
+capabilities:
+  - voice-speech
+probe_body: "{\"model\":\"microsoft/mai-voice-2.1-flash\",\"input\":\"hello\",\"voice\":\"en-US-Ava:MAI-Voice-2.1-Flash\",\"response_format\":\"mp3\"}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    input:
+      type: string
+    voice:
+      type: string
+    response_format:
+      type: string
+  required:
+    - model
+    - input
+    - voice
+    - response_format
+fallback_for:
+  - target: elevenlabs-mpp-tts
+    capability: voice-speech
+    priority: 20
+  - target: fish-audio-mpp-tts
+    capability: voice-speech
+    priority: 20

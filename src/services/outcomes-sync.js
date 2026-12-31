@@ -193,7 +193,9 @@ function validateAndNormalizePayload(payload, currentSinceSeq) {
       !isNullableString(row.network) ||
       !isNullableString(row.route) ||
       !isNullableString(row.failure_reason) ||
-      !isNullableString(row.resolved_at)
+      !isNullableString(row.resolved_at) ||
+      !isNullableString(row.app_referer) ||
+      !isNullableString(row.app_title)
     ) {
       throw new Error(`Invalid outcome row at index ${i}: invalid string field`)
     }
@@ -227,6 +229,8 @@ function validateAndNormalizePayload(payload, currentSinceSeq) {
       loss_sats: lossSats,
       failure_reason: row.failure_reason ?? null,
       resolved_at: row.resolved_at ?? null,
+      app_referer: row.app_referer ?? null,
+      app_title: row.app_title ?? null,
     })
   }
 
@@ -269,11 +273,11 @@ export async function syncOutcomesOnce({
           INSERT OR REPLACE INTO router_outcomes (
             id, resolution_seq, service_id, upstream, rail, network, route,
             delivered, latency_ms, settled_sats, charged_usd, loss_sats,
-            failure_reason, resolved_at, synced_at
+            failure_reason, resolved_at, app_referer, app_title, synced_at
           ) VALUES (
             @id, @resolution_seq, @service_id, @upstream, @rail, @network, @route,
             @delivered, @latency_ms, @settled_sats, @charged_usd, @loss_sats,
-            @failure_reason, @resolved_at, datetime('now')
+            @failure_reason, @resolved_at, @app_referer, @app_title, datetime('now')
           )
         `)
         const upsertWatermark = database.prepare(`

@@ -1,0 +1,24 @@
+slug: twocaptcha-create-task
+name: 2Captcha Task Solver (MPP)
+description: Submit automated CAPTCHA and challenge solving tasks billed per task via Tempo MPP.
+url: https://twocaptcha.mpp.tempo.xyz/createTask
+protocol: MPP
+http_method: POST
+provider: 2Captcha
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.003
+payment_asset: OUSD
+payment_network: Tempo
+category: utilities
+capabilities:
+  - utilities
+probe_body: "{\"task\":{\"type\":\"TurnstileTaskProxyless\",\"websiteURL\":\"https://example.com\",\"websiteKey\":\"0x0000000000000000000000\"}}"
+input_schema:
+  type: object
+  properties:
+    task:
+      type: object
+  required:
+    - task

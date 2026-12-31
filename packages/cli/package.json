@@ -1,0 +1,49 @@
+{
+  "name": "402index",
+  "version": "0.1.0",
+  "description": "Zero-dependency CLI for 402 Index — authenticate, configure remote MCP & SKILL.md, discover/quote/route/invoke paid APIs, and verify Ed25519 Merkle delivery receipts",
+  "type": "module",
+  "bin": {
+    "402index": "./bin/402index.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "402index",
+    "402-index",
+    "cli",
+    "mcp",
+    "paid-api",
+    "l402",
+    "x402",
+    "mpp",
+    "lightning",
+    "bitcoin",
+    "agent-commerce",
+    "micropayments",
+    "merkle-receipts"
+  ],
+  "author": "Ryan Gentry <hello@402index.io>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ryanthegentry/402index.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://402index.io",
+  "bugs": {
+    "url": "https://github.com/ryanthegentry/402index/issues"
+  },
+  "files": [
+    "bin",
+    "src",
+    "SKILL.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {},
+  "engines": {
+    "node": ">=20"
+  }
+}

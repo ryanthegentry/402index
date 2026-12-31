@@ -60,6 +60,21 @@ jobs:
         run: npm test
         working-directory: mcp-server
 
+  cli-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [24, 20]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run CLI tests
+        run: npm test
+        working-directory: packages/cli
+
   router-test:
     runs-on: ubuntu-latest
     strategy:
@@ -207,7 +222,7 @@ jobs:
           docker build -t 402index-router-smoke ./router
 
           # 1. Verify root image binaries, certs, native addons, user/env/cwd, and exclusions
-          docker run --rm --network none -e DB_PATH=:memory: 402index-smoke node -e "
+          docker run --rm --network none -e DB_PATH=:memory: -e GRAPH_ENABLED=true 402index-smoke node -e "
             const assert = require('node:assert/strict');
             const fs = require('node:fs');
             const { execFileSync } = require('node:child_process');
@@ -282,7 +297,7 @@ jobs:
           "
 
           # 1b. Verify reverse native load order (@ladybugdb/core + ladybug.js BEFORE src/db.js) for Linux RTLD_GLOBAL coexistence
-          docker run --rm --network none -e DB_PATH=:memory: 402index-smoke node -e "
+          docker run --rm --network none -e DB_PATH=:memory: -e GRAPH_ENABLED=true 402index-smoke node -e "
             const assert = require('node:assert/strict');
             (async () => {
               const lbCoreMod = await import('@ladybugdb/core');

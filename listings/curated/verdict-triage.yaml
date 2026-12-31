@@ -1,0 +1,23 @@
+slug: verdict-triage
+name: Verdict Message Triage & Spam Guard (L402)
+description: Inbound message classification, urgency grading, spam scoring, and routing decision verdicts for AI agents over Bitcoin Lightning (L402).
+url: https://verdict.kechlab.com/v1/triage
+protocol: L402
+http_method: POST
+provider: Verdict
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: ai-security
+capabilities:
+  - ai-security
+probe_body: "{}"
+input_schema:
+  type: object
+  properties:
+    message:
+      type: string
+  required:
+    - message

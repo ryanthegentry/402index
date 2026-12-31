@@ -1,0 +1,43 @@
+slug: stability-ai-core
+name: Stability AI Stable Image Core (MPP)
+description: Fast, high-quality text-to-image generation with Stable Image Core over Locus MPP.
+url: https://stability-ai.mpp.paywithlocus.com/stability-ai/generate-core
+protocol: MPP
+http_method: POST
+provider: Stability AI
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.034
+payment_asset: USDC
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"prompt\":\"a red apple on a wooden table\"}"
+input_schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+    aspect_ratio:
+      type: string
+    output_format:
+      type: string
+    style_preset:
+      type: string
+  required:
+    - prompt
+fallback_for:
+  - target: fal-mpp-flux
+    capability: media-gen
+    priority: 50
+  - target: openai-mpp-images
+    capability: media-gen
+    priority: 50
+  - target: blockrun-images
+    capability: media-gen
+    priority: 50
+  - target: replicate-run
+    capability: media-gen
+    priority: 10

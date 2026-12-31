@@ -1,0 +1,31 @@
+slug: nansen-smart-money-dex-trades
+name: Nansen Smart Money DEX Trades
+description: Real-time decentralized exchange swaps executed by Smart Money addresses over x402.
+url: https://api.nansen.ai/api/v1/smart-money/dex-trades
+protocol: x402
+http_method: POST
+provider: Nansen
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.05
+payment_asset: USDC
+payment_network: Base
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"chains\":[\"ethereum\"]}"
+input_schema:
+  type: object
+  properties:
+    chains:
+      type: array
+  required:
+    - chains
+fallback_for:
+  - target: coingecko-onchain-trending-pools
+    capability: onchain-data
+    priority: 10
+  - target: coingecko-onchain-search-pools
+    capability: onchain-data
+    priority: 10

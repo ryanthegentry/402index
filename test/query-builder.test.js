@@ -1,7 +1,14 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import Database from 'better-sqlite3'
-import { buildServiceQuery, PAGE_COLUMNS } from '../src/queries/services.js'
+import {
+  buildServiceQuery,
+  PAGE_COLUMNS,
+  VALID_SOURCE,
+  SUPPORTED_SERVICE_QUERY_PARAMS,
+  findUnsupportedServiceQueryParams,
+  pickPublicServiceFilters,
+} from '../src/queries/services.js'
 import { withQuarantineSchema } from './helpers/test-db.js'
 
 describe('buildServiceQuery', () => {
@@ -388,5 +395,244 @@ describe('buildServiceQuery', () => {
 
   it('PAGE_COLUMNS includes payment_network', () => {
     assert.ok(PAGE_COLUMNS.includes('payment_network'), 'PAGE_COLUMNS should include payment_network')
+  })
+})
+
+describe('source filtering, loose index scan, and service-params helpers (#336)', () => {
+  const ALL_13_SOURCES = [
+    'bazaar',
+    'curated',
+    'discovery',
+    'exclusive',
+    'l402apps',
+    'l402directory',
+    'mpp',
+    'mppscan',
+    'protocol-change',
+    'satring',
+    'self-registered',
+    'sponge',
+    'well-known',
+  ]
+
+  const EXPECTED_23_PARAMS = [
+    'category',
+    'exclude_templates',
+    'featured',
+    'health',
+    'health_status',
+    'l402',
+    'l402_compliant',
+    'l402_format',
+    'limit',
+    'lnget_compatible',
+    'max_price_usd',
+    'offset',
+    'order',
+    'payment_asset',
+    'payment_valid',
+    'probe_status',
+    'protocol',
+    'q',
+    'quarantined',
+    'search',
+    'sort',
+    'source',
+    'verified',
+  ]
+
+  function createSourceTestDb() {
+    const db = new Database(':memory:')
+    db.exec(`
+      CREATE TABLE services (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        description TEXT,
+        url TEXT,
+        protocol TEXT,
+        status TEXT DEFAULT 'active',
+        provider_deleted INTEGER DEFAULT 0,
+        price_sats REAL,
+        price_usd REAL,
+        payment_asset TEXT,
+        payment_network TEXT,
+        category TEXT DEFAULT 'tools',
+        provider TEXT,
+        source TEXT,
+        featured INTEGER DEFAULT 0,
+        health_status TEXT DEFAULT 'healthy',
+        uptime_30d REAL,
+        latency_p50_ms INTEGER,
+        last_checked TEXT,
+        registered_at TEXT,
+        http_method TEXT,
+        reliability_score REAL,
+        x402_payment_valid INTEGER,
+        x402_facilitator_reachable INTEGER,
+        x402_asset_known INTEGER,
+        l402_compliant INTEGER,
+        l402_degrade_reason TEXT,
+        l402_format TEXT,
+        lnget_compatible INTEGER,
+        domain_verified INTEGER DEFAULT 0,
+        is_template INTEGER DEFAULT 0,
+        is_demo INTEGER DEFAULT 0,
+        probe_status TEXT DEFAULT 'probeable'
+      );
+      CREATE INDEX idx_services_source ON services(source);
+      CREATE TABLE graph_endpoint_scores (
+        service_id TEXT PRIMARY KEY,
+        authority_score REAL DEFAULT 0,
+        is_template_cluster INTEGER DEFAULT 0
+      );
+    `)
+    withQuarantineSchema(db)
+    return db
+  }
+
+  it('VALID_SOURCE contains all 13 active sources and filters each on real :memory: SQLite', () => {
+    assert.deepEqual([...VALID_SOURCE].sort(), ALL_13_SOURCES)
+
+    const db = createSourceTestDb()
+    try {
+      const ins = db.prepare(`
+        INSERT INTO services (id, name, url, protocol, source, status, health_status)
+        VALUES (@id, @name, @url, 'x402', @source, 'active', 'healthy')
+      `)
+      for (const src of ALL_13_SOURCES) {
+        ins.run({ id: `svc-${src}`, name: `Service ${src}`, url: `https://${src}.example/api`, source: src })
+      }
+
+      for (const src of ALL_13_SOURCES) {
+        const q = buildServiceQuery({ source: src })
+        assert.ok(q.where.includes('source = @source'), `expected source predicate for ${src}`)
+        assert.equal(q.params.source, src)
+        const rows = db.prepare(`SELECT id FROM services ${q.join} ${q.where} ${q.orderBy}`).all(q.params)
+        assert.deepEqual(rows.map(r => r.id), [`svc-${src}`], `source=${src} should match only svc-${src}`)
+      }
+    } finally {
+      db.close()
+    }
+  })
+
+  it('matches merged multi-source rows without substring false positives and works with graph LEFT JOIN', () => {
+    const db = createSourceTestDb()
+    try {
+      const ins = db.prepare(`
+        INSERT INTO services (id, name, description, url, protocol, source, status, health_status, is_template, is_demo)
+        VALUES (@id, @name, @description, @url, @protocol, @source, 'active', 'healthy', @is_template, 0)
+      `)
+      const fixtures = [
+        { id: 's-mpp', name: 'MPP Core Weather', description: 'weather', url: 'https://a.example/1', protocol: 'MPP', source: 'mpp', is_template: 0 },
+        { id: 's-mppscan', name: 'MPPScan Weather', description: 'weather', url: 'https://a.example/2', protocol: 'MPP', source: 'mppscan', is_template: 0 },
+        { id: 's-mppscan-mpp', name: 'Merged MPP Weather', description: 'weather', url: 'https://a.example/3', protocol: 'MPP', source: 'mppscan,mpp', is_template: 0 },
+        { id: 's-bazaar-curated', name: 'Merged Curated API', description: 'weather', url: 'https://a.example/4', protocol: 'x402', source: 'bazaar,curated', is_template: 0 },
+        { id: 's-satring-l402apps', name: 'Merged L402 API', description: 'weather', url: 'https://a.example/5', protocol: 'L402', source: 'satring,l402apps', is_template: 0 },
+        { id: 's-mpp-cluster-tpl', name: 'Cluster Template MPP Weather', description: 'weather', url: 'https://a.example/6', protocol: 'MPP', source: 'mppscan,mpp', is_template: 0 },
+      ]
+      for (const f of fixtures) ins.run(f)
+      db.prepare('INSERT INTO graph_endpoint_scores (service_id, authority_score, is_template_cluster) VALUES (?, ?, ?)').run('s-mpp-cluster-tpl', 0.1, 1)
+
+      const runSource = (src) => {
+        const q = buildServiceQuery({ source: src })
+        return db.prepare(`SELECT services.id FROM services ${q.join} ${q.where} ${q.orderBy}`).all(q.params).map(r => r.id).sort()
+      }
+
+      assert.deepEqual(runSource('mpp'), ['s-mpp', 's-mpp-cluster-tpl', 's-mppscan-mpp'])
+      assert.deepEqual(runSource('mppscan'), ['s-mpp-cluster-tpl', 's-mppscan', 's-mppscan-mpp'])
+      assert.deepEqual(runSource('bazaar'), ['s-bazaar-curated'])
+      assert.deepEqual(runSource('curated'), ['s-bazaar-curated'])
+      assert.deepEqual(runSource('satring'), ['s-satring-l402apps'])
+      assert.deepEqual(runSource('l402apps'), ['s-satring-l402apps'])
+
+      // Combined filters + _useGraphJoin: true must execute without column ambiguity
+      const combined = buildServiceQuery({
+        source: 'mpp',
+        protocol: 'MPP',
+        q: 'weather',
+        exclude_templates: 'true',
+        _hasGraphScores: true,
+        _useGraphJoin: true,
+      })
+      const combinedRows = db.prepare(
+        `SELECT services.id FROM services ${combined.join} ${combined.where} ${combined.orderBy}`
+      ).all(combined.params)
+      assert.deepEqual(combinedRows.map(r => r.id).sort(), ['s-mpp', 's-mppscan-mpp'])
+
+      // EXPLAIN QUERY PLAN must use idx_services_source (loose index scan + index search, no full table scan)
+      const qPlan = buildServiceQuery({ source: 'mpp' })
+      const planRows = db.prepare(
+        `EXPLAIN QUERY PLAN SELECT services.id FROM services ${qPlan.join} ${qPlan.where}`
+      ).all(qPlan.params)
+      const details = planRows.map(r => r.detail)
+      assert.ok(
+        details.some(d => d.includes('idx_services_source')),
+        `Expected EXPLAIN QUERY PLAN to use idx_services_source, got:\n${details.join('\n')}`
+      )
+      assert.ok(
+        !details.some(d => /^SCAN services\b/.test(d) && !d.includes('USING COVERING INDEX')),
+        `Expected no full table SCAN services, got:\n${details.join('\n')}`
+      )
+    } finally {
+      db.close()
+    }
+  })
+
+  it('SUPPORTED_SERVICE_QUERY_PARAMS has exactly the 23 public params and excludes internal options', () => {
+    assert.ok(SUPPORTED_SERVICE_QUERY_PARAMS instanceof Set)
+    assert.equal(SUPPORTED_SERVICE_QUERY_PARAMS.size, 23)
+    assert.deepEqual([...SUPPORTED_SERVICE_QUERY_PARAMS].sort(), EXPECTED_23_PARAMS)
+    for (const internal of ['_hasGraphScores', '_useGraphDemotion', '_useGraphJoin', 'rawLimit', 'rawOffset']) {
+      assert.ok(!SUPPORTED_SERVICE_QUERY_PARAMS.has(internal), `Internal option ${internal} must not be in SUPPORTED_SERVICE_QUERY_PARAMS`)
+    }
+  })
+
+  it('findUnsupportedServiceQueryParams rejects empty values, prototype keys, and _-prefixed keys in sorted order', () => {
+    assert.deepEqual(findUnsupportedServiceQueryParams(undefined), [])
+    assert.deepEqual(findUnsupportedServiceQueryParams(null), [])
+    assert.deepEqual(findUnsupportedServiceQueryParams({ protocol: 'L402', l402: 'require', limit: '10' }), [])
+
+    const query = Object.create(null)
+    query.protocol = 'L402'
+    query.provider = ''
+    query.domain = 'example.com'
+    query.__proto__ = '1'
+    query.constructor = '1'
+    query.toString = '1'
+    query._useGraphJoin = 'true'
+    query._hasGraphScores = 'false'
+
+    assert.deepEqual(findUnsupportedServiceQueryParams(query), [
+      '__proto__',
+      '_hasGraphScores',
+      '_useGraphJoin',
+      'constructor',
+      'domain',
+      'provider',
+      'toString',
+    ])
+  })
+
+  it('pickPublicServiceFilters keeps public filter params and strips limit, offset, l402, unknown, prototype, and _-prefixed keys', () => {
+    const query = Object.create(null)
+    query.protocol = 'L402'
+    query.source = 'curated'
+    query.exclude_templates = 'true'
+    query.limit = '25'
+    query.offset = '10'
+    query.l402 = 'require'
+    query.provider = 'foo'
+    query.__proto__ = '1'
+    query.constructor = '1'
+    query._useGraphJoin = 'true'
+    query._hasGraphScores = 'true'
+    query._useGraphDemotion = 'true'
+
+    const picked = pickPublicServiceFilters(query)
+    assert.deepEqual(picked, {
+      protocol: 'L402',
+      source: 'curated',
+      exclude_templates: 'true',
+    })
   })
 })

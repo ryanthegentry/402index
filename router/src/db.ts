@@ -24,12 +24,19 @@ const LEDGER_COLUMNS: [string, string][] = [
   ['job_nonce', 'TEXT'],
   ['delivered', 'INTEGER'],
   ['loss_sats', 'INTEGER NOT NULL DEFAULT 0'],
+  ['cogs_usd', 'REAL NOT NULL DEFAULT 0'],
+  ['loss_usd', 'REAL NOT NULL DEFAULT 0'],
   ['failure_reason', 'TEXT'],
   ['latency_ms', 'INTEGER'],
   ['stage_timings', 'TEXT'],
   ['settled_at', 'TEXT'],
   ['resolved_at', 'TEXT'],
-  ['resolution_seq', 'INTEGER']
+  ['resolution_seq', 'INTEGER'],
+  ['vk_id', 'TEXT'],
+  ['upstream_payment_proof', 'TEXT'],
+  ['tool_schema_hash', 'TEXT'],
+  ['app_referer', 'TEXT'],
+  ['app_title', 'TEXT']
 ];
 
 export function backfillResolutionSeq(db: Database.Database): void {
@@ -61,6 +68,8 @@ function migrateSpendLedger(db: Database.Database): void {
     }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_resolution_seq ON spend_ledger (resolution_seq)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_vk_id_time ON spend_ledger (vk_id, settled_at, created_at)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_principal_id ON spend_ledger (principal, id DESC)');
   backfillResolutionSeq(db);
 }
 
@@ -72,8 +81,113 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['rail', 'TEXT'],
   ['network', 'TEXT'],
   ['btc_usd', 'REAL'],
-  ['stage_timings', 'TEXT']
+  ['stage_timings', 'TEXT'],
+  ['vk_id', 'TEXT'],
+  ['charged_usd', 'REAL'],
+  ['candidate_capabilities', 'TEXT'],
+  ['candidate_supply_tier', 'TEXT'],
+  ['tool_schema_hash', 'TEXT'],
+  ['asset', 'TEXT'],
+  ['amount', 'TEXT'],
+  ['amount_usd', 'REAL'],
+  ['pay_to', 'TEXT'],
+  ['expires_at', 'INTEGER'],
+  ['headers_json', 'TEXT'],
+  ['wrapper_params_json', 'TEXT'],
+  ['cogs_usd', 'REAL'],
+  ['failover_chain_json', 'TEXT'],
+  ['billing_mode', 'TEXT'],
+  ['reserved_micros', 'INTEGER'],
+  ['used_zero_cogs_trial', 'INTEGER'],
+  ['used_paid_trial', 'INTEGER'],
+  ['overage_authorized_micros', 'INTEGER NOT NULL DEFAULT 0']
 ];
+
+const ACCOUNT_COLUMNS: [string, string][] = [
+  ['trial_granted_at_ms', 'INTEGER'],
+  ['trial_grant_method', 'TEXT'],
+  ['waitlist_status', 'TEXT'],
+  ['waitlisted_at_ms', 'INTEGER'],
+  ['github_created_at_ms', 'INTEGER'],
+  ['github_public_repos', 'INTEGER'],
+  ['github_public_gists', 'INTEGER'],
+  ['github_has_public_events', 'INTEGER'],
+  ['github_account_type', 'TEXT'],
+  ['github_eligibility_checked_at_ms', 'INTEGER'],
+  ['stripe_customer_id', 'TEXT'],
+  ['frozen_at_ms', 'INTEGER'],
+  ['frozen_reason', 'TEXT']
+];
+
+const BILLING_RESERVATION_COLUMNS: [string, string][] = [
+  ['allow_paid_trial', 'INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1))'],
+  ['trial_paid_committed_micros', 'INTEGER']
+];
+
+// Canonical SQLite UTC format (`YYYY-MM-DD HH:MM:SS`) matching SQLite datetime('now').
+export function formatSqliteUtc(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ` +
+    `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
+  );
+}
+
+export const DEGRADED_BACKOFF_MS = [
+  5 * 60 * 1000,
+  15 * 60 * 1000,
+  60 * 60 * 1000,
+  6 * 60 * 60 * 1000
+] as const;
+
+export function recordDegradedCandidate(
+  db: Database.Database,
+  opts: { serviceId: string; route: string; reason: string; nowMs?: number }
+): { failureCount: number; degradedAt: string; expiresAt: string } {
+  const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const nowUtc = formatSqliteUtc(nowMs);
+  const exp1 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[0]);
+  const exp2 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[1]);
+  const exp3 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[2]);
+  const exp4 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[3]);
+
+  db.prepare(`
+    INSERT INTO degraded_candidates (service_id, route, reason, degraded_at, failure_count, expires_at)
+    VALUES (@serviceId, @route, @reason, @nowUtc, 1, @exp1)
+    ON CONFLICT(service_id, route) DO UPDATE SET
+      reason = excluded.reason,
+      degraded_at = @nowUtc,
+      failure_count = degraded_candidates.failure_count + 1,
+      expires_at = CASE
+        WHEN degraded_candidates.failure_count + 1 = 2 THEN @exp2
+        WHEN degraded_candidates.failure_count + 1 = 3 THEN @exp3
+        ELSE @exp4
+      END
+  `).run({
+    serviceId: opts.serviceId,
+    route: opts.route,
+    reason: opts.reason,
+    nowUtc,
+    exp1,
+    exp2,
+    exp3,
+    exp4
+  });
+
+  const row = db
+    .prepare('SELECT failure_count, degraded_at, expires_at FROM degraded_candidates WHERE service_id = ? AND route = ?')
+    .get(opts.serviceId, opts.route) as { failure_count: number; degraded_at: string; expires_at: string };
+  return {
+    failureCount: row.failure_count,
+    degradedAt: row.degraded_at,
+    expiresAt: row.expires_at
+  };
+}
+
+export function clearDegradedCandidate(db: Database.Database, serviceId: string, route: string): void {
+  db.prepare('DELETE FROM degraded_candidates WHERE service_id = ? AND route = ?').run(serviceId, route);
+}
 
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table
 // (D5): failures are per endpoint AND per route, and one shared row blinded
@@ -81,21 +195,51 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
 // v1 tables are rebuilt; v1 rows become route='*' — they blocked every route
 // before, and they keep doing exactly that.
 function migrateDegradedCandidates(db: Database.Database): void {
-  const cols = db.prepare('PRAGMA table_info(degraded_candidates)').all() as { name: string }[];
-  if (cols.length === 0 || cols.some((c) => c.name === 'route')) return;
-  db.exec(`
-    ALTER TABLE degraded_candidates RENAME TO degraded_candidates_v1;
-    CREATE TABLE degraded_candidates (
-      service_id TEXT NOT NULL,
-      route TEXT NOT NULL DEFAULT '*',
-      reason TEXT,
-      degraded_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (service_id, route)
-    );
-    INSERT INTO degraded_candidates (service_id, route, reason, degraded_at)
-      SELECT service_id, '*', reason, degraded_at FROM degraded_candidates_v1;
-    DROP TABLE degraded_candidates_v1;
-  `);
+  let cols = db.prepare('PRAGMA table_info(degraded_candidates)').all() as { name: string }[];
+  if (cols.length === 0) return;
+
+  let rebuiltV1 = false;
+  if (!cols.some((c) => c.name === 'route')) {
+    db.exec(`
+      ALTER TABLE degraded_candidates RENAME TO degraded_candidates_v1;
+      CREATE TABLE degraded_candidates (
+        service_id TEXT NOT NULL,
+        route TEXT NOT NULL DEFAULT '*',
+        reason TEXT,
+        degraded_at TEXT NOT NULL DEFAULT (datetime('now')),
+        failure_count INTEGER NOT NULL DEFAULT 1,
+        expires_at TEXT,
+        PRIMARY KEY (service_id, route)
+      );
+      INSERT INTO degraded_candidates (service_id, route, reason, degraded_at, failure_count, expires_at)
+        SELECT service_id, '*', reason, degraded_at, 1, datetime(degraded_at, '+5 minutes') FROM degraded_candidates_v1;
+      DROP TABLE degraded_candidates_v1;
+    `);
+    rebuiltV1 = true;
+    cols = db.prepare('PRAGMA table_info(degraded_candidates)').all() as { name: string }[];
+  }
+
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has('failure_count')) {
+    db.exec('ALTER TABLE degraded_candidates ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 1');
+  }
+  let addedExpiresAt = false;
+  if (!colNames.has('expires_at')) {
+    db.exec('ALTER TABLE degraded_candidates ADD COLUMN expires_at TEXT');
+    addedExpiresAt = true;
+  }
+  if (rebuiltV1 || addedExpiresAt) {
+    db.exec("UPDATE degraded_candidates SET expires_at = datetime(degraded_at, '+5 minutes') WHERE expires_at IS NULL");
+  }
+}
+
+function migratePaidCredentials(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(paid_credentials)').all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!existing.has('headers_json')) {
+    db.exec('ALTER TABLE paid_credentials ADD COLUMN headers_json TEXT');
+  }
 }
 
 // A saved PaymentMethod is only chargeable later when attached to a Stripe
@@ -119,6 +263,51 @@ function migratePendingJobs(db: Database.Database): void {
       db.exec(`ALTER TABLE pending_jobs ADD COLUMN ${name} ${type}`);
     }
   }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_pending_jobs_vk_id ON pending_jobs (vk_id)');
+}
+
+function migrateAccounts(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(accounts)').all() as { name: string }[]).map((c) => c.name)
+  );
+  for (const [name, type] of ACCOUNT_COLUMNS) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${type}`);
+    }
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_stripe_customer_id
+      ON accounts (stripe_customer_id) WHERE stripe_customer_id IS NOT NULL
+  `);
+}
+
+function migrateBillingLedgerEntries(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(billing_ledger_entries)').all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!existing.has('created_at_ms')) {
+    db.exec('ALTER TABLE billing_ledger_entries ADD COLUMN created_at_ms INTEGER');
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_kind_time_ms
+      ON billing_ledger_entries (account_id, kind, created_at_ms)
+  `);
+}
+
+function migrateBillingReservations(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(billing_reservations)').all() as { name: string }[]).map((c) => c.name)
+  );
+  for (const [name, type] of BILLING_RESERVATION_COLUMNS) {
+    if (!existing.has(name)) {
+      db.exec(`ALTER TABLE billing_reservations ADD COLUMN ${name} ${type}`);
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_trial_paid_time
+      ON billing_reservations (status, created_at_ms, finalized_at_ms)
+      WHERE trial_paid_debited_micros > 0
+  `);
 }
 
 export function openRouterDb(dataDir: string): Database.Database {
@@ -142,6 +331,8 @@ export function openRouterDb(dataDir: string): Database.Database {
       route TEXT NOT NULL DEFAULT '*',
       reason TEXT,
       degraded_at TEXT NOT NULL DEFAULT (datetime('now')),
+      failure_count INTEGER NOT NULL DEFAULT 1,
+      expires_at TEXT,
       PRIMARY KEY (service_id, route)
     );
     CREATE TABLE IF NOT EXISTS cards (
@@ -168,6 +359,7 @@ export function openRouterDb(dataDir: string): Database.Database {
       redeem_url TEXT NOT NULL,
       http_method TEXT NOT NULL,
       body TEXT,
+      headers_json TEXT,
       credential TEXT NOT NULL,
       proof TEXT NOT NULL,
       settled_sats INTEGER NOT NULL,
@@ -186,6 +378,20 @@ export function openRouterDb(dataDir: string): Database.Database {
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       revoked_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS verification_keys (
+      vk_id TEXT PRIMARY KEY,
+      principal TEXT NOT NULL,
+      root_secret TEXT NOT NULL,
+      max_usd_per_run REAL,
+      max_usd_daily REAL,
+      expires_at TEXT,
+      allowed_capabilities TEXT,
+      allowed_tiers TEXT,
+      reputation_weight REAL NOT NULL DEFAULT 0.0 CHECK (reputation_weight >= 0.0),
+      revoked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_verification_keys_principal ON verification_keys (principal);
     CREATE TABLE IF NOT EXISTS mandates (
       principal TEXT PRIMARY KEY,
       budget_usd REAL NOT NULL,
@@ -207,10 +413,336 @@ export function openRouterDb(dataDir: string): Database.Database {
       error TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_backup_runs_kind_id ON backup_runs (kind, id DESC);
+    CREATE TABLE IF NOT EXISTS spend_reservations (
+      run_id TEXT PRIMARY KEY,
+      principal TEXT NOT NULL,
+      vk_id TEXT,
+      reserved_micros INTEGER NOT NULL CHECK (reserved_micros > 0),
+      actual_micros INTEGER CHECK (actual_micros IS NULL OR actual_micros >= 0),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'committed', 'released', 'expired')),
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      committed_at_ms INTEGER,
+      released_at_ms INTEGER,
+      refund_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_principal_pending
+      ON spend_reservations (principal, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_principal_committed
+      ON spend_reservations (principal, status, committed_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_vk_pending
+      ON spend_reservations (vk_id, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_vk_committed
+      ON spend_reservations (vk_id, status, committed_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_spend_reservations_status_expires
+      ON spend_reservations (status, expires_at_ms);
+    CREATE TABLE IF NOT EXISTS refund_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL UNIQUE,
+      principal TEXT NOT NULL,
+      vk_id TEXT,
+      refunded_micros INTEGER NOT NULL CHECK (refunded_micros >= 0),
+      reason TEXT NOT NULL,
+      recorded_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_refund_events_principal_time
+      ON refund_events (principal, recorded_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_refund_events_vk_time
+      ON refund_events (vk_id, recorded_at_ms);
+    CREATE TABLE IF NOT EXISTS kill_switches (
+      scope TEXT PRIMARY KEY,
+      active INTEGER NOT NULL CHECK (active IN (0, 1)),
+      reason TEXT,
+      actor TEXT,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS merkle_receipts (
+      seq INTEGER PRIMARY KEY,
+      ledger_id INTEGER NOT NULL,
+      buyer_vk_id TEXT,
+      service_id TEXT,
+      leaf_hash TEXT NOT NULL,
+      tree_root TEXT NOT NULL,
+      signature TEXT NOT NULL,
+      public_key_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_merkle_receipts_ledger_id ON merkle_receipts (ledger_id);
+    CREATE INDEX IF NOT EXISTS idx_merkle_receipts_buyer_vk_seq ON merkle_receipts (buyer_vk_id, seq DESC);
+    CREATE TABLE IF NOT EXISTS merkle_nodes (
+      level INTEGER NOT NULL,
+      node_index INTEGER NOT NULL,
+      hash TEXT NOT NULL,
+      PRIMARY KEY (level, node_index)
+    );
+    CREATE TABLE IF NOT EXISTS receipt_signing_keys (
+      public_key_id TEXT PRIMARY KEY,
+      public_key_pem TEXT NOT NULL,
+      first_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS account_balances (
+      account_id TEXT PRIMARY KEY,
+      paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_micros >= 0),
+      trial_paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_micros >= 0),
+      trial_zero_cogs_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_micros >= 0),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS billing_ledger_entries (
+      entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('trial_grant','plan_allowance','credit_pack','x402_topup','reserve','commit','release','overage_meter')),
+      bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial')),
+      amount_micros INTEGER NOT NULL,
+      ref_id TEXT NOT NULL CHECK (length(trim(ref_id)) > 0),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at_ms INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_ledger_ref_kind_bucket
+      ON billing_ledger_entries (ref_id, kind, bucket);
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_time
+      ON billing_ledger_entries (account_id, created_at, entry_id);
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_ref
+      ON billing_ledger_entries (ref_id);
+    CREATE TABLE IF NOT EXISTS billing_reservations (
+      ref_id TEXT PRIMARY KEY CHECK (length(trim(ref_id)) > 0),
+      account_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending','committed','released','expired')),
+      reserved_micros INTEGER NOT NULL CHECK (reserved_micros > 0),
+      actual_micros INTEGER CHECK (actual_micros IS NULL OR (actual_micros >= 0 AND actual_micros <= reserved_micros)),
+      paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_debited_micros >= 0),
+      trial_paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_debited_micros >= 0),
+      trial_zero_cogs_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_debited_micros >= 0),
+      allow_zero_cogs_trial INTEGER NOT NULL CHECK (allow_zero_cogs_trial IN (0, 1)),
+      allow_paid_trial INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1)),
+      trial_paid_committed_micros INTEGER,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      finalized_at_ms INTEGER,
+      CHECK (paid_debited_micros + trial_paid_debited_micros + trial_zero_cogs_debited_micros = reserved_micros)
+    );
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_status_expires
+      ON billing_reservations (status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_account_status
+      ON billing_reservations (account_id, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_trial_paid_time
+      ON billing_reservations (status, created_at_ms, finalized_at_ms)
+      WHERE trial_paid_debited_micros > 0;
+    CREATE TABLE IF NOT EXISTS accounts (
+      account_id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      github_id TEXT,
+      github_login TEXT,
+      trial_granted_at_ms INTEGER,
+      trial_grant_method TEXT,
+      waitlist_status TEXT,
+      waitlisted_at_ms INTEGER,
+      github_created_at_ms INTEGER,
+      github_public_repos INTEGER,
+      github_public_gists INTEGER,
+      github_has_public_events INTEGER,
+      github_account_type TEXT,
+      github_eligibility_checked_at_ms INTEGER,
+      stripe_customer_id TEXT,
+      frozen_at_ms INTEGER,
+      frozen_reason TEXT,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email
+      ON accounts (email);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_github_id
+      ON accounts (github_id) WHERE github_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS processed_stripe_events (
+      stripe_event_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      livemode INTEGER NOT NULL CHECK (livemode IN (0, 1)),
+      account_id TEXT,
+      status TEXT NOT NULL,
+      processed_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stripe_customers (
+      stripe_customer_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_stripe_customers_account
+      ON stripe_customers (account_id);
+    CREATE TABLE IF NOT EXISTS stripe_payment_refs (
+      ref_key TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      stripe_customer_id TEXT,
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS stripe_checkout_sessions (
+      reservation_id TEXT PRIMARY KEY,
+      stripe_session_id TEXT,
+      account_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('credit_pack', 'plan')),
+      item_id TEXT NOT NULL,
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      status TEXT NOT NULL CHECK (status IN ('pending_create', 'open', 'completed', 'expired', 'failed', 'over_cap_review')),
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      completed_at_ms INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_stripe_checkout_sessions_session_id
+      ON stripe_checkout_sessions (stripe_session_id) WHERE stripe_session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_stripe_checkout_sessions_account_open
+      ON stripe_checkout_sessions (account_id, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_stripe_checkout_sessions_account_completed
+      ON stripe_checkout_sessions (account_id, status, completed_at_ms);
+    CREATE TABLE IF NOT EXISTS x402_topup_txs (
+      tx_hash TEXT PRIMARY KEY CHECK (tx_hash = lower(tx_hash) AND length(tx_hash) = 66),
+      account_id TEXT NOT NULL,
+      pack_id TEXT NOT NULL CHECK (pack_id IN ('pack_10', 'pack_25', 'pack_100')),
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      network TEXT NOT NULL,
+      asset TEXT NOT NULL,
+      pay_to TEXT NOT NULL,
+      payer TEXT,
+      status TEXT NOT NULL CHECK (status IN ('credited', 'over_cap_review', 'frozen_review')),
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_x402_topup_txs_account_time
+      ON x402_topup_txs (account_id, created_at_ms);
+    CREATE TABLE IF NOT EXISTS x402_topup_reservations (
+      reservation_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      pack_id TEXT NOT NULL CHECK (pack_id IN ('pack_10', 'pack_25', 'pack_100')),
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'released', 'expired')),
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      completed_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_x402_topup_reservations_account_pending
+      ON x402_topup_reservations (account_id, status, expires_at_ms);
+    CREATE TABLE IF NOT EXISTS account_subscriptions (
+      subscription_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      stripe_customer_id TEXT NOT NULL,
+      plan_id TEXT NOT NULL CHECK (plan_id IN ('starter', 'builder', 'scale')),
+      status TEXT NOT NULL,
+      current_period_end_ms INTEGER,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_account_subscriptions_account_status
+      ON account_subscriptions (account_id, status);
+    CREATE TABLE IF NOT EXISTS stripe_overage_meter_events (
+      run_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      stripe_customer_id TEXT NOT NULL,
+      meter_event_name TEXT NOT NULL,
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'reported', 'failed')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at_ms INTEGER NOT NULL,
+      reported_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_stripe_overage_meter_events_status_time
+      ON stripe_overage_meter_events (status, created_at_ms);
+    CREATE TABLE IF NOT EXISTS trial_grants (
+      grant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id TEXT NOT NULL UNIQUE,
+      grant_method TEXT NOT NULL CHECK (grant_method IN ('github', 'stripe_setup_intent')),
+      github_id TEXT,
+      card_fingerprint TEXT,
+      paid_trial_micros INTEGER NOT NULL CHECK (paid_trial_micros > 0),
+      zero_cogs_trial_micros INTEGER NOT NULL CHECK (zero_cogs_trial_micros > 0),
+      ref_id TEXT NOT NULL UNIQUE,
+      granted_at_ms INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_trial_grants_github_id
+      ON trial_grants (github_id) WHERE github_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_trial_grants_card_fingerprint
+      ON trial_grants (card_fingerprint) WHERE card_fingerprint IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS trial_paid_cogs_losses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ref_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      cogs_micros INTEGER NOT NULL CHECK (cogs_micros > 0),
+      recorded_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_trial_paid_cogs_losses_time
+      ON trial_paid_cogs_losses (recorded_at_ms);
+    CREATE TABLE IF NOT EXISTS account_sessions (
+      session_hash TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      revoked_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_account_sessions_account
+      ON account_sessions (account_id);
+    CREATE INDEX IF NOT EXISTS idx_account_sessions_expires
+      ON account_sessions (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS magic_link_tokens (
+      token_hash TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      used_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_email_created
+      ON magic_link_tokens (email, created_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_expires
+      ON magic_link_tokens (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS cli_device_codes (
+      device_code_hash TEXT PRIMARY KEY,
+      user_code TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
+      account_id TEXT,
+      caveats_json TEXT,
+      interval_sec INTEGER NOT NULL DEFAULT 5,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      approved_at_ms INTEGER,
+      consumed_at_ms INTEGER,
+      last_polled_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_cli_device_codes_expires
+      ON cli_device_codes (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS rest_idempotency_keys (
+      account_id TEXT NOT NULL,
+      route TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('in_flight', 'completed')),
+      status_code INTEGER,
+      response_json TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (account_id, route, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rest_idempotency_expires
+      ON rest_idempotency_keys (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS app_attribution (
+      day_utc TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      vk_id TEXT NOT NULL,
+      surface TEXT NOT NULL,
+      route TEXT NOT NULL,
+      referer_origin_path TEXT NOT NULL,
+      app_title TEXT NOT NULL,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      delivered_count INTEGER NOT NULL DEFAULT 0,
+      charged_micros INTEGER NOT NULL DEFAULT 0,
+      first_seen_at_ms INTEGER NOT NULL,
+      last_seen_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (day_utc, account_id, vk_id, surface, route, referer_origin_path, app_title)
+    );
+    CREATE INDEX IF NOT EXISTS idx_app_attribution_last_seen
+      ON app_attribution (last_seen_at_ms);
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);
   migrateDegradedCandidates(db);
+  migratePaidCredentials(db);
   migrateCards(db);
+  migrateAccounts(db);
+  migrateBillingLedgerEntries(db);
+  migrateBillingReservations(db);
   return db;
 }

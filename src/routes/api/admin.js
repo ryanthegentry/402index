@@ -13,9 +13,215 @@ import {
   runVerify as defaultRunVerify,
   BACKUP_JOB_NAME,
 } from '../../services/backup.js'
-import { isJobRunning } from '../../services/job-lock.js'
+import { runExclusive, isJobRunning } from '../../services/job-lock.js'
+import {
+  JANITOR_JOB_NAME,
+  JanitorError,
+  readJanitorConfig,
+  listProposals,
+  approveProposal,
+  rejectProposal,
+} from '../../ops/janitor.js'
+import {
+  rollbackBatch,
+  listUndoBatches,
+  isValidBatchId,
+  UndoLogError,
+} from '../../ops/undo-log.js'
+import {
+  readOutcomesSyncConfig,
+  redactSecrets,
+  OUTCOMES_WATERMARK_KEY,
+} from '../../services/outcomes-sync.js'
 
 const router = Router()
+
+const DEFAULT_ADMIN_ROUTER_PROXY_TIMEOUT_MS = 8_000
+const MAX_ROUTER_PROXY_RESPONSE_BYTES = 256 * 1024 // 256 KiB
+const KILL_SWITCH_VK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+
+let adminRouterProxyTimeoutMs = DEFAULT_ADMIN_ROUTER_PROXY_TIMEOUT_MS
+
+export function setAdminRouterProxyTimeoutMs(ms) {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('setAdminRouterProxyTimeoutMs is not allowed in production')
+  }
+  if (!Number.isInteger(ms) || ms < 1) {
+    throw new RangeError('timeoutMs must be a positive integer')
+  }
+  adminRouterProxyTimeoutMs = ms
+}
+
+export function resetAdminRouterProxyTimeoutMs() {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('resetAdminRouterProxyTimeoutMs is not allowed in production')
+  }
+  adminRouterProxyTimeoutMs = DEFAULT_ADMIN_ROUTER_PROXY_TIMEOUT_MS
+}
+
+function sanitizeAdminRouterText(input, env = process.env) {
+  const source = env || {}
+  let text = redactSecrets(input, source.ROUTER_INTERNAL_SECRET || '')
+  const extraSecrets = []
+  for (const raw of [source.ADMIN_SECRET, source.ROUTER_INTERNAL_SECRET]) {
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      extraSecrets.push(raw, raw.trim())
+      try {
+        extraSecrets.push(encodeURIComponent(raw), encodeURIComponent(raw.trim()))
+      } catch {}
+    }
+  }
+  if (typeof source.ROUTER_INTERNAL_URL === 'string' && source.ROUTER_INTERNAL_URL.trim().length > 0) {
+    try {
+      const parsed = new URL(source.ROUTER_INTERNAL_URL.trim())
+      if (parsed.username) extraSecrets.push(parsed.username)
+      if (parsed.password) extraSecrets.push(parsed.password)
+    } catch {}
+  }
+  for (const token of Array.from(new Set(extraSecrets)).sort((a, b) => b.length - a.length)) {
+    if (token.length > 0) {
+      text = text.split(token).join('[REDACTED]')
+    }
+  }
+  return text
+}
+
+async function readBoundedResponseText(res, maxBytes = MAX_ROUTER_PROXY_RESPONSE_BYTES) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      const err = new Error('Upstream router response exceeded size limit')
+      err.code = 'RESPONSE_TOO_LARGE'
+      throw err
+    }
+    return text
+  }
+
+  const reader = res.body.getReader()
+  const chunks = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        try { await reader.cancel() } catch {}
+        const err = new Error('Upstream router response exceeded size limit')
+        err.code = 'RESPONSE_TOO_LARGE'
+        throw err
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+    }
+  } finally {
+    try { reader.releaseLock() } catch {}
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function callRouterInternal({ method = 'GET', path, body, env = process.env }) {
+  const config = readOutcomesSyncConfig(env)
+  if (!config.enabled) {
+    return {
+      ok: false,
+      kind: 'unconfigured',
+      status: 503,
+      error: 'Router internal endpoint is not configured',
+    }
+  }
+
+  const url = `${config.baseUrl}${path}`
+  const headers = {
+    Authorization: `Bearer ${config.secret}`,
+    Accept: 'application/json',
+  }
+  const init = {
+    method,
+    headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(adminRouterProxyTimeoutMs),
+  }
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+    init.body = JSON.stringify(body)
+  }
+
+  let res
+  let rawText
+  try {
+    res = await fetch(url, init)
+    rawText = await readBoundedResponseText(res)
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      return { ok: false, kind: 'timeout', status: 504, error: 'Router request timed out' }
+    }
+    return {
+      ok: false,
+      kind: 'upstream',
+      status: 502,
+      error: sanitizeAdminRouterText(err, env) || 'Router request failed',
+    }
+  }
+
+  let parsed = null
+  if (rawText.trim().length > 0) {
+    try {
+      parsed = JSON.parse(rawText)
+    } catch {
+      parsed = null
+    }
+  }
+
+  if (res.status === 200) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, kind: 'upstream', status: 502, error: 'Invalid JSON response from router' }
+    }
+    return { ok: true, httpStatus: 200, data: parsed }
+  }
+
+  const rawErr = (parsed && typeof parsed.error === 'string' && parsed.error) || rawText || `Router returned HTTP ${res.status}`
+  const sanitizedErr = sanitizeAdminRouterText(rawErr, env) || `Router returned HTTP ${res.status}`
+
+  if (res.status === 400) {
+    return { ok: false, kind: 'bad_request', status: 400, error: sanitizedErr }
+  }
+
+  // Upstream 401/403/404/5xx/etc. MUST NEVER return 401 to the admin UI
+  return {
+    ok: false,
+    kind: 'upstream',
+    status: 502,
+    error: `Router upstream error (${res.status}): ${sanitizedErr}`,
+  }
+}
+
+function validateKillSwitchScope(scope) {
+  if (typeof scope !== 'string') {
+    return { ok: false, error: 'Kill switch scope must be a string' }
+  }
+  if (scope === '*') return { ok: true, scope: '*' }
+  if (scope.startsWith('principal:')) {
+    const principal = scope.slice('principal:'.length)
+    if (
+      principal.length === 0 ||
+      principal.length > 256 ||
+      principal.trim() !== principal ||
+      /[\r\n\t\0]/.test(principal)
+    ) {
+      return { ok: false, error: 'Invalid principal kill switch scope' }
+    }
+    return { ok: true, scope }
+  }
+  if (scope.startsWith('vk:')) {
+    const vkId = scope.slice('vk:'.length)
+    if (!KILL_SWITCH_VK_ID_RE.test(vkId) || vkId.startsWith('402r_')) {
+      return { ok: false, error: 'Invalid vk kill switch scope' }
+    }
+    return { ok: true, scope }
+  }
+  return { ok: false, error: 'Kill switch scope must be "*", "principal:<p>", or "vk:<id>"' }
+}
 
 let adminBackupRunners = {
   runBackup: defaultRunBackup,
@@ -71,6 +277,12 @@ const deleteServiceTxn = db.transaction((id) => {
   db.prepare('DELETE FROM health_checks WHERE service_id = ?').run(id)
   db.prepare('DELETE FROM service_embeddings WHERE service_id = ?').run(id)
   deleteVecEmbedding(id)
+  const hasJanitorProposals = Boolean(db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+  ).get())
+  if (hasJanitorProposals) {
+    db.prepare('DELETE FROM janitor_proposals WHERE service_id = ?').run(id)
+  }
   const result = db.prepare('DELETE FROM services WHERE id = ?').run(id)
   if (result.changes > 0 && svc.url) {
     suppressBazaarUrl(svc.url, 'admin-deleted')
@@ -432,6 +644,14 @@ router.post('/admin/vacuum', (req, res) => {
   }
 })
 
+router.get('/admin/backup/status', (_req, res) => {
+  res.set('Cache-Control', 'no-store')
+  res.json({
+    ok: true,
+    backup: getPublicBackupStatus(),
+  })
+})
+
 router.post('/admin/backup', async (_req, res) => {
   const config = readBackupConfig(process.env)
   if (!config.enabled) {
@@ -507,6 +727,404 @@ router.post('/admin/backup/verify', async (_req, res) => {
     if (res.headersSent || res.writableEnded) return
     const error = sanitizeBackupText(err?.message || String(err), process.env)
     res.status(500).json({ ok: false, error })
+  }
+})
+
+// ─── Admin Loss Ledger & Merkle Receipts ─────────────────────────────────────
+
+function emptyReceipts(status, degraded, error = null) {
+  return {
+    status,
+    enabled: false,
+    degraded,
+    error,
+    count: 0,
+    latest_seq: null,
+    tree_root: null,
+    public_key_id: null,
+    recent_receipts: [],
+  }
+}
+
+router.get('/admin/loss-ledger', async (req, res) => {
+  res.set('Cache-Control', 'no-store')
+
+  let windowDays = null
+  const rawDays = req.query.days
+  if (rawDays !== undefined && rawDays !== 'all') {
+    if (typeof rawDays !== 'string' || !/^\d+$/.test(rawDays)) {
+      return res.status(400).json({ ok: false, error: 'days must be an integer between 1 and 365, or "all"' })
+    }
+    const parsedDays = Number(rawDays)
+    if (!Number.isSafeInteger(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+      return res.status(400).json({ ok: false, error: 'days must be an integer between 1 and 365, or "all"' })
+    }
+    windowDays = parsedDays
+  }
+
+  const whereClause = windowDays !== null
+    ? "WHERE resolved_at >= datetime('now', '-' || @days || ' days')"
+    : ''
+  const whereClauseAliased = windowDays !== null
+    ? "WHERE ro.resolved_at >= datetime('now', '-' || @days || ' days')"
+    : ''
+  const params = windowDays !== null ? { days: windowDays } : {}
+
+  const agg = db.prepare(`
+    SELECT
+      COUNT(*) AS total_outcomes,
+      COALESCE(SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END), 0) AS delivered_count,
+      COALESCE(SUM(CASE WHEN delivered = 0 THEN 1 ELSE 0 END), 0) AS failed_count,
+      COALESCE(SUM(CASE WHEN delivered = 1 THEN COALESCE(charged_usd, 0) ELSE 0 END), 0) AS settled_usd,
+      COALESCE(SUM(COALESCE(settled_sats, 0)), 0) AS settled_sats,
+      COALESCE(SUM(CASE WHEN delivered = 0 THEN COALESCE(loss_sats, 0) ELSE 0 END), 0) AS absorbed_loss_sats,
+      COALESCE(SUM(
+        CASE
+          WHEN delivered = 1 THEN COALESCE(settled_sats, 0)
+          ELSE MAX(COALESCE(settled_sats, 0), COALESCE(loss_sats, 0))
+        END
+      ), 0) AS loss_rate_denom
+    FROM router_outcomes
+    ${whereClause}
+  `).get(params)
+
+  const absorbedLossSats = Number(agg?.absorbed_loss_sats || 0)
+  const lossRateDenom = Number(agg?.loss_rate_denom || 0)
+  const lossRate = lossRateDenom > 0 ? Number((absorbedLossSats / lossRateDenom).toFixed(6)) : 0
+
+  const summary = {
+    total_outcomes: Number(agg?.total_outcomes || 0),
+    delivered_count: Number(agg?.delivered_count || 0),
+    failed_count: Number(agg?.failed_count || 0),
+    settled_usd: Number(Number(agg?.settled_usd || 0).toFixed(6)),
+    settled_sats: Number(agg?.settled_sats || 0),
+    absorbed_loss_sats: absorbedLossSats,
+    loss_rate: lossRate,
+  }
+
+  const syncRow = db.prepare('SELECT value, updated_at FROM sync_state WHERE key = ?').get(OUTCOMES_WATERMARK_KEY)
+  let sinceSeq = 0
+  if (syncRow && syncRow.value !== undefined && syncRow.value !== null) {
+    const trimmed = String(syncRow.value).trim()
+    if (/^\d+$/.test(trimmed)) {
+      const parsedSeq = Number(trimmed)
+      if (Number.isSafeInteger(parsedSeq) && parsedSeq >= 0) {
+        sinceSeq = parsedSeq
+      }
+    }
+  }
+  const sync = {
+    since_seq: sinceSeq,
+    last_synced_at: syncRow?.updated_at ?? null,
+  }
+
+  const byRouteRows = db.prepare(`
+    SELECT
+      COALESCE(NULLIF(TRIM(route), ''), '(unknown)') AS route,
+      COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END), 0) AS delivered,
+      COALESCE(SUM(CASE WHEN delivered = 0 THEN 1 ELSE 0 END), 0) AS failed,
+      COALESCE(SUM(CASE WHEN delivered = 0 THEN COALESCE(loss_sats, 0) ELSE 0 END), 0) AS loss_sats,
+      COALESCE(SUM(COALESCE(settled_sats, 0)), 0) AS settled_sats,
+      COALESCE(SUM(CASE WHEN delivered = 1 THEN COALESCE(charged_usd, 0) ELSE 0 END), 0) AS settled_usd
+    FROM router_outcomes
+    ${whereClause}
+    GROUP BY COALESCE(NULLIF(TRIM(route), ''), '(unknown)')
+    HAVING failed > 0 OR loss_sats > 0
+    ORDER BY loss_sats DESC, failed DESC, route ASC
+    LIMIT 50
+  `).all(params)
+
+  const by_route = byRouteRows.map((row) => ({
+    route: row.route,
+    total: Number(row.total || 0),
+    delivered: Number(row.delivered || 0),
+    failed: Number(row.failed || 0),
+    loss_sats: Number(row.loss_sats || 0),
+    settled_sats: Number(row.settled_sats || 0),
+    settled_usd: Number(Number(row.settled_usd || 0).toFixed(6)),
+  }))
+
+  const byServiceRows = db.prepare(`
+    SELECT
+      COALESCE(NULLIF(TRIM(ro.service_id), ''), '(unknown)') AS service_id,
+      MAX(s.name) AS service_name,
+      COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN ro.delivered = 1 THEN 1 ELSE 0 END), 0) AS delivered,
+      COALESCE(SUM(CASE WHEN ro.delivered = 0 THEN 1 ELSE 0 END), 0) AS failed,
+      COALESCE(SUM(CASE WHEN ro.delivered = 0 THEN COALESCE(ro.loss_sats, 0) ELSE 0 END), 0) AS loss_sats,
+      COALESCE(SUM(COALESCE(ro.settled_sats, 0)), 0) AS settled_sats,
+      COALESCE(SUM(CASE WHEN ro.delivered = 1 THEN COALESCE(ro.charged_usd, 0) ELSE 0 END), 0) AS settled_usd
+    FROM router_outcomes ro
+    LEFT JOIN services s ON s.id = ro.service_id
+    ${whereClauseAliased}
+    GROUP BY COALESCE(NULLIF(TRIM(ro.service_id), ''), '(unknown)')
+    HAVING failed > 0 OR loss_sats > 0
+    ORDER BY loss_sats DESC, failed DESC, service_id ASC
+    LIMIT 50
+  `).all(params)
+
+  const by_service = byServiceRows.map((row) => ({
+    service_id: row.service_id,
+    service_name: row.service_name ?? null,
+    total: Number(row.total || 0),
+    delivered: Number(row.delivered || 0),
+    failed: Number(row.failed || 0),
+    loss_sats: Number(row.loss_sats || 0),
+    settled_sats: Number(row.settled_sats || 0),
+    settled_usd: Number(Number(row.settled_usd || 0).toFixed(6)),
+  }))
+
+  let receipts
+  const upstream = await callRouterInternal({ method: 'GET', path: '/internal/receipts/root', env: process.env })
+  if (res.headersSent || res.writableEnded) return
+
+  if (!upstream.ok) {
+    if (upstream.kind === 'unconfigured') {
+      receipts = emptyReceipts('unconfigured', true, 'Router internal endpoint is not configured')
+    } else {
+      receipts = emptyReceipts('degraded', true, upstream.error)
+    }
+  } else if (upstream.data.enabled === false) {
+    receipts = emptyReceipts('disabled', false, null)
+  } else if (upstream.data.enabled === true) {
+    receipts = {
+      status: 'active',
+      enabled: true,
+      degraded: false,
+      error: null,
+      count: Number.isSafeInteger(upstream.data.count) ? upstream.data.count : 0,
+      latest_seq: Number.isSafeInteger(upstream.data.latest_seq) ? upstream.data.latest_seq : null,
+      tree_root: typeof upstream.data.tree_root === 'string' ? upstream.data.tree_root : null,
+      public_key_id: typeof upstream.data.public_key_id === 'string' ? upstream.data.public_key_id : null,
+      recent_receipts: Array.isArray(upstream.data.recent_receipts) ? upstream.data.recent_receipts : [],
+    }
+  } else {
+    receipts = emptyReceipts('degraded', true, 'Invalid receipts payload from router')
+  }
+
+  res.json({
+    ok: true,
+    window_days: windowDays,
+    summary,
+    sync,
+    by_route,
+    by_service,
+    receipts,
+  })
+})
+
+// ─── Admin Instant Router Kill Switches ──────────────────────────────────────
+
+router.get('/admin/kill-switch', async (req, res) => {
+  res.set('Cache-Control', 'no-store')
+
+  let querySuffix = ''
+  const includeInactive = req.query.include_inactive
+  if (includeInactive !== undefined) {
+    if (includeInactive === 'true') {
+      querySuffix = '?include_inactive=true'
+    } else if (includeInactive === 'false') {
+      querySuffix = '?include_inactive=false'
+    } else {
+      return res.status(400).json({ ok: false, error: 'include_inactive must be "true" or "false"' })
+    }
+  }
+
+  const upstream = await callRouterInternal({
+    method: 'GET',
+    path: `/internal/kill-switch${querySuffix}`,
+    env: process.env,
+  })
+  if (res.headersSent || res.writableEnded) return
+
+  if (!upstream.ok) {
+    return res.status(upstream.status).json({ ok: false, error: upstream.error })
+  }
+  if (!Array.isArray(upstream.data.kill_switches)) {
+    return res.status(502).json({ ok: false, error: 'Invalid kill-switch list from router' })
+  }
+  res.json({
+    ok: true,
+    kill_switches: upstream.data.kill_switches,
+  })
+})
+
+router.post('/admin/kill-switch', async (req, res) => {
+  res.set('Cache-Control', 'no-store')
+
+  const config = readOutcomesSyncConfig(process.env)
+  if (!config.enabled) {
+    return res.status(503).json({ ok: false, error: 'Router internal endpoint is not configured' })
+  }
+
+  const body = req.body
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ ok: false, error: 'Request body must be a JSON object' })
+  }
+
+  const scopeCheck = validateKillSwitchScope(body.scope)
+  if (!scopeCheck.ok) {
+    return res.status(400).json({ ok: false, error: scopeCheck.error })
+  }
+  if (typeof body.active !== 'boolean') {
+    return res.status(400).json({ ok: false, error: 'active must be a boolean' })
+  }
+  if (body.reason !== undefined && body.reason !== null && (typeof body.reason !== 'string' || body.reason.length > 500)) {
+    return res.status(400).json({ ok: false, error: 'reason must be a string <= 500 chars' })
+  }
+
+  const forwardPayload = {
+    scope: scopeCheck.scope,
+    active: body.active,
+    reason: typeof body.reason === 'string' ? body.reason : null,
+    actor: 'admin-ui',
+  }
+
+  const upstream = await callRouterInternal({
+    method: 'POST',
+    path: '/internal/kill-switch',
+    body: forwardPayload,
+    env: process.env,
+  })
+  if (res.headersSent || res.writableEnded) return
+
+  if (!upstream.ok) {
+    return res.status(upstream.status).json({ ok: false, error: upstream.error })
+  }
+  if (!upstream.data.kill_switch || typeof upstream.data.kill_switch !== 'object' || Array.isArray(upstream.data.kill_switch)) {
+    return res.status(502).json({ ok: false, error: 'Invalid kill-switch record from router' })
+  }
+  res.json({
+    ok: true,
+    kill_switch: upstream.data.kill_switch,
+  })
+})
+
+// ─── Admin Janitor Rollback & Proposal Review ───────────────────────────────
+
+router.get('/admin/janitor/batches', (req, res) => {
+  res.set('Cache-Control', 'no-store')
+
+  let limit = 50
+  if (req.query.limit !== undefined) {
+    if (typeof req.query.limit !== 'string' || !/^\d+$/.test(req.query.limit.trim())) {
+      return res.status(400).json({ ok: false, error: 'limit must be a positive integer' })
+    }
+    const parsed = Number(req.query.limit.trim())
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      return res.status(400).json({ ok: false, error: 'limit must be a positive integer' })
+    }
+    limit = Math.min(200, parsed)
+  }
+
+  const config = readJanitorConfig(process.env)
+  try {
+    const result = listUndoBatches({ undoDir: config.undoDir, limit, env: process.env })
+    res.json({
+      ok: true,
+      batches: result.batches,
+      total: result.total,
+      limit: result.limit,
+    })
+  } catch (err) {
+    if (err instanceof UndoLogError) {
+      return res.status(err.statusCode).json({ ok: false, error: err.message })
+    }
+    res.status(500).json({ ok: false, error: 'Failed to list janitor batches' })
+  }
+})
+
+router.post('/admin/janitor/rollback/:batchId', async (req, res) => {
+  const batchId = req.params.batchId
+  if (!isValidBatchId(batchId)) {
+    return res.status(400).json({ ok: false, error: 'Invalid batchId format' })
+  }
+  if (isJobRunning(JANITOR_JOB_NAME)) {
+    return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+  }
+
+  const config = readJanitorConfig(process.env)
+  try {
+    const result = await runExclusive(
+      JANITOR_JOB_NAME,
+      () => rollbackBatch(batchId, db, { undoDir: config.undoDir, env: process.env }),
+      { database: db }
+    )
+    if (res.headersSent || res.writableEnded) return
+    if (result?.skipped) {
+      return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+    }
+    res.json({
+      ok: true,
+      batch_id: result.batch_id,
+      restored: result.restored,
+      skipped_protected: result.skipped_protected,
+    })
+  } catch (err) {
+    if (res.headersSent || res.writableEnded) return
+    if (err instanceof UndoLogError) {
+      return res.status(err.statusCode).json({ ok: false, error: err.message })
+    }
+    res.status(500).json({ ok: false, error: 'Rollback failed' })
+  }
+})
+
+router.get('/admin/janitor/proposals', (req, res) => {
+  try {
+    const result = listProposals(db, {
+      status: req.query.status,
+      limit: req.query.limit,
+      offset: req.query.offset,
+    })
+    res.json(result)
+  } catch (err) {
+    if (err instanceof JanitorError) {
+      return res.status(err.statusCode).json({ error: err.message })
+    }
+    res.status(500).json({ error: 'Failed to list janitor proposals' })
+  }
+})
+
+router.post('/admin/janitor/proposals/:id/approve', async (req, res) => {
+  if (isJobRunning(JANITOR_JOB_NAME)) {
+    return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+  }
+
+  const config = readJanitorConfig(process.env)
+  try {
+    const result = await runExclusive(
+      JANITOR_JOB_NAME,
+      () => approveProposal(db, req.params.id, {
+        undoDir: config.undoDir,
+        maxFiles: config.undoMaxFiles,
+        env: process.env,
+      }),
+      { database: db }
+    )
+    if (res.headersSent || res.writableEnded) return
+    if (result?.skipped) {
+      return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })
+    }
+    res.json(result)
+  } catch (err) {
+    if (res.headersSent || res.writableEnded) return
+    if (err instanceof JanitorError || err instanceof UndoLogError) {
+      return res.status(err.statusCode).json({ ok: false, error: err.message })
+    }
+    res.status(500).json({ ok: false, error: 'Failed to approve proposal' })
+  }
+})
+
+router.post('/admin/janitor/proposals/:id/reject', (req, res) => {
+  try {
+    const result = rejectProposal(db, req.params.id)
+    res.json(result)
+  } catch (err) {
+    if (err instanceof JanitorError) {
+      return res.status(err.statusCode).json({ ok: false, error: err.message })
+    }
+    res.status(500).json({ ok: false, error: 'Failed to reject proposal' })
   }
 })
 

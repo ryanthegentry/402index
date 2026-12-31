@@ -1,0 +1,30 @@
+slug: messari-assets-timeseries
+name: Messari Asset Metric Time-Series
+description: Daily historical crypto price and fundamental metric time-series via Messari x402.
+url: https://api.messari.io/metrics/v2/assets/bitcoin/metrics/price/time-series/1d
+protocol: x402
+http_method: GET
+provider: Messari
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.75
+payment_asset: USDC
+payment_network: Base
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    start:
+      type: string
+    end:
+      type: string
+fallback_for:
+  - target: alchemy-prices
+    capability: finance-pricing
+    priority: 30
+  - target: heurist-funding
+    capability: finance-pricing
+    priority: 10

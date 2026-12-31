@@ -9,11 +9,24 @@ const TEMPLATE_THRESHOLD = 5
 // Pathnames too generic to indicate a template fork
 const GENERIC_PATHNAMES = new Set(['/', ''])
 
+function getServicesColumnSet(database) {
+  return new Set(database.prepare('PRAGMA table_info(services)').all().map(col => col.name))
+}
+
+function isTier1Curated(row) {
+  return row?.supply_tier === 'tier1_curated'
+}
+
 export function flagTemplates(database = db) {
-  const rows = database.prepare('SELECT id, url FROM services').all()
+  const cols = getServicesColumnSet(database)
+  const hasSupplyTier = cols.has('supply_tier')
+  const rows = hasSupplyTier
+    ? database.prepare('SELECT id, url, supply_tier FROM services').all()
+    : database.prepare('SELECT id, url FROM services').all()
   const byPathname = new Map()
 
   for (const row of rows) {
+    if (hasSupplyTier && isTier1Curated(row)) continue
     let pathname
     try {
       pathname = new URL(row.url).pathname
@@ -39,6 +52,7 @@ export function flagTemplates(database = db) {
       }
       if (distinctHosts.size >= TEMPLATE_THRESHOLD) {
         for (const row of group) {
+          if (hasSupplyTier && isTier1Curated(row)) continue
           update.run(row.id)
           count++
         }
@@ -51,12 +65,17 @@ export function flagTemplates(database = db) {
 }
 
 export function flagDemos(database = db) {
-  const rows = database.prepare('SELECT id, url FROM services').all()
+  const cols = getServicesColumnSet(database)
+  const hasSupplyTier = cols.has('supply_tier')
+  const rows = hasSupplyTier
+    ? database.prepare('SELECT id, url, supply_tier FROM services').all()
+    : database.prepare('SELECT id, url FROM services').all()
   const update = database.prepare('UPDATE services SET is_demo = 1 WHERE id = ?')
   let count = 0
 
   const txn = database.transaction(() => {
     for (const row of rows) {
+      if (hasSupplyTier && isTier1Curated(row)) continue
       let hostname
       try {
         hostname = new URL(row.url).hostname
@@ -83,6 +102,7 @@ export function computeClassification(rows) {
   const byPathname = new Map()
   const hostById = new Map()
   for (const row of rows) {
+    if (isTier1Curated(row)) continue
     let parsed
     try { parsed = new URL(row.url) } catch { continue }
     hostById.set(row.id, parsed.hostname)
@@ -99,6 +119,10 @@ export function computeClassification(rows) {
 
   const result = new Map()
   for (const row of rows) {
+    if (isTier1Curated(row)) {
+      result.set(row.id, { is_template: 0, is_demo: 0 })
+      continue
+    }
     const hostname = hostById.get(row.id)
     const isDemo = hostname !== undefined &&
       hostname.split('.').flatMap(s => s.split('-')).some(seg => DEMO_KEYWORDS.has(seg))
@@ -120,7 +144,18 @@ export function computeClassification(rows) {
  * @returns {{ templates: number, demos: number, changed: number }}
  */
 export function classifyServices(database = db) {
-  const rows = database.prepare('SELECT id, url, is_template, is_demo FROM services').all()
+  const cols = getServicesColumnSet(database)
+  const hasJanitorTemplateCol = cols.has('janitor_flagged_template')
+  const hasSupplyTierCol = cols.has('supply_tier')
+  const selectCols = [
+    'id',
+    'url',
+    'is_template',
+    'is_demo',
+    ...(hasJanitorTemplateCol ? ['janitor_flagged_template'] : []),
+    ...(hasSupplyTierCol ? ['supply_tier'] : []),
+  ].join(', ')
+  const rows = database.prepare(`SELECT ${selectCols} FROM services`).all()
   const desired = computeClassification(rows)
   const update = database.prepare('UPDATE services SET is_template = ?, is_demo = ? WHERE id = ?')
 
@@ -130,10 +165,15 @@ export function classifyServices(database = db) {
   const txn = database.transaction(() => {
     for (const row of rows) {
       const want = desired.get(row.id)
-      if (want.is_template) templates++
-      if (want.is_demo) demos++
-      if ((row.is_template ? 1 : 0) !== want.is_template || (row.is_demo ? 1 : 0) !== want.is_demo) {
-        update.run(want.is_template, want.is_demo, row.id)
+      const curatedRow = hasSupplyTierCol && isTier1Curated(row)
+      const wantTemplate = curatedRow
+        ? 0
+        : ((want.is_template || (hasJanitorTemplateCol && row.janitor_flagged_template ? 1 : 0)) ? 1 : 0)
+      const wantDemo = curatedRow ? 0 : want.is_demo
+      if (wantTemplate) templates++
+      if (wantDemo) demos++
+      if ((row.is_template ? 1 : 0) !== wantTemplate || (row.is_demo ? 1 : 0) !== wantDemo) {
+        update.run(wantTemplate, wantDemo, row.id)
         changed++
       }
     }

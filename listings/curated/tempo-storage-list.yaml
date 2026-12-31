@@ -1,0 +1,23 @@
+slug: tempo-storage-list
+name: Tempo Object Storage List (MPP)
+description: List objects stored in Tempo pay-per-request cloud object storage over MPP.
+url: https://storage.mpp.tempo.xyz/
+protocol: MPP
+http_method: GET
+provider: Tempo Object Storage
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.0001
+payment_asset: OUSD
+payment_network: Tempo
+category: utilities
+capabilities:
+  - utilities
+input_schema:
+  type: object
+  properties: {}
+fallback_for:
+  - target: pinata-mpp-retrieve
+    capability: utilities
+    priority: 10

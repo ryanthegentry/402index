@@ -1,0 +1,1380 @@
+import { createHash } from 'node:crypto';
+import express, { type Request, type Response, type Router } from 'express';
+import type { Database } from 'better-sqlite3';
+import type { RouterConfig } from '../config.js';
+import type { SpendCapStore } from '../spend-caps.js';
+import type { BillingLedger } from '../billing/ledger.js';
+import type { ReceiptStore } from '../receipts.js';
+import { canonicalJson } from '../receipts.js';
+import { resolveToken, type AuthPrincipal } from '../auth.js';
+import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
+import { microsToUsd } from '../spend-caps.js';
+import { resolveApiBases, toCapabilitySlug } from '../quote.js';
+import type { VendorRegistry } from '../vendors/registry.js';
+import { serializeZeroCogsCatalog } from '../vendors/zero-cogs/index.js';
+import { createSaasResellerRoute } from './saas-reseller.js';
+import type { Route } from './index.js';
+import {
+  attributionContext,
+  checkCandidateCaveats,
+  executeDirectLedgerCall,
+  quoteDirectCandidates,
+  type AttributionInfo,
+  type InvokeDeps
+} from '../tools/invoke.js';
+import {
+  buildZeroCogsCandidate,
+  CANONICAL_ROUTE_CATALOG,
+  isCanonicalRouteSlug,
+  planCanonicalRoute
+} from './canonical-routes.js';
+
+export interface RestV1RateLimitConfig {
+  maxRequests: number;
+  windowMs: number;
+  maxBuckets?: number;
+}
+
+export interface RestV1RouterDeps {
+  db: Database;
+  config: RouterConfig;
+  invokeDeps: InvokeDeps;
+  billingLedger: BillingLedger;
+  spendCapStore: SpendCapStore;
+  receiptStore: ReceiptStore | null;
+  vendorRegistry: VendorRegistry;
+  saasResellerRoute?: Route;
+  rateLimit?: RestV1RateLimitConfig;
+  nowMs?: () => number;
+}
+
+const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
+const IDEMPOTENCY_KEY_RE = /^[\x21-\x7E]{1,128}$/;
+const URL_SHAPED_CAPABILITY_RE = /(?:^[a-z][a-z0-9+.-]*:\/\/)|:\/\//i;
+const CONTROL_CHARS_RE = /[\r\n\u0000-\u001F\u007F]/g;
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const ATTRIBUTION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+const ATTRIBUTION_MAX_ROWS = 100_000;
+const DISCOVER_UPSTREAM_TIMEOUT_MS = 5_000;
+const DISCOVER_UPSTREAM_MAX_BYTES = 512 * 1024;
+const ALLOWED_DISCOVER_QUERY_KEYS = new Set(['q', 'capability', 'protocol', 'max_price_usd', 'limit']);
+const ALLOWED_DISCOVER_PROTOCOLS = new Set(['l402', 'x402', 'mpp', 'reseller']);
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {
+  if (!rawIp || typeof rawIp !== 'string') return false;
+  const trimmed = rawIp.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed === '::1') return true;
+  if (/^f[cd][0-9a-f]{0,2}:/i.test(trimmed)) return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(trimmed)) return true;
+  const ipv4 = trimmed.startsWith('::ffff:') ? trimmed.slice('::ffff:'.length) : trimmed;
+  if (/^127\./.test(ipv4)) return true;
+  if (/^10\./.test(ipv4)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ipv4)) return true;
+  if (/^192\.168\./.test(ipv4)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ipv4)) return true;
+  return false;
+}
+
+function extractClientIp(req: Request): string {
+  const remoteAddr = req.socket?.remoteAddress || 'unknown';
+  if (isPrivateOrLoopbackIp(remoteAddr)) {
+    const xff = req.headers['x-forwarded-for'];
+    const raw = Array.isArray(xff) ? xff.join(',') : typeof xff === 'string' ? xff : '';
+    if (raw.trim().length > 0) {
+      const parts = raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) {
+        return parts[parts.length - 1].toLowerCase().slice(0, 128);
+      }
+    }
+  }
+  return remoteAddr.toLowerCase().slice(0, 128);
+}
+
+function createBoundedLimiter(cfg: RestV1RateLimitConfig) {
+  const maxRequests = cfg.maxRequests;
+  const windowMs = cfg.windowMs;
+  const maxBuckets = cfg.maxBuckets ?? 10_000;
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+
+  return {
+    check(key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } {
+      let bucket = buckets.get(key);
+      if (!bucket || nowMs >= bucket.resetAt) {
+        if (!bucket && buckets.size >= maxBuckets) {
+          for (const [k, b] of buckets) {
+            if (nowMs >= b.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
+        }
+        bucket = { count: 1, resetAt: nowMs + windowMs };
+        buckets.set(key, bucket);
+        return { allowed: true };
+      }
+      if (bucket.count >= maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+        return { allowed: false, retryAfterSec };
+      }
+      bucket.count += 1;
+      return { allowed: true };
+    }
+  };
+}
+
+// =========================================================================
+// Attribution Header Validation, Sanitization & Bounded SQLite Storage
+// =========================================================================
+
+export function sanitizeRefererHeader(raw: string | string[] | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048 || CONTROL_CHARS_RE.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (!parsed.origin || parsed.origin === 'null') return null;
+  const normalized = `${parsed.origin}${parsed.pathname}`;
+  return normalized.length > 256 ? normalized.slice(0, 256) : normalized;
+}
+
+export function sanitizeTitleHeader(raw: string | string[] | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .replace(CONTROL_CHARS_RE, '')
+    .replace(/[<>]/g, '')
+    .trim();
+  if (cleaned.length === 0) return null;
+  return cleaned.length > 256 ? cleaned.slice(0, 256) : cleaned;
+}
+
+export function extractAttributionHeaders(headers: Request['headers']): AttributionInfo {
+  return {
+    appReferer: sanitizeRefererHeader(headers['x-402-referer']),
+    appTitle: sanitizeTitleHeader(headers['x-402-title'])
+  };
+}
+
+function formatUtcDay(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
+export function recordAppAttribution(
+  db: Database,
+  params: {
+    accountId: string;
+    vkId: string | null;
+    surface: 'rest' | 'mcp';
+    route: string;
+    attribution: AttributionInfo;
+    delivered: boolean;
+    chargedMicros: number;
+    nowMs: number;
+  }
+): void {
+  const referer = params.attribution.appReferer ?? '';
+  const title = params.attribution.appTitle ?? '';
+  if (!referer && !title) return;
+
+  const dayUtc = formatUtcDay(params.nowMs);
+  const vkId = params.vkId ?? '';
+  const deliveredInc = params.delivered ? 1 : 0;
+  const chargedInc =
+    Number.isSafeInteger(params.chargedMicros) && params.chargedMicros > 0 ? params.chargedMicros : 0;
+
+  try {
+    db.prepare(
+      `INSERT INTO app_attribution
+         (day_utc, account_id, vk_id, surface, route, referer_origin_path, app_title,
+          request_count, delivered_count, charged_micros, first_seen_at_ms, last_seen_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+       ON CONFLICT(day_utc, account_id, vk_id, surface, route, referer_origin_path, app_title)
+       DO UPDATE SET
+         request_count = app_attribution.request_count + 1,
+         delivered_count = app_attribution.delivered_count + excluded.delivered_count,
+         charged_micros = app_attribution.charged_micros + excluded.charged_micros,
+         last_seen_at_ms = excluded.last_seen_at_ms`
+    ).run(
+      dayUtc,
+      params.accountId,
+      vkId,
+      params.surface,
+      params.route,
+      referer,
+      title,
+      deliveredInc,
+      chargedInc,
+      params.nowMs,
+      params.nowMs
+    );
+
+    // Inline bounded pruning (90-day retention + 100k row cap, zero background timers)
+    const cutoffMs = params.nowMs - ATTRIBUTION_RETENTION_MS;
+    db.prepare(
+      `DELETE FROM app_attribution
+       WHERE rowid IN (SELECT rowid FROM app_attribution WHERE last_seen_at_ms < ? LIMIT 200)`
+    ).run(cutoffMs);
+    const total = (db.prepare('SELECT COUNT(*) AS c FROM app_attribution').get() as { c: number }).c;
+    if (total > ATTRIBUTION_MAX_ROWS) {
+      db.prepare(
+        `DELETE FROM app_attribution
+         WHERE rowid IN (SELECT rowid FROM app_attribution ORDER BY last_seen_at_ms ASC LIMIT 200)`
+      ).run();
+    }
+  } catch (err) {
+    console.warn(`[rest-v1] app_attribution write skipped: ${(err as Error).message}`);
+  }
+}
+
+// =========================================================================
+// Bounded Upstream Discovery Fetch (5s timeout, 512 KiB cap)
+// =========================================================================
+
+async function fetchBoundedUpstreamDiscover(
+  fetchImpl: typeof fetch,
+  url: string
+): Promise<{ ok: true; candidates: Record<string, unknown>[] } | { ok: false }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DISCOVER_UPSTREAM_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false };
+    }
+    const cl = res.headers.get('content-length');
+    if (cl && Number.isFinite(Number(cl)) && Number(cl) > DISCOVER_UPSTREAM_MAX_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false };
+    }
+
+    let text: string;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+          total += chunk.byteLength;
+          if (total > DISCOVER_UPSTREAM_MAX_BYTES) {
+            await reader.cancel().catch(() => {});
+            return { ok: false };
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      text = Buffer.concat(chunks).toString('utf8');
+    } else {
+      text = await res.text();
+      if (Buffer.byteLength(text, 'utf8') > DISCOVER_UPSTREAM_MAX_BYTES) {
+        return { ok: false };
+      }
+    }
+
+    const parsed: unknown = JSON.parse(text);
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.candidates)) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      candidates: parsed.candidates.filter(isPlainObject)
+    };
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// =========================================================================
+// Main REST v1 Router
+// =========================================================================
+
+interface AccountRow {
+  account_id: string;
+  frozen_at_ms: number | null;
+  frozen_reason: string | null;
+}
+
+interface AuthedRestContext {
+  auth: AuthPrincipal;
+  accountId: string;
+  vkId: string;
+  attribution: AttributionInfo;
+  nowMs: number;
+}
+
+export function createRestV1Router(deps: RestV1RouterDeps): Router {
+  const {
+    db,
+    config,
+    invokeDeps,
+    billingLedger,
+    spendCapStore,
+    receiptStore,
+    vendorRegistry
+  } = deps;
+
+  const currentNowMs = () => (deps.nowMs ? deps.nowMs() : Date.now());
+  const secretEnv = secretEnvFromConfig(config);
+
+  const saasResellerRoute: Route =
+    deps.saasResellerRoute ??
+    invokeDeps.routes.find((r) => r.name === 'saas-reseller') ??
+    createSaasResellerRoute({
+      registry: vendorRegistry,
+      vendorKeys: config.vendorKeys,
+      fetchImpl: invokeDeps.fetchImpl,
+      resolveDns: invokeDeps.resolveDns,
+      nowMs: deps.nowMs
+    });
+
+  const extraRoutes = [saasResellerRoute];
+  const effectiveRouteNames = [
+    ...new Set([...invokeDeps.routes.map((r) => r.name), saasResellerRoute.name])
+  ];
+
+  const rateCfg: RestV1RateLimitConfig = {
+    maxRequests: deps.rateLimit?.maxRequests ?? 120,
+    windowMs: deps.rateLimit?.windowMs ?? 60_000,
+    maxBuckets: deps.rateLimit?.maxBuckets ?? 10_000
+  };
+  const ipLimiter = createBoundedLimiter(rateCfg);
+  const vkLimiter = createBoundedLimiter(rateCfg);
+  const accountLimiter = createBoundedLimiter(rateCfg);
+
+  const stmtGetAccount = db.prepare(
+    'SELECT account_id, frozen_at_ms, frozen_reason FROM accounts WHERE account_id = ?'
+  );
+  const stmtGetVkOwner = db.prepare(
+    'SELECT principal FROM verification_keys WHERE vk_id = ?'
+  );
+
+  // Idempotency statements
+  const stmtPruneIdem = db.prepare(
+    `DELETE FROM rest_idempotency_keys
+     WHERE rowid IN (SELECT rowid FROM rest_idempotency_keys WHERE expires_at_ms <= ? LIMIT 100)`
+  );
+  const stmtGetIdem = db.prepare(
+    `SELECT request_hash, status, status_code, response_json, expires_at_ms
+     FROM rest_idempotency_keys
+     WHERE account_id = ? AND route = ? AND idempotency_key = ?`
+  );
+  const stmtDeleteIdem = db.prepare(
+    `DELETE FROM rest_idempotency_keys
+     WHERE account_id = ? AND route = ? AND idempotency_key = ?`
+  );
+  const stmtDeleteInFlightIdem = db.prepare(
+    `DELETE FROM rest_idempotency_keys
+     WHERE account_id = ? AND route = ? AND idempotency_key = ? AND status = 'in_flight'`
+  );
+  const stmtInsertIdem = db.prepare(
+    `INSERT INTO rest_idempotency_keys
+       (account_id, route, idempotency_key, request_hash, status, status_code, response_json, created_at_ms, expires_at_ms)
+     VALUES (?, ?, ?, ?, 'in_flight', NULL, NULL, ?, ?)`
+  );
+  const stmtCompleteIdem = db.prepare(
+    `UPDATE rest_idempotency_keys
+     SET status = 'completed', status_code = ?, response_json = ?
+     WHERE account_id = ? AND route = ? AND idempotency_key = ? AND status = 'in_flight'`
+  );
+
+  type IdemClaimResult =
+    | { outcome: 'proceed' }
+    | { outcome: 'replay'; statusCode: number; responseJson: string }
+    | { outcome: 'conflict'; error: 'IDEMPOTENCY_CONFLICT' | 'IDEMPOTENCY_IN_FLIGHT' };
+
+  const claimIdempotencyTx = db.transaction(
+    (params: {
+      accountId: string;
+      route: string;
+      key: string;
+      requestHash: string;
+      nowMs: number;
+    }): IdemClaimResult => {
+      stmtPruneIdem.run(params.nowMs);
+      const existing = stmtGetIdem.get(params.accountId, params.route, params.key) as
+        | {
+            request_hash: string;
+            status: 'in_flight' | 'completed';
+            status_code: number | null;
+            response_json: string | null;
+            expires_at_ms: number;
+          }
+        | undefined;
+      if (existing) {
+        if (existing.expires_at_ms <= params.nowMs) {
+          stmtDeleteIdem.run(params.accountId, params.route, params.key);
+        } else {
+          if (existing.request_hash !== params.requestHash) {
+            return { outcome: 'conflict', error: 'IDEMPOTENCY_CONFLICT' };
+          }
+          if (existing.status === 'completed' && existing.status_code !== null && existing.response_json !== null) {
+            return {
+              outcome: 'replay',
+              statusCode: existing.status_code,
+              responseJson: existing.response_json
+            };
+          }
+          return { outcome: 'conflict', error: 'IDEMPOTENCY_IN_FLIGHT' };
+        }
+      }
+      stmtInsertIdem.run(
+        params.accountId,
+        params.route,
+        params.key,
+        params.requestHash,
+        params.nowMs,
+        params.nowMs + IDEMPOTENCY_TTL_MS
+      );
+      return { outcome: 'proceed' };
+    }
+  );
+
+  async function authenticateRequest(req: Request, res: Response): Promise<AuthedRestContext | null> {
+    res.setHeader('Cache-Control', 'no-store');
+    const nowMs = currentNowMs();
+
+    // 1. Pre-auth per-IP rate limit
+    const clientIp = extractClientIp(req);
+    const ipCheck = ipLimiter.check(clientIp, nowMs);
+    if (!ipCheck.allowed) {
+      res.setHeader('Retry-After', String(ipCheck.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return null;
+    }
+
+    // 2. Strict Bearer <vk>.<macaroon> auth regardless of ROUTER_AUTH_MODE (rejects cookies and 402r_*)
+    const authHeader = req.headers.authorization;
+    const match = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const rawToken = match ? match[1].trim() : '';
+    if (!rawToken || rawToken.startsWith('402r_') || !rawToken.includes('.')) {
+      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      return null;
+    }
+
+    let resolved: AuthPrincipal | null = null;
+    try {
+      resolved = resolveToken(db, `Bearer ${rawToken}`, {
+        nowMs,
+        encryptionKeyHex: config.stateKeyHex
+      });
+    } catch {
+      resolved = null;
+    }
+
+    if (
+      !resolved ||
+      resolved.authKind !== 'vk_macaroon' ||
+      !resolved.vkId ||
+      !ACCOUNT_ID_RE.test(resolved.principal)
+    ) {
+      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      return null;
+    }
+
+    const account = stmtGetAccount.get(resolved.principal) as AccountRow | undefined;
+    if (!account) {
+      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      return null;
+    }
+    if (account.frozen_at_ms !== null) {
+      res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
+      return null;
+    }
+
+    // 3. Post-auth per-key and per-account rate limits
+    const vkCheck = vkLimiter.check(resolved.vkId, nowMs);
+    if (!vkCheck.allowed) {
+      res.setHeader('Retry-After', String(vkCheck.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return null;
+    }
+    const acctCheck = accountLimiter.check(account.account_id, nowMs);
+    if (!acctCheck.allowed) {
+      res.setHeader('Retry-After', String(acctCheck.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return null;
+    }
+
+    // 4. Kill switch check
+    try {
+      const ks = await spendCapStore.isKilled({ principal: account.account_id, vkId: resolved.vkId });
+      if (ks.killed) {
+        res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
+        return null;
+      }
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+      });
+      return null;
+    }
+
+    // 5. Extract sanitized optional attribution strictly post-auth
+    const attribution = extractAttributionHeaders(req.headers);
+
+    return {
+      auth: resolved,
+      accountId: account.account_id,
+      vkId: resolved.vkId,
+      attribution,
+      nowMs
+    };
+  }
+
+  function parseOptionalIdempotencyKey(
+    req: Request,
+    res: Response
+  ): { ok: true; key: string | null } | { ok: false } {
+    const raw = req.headers['idempotency-key'];
+    if (raw === undefined) return { ok: true, key: null };
+    if (Array.isArray(raw)) {
+      res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
+      return { ok: false };
+    }
+    const trimmed = raw.trim();
+    if (!IDEMPOTENCY_KEY_RE.test(trimmed)) {
+      res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
+      return { ok: false };
+    }
+    return { ok: true, key: trimmed };
+  }
+
+  function hasBadDiscoverQuery(req: Request): boolean {
+    const qIdx = req.originalUrl.indexOf('?');
+    if (qIdx !== -1) {
+      const rawQuery = req.originalUrl.slice(qIdx + 1);
+      const seen = new Set<string>();
+      for (const [k] of new URLSearchParams(rawQuery)) {
+        if (!ALLOWED_DISCOVER_QUERY_KEYS.has(k) || seen.has(k)) return true;
+        seen.add(k);
+      }
+    }
+    for (const [k, v] of Object.entries(req.query)) {
+      if (!ALLOWED_DISCOVER_QUERY_KEYS.has(k) || typeof v !== 'string') return true;
+    }
+    return false;
+  }
+
+  const router = express.Router();
+
+  // =========================================================================
+  // 1. POST /v1/invoke
+  // =========================================================================
+  router.post('/v1/invoke', async (req: Request, res: Response) => {
+    const ctx = await authenticateRequest(req, res);
+    if (!ctx) return;
+
+    const body = req.body as unknown;
+    if (!isPlainObject(body)) {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
+      return;
+    }
+    const capability = typeof body.capability === 'string' ? body.capability.trim() : '';
+    if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+      res.status(400).json({
+        ok: false,
+        error: 'VALIDATION_ERROR',
+        detail: 'capability must be a non-empty capability or wrapper slug (not a URL)'
+      });
+      return;
+    }
+    if (body.input !== undefined && typeof body.input !== 'string') {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'input must be a string' });
+      return;
+    }
+    if (body.params !== undefined && !isPlainObject(body.params)) {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object' });
+      return;
+    }
+    if (body.input !== undefined && body.params !== undefined) {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'provide either input or params, not both' });
+      return;
+    }
+    const inputVal = typeof body.input === 'string' ? body.input : undefined;
+    const paramsVal = isPlainObject(body.params) ? body.params : undefined;
+    let maxPriceUsd = 1.0;
+    if (body.max_price_usd !== undefined) {
+      if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'max_price_usd must be a positive number <= 1000'
+        });
+        return;
+      }
+      maxPriceUsd = body.max_price_usd;
+    }
+
+    const idemParsed = parseOptionalIdempotencyKey(req, res);
+    if (!idemParsed.ok) return;
+    const idemKey = idemParsed.key;
+    const idemRoute = 'POST /v1/invoke';
+    let idemClaimed = false;
+
+    if (idemKey) {
+      const requestHash = createHash('sha256')
+        .update(canonicalJson({ route: idemRoute, body }), 'utf8')
+        .digest('hex');
+      const claim = claimIdempotencyTx.immediate({
+        accountId: ctx.accountId,
+        route: idemRoute,
+        key: idemKey,
+        requestHash,
+        nowMs: ctx.nowMs
+      });
+      if (claim.outcome === 'replay') {
+        res.setHeader('Idempotency-Replayed', 'true');
+        res.status(claim.statusCode).type('application/json').send(claim.responseJson);
+        return;
+      }
+      if (claim.outcome === 'conflict') {
+        res.status(409).json({ ok: false, error: claim.error });
+        return;
+      }
+      idemClaimed = true;
+    }
+
+    try {
+      // Direct wrapper slug lookup on in-process $0-COGS registry, else live discovery
+      const directSpec = vendorRegistry.get(capability);
+      let candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+
+      const execResult = await attributionContext.run(ctx.attribution, async () => {
+        const res1 = await executeDirectLedgerCall(invokeDeps, {
+          capability,
+          ...(inputVal !== undefined ? { input: inputVal } : {}),
+          ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+          maxPriceUsd,
+          auth: ctx.auth,
+          candidatesOverride,
+          extraRoutes,
+          attribution: ctx.attribution
+        });
+        if (
+          !res1.ok &&
+          res1.code === 'NO_CANDIDATES' &&
+          !candidatesOverride
+        ) {
+          const localSpecs = vendorRegistry.findByCapability(capability);
+          if (localSpecs.length > 0) {
+            return executeDirectLedgerCall(invokeDeps, {
+              capability,
+              ...(inputVal !== undefined ? { input: inputVal } : {}),
+              ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+              maxPriceUsd,
+              auth: ctx.auth,
+              candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
+              extraRoutes,
+              attribution: ctx.attribution
+            });
+          }
+        }
+        return res1;
+      });
+
+      recordAppAttribution(db, {
+        accountId: ctx.accountId,
+        vkId: ctx.vkId,
+        surface: 'rest',
+        route: '/v1/invoke',
+        attribution: ctx.attribution,
+        delivered: execResult.ok,
+        chargedMicros: execResult.ok ? execResult.chargedMicros : 0,
+        nowMs: currentNowMs()
+      });
+
+      if (!execResult.ok) {
+        if (idemClaimed && idemKey) {
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
+          idemClaimed = false;
+        }
+        res.status(execResult.status).json({
+          ok: false,
+          error: execResult.code,
+          detail: sanitizeBackupText(execResult.error, secretEnv),
+          ...(execResult.receipt ? { receipt: execResult.receipt } : {})
+        });
+        return;
+      }
+
+      let parsedData: unknown = execResult.text;
+      try {
+        parsedData = JSON.parse(execResult.text);
+      } catch {
+        // non-JSON text stays string
+      }
+
+      const payload: Record<string, unknown> = {
+        ok: true,
+        capability,
+        provider: {
+          service_id: execResult.serviceId,
+          upstream: execResult.upstream,
+          rail: execResult.rail,
+          route: execResult.route
+        },
+        data: parsedData,
+        raw_text: execResult.text,
+        billing: {
+          charged_usd: execResult.chargedUsd,
+          charged_micros: execResult.chargedMicros,
+          paid_sats: execResult.paidSats,
+          latency_ms: execResult.latencyMs
+        },
+        ...(execResult.receipt ? { receipt: execResult.receipt } : {})
+      };
+
+      const jsonStr = JSON.stringify(payload);
+      if (idemClaimed && idemKey) {
+        stmtCompleteIdem.run(200, jsonStr, ctx.accountId, idemRoute, idemKey);
+        idemClaimed = false;
+      }
+      res.status(200).type('application/json').send(jsonStr);
+    } catch (err) {
+      if (idemClaimed && idemKey) {
+        try {
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
+        } catch {
+          // ignore
+        }
+      }
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({
+        ok: false,
+        error: 'INTERNAL_ERROR',
+        detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+      });
+    }
+  });
+
+  // =========================================================================
+  // 2. POST /v1/route/:capability (5 Flagship Canonical Failover Routes)
+  // =========================================================================
+  router.post('/v1/route/:capability', async (req: Request, res: Response) => {
+    const ctx = await authenticateRequest(req, res);
+    if (!ctx) return;
+
+    const rawSlug = String(req.params.capability || '').trim().toLowerCase();
+    if (!isCanonicalRouteSlug(rawSlug)) {
+      res.status(404).json({ ok: false, error: 'UNKNOWN_CANONICAL_ROUTE' });
+      return;
+    }
+
+    const plan = await planCanonicalRoute(rawSlug, req.body, {
+      deps: invokeDeps,
+      vendorRegistry,
+      routeNames: effectiveRouteNames,
+      nowMs: ctx.nowMs
+    });
+    if (!plan.ok) {
+      res.status(plan.status).json({
+        ok: false,
+        error: plan.code,
+        detail: sanitizeBackupText(plan.error, secretEnv)
+      });
+      return;
+    }
+
+    const idemParsed = parseOptionalIdempotencyKey(req, res);
+    if (!idemParsed.ok) return;
+    const idemKey = idemParsed.key;
+    const idemRoute = `POST /v1/route/${rawSlug}`;
+    let idemClaimed = false;
+
+    if (idemKey) {
+      const requestHash = createHash('sha256')
+        .update(canonicalJson({ route: idemRoute, body: req.body }), 'utf8')
+        .digest('hex');
+      const claim = claimIdempotencyTx.immediate({
+        accountId: ctx.accountId,
+        route: idemRoute,
+        key: idemKey,
+        requestHash,
+        nowMs: ctx.nowMs
+      });
+      if (claim.outcome === 'replay') {
+        res.setHeader('Idempotency-Replayed', 'true');
+        res.status(claim.statusCode).type('application/json').send(claim.responseJson);
+        return;
+      }
+      if (claim.outcome === 'conflict') {
+        res.status(409).json({ ok: false, error: claim.error });
+        return;
+      }
+      idemClaimed = true;
+    }
+
+    try {
+      const execResult = await attributionContext.run(ctx.attribution, () =>
+        executeDirectLedgerCall(invokeDeps, {
+          capability: plan.capability,
+          params: isPlainObject(req.body) ? req.body : {},
+          maxPriceUsd: plan.maxPriceUsd,
+          auth: ctx.auth,
+          candidatesOverride: plan.candidatesOverride,
+          resolveCandidateRequest: plan.resolveCandidateRequest,
+          extraRoutes,
+          reserveFloorMicros: plan.reserveFloorMicros,
+          attribution: ctx.attribution
+        })
+      );
+
+      recordAppAttribution(db, {
+        accountId: ctx.accountId,
+        vkId: ctx.vkId,
+        surface: 'rest',
+        route: `/v1/route/${rawSlug}`,
+        attribution: ctx.attribution,
+        delivered: execResult.ok,
+        chargedMicros: execResult.ok ? execResult.chargedMicros : 0,
+        nowMs: currentNowMs()
+      });
+
+      if (!execResult.ok) {
+        if (idemClaimed && idemKey) {
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
+          idemClaimed = false;
+        }
+        res.status(execResult.status).json({
+          ok: false,
+          error: execResult.code,
+          detail: sanitizeBackupText(execResult.error, secretEnv),
+          ...(execResult.receipt ? { receipt: execResult.receipt } : {})
+        });
+        return;
+      }
+
+      const normalizedData = plan.normalizeResponse(execResult.text, execResult.serviceId);
+      const payload: Record<string, unknown> = {
+        ok: true,
+        route: rawSlug,
+        provider: {
+          service_id: execResult.serviceId,
+          upstream: execResult.upstream,
+          rail: execResult.rail,
+          route: execResult.route
+        },
+        data: normalizedData,
+        billing: {
+          charged_usd: execResult.chargedUsd,
+          charged_micros: execResult.chargedMicros,
+          paid_sats: execResult.paidSats,
+          latency_ms: execResult.latencyMs
+        },
+        ...(execResult.receipt ? { receipt: execResult.receipt } : {})
+      };
+
+      const jsonStr = JSON.stringify(payload);
+      if (idemClaimed && idemKey) {
+        stmtCompleteIdem.run(200, jsonStr, ctx.accountId, idemRoute, idemKey);
+        idemClaimed = false;
+      }
+      res.status(200).type('application/json').send(jsonStr);
+    } catch (err) {
+      if (idemClaimed && idemKey) {
+        try {
+          stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey);
+        } catch {
+          // ignore
+        }
+      }
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({
+        ok: false,
+        error: 'INTERNAL_ERROR',
+        detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+      });
+    }
+  });
+
+  // =========================================================================
+  // 3. GET /v1/discover
+  // =========================================================================
+  router.get('/v1/discover', async (req: Request, res: Response) => {
+    const ctx = await authenticateRequest(req, res);
+    if (!ctx) return;
+
+    if (hasBadDiscoverQuery(req)) {
+      res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+      return;
+    }
+
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length > 200) {
+      res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+      return;
+    }
+    const capabilityFilter = typeof req.query.capability === 'string' ? toCapabilitySlug(req.query.capability) : '';
+    if (req.query.capability !== undefined && !capabilityFilter) {
+      res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+      return;
+    }
+    let protocolFilter = '';
+    if (req.query.protocol !== undefined) {
+      const p = String(req.query.protocol).trim().toLowerCase();
+      if (!ALLOWED_DISCOVER_PROTOCOLS.has(p)) {
+        res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+        return;
+      }
+      protocolFilter = p;
+    }
+    let maxPriceFilter: number | null = null;
+    if (req.query.max_price_usd !== undefined) {
+      const n = Number(req.query.max_price_usd);
+      if (!Number.isFinite(n) || n < 0 || n > 10_000) {
+        res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+        return;
+      }
+      maxPriceFilter = n;
+    }
+    let limit = 25;
+    if (req.query.limit !== undefined) {
+      const rawLim = String(req.query.limit);
+      if (!/^\d+$/.test(rawLim)) {
+        res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+        return;
+      }
+      const parsedLim = Number(rawLim);
+      if (!Number.isSafeInteger(parsedLim) || parsedLim < 1 || parsedLim > 100) {
+        res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+        return;
+      }
+      limit = parsedLim;
+    }
+
+    const effectiveMaxPrice =
+      ctx.auth.maxUsdPerRun !== null && ctx.auth.maxUsdPerRun !== undefined
+        ? maxPriceFilter !== null
+          ? Math.min(maxPriceFilter, ctx.auth.maxUsdPerRun)
+          : ctx.auth.maxUsdPerRun
+        : maxPriceFilter;
+
+    const qLower = q.toLowerCase();
+
+    // 1. Filter canonical routes by query + caveats
+    const canonicalRoutes = CANONICAL_ROUTE_CATALOG.filter((cr) => {
+      if (!checkCandidateCaveats(ctx.auth, cr.capabilities, cr.supply_tier).ok) return false;
+      if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) return false;
+      if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) return false;
+      if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) return false;
+      if (qLower) {
+        const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
+        if (!hay.includes(qLower)) return false;
+      }
+      return true;
+    });
+
+    // 2. Local $0-COGS catalog
+    const localCatalog = serializeZeroCogsCatalog(vendorRegistry);
+    const mergedServices: {
+      id: string;
+      name: string;
+      provider: string | null;
+      description: string;
+      protocol: string;
+      capabilities: string[];
+      supply_tier: string | null;
+      resale_tier: string | null;
+      price_usd: number | null;
+      source: 'zero-cogs' | 'directory';
+    }[] = [];
+    const seenIds = new Set<string>();
+
+    for (const w of localCatalog.wrappers) {
+      const caps = [w.capability];
+      if (!checkCandidateCaveats(ctx.auth, caps, 'tier1_curated').ok) continue;
+      if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
+      if (protocolFilter && protocolFilter !== 'reseller') continue;
+      if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
+      if (qLower) {
+        const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
+        if (!hay.includes(qLower)) continue;
+      }
+      seenIds.add(w.slug);
+      mergedServices.push({
+        id: w.slug,
+        name: w.name,
+        provider: w.provider,
+        description: w.description,
+        protocol: 'reseller',
+        capabilities: caps,
+        supply_tier: 'tier1_curated',
+        resale_tier: w.resale_tier,
+        price_usd: w.price_usd,
+        source: 'zero-cogs'
+      });
+    }
+
+    // 3. Bounded upstream index discovery with graceful fallback
+    let degraded = false;
+    try {
+      const { v2Base } = resolveApiBases(config.indexApiBase);
+      const u = new URL(`${v2Base}/discover`);
+      if (q) u.searchParams.set('q', q);
+      if (capabilityFilter) u.searchParams.set('capability', capabilityFilter);
+      u.searchParams.set('limit', String(limit));
+      const upstreamRes = await fetchBoundedUpstreamDiscover(invokeDeps.fetchImpl, u.toString());
+      if (!upstreamRes.ok) {
+        degraded = true;
+      } else {
+        for (const row of upstreamRes.candidates) {
+          const id = typeof row.id === 'string' ? row.id : '';
+          if (!id || seenIds.has(id)) continue;
+          const caps = Array.isArray(row.capabilities)
+            ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
+            : [];
+          const supplyTier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
+          if (!checkCandidateCaveats(ctx.auth, caps, supplyTier).ok) continue;
+          if (capabilityFilter && !caps.includes(capabilityFilter)) continue;
+          const proto = typeof row.protocol === 'string' ? row.protocol : 'unknown';
+          const rails = Array.isArray(row.rails)
+            ? row.rails.filter((r): r is string => typeof r === 'string').map((r) => r.toLowerCase())
+            : [proto.toLowerCase()];
+          if (protocolFilter && !rails.includes(protocolFilter) && proto.toLowerCase() !== protocolFilter) continue;
+          const priceUsd = typeof row.price_usd === 'number' && Number.isFinite(row.price_usd) ? row.price_usd : null;
+          if (effectiveMaxPrice !== null && priceUsd !== null && priceUsd > effectiveMaxPrice) continue;
+          if (qLower) {
+            const hay = `${id} ${String(row.name ?? '')} ${String(row.description ?? '')} ${caps.join(' ')}`.toLowerCase();
+            if (!hay.includes(qLower)) continue;
+          }
+          seenIds.add(id);
+          mergedServices.push({
+            id,
+            name: typeof row.name === 'string' ? row.name : id,
+            provider: typeof row.provider === 'string' ? row.provider : null,
+            description: typeof row.description === 'string' ? row.description : '',
+            protocol: proto,
+            capabilities: caps,
+            supply_tier: supplyTier,
+            resale_tier: typeof row.resale_tier === 'string' ? row.resale_tier : null,
+            price_usd: priceUsd,
+            source: 'directory'
+          });
+        }
+      }
+    } catch {
+      degraded = true;
+    }
+
+    const sliced = mergedServices.slice(0, limit);
+
+    recordAppAttribution(db, {
+      accountId: ctx.accountId,
+      vkId: ctx.vkId,
+      surface: 'rest',
+      route: '/v1/discover',
+      attribution: ctx.attribution,
+      delivered: false,
+      chargedMicros: 0,
+      nowMs: currentNowMs()
+    });
+
+    res.status(200).json({
+      ok: true,
+      canonical_routes: canonicalRoutes,
+      services: sliced,
+      total: mergedServices.length,
+      degraded
+    });
+  });
+
+  // =========================================================================
+  // 4. POST /v1/quote (firm quote probe — ZERO reservations or settlements)
+  // =========================================================================
+  router.post('/v1/quote', async (req: Request, res: Response) => {
+    const ctx = await authenticateRequest(req, res);
+    if (!ctx) return;
+
+    const body = req.body as unknown;
+    if (!isPlainObject(body)) {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
+      return;
+    }
+    const capability = typeof body.capability === 'string' ? body.capability.trim() : '';
+    if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+      res.status(400).json({
+        ok: false,
+        error: 'VALIDATION_ERROR',
+        detail: 'capability must be a non-empty canonical route, capability, or wrapper slug'
+      });
+      return;
+    }
+    if (body.input !== undefined && typeof body.input !== 'string') {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'input must be a string' });
+      return;
+    }
+    if (body.params !== undefined && !isPlainObject(body.params)) {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object' });
+      return;
+    }
+    if (body.input !== undefined && body.params !== undefined) {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'provide either input or params, not both' });
+      return;
+    }
+    const inputVal = typeof body.input === 'string' ? body.input : undefined;
+    const paramsVal = isPlainObject(body.params) ? body.params : undefined;
+    let maxPriceUsd = 1.0;
+    if (body.max_price_usd !== undefined) {
+      if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'max_price_usd must be a positive number <= 1000'
+        });
+        return;
+      }
+      maxPriceUsd = body.max_price_usd;
+    }
+
+    try {
+      const lowerCap = capability.toLowerCase();
+      let quoteRes;
+
+      if (isCanonicalRouteSlug(lowerCap)) {
+        const canonicalBody = isPlainObject(body.params)
+          ? { ...body.params, ...(body.max_price_usd !== undefined ? { max_price_usd: body.max_price_usd } : {}) }
+          : {};
+        const plan = await planCanonicalRoute(lowerCap, canonicalBody, {
+          deps: invokeDeps,
+          vendorRegistry,
+          routeNames: effectiveRouteNames,
+          nowMs: ctx.nowMs
+        });
+        if (!plan.ok) {
+          res.status(plan.status).json({
+            ok: false,
+            error: plan.code,
+            detail: sanitizeBackupText(plan.error, secretEnv)
+          });
+          return;
+        }
+        quoteRes = await quoteDirectCandidates(invokeDeps, {
+          capability: plan.capability,
+          params: canonicalBody,
+          maxPriceUsd: plan.maxPriceUsd,
+          auth: ctx.auth,
+          candidatesOverride: plan.candidatesOverride,
+          resolveCandidateRequest: plan.resolveCandidateRequest,
+          extraRoutes
+        });
+      } else {
+        const directSpec = vendorRegistry.get(capability);
+        const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+        quoteRes = await quoteDirectCandidates(invokeDeps, {
+          capability,
+          ...(body.input !== undefined ? { input: body.input } : {}),
+          ...(body.params !== undefined ? { params: body.params } : {}),
+          maxPriceUsd,
+          auth: ctx.auth,
+          candidatesOverride,
+          extraRoutes
+        });
+        if (!quoteRes.ok && quoteRes.code === 'NO_CANDIDATES' && !candidatesOverride) {
+          const localSpecs = vendorRegistry.findByCapability(capability);
+          if (localSpecs.length > 0) {
+            quoteRes = await quoteDirectCandidates(invokeDeps, {
+              capability,
+              ...(body.input !== undefined ? { input: body.input } : {}),
+              ...(body.params !== undefined ? { params: body.params } : {}),
+              maxPriceUsd,
+              auth: ctx.auth,
+              candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
+              extraRoutes
+            });
+          }
+        }
+      }
+
+      recordAppAttribution(db, {
+        accountId: ctx.accountId,
+        vkId: ctx.vkId,
+        surface: 'rest',
+        route: '/v1/quote',
+        attribution: ctx.attribution,
+        delivered: false,
+        chargedMicros: 0,
+        nowMs: currentNowMs()
+      });
+
+      if (!quoteRes.ok) {
+        res.status(quoteRes.status).json({
+          ok: false,
+          error: quoteRes.code,
+          detail: sanitizeBackupText(quoteRes.error, secretEnv)
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        capability,
+        service_id: quoteRes.serviceId,
+        upstream: quoteRes.upstream,
+        rail: quoteRes.rail,
+        route: quoteRes.route,
+        quoted_usd: quoteRes.quotedUsd,
+        quoted_micros: quoteRes.quotedMicros,
+        cogs_usd: quoteRes.cogsUsd,
+        expires_at: quoteRes.expiresAt,
+        candidates_considered: quoteRes.candidatesConsidered
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({
+        ok: false,
+        error: 'INTERNAL_ERROR',
+        detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+      });
+    }
+  });
+
+  // =========================================================================
+  // 5. GET /v1/account/balance
+  // =========================================================================
+  router.get('/v1/account/balance', async (req: Request, res: Response) => {
+    const ctx = await authenticateRequest(req, res);
+    if (!ctx) return;
+
+    const bal = billingLedger.getBalance(ctx.accountId, { nowMs: ctx.nowMs }) ?? {
+      accountId: ctx.accountId,
+      paidMicros: 0,
+      trialPaidMicros: 0,
+      trialZeroCogsMicros: 0,
+      totalMicros: 0
+    };
+
+    recordAppAttribution(db, {
+      accountId: ctx.accountId,
+      vkId: ctx.vkId,
+      surface: 'rest',
+      route: '/v1/account/balance',
+      attribution: ctx.attribution,
+      delivered: false,
+      chargedMicros: 0,
+      nowMs: currentNowMs()
+    });
+
+    res.status(200).json({
+      ok: true,
+      account_id: ctx.accountId,
+      balance: {
+        paid_usd: microsToUsd(bal.paidMicros),
+        trial_paid_usd: microsToUsd(bal.trialPaidMicros),
+        trial_zero_cogs_usd: microsToUsd(bal.trialZeroCogsMicros),
+        total_usd: microsToUsd(bal.totalMicros),
+        paid_micros: bal.paidMicros,
+        trial_paid_micros: bal.trialPaidMicros,
+        trial_zero_cogs_micros: bal.trialZeroCogsMicros,
+        total_micros: bal.totalMicros
+      },
+      key: {
+        vk_id: ctx.vkId,
+        max_usd_per_run: ctx.auth.maxUsdPerRun,
+        max_usd_daily: ctx.auth.maxUsdDaily,
+        expires_at: ctx.auth.expiresAt,
+        allowed_capabilities: ctx.auth.allowedCapabilities,
+        allowed_tiers: ctx.auth.allowedTiers
+      }
+    });
+  });
+
+  // =========================================================================
+  // 6. GET /v1/receipts/:seq/proof (strict tenant ownership via verification_keys)
+  // =========================================================================
+  router.get('/v1/receipts/:seq/proof', async (req: Request, res: Response) => {
+    const ctx = await authenticateRequest(req, res);
+    if (!ctx) return;
+
+    if (!receiptStore) {
+      res.status(503).json({ ok: false, error: 'Merkle receipts are disabled' });
+      return;
+    }
+
+    const rawSeq = req.params.seq;
+    if (typeof rawSeq !== 'string' || !/^[1-9]\d*$/.test(rawSeq)) {
+      res.status(400).json({ ok: false, error: 'Invalid receipt sequence number' });
+      return;
+    }
+    const seq = Number(rawSeq);
+    if (!Number.isSafeInteger(seq)) {
+      res.status(400).json({ ok: false, error: 'Invalid receipt sequence number' });
+      return;
+    }
+
+    try {
+      const proof = receiptStore.getProof(seq);
+      if (!proof) {
+        res.status(404).json({ ok: false, error: 'Receipt not found' });
+        return;
+      }
+
+      const buyerVkId = proof.payload.buyer_vk_id;
+      if (!buyerVkId) {
+        res.status(404).json({ ok: false, error: 'Receipt not found' });
+        return;
+      }
+      const ownerRow = stmtGetVkOwner.get(buyerVkId) as { principal: string } | undefined;
+      if (!ownerRow || ownerRow.principal !== ctx.accountId) {
+        res.status(404).json({ ok: false, error: 'Receipt not found' });
+        return;
+      }
+
+      recordAppAttribution(db, {
+        accountId: ctx.accountId,
+        vkId: ctx.vkId,
+        surface: 'rest',
+        route: '/v1/receipts/:seq/proof',
+        attribution: ctx.attribution,
+        delivered: false,
+        chargedMicros: 0,
+        nowMs: currentNowMs()
+      });
+
+      res.status(200).json(proof);
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      res.status(500).json({
+        ok: false,
+        error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+      });
+    }
+  });
+
+  return router;
+}

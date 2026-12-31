@@ -1,0 +1,19 @@
+slug: satspipe-fear-greed
+name: Satspipe Bitcoin Fear & Greed Index (L402)
+description: Real-time Bitcoin market sentiment and Fear & Greed Index feed paid per request over Bitcoin Lightning (L402).
+url: https://api.satspipe.com/v1/bitcoin/fear-greed
+protocol: L402
+http_method: GET
+provider: Satspipe
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 10
+payment_asset: BTC
+payment_network: Lightning
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties: {}
