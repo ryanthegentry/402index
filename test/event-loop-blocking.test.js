@@ -23,6 +23,10 @@ import { CONCURRENCY, persistHealthResult } from '../src/health/checker.js'
 import { mapNetworkToPaymentNetwork, normalizeItem } from '../src/aggregators/bazaar-utils.js'
 import { LISTED } from '../src/services/visibility.js'
 import { demoPage } from '../src/views/demo.js'
+import { createTestDb } from './helpers/test-db.js'
+import { ensureBazaarPresenceSchema } from '../src/aggregators/bazaar-presence.js'
+import * as queryLogRollup from '../src/services/query-log-rollup.js'
+import { ensureSchedulerEvents } from '../src/services/scheduler-events.js'
 
 // ─── stats cache ─────────────────────────────────────────────────────────────
 
@@ -269,6 +273,91 @@ describe('/api/v1/digest stats (chunked + cached computation)', () => {
     assert.equal(cache.peek(), entry)
     assert.equal(calls, 1, 'peek reads cache without re-running SQL')
     assert.ok(entry.value.totals.endpoints > 0)
+  })
+
+  it('yields between every query_log step while keeping mcpAllTime atomic in one turn (#567)', () => {
+    const mem = createTestDb()
+    try {
+      ensureBazaarPresenceSchema(mem)
+      queryLogRollup.ensureQueryLogDaily(mem)
+      queryLogRollup.ensureQueryLogMcpIndexes(mem)
+      ensureSchedulerEvents(mem)
+
+      mem.prepare(
+        "INSERT INTO query_log (timestamp, query_text, filters, result_count, user_agent) VALUES (datetime('now'), 'weather', NULL, 2, '402index-mcp/1.0')"
+      ).run()
+      mem.prepare(
+        "INSERT INTO query_log (timestamp, query_text, filters, result_count, user_agent) VALUES (datetime('now', '-2 days'), 'missing', NULL, 0, 'curl/8.0')"
+      ).run()
+      mem.prepare(
+        "INSERT INTO query_log_daily (day, term, filters, user_agent, count, zero_result_count, first_seen, last_seen) VALUES ('2026-09-01', 'btc', '', '402index-mcp/1.0', 4, 0, '2026-09-01 01:00:00', '2026-09-01 02:00:00')"
+      ).run()
+
+      const events = []
+      let currentTurn = 0
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        events.push({ turn: currentTurn, sql: sql.replace(/\s+/g, ' ').trim() })
+        return origPrepare(sql)
+      }
+
+      const gen = computeDigestData(mem)
+      let step = gen.next()
+      while (!step.done) {
+        currentTurn++
+        step = gen.next()
+      }
+      mem.prepare = origPrepare
+
+      const findTurn = (label, pred) => {
+        const matches = events.filter(e => pred(e.sql))
+        assert.equal(matches.length, 1, `expected exactly 1 query for ${label}, found ${matches.length}: ${JSON.stringify(matches)}`)
+        return matches[0].turn
+      }
+
+      const turns = {
+        queriesToday: findTurn('queriesToday', s => s === "SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now')"),
+        queries7d: findTurn('queries7d', s => s === "SELECT COUNT(*) as c FROM query_log WHERE timestamp > datetime('now', '-7 days')"),
+        uniqueAgentsToday: findTurn('uniqueAgentsToday', s => s.includes('COUNT(DISTINCT user_agent)') && s.includes('FROM query_log')),
+        mcpToday: findTurn('mcpToday', s => s.includes('FROM query_log') && s.includes("timestamp > date('now')") && s.includes("user_agent LIKE '%402index-mcp%'")),
+        mcpAllTimeRaw: findTurn('mcpAllTimeRaw', s => s.includes('FROM query_log ') && s.includes("user_agent LIKE '%402index-mcp%'") && !s.includes("timestamp > date('now')")),
+        mcpAllTimeDaily: findTurn('mcpAllTimeDaily', s => s.includes('FROM query_log_daily') && s.includes("user_agent LIKE '%402index-mcp%'")),
+        topSearches: findTurn('topSearches', s => s.includes('SELECT query_text as term, COUNT(*) as count FROM query_log')),
+        zeroResults: findTurn('zeroResults', s => s.includes('SELECT query_text as term, filters, COUNT(*) as count FROM query_log')),
+        topAgents: findTurn('topAgents', s => s.includes('SELECT user_agent as agent, COUNT(*) as count FROM query_log')),
+      }
+
+      assert.equal(turns.mcpAllTimeRaw, turns.mcpAllTimeDaily, 'both mcpAllTime queries must execute atomically in one turn')
+
+      const orderedSteps = [
+        ['queriesToday', turns.queriesToday],
+        ['queries7d', turns.queries7d],
+        ['uniqueAgentsToday', turns.uniqueAgentsToday],
+        ['mcpToday', turns.mcpToday],
+        ['mcpAllTime', turns.mcpAllTimeRaw],
+        ['topSearches', turns.topSearches],
+        ['zeroResults', turns.zeroResults],
+        ['topAgents', turns.topAgents],
+      ]
+      const uniqueTurns = new Set(orderedSteps.map(([, t]) => t))
+      assert.equal(
+        uniqueTurns.size,
+        orderedSteps.length,
+        `each query_log step must run in its own .next() turn, got: ${JSON.stringify(Object.fromEntries(orderedSteps))}`,
+      )
+      for (let i = 1; i < orderedSteps.length; i++) {
+        assert.ok(
+          orderedSteps[i][1] > orderedSteps[i - 1][1],
+          `${orderedSteps[i][0]} (turn ${orderedSteps[i][1]}) must run in a later turn than ${orderedSteps[i - 1][0]} (turn ${orderedSteps[i - 1][1]})`,
+        )
+      }
+
+      assert.equal(step.value.traffic.mcp_queries_today, 1)
+      assert.equal(step.value.traffic.mcp_queries_total, 5)
+      assert.equal(step.value.traffic.mcp_active_days, 2)
+    } finally {
+      mem.close()
+    }
   })
 })
 
