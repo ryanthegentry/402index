@@ -29,6 +29,7 @@ import {
   computeAuthorityScoresAsync,
 } from '../src/graph/rank.js'
 import {
+  FULL_RECONCILE_INTERVAL_MS,
   syncGraphOnce,
   getPublicGraphStatus,
   getReadableGraphStore,
@@ -2024,6 +2025,402 @@ describe('scoped incremental Step 9/10/12/13 reconciliation & observability (#49
     } finally {
       console.log = origLog
       await store.close()
+      testDb.close()
+    }
+  })
+})
+
+describe('deferred checkpoints, syncQuery isolation, serialized readers, 21-column fingerprinting, and 24h full reconcile (#556)', () => {
+  const tempDirs = []
+  after(async () => {
+    stopGraphSyncScheduler()
+    resetGraphSyncShutdown()
+    await closeManagedGraphStore()
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('defaults FULL_RECONCILE_INTERVAL_MS to 24h and parses GRAPH_SYNC_FULL_RECONCILE_INTERVAL_MS with positive bounds', () => {
+    assert.equal(FULL_RECONCILE_INTERVAL_MS, 24 * 60 * 60 * 1000)
+
+    const def = readGraphSyncConfig({})
+    assert.equal(def.fullReconcileIntervalMs, 24 * 60 * 60 * 1000)
+
+    const custom = readGraphSyncConfig({ GRAPH_SYNC_FULL_RECONCILE_INTERVAL_MS: '43200000' })
+    assert.equal(custom.fullReconcileIntervalMs, 43_200_000)
+
+    // Reject 0, negative, NaN, and >= MAX_TIMER_MS -> fall back to 24h default
+    for (const bad of ['0', '-1000', 'NaN', 'abc', '2147483647', '9999999999']) {
+      const parsed = readGraphSyncConfig({ GRAPH_SYNC_FULL_RECONCILE_INTERVAL_MS: bad })
+      assert.equal(parsed.fullReconcileIntervalMs, 24 * 60 * 60 * 1000, `bad value ${bad} must fall back to 24h`)
+    }
+  })
+
+  it('executes <= 1 CHECKPOINT (foldLog) on multi-batch full reconcile (> 2000 endpoints), 0 on no-op, 0 on abort, and survives readOnly reopen with bufferPoolMb: 32', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-556-ckpt-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const env = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '32' }
+
+    const insertMany = testDb.transaction((count) => {
+      const stmt = testDb.prepare(`
+        INSERT INTO services (
+          id, name, description, url, protocol, category, provider, source,
+          health_status, status, provider_deleted, hostname, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'bazaar', 'healthy', 'active', 0, ?, '2026-12-01 10:00:00')
+      `)
+      for (let i = 0; i < count; i++) {
+        const id = `mb-${String(i).padStart(4, '0')}`
+        const host = `h-${i % 15}.example`
+        stmt.run(id, `Svc ${i}`, `Desc ${i}`, `https://${host}/api/${i}`, i % 2 === 0 ? 'L402' : 'x402', 'ai-chat', `Prov${i % 10}`, host)
+      }
+    })
+    insertMany(2100) // > BARRIER_BATCH_SIZE (2000) -> multi-batch endpoints + multi-batch fallbacks
+
+    let store = createGraphStore({ dbPath: graphPath, bufferPoolMb: 32, env })
+    try {
+      await store.applySchema()
+
+      let checkpointBarriers = 0
+      let deferredBarriers = 0
+      let foldLogCalls = 0
+      let foldLogBeforeScoreWrite = null
+      const origBarrier = store.withWriteBarrier.bind(store)
+      const origFoldLog = store.foldLog.bind(store)
+
+      store.withWriteBarrier = async (fn, opts) => {
+        if (opts?.checkpoint === false) deferredBarriers += 1
+        else checkpointBarriers += 1
+        return origBarrier(fn, opts)
+      }
+      store.foldLog = async () => {
+        foldLogCalls += 1
+        // Strictly before Step 14/15: graph_endpoint_scores and sync_state must not be persisted yet
+        const scoreCount = testDb.prepare('SELECT COUNT(*) AS c FROM graph_endpoint_scores').get().c
+        const fullSyncWatermark = testDb.prepare("SELECT value FROM sync_state WHERE key = 'graph_last_full_sync_at'").get()
+        foldLogBeforeScoreWrite = (scoreCount === 0 && fullSyncWatermark === undefined)
+        return origFoldLog()
+      }
+
+      const full = await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+      assert.equal(full.ok, true)
+      assert.equal(full.endpoints, 2100)
+      assert.ok(deferredBarriers >= 4, `Expected multi-batch deferred barriers (>= 4), got ${deferredBarriers}`)
+      assert.equal(checkpointBarriers, 0, `Expected 0 per-batch CHECKPOINT barriers, got ${checkpointBarriers}`)
+      assert.equal(foldLogCalls, 1, `Expected exactly 1 foldLog() CHECKPOINT per sync, got ${foldLogCalls}`)
+      assert.equal(foldLogBeforeScoreWrite, true, 'foldLog() MUST run strictly before Step 14/15 SQLite persistence')
+
+      // No-op tick: 0 foldLog() calls
+      foldLogCalls = 0
+      checkpointBarriers = 0
+      deferredBarriers = 0
+      const noop = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(noop.ok, true)
+      assert.equal(noop.noop, true)
+      assert.equal(foldLogCalls, 0)
+      assert.equal(checkpointBarriers, 0)
+      assert.equal(deferredBarriers, 0)
+
+      // Close and reopen readOnly: true with bufferPoolMb: 32 -> all 2100 endpoints persisted
+      await store.close()
+      store = null
+
+      const roStore = createGraphStore({ dbPath: graphPath, bufferPoolMb: 32, readOnly: true, env })
+      try {
+        const cntRows = await roStore.query('MATCH (e:Endpoint) RETURN count(e) AS cnt')
+        assert.equal(Number(cntRows[0].cnt), 2100)
+      } finally {
+        await roStore.close()
+      }
+
+      // Aborted sync (GRAPH_SYNC_ABORTED): 0 foldLog() calls
+      const abortStore = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env })
+      try {
+        await abortStore.applySchema()
+        let abortFoldLogs = 0
+        let abortBarriers = 0
+        const origAbortBarrier = abortStore.withWriteBarrier.bind(abortStore)
+        const origAbortFold = abortStore.foldLog.bind(abortStore)
+        abortStore.withWriteBarrier = async (fn, opts) => {
+          abortBarriers += 1
+          const r = await origAbortBarrier(fn, opts)
+          if (abortBarriers === 1) requestGraphSyncShutdown()
+          return r
+        }
+        abortStore.foldLog = async () => {
+          abortFoldLogs += 1
+          return origAbortFold()
+        }
+
+        const aborted = await syncGraphOnce({ database: testDb, graphStore: abortStore, forceFull: true, env })
+        assert.equal(aborted.ok, false)
+        assert.equal(aborted.aborted, true)
+        assert.equal(abortFoldLogs, 0, 'Aborted sync must execute 0 foldLog() checkpoints')
+      } finally {
+        resetGraphSyncShutdown()
+        await abortStore.close()
+      }
+    } finally {
+      if (store && !store.closed) await store.close()
+      testDb.close()
+    }
+  })
+
+  it('routes full-table sync scans to syncQuery() (falling back to query() if absent) and serializes queryGraphCounts and fetchLiveEndpointEdgeTuples to concurrency 1', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-556-conc-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const env = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '64' }
+
+    insertService(testDb, { id: 'c-1', url: 'https://c1.example/v1', provider: 'ProvA', category: 'ai-chat', updated_at: '2026-12-01 10:00:00' })
+    insertService(testDb, { id: 'c-2', url: 'https://c2.example/v1', provider: 'ProvB', category: 'ai-chat', updated_at: '2026-12-01 10:00:00' })
+
+    const store1 = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+    try {
+      await store1.applySchema()
+
+      // Instrument concurrency on store.query AND track syncQuery invocations
+      let activeQuery = 0
+      let maxConcurrentQuery = 0
+      const syncQueries = []
+      const origQuery = store1.query.bind(store1)
+      const origSyncQuery = store1.syncQuery.bind(store1)
+
+      store1.query = async (cypher, params) => {
+        activeQuery += 1
+        if (activeQuery > maxConcurrentQuery) maxConcurrentQuery = activeQuery
+        try {
+          await new Promise((r) => setTimeout(r, 5))
+          return await origQuery(cypher, params)
+        } finally {
+          activeQuery -= 1
+        }
+      }
+      store1.syncQuery = async (cypher, params) => {
+        syncQueries.push(cypher)
+        return origSyncQuery(cypher, params)
+      }
+
+      // Initial full sync -> exercises queryGraphCounts (must be concurrency 1)
+      const init = await syncGraphOnce({ database: testDb, graphStore: store1, forceFull: true, env })
+      assert.equal(init.ok, true)
+      assert.equal(maxConcurrentQuery, 1, `queryGraphCounts must never exceed 1 concurrent reader, saw ${maxConcurrentQuery}`)
+
+      // Second full sync -> exercises clearGraphStoreInBatches via syncQuery()
+      syncQueries.length = 0
+      await syncGraphOnce({ database: testDb, graphStore: store1, forceFull: true, env })
+      assert.ok(
+        syncQueries.some((q) => q.includes('MATCH (n:Endpoint) RETURN n.id AS k')),
+        'clearGraphStoreInBatches must use syncQuery()'
+      )
+
+      // Incremental prune (retire c-2 -> Provider ProvB orphaned) -> exercises Step 7 & Step 13 via syncQuery()
+      syncQueries.length = 0
+      testDb.prepare("UPDATE services SET status = 'retired' WHERE id = 'c-2'").run()
+      await syncGraphOnce({ database: testDb, graphStore: store1, env })
+      assert.ok(
+        syncQueries.some((q) => q.includes('MATCH (e:Endpoint) RETURN e.id AS id')),
+        'Step 7 incremental scan must use syncQuery()'
+      )
+      assert.ok(
+        syncQueries.some((q) => q.includes('MATCH (n:Provider) RETURN n.name AS k')),
+        'Step 13 pruneTargets scan must use syncQuery()'
+      )
+
+      await store1.close()
+
+      // Cold start on reopened store -> exercises fetchLiveEndpointEdgeTuples concurrency 1 AND cold Step 7 syncQuery()
+      const store2 = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+      try {
+        activeQuery = 0
+        maxConcurrentQuery = 0
+        const coldSyncQueries = []
+        const origQ2 = store2.query.bind(store2)
+        const origSQ2 = store2.syncQuery.bind(store2)
+        store2.query = async (cypher, params) => {
+          activeQuery += 1
+          if (activeQuery > maxConcurrentQuery) maxConcurrentQuery = activeQuery
+          try {
+            await new Promise((r) => setTimeout(r, 5))
+            return await origQ2(cypher, params)
+          } finally {
+            activeQuery -= 1
+          }
+        }
+        store2.syncQuery = async (cypher, params) => {
+          coldSyncQueries.push(cypher)
+          return origSQ2(cypher, params)
+        }
+
+        testDb.prepare("UPDATE services SET provider = 'ProvA2', category = 'weather' WHERE id = 'c-1'").run()
+        const coldRes = await syncGraphOnce({ database: testDb, graphStore: store2, env })
+        assert.equal(coldRes.ok, true)
+        assert.equal(maxConcurrentQuery, 1, `fetchLiveEndpointEdgeTuples & queryGraphCounts must stay at concurrency 1, saw ${maxConcurrentQuery}`)
+        assert.ok(
+          coldSyncQueries.some((q) => q.includes('MATCH (e:Endpoint) RETURN e.id AS id')),
+          'Cold start Step 7 ID scan must use syncQuery()'
+        )
+        assert.ok(
+          coldSyncQueries.some((q) => q.includes('WHERE e.id IN $ids') && q.includes('e.description AS description')),
+          'Cold start Step 7 chunked scalar scan must use syncQuery()'
+        )
+
+        // Fallback when store.syncQuery is absent (minimal store wrapper)
+        const noSyncQueryStore = {
+          closed: false,
+          query: origQ2,
+          withWriteBarrier: store2.withWriteBarrier.bind(store2),
+          foldLog: store2.foldLog.bind(store2),
+        }
+        testDb.prepare("UPDATE services SET name = 'Fallback SyncQuery Test' WHERE id = 'c-1'").run()
+        const fbRes = await syncGraphOnce({ database: testDb, graphStore: noSyncQueryStore, env })
+        assert.equal(fbRes.ok, true)
+        const nameRow = await origQ2('MATCH (e:Endpoint {id: $id}) RETURN e.name AS name', { id: 'c-1' })
+        assert.deepEqual(nameRow, [{ name: 'Fallback SyncQuery Test' }])
+      } finally {
+        await store2.close()
+      }
+    } finally {
+      if (!store1.closed) await store1.close()
+      testDb.close()
+    }
+  })
+
+  it('ignores updated_at and reliability_score in fingerprint, detects all 21 material columns without updated_at bump (warm & cold), and avoids updated_at tie storms', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-556-fp21-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    testDb.exec('ALTER TABLE services ADD COLUMN reliability_score REAL')
+    testDb.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+    const env = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '64' }
+
+    const seedTs = '2026-12-01 10:00:00'
+    insertService(testDb, {
+      id: 'mat-1',
+      name: 'Original Name',
+      description: 'Original Desc',
+      url: 'https://mat1.example/v1',
+      protocol: 'L402',
+      hostname: 'mat1.example',
+      category: 'ai-chat',
+      provider: 'MatProv1',
+      source: 'bazaar',
+      status: 'active',
+      health_status: 'healthy',
+      price_usd: 0.01,
+      price_sats: 100,
+      payment_network: 'Lightning',
+      payment_asset: 'BTC',
+      featured: 0,
+      domain_verified: 0,
+      verified: 0,
+      is_template: 0,
+      is_demo: 0,
+      updated_at: seedTs,
+    })
+    // Sibling rows tied at the exact same updated_at === lastServiceUpdatedAt (distinct categories so PageRank scores stay independent)
+    for (let i = 2; i <= 5; i++) {
+      insertService(testDb, {
+        id: `mat-${i}`,
+        name: `Sibling ${i}`,
+        description: `Sibling Desc ${i}`,
+        url: `https://mat${i}.example/v1`,
+        protocol: 'x402',
+        hostname: `mat${i}.example`,
+        category: `weather-${i}`,
+        provider: `SibProv${i}`,
+        price_usd: 0.02,
+        payment_network: 'Base',
+        payment_asset: 'USDC',
+        updated_at: seedTs,
+      })
+    }
+    testDb.prepare(
+      "INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source, updated_at) VALUES ('mat-1', 'custom-cap', 0.9, 'explicit', ?)"
+    ).run(seedTs)
+    testDb.prepare(
+      "INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source, updated_at) VALUES ('mat-2', 'mat-1', 'ai-chat', 10, 'explicit', ?)"
+    ).run(seedTs)
+
+    let store = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+    try {
+      await store.applySchema()
+      const init = await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+      assert.equal(init.ok, true)
+      assert.equal(init.endpoints, 5)
+
+      // 1. Mutating reliability_score and all 3 updated_at columns MUST stay noop: true
+      testDb.prepare("UPDATE services SET reliability_score = 99.5, updated_at = '2026-12-02 00:00:00' WHERE id = 'mat-1'").run()
+      testDb.prepare("UPDATE endpoint_capabilities SET updated_at = '2026-12-02 00:00:00' WHERE service_id = 'mat-1'").run()
+      testDb.prepare("UPDATE fallback_edges SET updated_at = '2026-12-02 00:00:00' WHERE from_service_id = 'mat-2'").run()
+      const noopRes = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(noopRes.ok, true)
+      assert.equal(noopRes.noop, true, 'reliability_score and updated_at-only changes must stay noop: true')
+
+      // Reset mat-1 updated_at back to seedTs so all 5 rows are tied at lastServiceUpdatedAt
+      testDb.prepare('UPDATE services SET updated_at = ? WHERE id = ?').run(seedTs, 'mat-1')
+
+      // 2. Warm start: mutate every material column WITHOUT bumping updated_at -> upserts ONLY mat-1 (upserted === 1, no tie storm)
+      const warmMutations = [
+        { label: 'name', sql: "UPDATE services SET name = 'Warm Name' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.name AS v"))[0].v, 'Warm Name') },
+        { label: 'description', sql: "UPDATE services SET description = 'Warm Desc' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.description AS v"))[0].v, 'Warm Desc') },
+        { label: 'url', sql: "UPDATE services SET url = 'https://mat1.example/v2' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.url AS v"))[0].v, 'https://mat1.example/v2') },
+        { label: 'protocol', sql: "UPDATE services SET protocol = 'both' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.protocol AS v"))[0].v, 'both') },
+        { label: 'hostname', sql: "UPDATE services SET hostname = 'mat1-warm.example' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.hostname AS v"))[0].v, 'mat1-warm.example') },
+        { label: 'provider', sql: "UPDATE services SET provider = 'MatProvWarm' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (p:Provider)-[:OPERATES]->(e:Endpoint {id: 'mat-1'}) RETURN p.name AS v"), [{ v: 'MatProvWarm' }]) },
+        { label: 'price_usd', sql: "UPDATE services SET price_usd = 0.25 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.price_usd AS v"))[0].v, 0.25) },
+        { label: 'price_sats', sql: "UPDATE services SET price_sats = 250 WHERE id = 'mat-1'", verify: async (s) => assert.equal(Number((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.price_sats AS v"))[0].v), 250) },
+        { label: 'payment_network', sql: "UPDATE services SET payment_network = 'Base' WHERE id = 'mat-1'", verify: async (s) => assert.ok((await s.query("MATCH (e:Endpoint {id: 'mat-1'})-[r:ACCEPTS]->(:Rail) RETURN r.network AS v")).every((r) => r.v === 'Base')) },
+        { label: 'payment_asset', sql: "UPDATE services SET payment_asset = 'USDC' WHERE id = 'mat-1'", verify: async (s) => assert.ok((await s.query("MATCH (e:Endpoint {id: 'mat-1'})-[r:ACCEPTS]->(:Rail) RETURN r.asset AS v")).every((r) => r.v === 'USDC')) },
+        { label: 'category', sql: "UPDATE services SET category = 'finance/data' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.category AS v"))[0].v, 'finance/data') },
+        { label: 'source', sql: "UPDATE services SET source = 'exclusive' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'curated') },
+        { label: 'supply_tier', sql: "UPDATE services SET supply_tier = 'tier1_curated' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'tier1_curated') },
+        { label: 'verified', sql: "UPDATE services SET supply_tier = NULL, source = 'bazaar', verified = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'verified') },
+        { label: 'featured', sql: "UPDATE services SET featured = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.featured AS v"))[0].v, true) },
+        { label: 'domain_verified', sql: "UPDATE services SET domain_verified = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.domain_verified AS v"))[0].v, true) },
+        { label: 'is_template', sql: "UPDATE services SET is_template = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.is_template AS v"))[0].v, true) },
+        { label: 'is_demo', sql: "UPDATE services SET is_demo = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.is_demo AS v"))[0].v, true) },
+        { label: 'health_status', sql: "UPDATE services SET health_status = 'degraded' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.health_status AS v"))[0].v, 'degraded') },
+        { label: 'status', sql: "UPDATE services SET is_template = 0, is_demo = 0, featured = 0, domain_verified = 0, verified = 0, status = 'pending' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'pending') },
+      ]
+
+      for (const m of warmMutations) {
+        testDb.prepare(m.sql).run()
+        const res = await syncGraphOnce({ database: testDb, graphStore: store, env })
+        assert.equal(res.ok, true, `warm ${m.label}: sync failed`)
+        assert.equal(res.noop, false, `warm ${m.label}: must not be noop`)
+        assert.equal(res.upserted, 1, `warm ${m.label}: must re-upsert only mat-1 (no updated_at tie storm), got ${res.upserted}`)
+        await m.verify(store)
+      }
+
+      // 3. Cold start (reopen store from disk — no in-process baseline): test text, price, edge-attr, and scalar mutations WITHOUT bumping updated_at
+      const coldMutations = [
+        { label: 'cold-name-desc', sql: "UPDATE services SET name = 'Cold Name', description = 'Cold Desc' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.name AS n, e.description AS d"), [{ n: 'Cold Name', d: 'Cold Desc' }]) },
+        { label: 'cold-price', sql: "UPDATE services SET price_usd = 0.77, price_sats = 777 WHERE id = 'mat-1'", verify: async (s) => { const r = (await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.price_usd AS u, e.price_sats AS s"))[0]; assert.equal(r.u, 0.77); assert.equal(Number(r.s), 777) } },
+        { label: 'cold-provider', sql: "UPDATE services SET provider = 'MatProvCold' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (p:Provider)-[:OPERATES]->(e:Endpoint {id: 'mat-1'}) RETURN p.name AS v"), [{ v: 'MatProvCold' }]) },
+        { label: 'cold-payment-net-asset', sql: "UPDATE services SET payment_network = 'Tempo', payment_asset = 'OUSD' WHERE id = 'mat-1'", verify: async (s) => assert.ok((await s.query("MATCH (e:Endpoint {id: 'mat-1'})-[r:ACCEPTS]->(:Rail) RETURN r.network AS n, r.asset AS a")).every((r) => r.n === 'Tempo' && r.a === 'OUSD')) },
+        { label: 'cold-url-host-proto', sql: "UPDATE services SET url = 'https://mat1-cold.example/v3', hostname = 'mat1-cold.example', protocol = 'MPP' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.url AS u, e.hostname AS h, e.protocol AS p"), [{ u: 'https://mat1-cold.example/v3', h: 'mat1-cold.example', p: 'MPP' }]) },
+      ]
+
+      for (const m of coldMutations) {
+        await store.close()
+        testDb.prepare(m.sql).run()
+        store = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+        const res = await syncGraphOnce({ database: testDb, graphStore: store, env })
+        assert.equal(res.ok, true, `${m.label}: sync failed`)
+        assert.equal(res.noop, false, `${m.label}: must not be noop`)
+        assert.equal(res.upserted, 1, `${m.label}: cold start must re-upsert only mat-1 (no updated_at tie storm), got ${res.upserted}`)
+        await m.verify(store)
+      }
+    } finally {
+      if (store && !store.closed) await store.close()
       testDb.close()
     }
   })
