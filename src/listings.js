@@ -124,10 +124,12 @@ export function loadCuratedListings(database = db, { manifestsDir } = {}) {
 
 /**
  * Read featured.yaml and set/unset the featured flag on matching services in DB.
+ * @param {import('better-sqlite3').Database} [database]
  * @returns {void}
  */
-export function loadFeatured() {
+export function loadFeatured(database = db) {
   if (!existsSync(FEATURED_FILE)) return
+  if (!database?.open) return
 
   try {
     const content = readFileSync(FEATURED_FILE, 'utf8')
@@ -137,11 +139,11 @@ export function loadFeatured() {
 
     // Idempotent: unfeatured anything NOT in the list, then feature everything that IS
     const placeholders = urls.map(() => '?').join(',')
-    db.prepare(`UPDATE services SET featured = 0 WHERE featured = 1 AND url NOT IN (${placeholders})`).run(...urls)
-    const result = db.prepare(`UPDATE services SET featured = 1 WHERE url IN (${placeholders}) AND featured = 0`).run(...urls)
+    database.prepare(`UPDATE services SET featured = 0 WHERE featured = 1 AND url NOT IN (${placeholders})`).run(...urls)
+    database.prepare(`UPDATE services SET featured = 1 WHERE url IN (${placeholders}) AND featured = 0`).run(...urls)
 
     // Log unmatched featured URLs (actionable warnings)
-    const matchedUrls = db.prepare(`SELECT url FROM services WHERE url IN (${placeholders})`).all(...urls).map(r => r.url)
+    const matchedUrls = database.prepare(`SELECT url FROM services WHERE url IN (${placeholders})`).all(...urls).map(r => r.url)
     const matchedSet = new Set(matchedUrls)
     const unmatched = urls.filter(u => !matchedSet.has(u))
     if (unmatched.length > 0) {
