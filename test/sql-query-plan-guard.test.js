@@ -4,7 +4,9 @@ import { readFileSync } from 'node:fs'
 import Database from 'better-sqlite3'
 import appDb, * as dbMod from '../src/db.js'
 import * as servicesMod from '../src/queries/services.js'
-import { ensureQuarantineSchema } from '../src/services/visibility.js'
+import { findOpportunities } from '../src/services/opportunities.js'
+import { buildProbeSample } from '../src/routes/pages.js'
+import { ensureQuarantineSchema, LISTED, NOT_QUARANTINED } from '../src/services/visibility.js'
 import { ensureSchedulerEvents } from '../src/services/scheduler-events.js'
 import { ensureQueryLogDaily } from '../src/services/query-log-rollup.js'
 import { resetProvider } from '../src/services/l402-provider.js'
@@ -36,7 +38,7 @@ function createClonedServicesDb({ withSyncState = true } = {}) {
   mem.exec(tableRow.sql)
 
   const indexRows = appDb
-    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'services' AND sql IS NOT NULL ORDER BY name")
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'services' AND sql IS NOT NULL ORDER BY rowid")
     .all()
   for (const row of indexRows) {
     mem.exec(row.sql)
@@ -52,7 +54,9 @@ function createClonedServicesDb({ withSyncState = true } = {}) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       service_id TEXT NOT NULL REFERENCES services(id),
       checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-      status TEXT NOT NULL
+      status TEXT NOT NULL,
+      response_time_ms INTEGER,
+      http_status INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at);
 
@@ -802,6 +806,177 @@ describe('sqlite_stat4 per-index analysis and skewed-cardinality query-plan guar
       if (prevNodeEnv === undefined) delete process.env.NODE_ENV
       else process.env.NODE_ENV = prevNodeEnv
       resetProvider()
+    }
+  })
+
+  it('pre- and post-ANALYZE EXPLAIN QUERY PLAN & accuracy for findOpportunities, buildProbeSample, and pages.js indexed lookups (#600)', async () => {
+    const mem = createClonedServicesDb()
+    try {
+      seedSkewedDataset(mem)
+      mem.prepare("UPDATE services SET reliability_score = 92 WHERE health_status = 'healthy'").run()
+
+      // Insert a health_check row for a healthy row per protocol so buildProbeSample exercises the full path
+      const sampleHealthyIds = mem.prepare(`
+        SELECT id FROM services
+        WHERE status = 'active' AND health_status = 'healthy'
+        GROUP BY protocol
+      `).pluck().all()
+      const insCheck = mem.prepare(`
+        INSERT INTO health_checks (service_id, status, response_time_ms, http_status)
+        VALUES (?, 'healthy', 120, 402)
+      `)
+      for (const sid of sampleHealthyIds) {
+        insCheck.run(sid)
+      }
+
+      // Verify source coupling for the 3 inline indexed queries in src/routes/pages.js
+      const pagesSrc = readFileSync(new URL('../src/routes/pages.js', import.meta.url), 'utf8')
+      assert.ok(
+        pagesSrc.includes("FROM services WHERE id IN (${placeholders}) AND (status = 'active' OR status IS NULL) AND ${NOT_QUARANTINED} AND health_status != 'down'"),
+        'src/routes/pages.js must contain the featured id IN (...) query'
+      )
+      assert.ok(
+        pagesSrc.includes("SELECT * FROM services WHERE id = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)"),
+        'src/routes/pages.js must contain the /service/:id WHERE id = ? query'
+      )
+      assert.ok(
+        pagesSrc.includes("WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)"),
+        'src/routes/pages.js must contain the related_services WHERE url = ? AND id != ? query'
+      )
+
+      const capturePlansDuring = (fn) => {
+        const origPrepare = mem.prepare.bind(mem)
+        const captured = []
+        mem.prepare = (sql) => {
+          const stmt = origPrepare(sql)
+          const origAll = stmt.all.bind(stmt)
+          const origGet = stmt.get.bind(stmt)
+          stmt.all = (...args) => {
+            const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(r => r.detail).join('\n')
+            captured.push({ sql, plan })
+            return origAll(...args)
+          }
+          stmt.get = (...args) => {
+            const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(r => r.detail).join('\n')
+            captured.push({ sql, plan })
+            return origGet(...args)
+          }
+          return stmt
+        }
+        try {
+          const result = fn()
+          return { result, captured }
+        } finally {
+          mem.prepare = origPrepare
+        }
+      }
+
+      // Ground-truth per-category counts on listed (active, non-deleted, non-quarantined) rows
+      const expectedCategoryCounts = (protocol) => {
+        const protoSql = protocol ? ' AND protocol = ?' : ''
+        const rows = mem.prepare(`
+          SELECT category, COUNT(*) AS total,
+                 SUM(CASE WHEN health_status = 'healthy' THEN 1 ELSE 0 END) AS healthy,
+                 SUM(CASE WHEN protocol = 'L402' THEN 1 ELSE 0 END) AS l402,
+                 SUM(CASE WHEN protocol = 'x402' THEN 1 ELSE 0 END) AS x402,
+                 SUM(CASE WHEN protocol = 'MPP' THEN 1 ELSE 0 END) AS mpp
+          FROM services
+          WHERE ${LISTED} AND category IS NOT NULL${protoSql}
+          GROUP BY category
+        `).all(...(protocol ? [protocol] : []))
+        return new Map(rows.map(r => [r.category, r]))
+      }
+
+      const verifyAll = (stage) => {
+        // 1. findOpportunities unfiltered + per protocol
+        for (const proto of [undefined, 'x402', 'L402', 'MPP']) {
+          const expectedMap = expectedCategoryCounts(proto)
+          const { result: opps, captured } = capturePlansDuring(() =>
+            findOpportunities(mem, proto ? { protocol: proto } : {})
+          )
+          const svcPlans = captured.filter(c => /\bFROM\s+services\b/i.test(c.sql))
+          assert.ok(svcPlans.length >= 1, `[${stage}] findOpportunities(${proto || 'all'}) must execute a services query`)
+          for (const { plan } of svcPlans) {
+            const expectedIdx = proto ? 'idx_services_active_protocol_id' : 'idx_services_category'
+            assert.ok(
+              plan.includes(expectedIdx),
+              `[${stage}] findOpportunities(${proto || 'all'}) expected ${expectedIdx}, got:\n${plan}`
+            )
+            assert.ok(!plan.includes('SCAN services'), `[${stage}] findOpportunities(${proto || 'all'}) must not SCAN services:\n${plan}`)
+            assert.ok(
+              !plan.includes('idx_services_curated_source_id'),
+              `[${stage}] findOpportunities(${proto || 'all'}) must not use idx_services_curated_source_id:\n${plan}`
+            )
+          }
+
+          assert.ok(opps.length > 0, `[${stage}] findOpportunities(${proto || 'all'}) must return opportunities`)
+          for (const opp of opps) {
+            const gt = expectedMap.get(opp.category)
+            assert.ok(gt, `[${stage}] unexpected category ${opp.category} for ${proto || 'all'}`)
+            assert.equal(opp.total_endpoints, gt.total, `[${stage}] total_endpoints mismatch for ${opp.category} (${proto || 'all'})`)
+            assert.equal(opp.healthy_endpoints, gt.healthy, `[${stage}] healthy_endpoints mismatch for ${opp.category} (${proto || 'all'})`)
+            assert.deepEqual(
+              opp.protocol_coverage,
+              { L402: gt.l402, x402: gt.x402, MPP: gt.mpp },
+              `[${stage}] protocol_coverage mismatch for ${opp.category} (${proto || 'all'})`
+            )
+          }
+        }
+
+        // 2. buildProbeSample for L402, x402, MPP
+        for (const proto of ['L402', 'x402', 'MPP']) {
+          const { result: sample, captured } = capturePlansDuring(() => buildProbeSample(mem, proto))
+          assert.equal(sample.service.protocol, proto)
+          assert.ok(
+            !sample.service.name.startsWith('Example '),
+            `[${stage}] buildProbeSample(${proto}) should match a seeded healthy row, got ${sample.service.name}`
+          )
+          const svcPlans = captured.filter(c => /\bFROM\s+services\b/i.test(c.sql))
+          assert.ok(svcPlans.length >= 1, `[${stage}] buildProbeSample(${proto}) must query services`)
+          for (const { plan } of svcPlans) {
+            assert.ok(
+              /SEARCH services USING INDEX (idx_services_health|idx_services_protocol|idx_services_active_protocol_id)/.test(plan),
+              `[${stage}] buildProbeSample(${proto}) expected indexed SEARCH on services, got:\n${plan}`
+            )
+            assert.ok(!plan.includes('SCAN services'), `[${stage}] buildProbeSample(${proto}) must not SCAN services:\n${plan}`)
+            assert.ok(
+              !plan.includes('idx_services_curated_source_id'),
+              `[${stage}] buildProbeSample(${proto}) must not use idx_services_curated_source_id:\n${plan}`
+            )
+          }
+        }
+
+        // 3. pages.js inline indexed lookups
+        const inIds = ['act-00000', 'act-00001', 'act-00002']
+        const inPlan = mem.prepare(
+          `EXPLAIN QUERY PLAN SELECT ${servicesMod.API_COLUMNS} FROM services WHERE id IN (?,?,?) AND (status = 'active' OR status IS NULL) AND ${NOT_QUARANTINED} AND health_status != 'down'`
+        ).all(...inIds).map(r => r.detail).join('\n')
+        assert.ok(inPlan.includes('sqlite_autoindex_services_1'), `[${stage}] pages.js id IN (...) expected sqlite_autoindex_services_1, got:\n${inPlan}`)
+        assert.ok(!inPlan.includes('SCAN services'), `[${stage}] pages.js id IN (...) must not SCAN services:\n${inPlan}`)
+        assert.ok(!inPlan.includes('idx_services_curated_source_id'), `[${stage}] pages.js id IN (...) must not use idx_services_curated_source_id:\n${inPlan}`)
+
+        const byIdPlan = mem.prepare(
+          `EXPLAIN QUERY PLAN SELECT * FROM services WHERE id = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)`
+        ).all('act-00000').map(r => r.detail).join('\n')
+        assert.ok(byIdPlan.includes('sqlite_autoindex_services_1'), `[${stage}] pages.js id = ? expected sqlite_autoindex_services_1, got:\n${byIdPlan}`)
+        assert.ok(!byIdPlan.includes('SCAN services'), `[${stage}] pages.js id = ? must not SCAN services:\n${byIdPlan}`)
+        assert.ok(!byIdPlan.includes('idx_services_curated_source_id'), `[${stage}] pages.js id = ? must not use idx_services_curated_source_id:\n${byIdPlan}`)
+
+        const relatedPlan = mem.prepare(
+          `EXPLAIN QUERY PLAN SELECT id, protocol, health_status, price_sats, price_usd, payment_asset, payment_network, reliability_score, uptime_30d, latency_p50_ms
+           FROM services
+           WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)`
+        ).all('https://host-0.example.test/api/0', 'act-00000').map(r => r.detail).join('\n')
+        assert.ok(relatedPlan.includes('idx_services_url_protocol'), `[${stage}] pages.js url = ? AND id != ? expected idx_services_url_protocol, got:\n${relatedPlan}`)
+        assert.ok(!relatedPlan.includes('SCAN services'), `[${stage}] pages.js url = ? AND id != ? must not SCAN services:\n${relatedPlan}`)
+        assert.ok(!relatedPlan.includes('idx_services_curated_source_id'), `[${stage}] pages.js url = ? AND id != ? must not use idx_services_curated_source_id:\n${relatedPlan}`)
+      }
+
+      verifyAll('pre-ANALYZE')
+      await dbMod.analyzeServicesIndexesAsync(mem, { force: true })
+      verifyAll('post-ANALYZE')
+    } finally {
+      mem.close()
     }
   })
 })

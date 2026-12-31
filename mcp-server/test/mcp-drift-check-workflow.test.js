@@ -100,14 +100,14 @@ describe('mcp-drift-check workflow structural assertions', () => {
     )
   })
 
-  it('n. live-smoke job has continue-on-error: true', () => {
+  it('n. live-smoke job does not set continue-on-error: true', () => {
     // Extract the live-smoke job block
     const liveIdx = workflowContent.indexOf('live-smoke:')
     assert.ok(liveIdx !== -1, 'Expected live-smoke job')
     const block = workflowContent.substring(liveIdx, liveIdx + 500)
     assert.ok(
-      block.includes('continue-on-error: true'),
-      'live-smoke job must have continue-on-error: true'
+      !block.includes('continue-on-error: true'),
+      'live-smoke job must not have continue-on-error: true'
     )
   })
 
