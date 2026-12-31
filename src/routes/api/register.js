@@ -472,10 +472,12 @@ router.post('/register', async (req, res) => {
     if (gatewaySecret && gatewayHeader) {
       gatewaySecretValid = constantTimeEqual(gatewaySecret, gatewayHeader)
     }
+    let primaryPromoted = false
     if (service.status === 'pending' && (body.provider === 'partner-gateway' || body.provider === DEPRECATED_PROVIDER) && gatewaySecretValid) {
-      db.prepare(
+      const promo = db.prepare(
         "UPDATE services SET status = 'active', approval_reason = 'partner-gateway', updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
       ).run(service.id)
+      if (promo.changes > 0) primaryPromoted = true
       service = { ...service, status: 'active', approval_reason: 'partner-gateway' }
       console.log(`[register] Auto-approved partner-gateway registration: ${url}`)
     }
@@ -483,9 +485,10 @@ router.post('/register', async (req, res) => {
     // Auto-approve and flag domain_verified=1 if registering domain is verified
     if (isVerifiedDomain) {
       if (service.status === 'pending') {
-        db.prepare(
-          "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
+        const promo = db.prepare(
+          "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
         ).run(service.id)
+        if (promo.changes > 0) primaryPromoted = true
         service = { ...service, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
         console.log(`[register] Auto-approved domain-verified registration: ${url}`)
       } else if (service.domain_verified !== 1) {
@@ -499,6 +502,8 @@ router.post('/register', async (req, res) => {
     // Fire-and-forget event distribution (webhooks, Nostr, email — only on genuinely new registrations)
     if (service.registered_at === service.updated_at) {
       emit('service.new', service, db)
+    }
+    if (service.status === 'active' && (service.registered_at === service.updated_at || primaryPromoted)) {
       setImmediate(() => generateEmbedding(service.id).catch(() => {}))
     }
 
@@ -543,18 +548,21 @@ router.post('/register', async (req, res) => {
       let bonusService = registerUpsert().get(bonusParams)
 
       // Apply same auto-approval logic to bonus row
+      let bonusPromoted = false
       if (bonusService.status === 'pending' && (body.provider === 'partner-gateway' || body.provider === DEPRECATED_PROVIDER) && gatewaySecretValid) {
-        db.prepare(
+        const promo = db.prepare(
           "UPDATE services SET status = 'active', approval_reason = 'partner-gateway', updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
         ).run(bonusService.id)
+        if (promo.changes > 0) bonusPromoted = true
         bonusService = { ...bonusService, status: 'active', approval_reason: 'partner-gateway' }
       }
 
       if (isVerifiedDomain) {
         if (bonusService.status === 'pending') {
-          db.prepare(
-            "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
+          const promo = db.prepare(
+            "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
           ).run(bonusService.id)
+          if (promo.changes > 0) bonusPromoted = true
           bonusService = { ...bonusService, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
         } else if (bonusService.domain_verified !== 1) {
           db.prepare(
@@ -567,6 +575,8 @@ router.post('/register', async (req, res) => {
       // Fire event for genuinely new bonus registrations
       if (bonusService.registered_at === bonusService.updated_at) {
         emit('service.new', bonusService, db)
+      }
+      if (bonusService.status === 'active' && (bonusService.registered_at === bonusService.updated_at || bonusPromoted)) {
         setImmediate(() => generateEmbedding(bonusService.id).catch(() => {}))
       }
 

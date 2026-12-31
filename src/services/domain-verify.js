@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, createHash } from 'crypto'
 import { constantTimeEqual } from '../util/constant-time.js'
 import db, { suppressBazaarUrl, deleteVecEmbedding } from '../db.js'
+import { generateEmbedding } from './embeddings.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
 
 const TOKEN_BYTES = 32
@@ -249,20 +250,23 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
       ).get(normalizedDomain)
 
       if (!current) {
-        return { error: 'No claim found for this domain', status: 404 }
+        return { response: { error: 'No claim found for this domain', status: 404 }, retroApprovedIds: [] }
       }
       if (current.status === 'verified') {
-        return { error: 'Domain already verified', status: 409 }
+        return { response: { error: 'Domain already verified', status: 409 }, retroApprovedIds: [] }
       }
       if (current.status === 'expired') {
-        return { error: 'Claim has expired. Please initiate a new claim.', status: 410 }
+        return { response: { error: 'Claim has expired. Please initiate a new claim.', status: 410 }, retroApprovedIds: [] }
       }
       if (current.status === 'revoked') {
-        return { error: 'Domain claim has been revoked. Initiate a new claim.', status: 410 }
+        return { response: { error: 'Domain claim has been revoked. Initiate a new claim.', status: 410 }, retroApprovedIds: [] }
       }
       return {
-        error: 'Domain claim changed while verification was in progress. Please retry with the latest token.',
-        status: 409,
+        response: {
+          error: 'Domain claim changed while verification was in progress. Please retry with the latest token.',
+          status: 409,
+        },
+        retroApprovedIds: [],
       }
     }
 
@@ -280,7 +284,7 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
     ).run(normalizedDomain)
 
     // Retroactively approve pending, non-deleted services with domain_verified = 1 and clear template flags
-    const retroApproved = stmt('retroApprovePendingServices',
+    const retroApprovedIds = stmt('retroApprovePendingServices',
       `UPDATE services
        SET status = 'active',
            approval_reason = 'domain-verified',
@@ -290,8 +294,9 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
            updated_at = datetime('now')
        WHERE status = 'pending'
          AND (provider_deleted = 0 OR provider_deleted IS NULL)
-         AND hostname = ?`
-    ).run(normalizedDomain)
+         AND hostname = ?
+       RETURNING id`
+    ).pluck().all(normalizedDomain)
 
     // Count active, non-deleted services under this domain
     const serviceCount = stmt('countVerifiedDomainServices',
@@ -302,20 +307,26 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
     ).get(normalizedDomain).c
 
     return {
-      status: 200,
-      data: {
-        domain: normalizedDomain,
-        status: 'verified',
-        services_count: serviceCount,
-        retroactively_approved: retroApproved.changes,
+      response: {
+        status: 200,
+        data: {
+          domain: normalizedDomain,
+          status: 'verified',
+          services_count: serviceCount,
+          retroactively_approved: retroApprovedIds.length,
+        },
       },
+      retroApprovedIds,
     }
   })
 
-  const result = commitVerify()
+  const { response: result, retroApprovedIds } = commitVerify()
 
-  if (result.status === 200 && result.data.retroactively_approved > 0) {
-    console.log(`[domain-verify] Retroactively approved ${result.data.retroactively_approved} pending services for ${normalizedDomain}`)
+  if (result.status === 200 && retroApprovedIds.length > 0) {
+    console.log(`[domain-verify] Retroactively approved ${retroApprovedIds.length} pending services for ${normalizedDomain}`)
+    for (const id of retroApprovedIds) {
+      setImmediate(() => generateEmbedding(id).catch(() => {}))
+    }
   }
 
   return result

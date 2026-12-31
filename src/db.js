@@ -1913,12 +1913,12 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
 const VEC_PRUNE_CURSOR_KEY = 'vec_prune_last_rowid'
 
 /**
- * Chunked, cooperative stale-vector pruner for vec_service_embeddings (#555).
+ * Chunked, cooperative stale-vector pruner for vec_service_embeddings (#555, #569).
  * Scans vec_service_embeddings_rowids in yielded rowid-cursored sub-batches (never scanning
- * vec_service_embeddings directly), deletes vectors whose service is missing, retired,
- * provider-deleted, or flagged is_template_cluster=1 via DELETE FROM vec_service_embeddings,
- * persists the exact last-processed rowid in sync_state (resetting to '0' only on EOF), and
- * drains freed pages via drainFreelistAsync.
+ * vec_service_embeddings directly), deletes vectors whose service is missing, non-active
+ * (pending/rejected/retired), provider-deleted, or flagged is_template_cluster=1 via
+ * DELETE FROM vec_service_embeddings, persists the exact last-processed rowid in sync_state
+ * (resetting to '0' only on EOF), and drains freed pages via drainFreelistAsync.
  */
 export async function pruneStaleVecEmbeddingsAsync(
   database = db,
@@ -2042,7 +2042,7 @@ export async function pruneStaleVecEmbeddingsAsync(
         }
         const entry = batch[i]
         const svc = serviceById.get(entry.id)
-        const isStale = !svc || svc.status === 'retired' || svc.provider_deleted === 1 || templateClusterIds.has(entry.id)
+        const isStale = !svc || (svc.status !== 'active' && svc.status !== null) || svc.provider_deleted === 1 || templateClusterIds.has(entry.id)
 
         if (!isStale) {
           summary.scanned++
