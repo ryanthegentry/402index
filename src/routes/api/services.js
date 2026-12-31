@@ -1,5 +1,7 @@
 import { Router } from 'express'
+import { open } from 'node:fs/promises'
 import db, { logQuery } from '../../db.js'
+import { getCatalogSnapshot } from '../../services/catalog-snapshot.js'
 import {
   queryServicesHybrid,
   buildServiceQuery,
@@ -327,6 +329,126 @@ router.get('/export.csv', async (req, res) => {
   res.setHeader('Content-Type', 'text/csv')
   res.setHeader('Content-Disposition', `attachment; filename="402index-export-${date}.csv"`)
   res.send(csvRows.join('\n'))
+})
+
+const CATALOG_CACHE_CONTROL = 'public, max-age=1800, stale-while-revalidate=3600'
+
+function matchesIfNoneMatch(headerValue, etag) {
+  if (typeof headerValue !== 'string' || !etag) return false
+  const trimmed = headerValue.trim()
+  if (!trimmed) return false
+  if (trimmed === '*') return true
+  for (const part of trimmed.split(',')) {
+    const candidate = part.trim()
+    if (!candidate) continue
+    if (candidate === '*') return true
+    const normalized = candidate.startsWith('W/') ? candidate.slice(2).trim() : candidate
+    if (normalized === etag) return true
+  }
+  return false
+}
+
+function sendCatalogWarmup503(res) {
+  res.set('Retry-After', '60')
+  res.set('Cache-Control', 'no-store')
+  return res.status(503).json({ error: 'Catalog snapshot is warming up, retry shortly' })
+}
+
+function setCatalog200Headers(res, snapshot, byteLength) {
+  res.set('Content-Type', 'application/gzip')
+  res.set('Content-Disposition', 'attachment; filename="catalog.jsonl.gz"')
+  res.set('Content-Length', String(byteLength))
+  res.set('ETag', snapshot.etag)
+  res.set('Last-Modified', snapshot.lastModified)
+  res.set('Cache-Control', CATALOG_CACHE_CONTROL)
+  res.removeHeader('Content-Encoding')
+}
+
+// GET /api/v1/catalog.jsonl.gz — pre-built gzipped NDJSON snapshot (zero SQLite queries on request)
+router.get('/catalog.jsonl.gz', async (req, res) => {
+  const snapshot = getCatalogSnapshot()
+  if (!snapshot) return sendCatalogWarmup503(res)
+
+  const ifNoneMatch = req.get('if-none-match')
+  if (matchesIfNoneMatch(ifNoneMatch, snapshot.etag)) {
+    res.set('ETag', snapshot.etag)
+    res.set('Last-Modified', snapshot.lastModified)
+    res.set('Cache-Control', CATALOG_CACHE_CONTROL)
+    return res.status(304).end()
+  }
+
+  if (req.method === 'HEAD') {
+    setCatalog200Headers(res, snapshot, snapshot.byteLength)
+    return res.status(200).end()
+  }
+
+  if (snapshot.mode === 'buffer') {
+    setCatalog200Headers(res, snapshot, snapshot.byteLength)
+    return res.status(200).end(snapshot.buffer)
+  }
+
+  // File mode: verify inode matches published snapshot before sending headers so
+  // ETag/Last-Modified/Content-Length and streamed bytes come from the same immutable file.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const current = attempt === 0 ? snapshot : getCatalogSnapshot()
+    if (!current) return sendCatalogWarmup503(res)
+
+    if (attempt > 0 && matchesIfNoneMatch(ifNoneMatch, current.etag)) {
+      res.set('ETag', current.etag)
+      res.set('Last-Modified', current.lastModified)
+      res.set('Cache-Control', CATALOG_CACHE_CONTROL)
+      return res.status(304).end()
+    }
+
+    if (current.mode === 'buffer') {
+      setCatalog200Headers(res, current, current.byteLength)
+      return res.status(200).end(current.buffer)
+    }
+
+    let fh = null
+    try {
+      fh = await open(current.filePath, 'r')
+    } catch {
+      if (attempt === 0) continue
+      return sendCatalogWarmup503(res)
+    }
+
+    let st
+    try {
+      st = await fh.stat()
+    } catch {
+      await fh.close().catch(() => {})
+      if (attempt === 0) continue
+      return sendCatalogWarmup503(res)
+    }
+
+    if (st.ino !== current.ino) {
+      await fh.close().catch(() => {})
+      if (attempt === 0) continue
+      return sendCatalogWarmup503(res)
+    }
+
+    setCatalog200Headers(res, current, st.size)
+    const stream = fh.createReadStream()
+    const onResClose = () => {
+      if (!res.writableEnded && !stream.destroyed) stream.destroy()
+    }
+    res.on('close', onResClose)
+    stream.on('error', (err) => {
+      res.off('close', onResClose)
+      console.error('[catalog.jsonl.gz] Stream error:', err?.message || err)
+      if (!res.headersSent) {
+        sendCatalogWarmup503(res)
+      } else if (!res.writableEnded) {
+        res.destroy(err)
+      }
+    })
+    stream.on('end', () => {
+      res.off('close', onResClose)
+    })
+    stream.pipe(res)
+    return
+  }
 })
 
 

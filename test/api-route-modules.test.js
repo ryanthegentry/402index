@@ -73,6 +73,7 @@ const EXPECTED_ROUTES = [
   'GET /services/:id',
   'GET /services/:id/fallbacks',
   'GET /export.csv',
+  'GET /catalog.jsonl.gz',
   // capabilities
   'GET /capabilities/:slug/routes',
   // health
@@ -144,12 +145,12 @@ describe('API route composer — actual mount coverage', () => {
     )
   })
 
-  it('exposes exactly 53 distinct (method, path) pairs', () => {
+  it('exposes exactly 54 distinct (method, path) pairs', () => {
     // Pin the total. If this changes, either a route was added (update
     // EXPECTED_ROUTES + this count) or a route was dropped (find out why
     // before bumping the number).
-    assert.equal(mountedSet.size, 53,
-      `expected 53 mounted routes, found ${mountedSet.size}. ` +
+    assert.equal(mountedSet.size, 54,
+      `expected 54 mounted routes, found ${mountedSet.size}. ` +
       `Mounted: [${[...mountedSet].sort().join(', ')}]`)
   })
 })

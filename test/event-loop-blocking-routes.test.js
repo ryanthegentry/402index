@@ -59,14 +59,20 @@ describe('before the first background refresh', () => {
     }
   })
 
-  it('/stats and /opportunities serve a 200 loading page, not cached', async () => {
-    for (const path of ['/stats', '/opportunities']) {
+  it('/stats, /stats-dev and /opportunities serve a 200 loading page, not cached', async () => {
+    for (const path of ['/stats', '/stats-dev', '/opportunities']) {
       const r = await fetch(`${BASE}${path}`)
       assert.equal(r.status, 200, path)
       assert.equal(r.headers.get('retry-after'), '30', path)
       assert.equal(r.headers.get('cache-control'), 'no-store', path)
       assert.match(await r.text(), /Stats are loading/, path)
     }
+  })
+
+  it('/directory serves no-store while categoriesCache is warming up', async () => {
+    const r = await fetch(`${BASE}/directory`)
+    assert.equal(r.status, 200)
+    assert.equal(r.headers.get('cache-control'), 'no-store')
   })
 
   it('/api/v1/opportunities answers 503 with Retry-After', async () => {

@@ -17,9 +17,53 @@ router.get('/demo/probe-sample', (req, res) => {
 })
 
 // SSE live probe — streams health check steps in real time
-const probeLiveRateLimit = new Map()
-const PROBE_RATE_LIMIT_MS = 12000 // 5 per minute
 const PROBE_RATE_LIMIT_MAX = 5
+const PROBE_RATE_LIMIT_WINDOW_MS = 60_000
+const PROBE_RATE_LIMIT_MAX_BUCKETS = 10_000
+
+export function createProbeLiveRateLimiter({
+  maxRequests = PROBE_RATE_LIMIT_MAX,
+  windowMs = PROBE_RATE_LIMIT_WINDOW_MS,
+  maxBuckets = PROBE_RATE_LIMIT_MAX_BUCKETS,
+} = {}) {
+  const buckets = new Map()
+  return {
+    check(key, now = Date.now()) {
+      const existing = buckets.get(key)
+      const recent = existing ? existing.filter(t => now - t < windowMs) : []
+      if (recent.length >= maxRequests) {
+        buckets.set(key, recent)
+        return { allowed: false }
+      }
+      if (!existing && buckets.size >= maxBuckets) {
+        for (const [k, timestamps] of buckets) {
+          if (timestamps.length === 0 || now - timestamps[timestamps.length - 1] >= windowMs) {
+            buckets.delete(k)
+          }
+        }
+        if (buckets.size >= maxBuckets) {
+          const oldest = buckets.keys().next().value
+          if (oldest !== undefined) buckets.delete(oldest)
+        }
+      }
+      recent.push(now)
+      buckets.set(key, recent)
+      return { allowed: true }
+    },
+    size() {
+      return buckets.size
+    },
+    reset() {
+      buckets.clear()
+    },
+  }
+}
+
+const probeLiveLimiter = createProbeLiveRateLimiter()
+
+export function resetProbeLiveRateLimit() {
+  probeLiveLimiter.reset()
+}
 
 router.get('/demo/probe-live', async (req, res) => {
   const url = req.query.url
@@ -28,16 +72,11 @@ router.get('/demo/probe-live', async (req, res) => {
     return res.status(400).json({ error: validationError })
   }
 
-  // Rate limit by IP
-  const ip = req.ip || req.connection.remoteAddress
-  const now = Date.now()
-  const entries = probeLiveRateLimit.get(ip) || []
-  const recent = entries.filter(t => now - t < 60000)
-  if (recent.length >= PROBE_RATE_LIMIT_MAX) {
+  // Bounded sliding-window rate limit by IP
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 128)
+  if (!probeLiveLimiter.check(ip).allowed) {
     return res.status(429).json({ error: 'Rate limit exceeded — max 5 probes per minute' })
   }
-  recent.push(now)
-  probeLiveRateLimit.set(ip, recent)
 
   // SSE headers
   res.writeHead(200, {

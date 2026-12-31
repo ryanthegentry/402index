@@ -469,6 +469,63 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/catalog.jsonl.gz': {
+      get: {
+        summary: 'Download pre-built gzipped NDJSON bulk catalog snapshot',
+        operationId: 'getCatalogSnapshot',
+        tags: ['Services'],
+        parameters: [
+          {
+            name: 'If-None-Match',
+            in: 'header',
+            schema: { type: 'string' },
+            description: 'ETag from a prior response for conditional 304 checks (supports strong ETags, W/ weak prefixes, comma-separated lists, and *)',
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Raw gzipped NDJSON stream of all listed services (API_COLUMNS only, no Content-Encoding header). Rebuilt hourly in the background.',
+            headers: {
+              ETag: { schema: { type: 'string' }, description: 'Strong SHA-256 ETag of the compressed snapshot bytes' },
+              'Last-Modified': { schema: { type: 'string' }, description: 'UTC timestamp when the snapshot was built' },
+              'Content-Disposition': { schema: { type: 'string' }, description: 'attachment; filename="catalog.jsonl.gz"' },
+              'Cache-Control': { schema: { type: 'string' }, description: 'public, max-age=1800, stale-while-revalidate=3600' },
+            },
+            content: {
+              'application/gzip': {
+                schema: { type: 'string', format: 'binary' },
+              },
+            },
+          },
+          '304': {
+            description: 'Not Modified — client If-None-Match matches the current snapshot ETag',
+            headers: {
+              ETag: { schema: { type: 'string' } },
+              'Last-Modified': { schema: { type: 'string' } },
+              'Cache-Control': { schema: { type: 'string' } },
+            },
+          },
+          '503': {
+            description: 'Catalog snapshot is warming up after boot; retry shortly',
+            headers: {
+              'Retry-After': { schema: { type: 'string' }, description: 'Seconds to wait before retrying (60)' },
+              'Cache-Control': { schema: { type: 'string' }, description: 'no-store' },
+            },
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    error: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+
     '/api/v1/export.csv': {
       get: {
         summary: 'Export full directory as CSV (L402 payment required)',
