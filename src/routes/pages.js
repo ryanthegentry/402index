@@ -22,6 +22,7 @@ import { statsSimplePage } from '../views/stats-simple.js'
 import { getScoreboardData, getLatencyData, getCategoryGapData } from '../services/daily-snapshot.js'
 import { LISTED, NOT_QUARANTINED, isHostQuarantined } from '../services/visibility.js'
 import { createStatsCache, ttlFromEnv } from '../services/stats-cache.js'
+import { categoriesCache, flattenCategoryTree } from './api/health.js'
 
 const router = Router()
 
@@ -154,6 +155,7 @@ router.get('/feed.xml', (req, res) => {
   const selfUrl = `https://402index.io/feed.xml${qs}`
 
   res.set('Content-Type', 'application/rss+xml; charset=utf-8')
+  res.set('Cache-Control', 'public, max-age=120, stale-while-revalidate=300')
   res.send(feedXml({ services: filtered, selfUrl, filters: { protocol, health, type } }))
 })
 
@@ -558,14 +560,16 @@ export const homepageCache = createStatsCache({
   initialDelayMs: 5_000,
 })
 
-// /stats: latency histogram + category gap map (two full scans).
+// /stats & /stats-dev: latency histogram + category gap map + reliability scoreboard.
 export const statsPageCache = createStatsCache({
   name: 'stats-page',
   compute: function* (database = db) {
     const latency = getLatencyData(database)
     yield
     const categoryGap = getCategoryGapData(database)
-    return { latency, categoryGap }
+    yield
+    const scoreboard = getScoreboardData(database)
+    return { latency, categoryGap, scoreboard }
   },
   ttlMs: HOMEPAGE_STATS_TTL_MS,
 })
@@ -727,10 +731,10 @@ router.get('/stats', (req, res) => {
 
 // Stats dev page (full scoreboard + latency + gap map — hidden, not in nav)
 router.get('/stats-dev', (req, res) => {
-  const scoreboard = getScoreboardData(db)
-  const latency = getLatencyData(db)
-  const categoryGap = getCategoryGapData(db)
-  res.send(statsPage({ scoreboard, latency, categoryGap }))
+  const cached = statsPageCache.get()?.value
+  if (!cached) return statsLoadingPage(res, 'Stats')
+  res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=600')
+  res.send(statsPage({ scoreboard: cached.scoreboard, latency: cached.latency, categoryGap: cached.categoryGap }))
 })
 
 // Directory page (formerly /)
@@ -745,10 +749,10 @@ router.get('/directory', (req, res) => {
 
   const stats = { verified: 0, totalIndexed: 0, healthy: 0, degraded: 0, down: 0, unknown: 0 }
 
-  // Categories for dropdown
-  const categories = db.prepare(
-    'SELECT category, COUNT(*) as count FROM services WHERE category IS NOT NULL GROUP BY category ORDER BY count DESC'
-  ).all()
+  // Categories for dropdown — read from background categoriesCache (zero per-request GROUP BY)
+  const catEntry = categoriesCache.get()
+  const categories = catEntry ? flattenCategoryTree(catEntry.value) : []
+  res.set('Cache-Control', catEntry ? 'public, max-age=60, stale-while-revalidate=300' : 'no-store')
 
   const btcUsdRate = getCachedBtcUsdRate()
   res.send(homePage({ services, total, limit, offset, filters, stats, categories, btcUsdRate }))
@@ -766,6 +770,7 @@ router.get('/directory', (req, res) => {
 router.get('/service/:id', (req, res) => {
   const service = db.prepare('SELECT * FROM services WHERE id = ? AND (provider_deleted = 0 OR provider_deleted IS NULL)').get(req.params.id)
   if (!service) {
+    res.set('Cache-Control', 'no-store')
     return res.status(404).send(layout('Not Found', '<div class="container"><h1>Service not found</h1><p><a href="/">Back to directory</a></p></div>'))
   }
 
@@ -779,6 +784,7 @@ router.get('/service/:id', (req, res) => {
      WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)`
   ).all(service.url, service.id)
 
+  res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
   res.send(detailPage({ ...service, health_checks, related_services, quarantine: isHostQuarantined(db, service.hostname) }))
 })
 

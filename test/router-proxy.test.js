@@ -582,4 +582,169 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
       rmSync(dataDir, { recursive: true, force: true })
     }
   })
+
+  it('applies separate bounded Bearer rate limit, does NOT exempt/forward X-API-Key, and validates ROUTER_PROXY_AUTH_RATE_LIMIT_MAX (#557)', async () => {
+    const { createRouterProxy, resolveRouterProxyAuthRateLimitMax } = await import('../src/routes/router-proxy.js')
+
+    // Validation unit checks: default 1200, clamp [1, 100000], reject 0 / negative / NaN / floats
+    assert.equal(resolveRouterProxyAuthRateLimitMax({}), 1_200)
+    assert.equal(resolveRouterProxyAuthRateLimitMax({ ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: '0' }), 1_200)
+    assert.equal(resolveRouterProxyAuthRateLimitMax({ ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: '-1' }), 1_200)
+    assert.equal(resolveRouterProxyAuthRateLimitMax({ ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: 'abc' }), 1_200)
+    assert.equal(resolveRouterProxyAuthRateLimitMax({ ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: '12.5' }), 1_200)
+    assert.equal(resolveRouterProxyAuthRateLimitMax({ ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: '250000' }), 100_000)
+    assert.equal(resolveRouterProxyAuthRateLimitMax({ ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: '450' }), 450)
+
+    const env = {
+      ROUTER_INTERNAL_URL: upstreamUrl,
+      ROUTER_INTERNAL_SECRET: 'test-internal-mesh-secret-value',
+      ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: '4',
+    }
+    const proxy = createRouterProxy({
+      env,
+      rateLimit: { maxRequests: 2, windowMs: 60_000 },
+    })
+    const isolatedApp = express()
+    isolatedApp.use('/v1', proxy)
+    const srv = await new Promise(resolve => {
+      const s = isolatedApp.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const base = `http://127.0.0.1:${srv.address().port}`
+    try {
+      // Unauthenticated requests cap at 2; X-API-Key is NOT exempted and NOT forwarded
+      const u1 = await fetch(`${base}/v1/discover`, { headers: { 'x-api-key': 'secret-api-key-val' } })
+      assert.equal(u1.status, 200)
+      assert.equal(upstreamSeen[upstreamSeen.length - 1].headers['x-api-key'], undefined, 'X-API-Key must not be forwarded')
+      const u2 = await fetch(`${base}/v1/discover`, { headers: { 'x-api-key': 'secret-api-key-val' } })
+      assert.equal(u2.status, 200)
+      const u3 = await fetch(`${base}/v1/discover`, { headers: { 'x-api-key': 'secret-api-key-val' } })
+      assert.equal(u3.status, 429, 'X-API-Key must not bypass unauthenticated IP limit')
+
+      // Bearer requests use separate bounded ceiling (4), unaffected by exhausted unauth bucket
+      for (let i = 0; i < 4; i++) {
+        const b = await fetch(`${base}/v1/discover`, { headers: { authorization: 'Bearer test-vk-token-123' } })
+        assert.equal(b.status, 200, `Bearer request ${i + 1} should succeed`)
+      }
+      const b5 = await fetch(`${base}/v1/discover`, { headers: { authorization: 'Bearer test-vk-token-123' } })
+      assert.equal(b5.status, 429, 'Bearer traffic must be capped at bounded auth ceiling')
+
+      // resetRateLimits clears both limiters
+      proxy.resetRateLimits()
+      const afterResetUnauth = await fetch(`${base}/v1/discover`)
+      assert.equal(afterResetUnauth.status, 200)
+      const afterResetAuth = await fetch(`${base}/v1/discover`, { headers: { authorization: 'Bearer test-vk-token-123' } })
+      assert.equal(afterResetAuth.status, 200)
+
+      // Invalid ROUTER_PROXY_AUTH_RATE_LIMIT_MAX ('0', '-1', 'abc') falls back to 1200 (never locks out or fails open)
+      for (const bad of ['0', '-1', 'abc']) {
+        env.ROUTER_PROXY_AUTH_RATE_LIMIT_MAX = bad
+        proxy.resetRateLimits()
+        const ok = await fetch(`${base}/v1/discover`, { headers: { authorization: 'Bearer test-vk-token-123' } })
+        assert.equal(ok.status, 200, `Invalid auth limit "${bad}" must fall back to 1200`)
+      }
+    } finally {
+      await new Promise(r => srv.close(r))
+    }
+  })
+
+  it('forwards safe non-credential CORS headers, strips access-control-allow-credentials, and sets Cross-Origin-Resource-Policy: cross-origin (#557)', async () => {
+    const corsUpstream = http.createServer((req, res) => {
+      upstreamSeen.push({ method: req.method, url: req.url, headers: { ...req.headers } })
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'access-control-allow-origin': 'https://agent.example.com',
+        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-headers': 'Authorization, Content-Type',
+        'access-control-expose-headers': 'Payment-Required, X-Request-Id',
+        'access-control-max-age': '600',
+        'access-control-allow-credentials': 'true',
+        'x-402-internal-proxy-secret': 'leaked-upstream-secret',
+        vary: 'Origin',
+      })
+      res.end(JSON.stringify({ ok: true }))
+    })
+    await new Promise(resolve => corsUpstream.listen(0, '127.0.0.1', resolve))
+    const corsUrl = `http://127.0.0.1:${corsUpstream.address().port}`
+
+    try {
+      process.env.ROUTER_INTERNAL_URL = corsUrl
+
+      // Proxied response through real app (with helmet enabled)
+      const res = await fetch(`${API}/v1/discover`, {
+        method: 'OPTIONS',
+        headers: {
+          origin: 'https://agent.example.com',
+          'access-control-request-method': 'POST',
+          'access-control-request-headers': 'authorization, content-type',
+        },
+      })
+      assert.equal(res.status, 200)
+      assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin', 'must override helmet same-origin CORP')
+      assert.equal(res.headers.get('access-control-allow-origin'), 'https://agent.example.com')
+      assert.equal(res.headers.get('access-control-allow-methods'), 'GET, POST, OPTIONS')
+      assert.equal(res.headers.get('access-control-allow-headers'), 'Authorization, Content-Type')
+      assert.equal(res.headers.get('access-control-expose-headers'), 'Payment-Required, X-Request-Id')
+      assert.equal(res.headers.get('access-control-max-age'), '600')
+      assert.equal(res.headers.get('vary'), 'Origin')
+      assert.equal(res.headers.get('access-control-allow-credentials'), null, 'must strip access-control-allow-credentials')
+      assert.equal(res.headers.get('x-402-internal-proxy-secret'), null, 'must strip internal proxy secret from responses')
+
+      const seen = upstreamSeen[upstreamSeen.length - 1]
+      assert.equal(seen.headers.origin, 'https://agent.example.com')
+      assert.equal(seen.headers['access-control-request-method'], 'POST')
+      assert.equal(seen.headers['access-control-request-headers'], 'authorization, content-type')
+
+      // Proxy error JSON response (503 when ROUTER_INTERNAL_URL unset) also carries CORP: cross-origin
+      delete process.env.ROUTER_INTERNAL_URL
+      const errRes = await fetch(`${API}/mcp`, { method: 'POST', body: '{}' })
+      assert.equal(errRes.status, 503)
+      assert.equal(errRes.headers.get('cross-origin-resource-policy'), 'cross-origin')
+    } finally {
+      await new Promise(r => corsUpstream.close(r))
+    }
+  })
+
+  it('defaults ROUTER_PROXY_TIMEOUT_MS to 330_000, validates/clamps [1_000, 600_000], and falls back on 0/-5/abc (#557)', async () => {
+    const { resolveRouterProxyTimeoutMs, createRouterProxy } = await import('../src/routes/router-proxy.js')
+
+    assert.equal(resolveRouterProxyTimeoutMs({}), 330_000)
+    assert.equal(resolveRouterProxyTimeoutMs({ ROUTER_PROXY_TIMEOUT_MS: '0' }), 330_000)
+    assert.equal(resolveRouterProxyTimeoutMs({ ROUTER_PROXY_TIMEOUT_MS: '-5' }), 330_000)
+    assert.equal(resolveRouterProxyTimeoutMs({ ROUTER_PROXY_TIMEOUT_MS: 'abc' }), 330_000)
+    assert.equal(resolveRouterProxyTimeoutMs({ ROUTER_PROXY_TIMEOUT_MS: '1500.5' }), 330_000)
+    assert.equal(resolveRouterProxyTimeoutMs({ ROUTER_PROXY_TIMEOUT_MS: '500' }), 1_000)
+    assert.equal(resolveRouterProxyTimeoutMs({ ROUTER_PROXY_TIMEOUT_MS: '999999' }), 600_000)
+    assert.equal(resolveRouterProxyTimeoutMs({ ROUTER_PROXY_TIMEOUT_MS: '45000' }), 45_000)
+
+    // Verify env-driven timeout actually triggers 504 on slow upstream when ROUTER_PROXY_TIMEOUT_MS=1000
+    const slowServer = http.createServer((_req, res) => {
+      const t = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200)
+          res.end('too late')
+        }
+      }, 3000)
+      t.unref()
+      res.on('close', () => clearTimeout(t))
+    })
+    await new Promise(resolve => slowServer.listen(0, '127.0.0.1', resolve))
+    const slowUrl = `http://127.0.0.1:${slowServer.address().port}`
+    const proxyApp = express()
+    proxyApp.use('/v1', createRouterProxy({
+      env: { ROUTER_INTERNAL_URL: slowUrl, ROUTER_PROXY_TIMEOUT_MS: '1000' },
+    }))
+    const srv = await new Promise(resolve => {
+      const s = proxyApp.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    try {
+      const res = await fetch(`http://127.0.0.1:${srv.address().port}/v1/slow`)
+      assert.equal(res.status, 504)
+      assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin')
+      const body = await res.json()
+      assert.equal(body.ok, false)
+    } finally {
+      await new Promise(r => srv.close(r))
+      await new Promise(r => slowServer.close(r))
+    }
+  })
 })
