@@ -1,11 +1,12 @@
-import db, { deleteVecEmbedding } from '../db.js'
+import db, { hasVecIndex } from '../db.js'
 import { normalizeMppEndpoint } from './mpp-utils.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
-import { writeInBatches } from '../util/batch-writes.js'
+import { writeInBatches, yieldToEventLoop } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const MPP_API = 'https://mpp.dev/api/services'
+const VEC_DELETE_BATCH_SIZE = 500
 
 const stmts = {}
 function stmt(key, sql) {
@@ -85,6 +86,7 @@ export async function pollMPP() {
   try {
     const res = await fetch(MPP_API, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
+      res.body?.cancel?.().catch?.(() => {})
       console.error(`[mpp] HTTP ${res.status} fetching API`)
       recordAggregatorFailure('mpp', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
@@ -175,8 +177,10 @@ export async function pollMPP() {
     return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0, apiEndpointCount }
   }
 
-  // (b) Sweep stale rows via temp table (only when paid endpoints were present)
+  // (b) Sweep stale rows via temp table (only when paid endpoints were present),
+  // dropping the temp table immediately before batched vec0 deletes.
   if (apiEndpointCount > 0) {
+    let sweptRows = []
     try {
       createSeenTable().run()
       clearSeenTable().run()
@@ -188,17 +192,33 @@ export async function pollMPP() {
         }
       })()
 
-      const sweptRows = sweepStale().all()
+      sweptRows = sweepStale().all()
       swept = sweptRows.length
-      if (swept > 0) {
-        for (const r of sweptRows) deleteVecEmbedding(r.id)
-        console.log(`[mpp] Swept ${swept} stale rows`)
-      }
-
       dropSeenTable().run()
     } catch (err) {
       console.error(`[mpp] Sweep error: ${err.message}`)
       try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
+    }
+
+    if (sweptRows.length > 0) {
+      if (db?.open && hasVecIndex(db)) {
+        try {
+          const delVec = db.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+          const delBatch = db.transaction((rows) => {
+            for (const r of rows) delVec.run(r.id)
+          })
+          for (let i = 0; i < sweptRows.length; i += VEC_DELETE_BATCH_SIZE) {
+            if (!db?.open) break
+            delBatch.immediate(sweptRows.slice(i, i + VEC_DELETE_BATCH_SIZE))
+            if (i + VEC_DELETE_BATCH_SIZE < sweptRows.length) {
+              await yieldToEventLoop()
+            }
+          }
+        } catch (vecErr) {
+          console.warn(`[mpp] Batched vec delete failed: ${vecErr.message}`)
+        }
+      }
+      console.log(`[mpp] Swept ${swept} stale rows`)
     }
   }
 

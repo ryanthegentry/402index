@@ -558,9 +558,179 @@ function getDbOps(db) {
     return { ok: true, ledger }
   })
 
-  ops = { selectLedger, upsertLedger, reserveTx, reconcileTx }
+  const flushSessionTx = db.transaction((entries, nowIso) => {
+    const resolved = []
+    for (const entry of entries) {
+      const row = selectLedger.get(entry.ledgerKey)
+      let ledger
+      if (row) {
+        ledger = parseAndValidateLedger(row.value, entry.dateKey)
+        if (!ledger) {
+          return { ok: false, reason: 'ledger_corrupt', key: entry.ledgerKey }
+        }
+      } else {
+        ledger = createEmptyLedger(entry.dateKey, nowIso)
+      }
+      resolved.push({ entry, ledger })
+    }
+
+    const updatedLedgers = new Map()
+    for (const { entry, ledger } of resolved) {
+      ledger.spent_usd = Math.max(0, roundUsd(ledger.spent_usd + Math.max(0, entry.pendingSpentUsd)))
+      ledger.calls += Math.max(0, entry.pendingCalls)
+      ledger.prompt_tokens += Math.max(0, entry.pendingPromptTokens)
+      ledger.output_tokens += Math.max(0, entry.pendingOutputTokens)
+      ledger.thoughts_tokens += Math.max(0, entry.pendingThoughtsTokens)
+      ledger.updated_at = nowIso
+      upsertLedger.run(entry.ledgerKey, JSON.stringify(ledger), nowIso)
+      updatedLedgers.set(entry.dateKey, ledger)
+    }
+
+    return { ok: true, flushedDays: resolved.length, updatedLedgers }
+  })
+
+  ops = { selectLedger, upsertLedger, reserveTx, reconcileTx, flushSessionTx }
   DB_OPS_CACHE.set(db, ops)
   return ops
+}
+
+export function createSpendBudgetSession(db, { env = process.env, now = Date.now } = {}) {
+  const days = new Map()
+  const secretTokens = [env?.GEMINI_API_KEY]
+
+  function loadDayEntry(dateKey) {
+    if (days.has(dateKey)) {
+      return { ok: true, entry: days.get(dateKey) }
+    }
+    if (!isUsableDb(db) || db.open === false) {
+      return { ok: false, reason: 'db_unavailable' }
+    }
+    const ledgerKey = `gemini_spend_${dateKey}`
+    try {
+      const { selectLedger } = getDbOps(db)
+      const row = selectLedger.get(ledgerKey)
+      let baseSpentUsd = 0
+      let baseReservedUsd = 0
+      if (row) {
+        const ledger = parseAndValidateLedger(row.value, dateKey)
+        if (!ledger) {
+          const corruptEntry = { dateKey, ledgerKey, corrupt: true }
+          days.set(dateKey, corruptEntry)
+          return { ok: false, reason: 'ledger_corrupt' }
+        }
+        baseSpentUsd = ledger.spent_usd
+        baseReservedUsd = ledger.reserved_usd
+      }
+      const entry = {
+        dateKey,
+        ledgerKey,
+        corrupt: false,
+        baseSpentUsd,
+        baseReservedUsd,
+        pendingSpentUsd: 0,
+        reservedUsd: 0,
+        pendingCalls: 0,
+        pendingPromptTokens: 0,
+        pendingOutputTokens: 0,
+        pendingThoughtsTokens: 0,
+      }
+      days.set(dateKey, entry)
+      return { ok: true, entry }
+    } catch (err) {
+      return { ok: false, reason: 'db_error', error: redactSecrets(err, secretTokens) }
+    }
+  }
+
+  return {
+    reserve(dateKey, estimatedUsd, budgetUsd) {
+      let effectiveBudget = budgetUsd
+      if (effectiveBudget === undefined || effectiveBudget === null) {
+        const cfg = readDecideConfig(env)
+        if (!cfg.ok) return { ok: false, reason: cfg.reason }
+        effectiveBudget = cfg.budgetUsd
+      }
+      const loaded = loadDayEntry(dateKey)
+      if (!loaded.ok) return loaded
+      const { entry } = loaded
+      if (entry.corrupt) {
+        return { ok: false, reason: 'ledger_corrupt' }
+      }
+      const projected = roundUsd(
+        entry.baseSpentUsd + entry.baseReservedUsd + entry.pendingSpentUsd + entry.reservedUsd + estimatedUsd
+      )
+      if (projected > roundUsd(effectiveBudget)) {
+        return { ok: false, reason: 'budget_exhausted' }
+      }
+      entry.reservedUsd = roundUsd(entry.reservedUsd + estimatedUsd)
+      return { ok: true }
+    },
+
+    reconcile(
+      dateKey,
+      estimatedUsd,
+      chargeUsd,
+      incrementCalls,
+      promptTokens = 0,
+      outputTokens = 0,
+      thoughtsTokens = 0
+    ) {
+      const entry = days.get(dateKey)
+      if (!entry || entry.corrupt) return
+      entry.reservedUsd = Math.max(0, roundUsd(entry.reservedUsd - estimatedUsd))
+      entry.pendingSpentUsd = Math.max(0, roundUsd(entry.pendingSpentUsd + Math.max(0, chargeUsd)))
+      if (incrementCalls) {
+        entry.pendingCalls += 1
+        entry.pendingPromptTokens += Math.max(0, promptTokens)
+        entry.pendingOutputTokens += Math.max(0, outputTokens)
+        entry.pendingThoughtsTokens += Math.max(0, thoughtsTokens)
+      }
+    },
+
+    flush() {
+      if (!isUsableDb(db) || db.open === false) {
+        return { ok: false, reason: 'db_unavailable', flushedDays: 0 }
+      }
+      const dirty = []
+      for (const entry of days.values()) {
+        if (entry.corrupt) continue
+        if (
+          entry.pendingSpentUsd > 0 ||
+          entry.pendingCalls > 0 ||
+          entry.pendingPromptTokens > 0 ||
+          entry.pendingOutputTokens > 0 ||
+          entry.pendingThoughtsTokens > 0
+        ) {
+          dirty.push(entry)
+        }
+      }
+      if (dirty.length === 0) {
+        return { ok: true, flushedDays: 0 }
+      }
+      try {
+        const ops = getDbOps(db)
+        const nowIso = new Date(resolveNowMs(now)).toISOString()
+        const res = ops.flushSessionTx.immediate(dirty, nowIso)
+        if (!res.ok) {
+          return { ok: false, reason: res.reason, flushedDays: 0 }
+        }
+        for (const entry of dirty) {
+          const updated = res.updatedLedgers.get(entry.dateKey)
+          if (updated) {
+            entry.baseSpentUsd = updated.spent_usd
+            entry.baseReservedUsd = updated.reserved_usd
+          }
+          entry.pendingSpentUsd = 0
+          entry.pendingCalls = 0
+          entry.pendingPromptTokens = 0
+          entry.pendingOutputTokens = 0
+          entry.pendingThoughtsTokens = 0
+        }
+        return { ok: true, flushedDays: res.flushedDays }
+      } catch (err) {
+        return { ok: false, reason: 'db_error', flushedDays: 0, error: redactSecrets(err, secretTokens) }
+      }
+    },
+  }
 }
 
 export function getDailySpendLedger(db, { now = Date.now } = {}) {
@@ -809,6 +979,7 @@ async function runDecision({
     maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
     baseUrl = DEFAULT_BASE_URL,
     signal,
+    budgetSession = null,
   } = opts
 
   const config = readDecideConfig(env)
@@ -830,7 +1001,13 @@ async function runDecision({
     return skipResult('budget_exhausted')
   }
 
-  if (!isUsableDb(db)) {
+  const useSession = Boolean(
+    budgetSession &&
+    typeof budgetSession.reserve === 'function' &&
+    typeof budgetSession.reconcile === 'function'
+  )
+
+  if (!useSession && !isUsableDb(db)) {
     return skipResult('db_unavailable')
   }
 
@@ -866,21 +1043,31 @@ async function runDecision({
   const ledgerKey = `gemini_spend_${dateKey}`
   const startedIso = new Date(startedMs).toISOString()
 
-  let ops
-  try {
-    ops = getDbOps(db)
-    const reserveRes = ops.reserveTx.immediate(
-      ledgerKey,
-      dateKey,
-      estimatedUsd,
-      config.budgetUsd,
-      startedIso
-    )
+  let ops = null
+  if (useSession) {
+    const reserveRes = budgetSession.reserve(dateKey, estimatedUsd, config.budgetUsd)
     if (!reserveRes.ok) {
-      return skipResult(reserveRes.reason)
+      return skipResult(
+        reserveRes.reason,
+        reserveRes.error ? { error: redactSecrets(reserveRes.error, secretTokens) } : {}
+      )
     }
-  } catch (err) {
-    return skipResult('db_error', { error: redactSecrets(err, secretTokens) })
+  } else {
+    try {
+      ops = getDbOps(db)
+      const reserveRes = ops.reserveTx.immediate(
+        ledgerKey,
+        dateKey,
+        estimatedUsd,
+        config.budgetUsd,
+        startedIso
+      )
+      if (!reserveRes.ok) {
+        return skipResult(reserveRes.reason)
+      }
+    } catch (err) {
+      return skipResult('db_error', { error: redactSecrets(err, secretTokens) })
+    }
   }
 
   // Reservation acquired — guarantee reconciliation in finally
@@ -1146,21 +1333,37 @@ async function runDecision({
     if (signal) {
       signal.removeEventListener('abort', onCallerAbort)
     }
-    try {
-      const reconcileIso = new Date(resolveNowMs(now)).toISOString()
-      ops.reconcileTx.immediate(
-        ledgerKey,
-        dateKey,
-        estimatedUsd,
-        chargeUsd,
-        incrementCalls,
-        promptTokens,
-        outputTokens,
-        thoughtsTokens,
-        reconcileIso
-      )
-    } catch (err) {
-      console.warn('[decide] failed to reconcile spend ledger:', redactSecrets(err, secretTokens))
+    if (useSession) {
+      try {
+        budgetSession.reconcile(
+          dateKey,
+          estimatedUsd,
+          chargeUsd,
+          incrementCalls,
+          promptTokens,
+          outputTokens,
+          thoughtsTokens
+        )
+      } catch (err) {
+        console.warn('[decide] failed to reconcile spend session:', redactSecrets(err, secretTokens))
+      }
+    } else {
+      try {
+        const reconcileIso = new Date(resolveNowMs(now)).toISOString()
+        ops.reconcileTx.immediate(
+          ledgerKey,
+          dateKey,
+          estimatedUsd,
+          chargeUsd,
+          incrementCalls,
+          promptTokens,
+          outputTokens,
+          thoughtsTokens,
+          reconcileIso
+        )
+      } catch (err) {
+        console.warn('[decide] failed to reconcile spend ledger:', redactSecrets(err, secretTokens))
+      }
     }
   }
 }

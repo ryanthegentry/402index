@@ -8,7 +8,20 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
 import db from '../src/db.js'
-import { checkService, persistHealthResult, resolveProbeBody, runHealthChecks, hostingErrorFor, SWEEP_SQL, sweepCandidates } from '../src/health/checker.js'
+import {
+  checkService,
+  persistHealthResult,
+  resolveProbeBody,
+  runHealthChecks,
+  hostingErrorFor,
+  SWEEP_SQL,
+  sweepCandidates,
+  resolveAndCheck,
+  waitForHost,
+  checkDiskSpace,
+  createHealthWriteBuffer,
+} from '../src/health/checker.js'
+import { probeEndpoint } from '../src/services/probe-endpoint.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -744,5 +757,188 @@ describe('x402 repeat-check preservation of facilitator reachability and asset k
     assert.equal(afterSecond.x402_payment_valid, 1)
     assert.equal(afterSecond.x402_facilitator_reachable, 1, 'HEAD-402 fast-path must preserve x402_facilitator_reachable')
     assert.equal(afterSecond.x402_asset_known, 1, 'HEAD-402 fast-path must preserve x402_asset_known')
+  })
+})
+
+describe('Issue #558 health checker hardening: waitForHost, DNS timeout, timeoutMs, body cancel, batched writes, emergency prune', () => {
+  it('waitForHost reserves distinct >=1000ms slots atomically for concurrent callers on the same host', async () => {
+    const map = new Map()
+    const completions = []
+    const t0 = Date.now()
+    // Keep event loop alive during standalone unref'd waitForHost timer test
+    const keepAlive = setInterval(() => {}, 250)
+    try {
+      const run = async (label) => {
+        await waitForHost('concurrent.example.test', { hostLastProbeMap: map })
+        completions.push({ label, at: Date.now() - t0 })
+      }
+      await Promise.all([run('a'), run('b')])
+    } finally {
+      clearInterval(keepAlive)
+    }
+    assert.equal(completions.length, 2)
+    assert.ok(
+      completions[1].at - completions[0].at >= 950,
+      `expected >=950ms gap between concurrent same-host probes, got ${JSON.stringify(completions)}`
+    )
+  })
+
+  it('resolveAndCheck times out hung DNS lookup cleanly without unhandled rejections', async () => {
+    let rejectLate
+    dnsLookupMock.mock.restore()
+    dnsLookupMock = mock.method(dns.promises, 'lookup', () => new Promise((_res, rej) => { rejectLate = rej }))
+
+    let unhandled = false
+    const onUnhandled = () => { unhandled = true }
+    process.on('unhandledRejection', onUnhandled)
+    const keepAlive = setInterval(() => {}, 50)
+    try {
+      const start = Date.now()
+      const reason = await resolveAndCheck('https://hung-dns.example.test/api', { timeoutMs: 40 })
+      const elapsed = Date.now() - start
+      assert.ok(reason && reason.includes('ETIMEDOUT'), `expected ETIMEDOUT block reason, got: ${reason}`)
+      assert.ok(elapsed < 500, `expected bounded DNS timeout, took ${elapsed}ms`)
+
+      // Late rejection of underlying lookup promise must not trigger unhandledRejection
+      rejectLate?.(new Error('late ENOTFOUND'))
+      await new Promise(r => setTimeout(r, 20))
+      assert.equal(unhandled, false, 'late DNS rejection must not cause unhandledRejection')
+    } finally {
+      clearInterval(keepAlive)
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('probeEndpoint cancels unread bodies on discarded HEAD, redirect, hosting-error, and non-402 responses', async () => {
+    let cancels = 0
+    const mkBody = () => ({ cancel: async () => { cancels++ } })
+
+    // 1. Discarded HEAD (200) -> GET (200 non-402) => both bodies cancelled
+    globalThis.fetch = async (_url, opts) => ({
+      status: 200,
+      ok: true,
+      headers: { get: () => null },
+      body: mkBody(),
+      text: async () => 'unused',
+    })
+    await probeEndpoint('https://cancel-test.example.test/api', { timeoutMs: 5000 })
+    assert.equal(cancels, 2, 'discarded HEAD and non-402 GET bodies must both be cancelled')
+
+    // 2. Redirect + hosting-disabled 402 => both bodies cancelled
+    cancels = 0
+    let hop = 0
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') {
+        if (hop === 0) {
+          hop++
+          return {
+            status: 302,
+            ok: false,
+            headers: { get: (k) => (k.toLowerCase() === 'location' ? 'https://cancel-test.example.test/v2' : null) },
+            body: mkBody(),
+            text: async () => '',
+          }
+        }
+        return {
+          status: 402,
+          ok: false,
+          headers: { get: (k) => (k.toLowerCase() === 'x-vercel-error' ? 'DEPLOYMENT_DISABLED' : null) },
+          body: mkBody(),
+          text: async () => '',
+        }
+      }
+      return { status: 200, ok: true, headers: { get: () => null }, body: mkBody(), text: async () => '' }
+    }
+    const r = await probeEndpoint('https://cancel-test.example.test/v1', { timeoutMs: 5000 })
+    assert.ok(r.errorMessage?.includes('hosting disabled'))
+    assert.equal(cancels, 2, 'redirect and hosting-error response bodies must be cancelled')
+  })
+
+  it('HealthWriteBuffer batches writes, isolates a deleted FK service without rolling back siblings, and stops cleanly', () => {
+    const svcGood1 = insertTestService({ protocol: 'x402' })
+    const svcGood2 = insertTestService({ protocol: 'x402' })
+    const deletedId = `${TEST_PREFIX}-deleted-missing`
+
+    const buf = createHealthWriteBuffer({ maxSize: 10, flushIntervalMs: 60_000 })
+    try {
+      const baseFields = {
+        checkStatus: 'healthy',
+        healthStatus: 'healthy',
+        httpStatus: 402,
+        responseTimeMs: 45,
+        errorMessage: null,
+        consecutiveFailures: 0,
+        consecutiveLatencySpikes: 0,
+        historicalP50: null,
+        registeredAt: '2026-01-01 00:00:00',
+      }
+      buf.enqueue(svcGood1.id, baseFields)
+      buf.enqueue(deletedId, baseFields)
+      buf.enqueue(svcGood2.id, baseFields)
+
+      // Before flush: nothing committed yet
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svcGood1.id).c, 0)
+
+      const flushed = buf.flush()
+      assert.equal(flushed, 3)
+
+      // Both valid siblings persisted despite FK error on deletedId
+      assert.equal(getService(svcGood1.id).health_status, 'healthy')
+      assert.equal(getService(svcGood2.id).health_status, 'healthy')
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svcGood1.id).c, 1)
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svcGood2.id).c, 1)
+    } finally {
+      buf.stop()
+    }
+
+    // Late enqueue after stop() is ignored
+    buf.enqueue(svcGood1.id, {
+      checkStatus: 'down',
+      healthStatus: 'down',
+      httpStatus: 500,
+      responseTimeMs: 45,
+      errorMessage: null,
+      consecutiveFailures: 3,
+      consecutiveLatencySpikes: 0,
+      historicalP50: null,
+      registeredAt: '2026-01-01 00:00:00',
+    })
+    assert.equal(buf.flush(), 0)
+    assert.equal(getService(svcGood1.id).health_status, 'healthy')
+  })
+
+  it('checkDiskSpace >90% emergency prune uses chunked delete and bounded incremental_vacuum(1000) rather than unbounded incremental_vacuum', async () => {
+    const svc = insertTestService({ protocol: 'x402' })
+    db.prepare(`
+      INSERT INTO health_checks (service_id, checked_at, status, response_time_ms, http_status)
+      VALUES (?, datetime('now', '-5 days'), 'healthy', 100, 402)
+    `).run(svc.id)
+
+    const pragmas = []
+    const origPragma = db.pragma.bind(db)
+    const pragmaMock = mock.method(db, 'pragma', (sql, opts) => {
+      pragmas.push(String(sql))
+      return origPragma(sql, opts)
+    })
+    const warnMock = mock.method(console, 'warn', () => {})
+    try {
+      const verdict = await checkDiskSpace({
+        statfsFn: async () => ({ blocks: 1000, bfree: 50, bsize: 4096 }), // 95% full
+        database: db,
+      })
+      assert.equal(verdict, 'skip')
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svc.id).c,
+        0,
+        'emergency prune must delete old health_checks'
+      )
+      assert.ok(
+        !pragmas.includes('incremental_vacuum'),
+        `must not invoke unbounded PRAGMA incremental_vacuum, saw: ${JSON.stringify(pragmas)}`
+      )
+    } finally {
+      pragmaMock.mock.restore()
+      warnMock.mock.restore()
+    }
   })
 })

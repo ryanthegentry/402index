@@ -13,6 +13,7 @@ import {
   resolveHealthHardTimeoutMs,
   requestHealthCheckShutdown,
 } from './health/checker.js'
+import { evaluateQuarantine } from './health/quarantine.js'
 import { classifyServices, classifyServicesAsync } from './services/classify.js'
 import { captureSnapshotAsync } from './services/daily-snapshot.js'
 import {
@@ -56,11 +57,24 @@ import {
 
 export { runExclusive, isJobRunning }
 
+export const HEALTH_QUARANTINE_JOB_NAME = 'health.quarantine'
+
 let healthCheckRunning = false
 let activeHealthRunToken = 0
 let lastSnapshotDate = null
 let healthInitialTimer = null
 let healthIntervalTimer = null
+let quarantineShutdownController = null
+
+export function requestQuarantineShutdown() {
+  if (quarantineShutdownController && !quarantineShutdownController.signal.aborted) {
+    try {
+      quarantineShutdownController.abort(new Error('Quarantine shutdown requested'))
+    } catch {
+      // ignore
+    }
+  }
+}
 
 export function isHealthCheckRunning() {
   return healthCheckRunning
@@ -307,6 +321,7 @@ export function runHealthCheckGuarded({
   runSnapshot = runDailySnapshot,
   database = db,
   safetyTimeoutMs = resolveHealthHardTimeoutMs() + 60_000,
+  requestHealthAbort = requestHealthCheckShutdown,
 } = {}) {
   if (healthCheckRunning) {
     // A sweep longer than the interval swallows ticks; record each one so the digest shows it.
@@ -328,6 +343,11 @@ export function runHealthCheckGuarded({
   safetyTimer = setTimeout(() => {
     if (activeHealthRunToken !== token) return
     activeHealthRunToken++
+    try {
+      requestHealthAbort()
+    } catch (err) {
+      console.error('[scheduler] Health check abort callback failed:', err?.message || err)
+    }
     healthCheckRunning = false
     const elapsed_ms = Date.now() - startedAt
     console.error(`[scheduler] Health check safety watchdog fired after ${elapsed_ms}ms (limit ${effectiveSafetyMs}ms)`)
@@ -414,6 +434,7 @@ export const DEFAULT_SCHEDULER_DELAYS_MS = {
   satring: 180_000,
   mppscan: 210_000,
   bazaar: 240_000,
+  healthQuarantine: 255_000,
 }
 
 let schedulerGeneration = 0
@@ -522,6 +543,7 @@ export function startScheduler({
   const vecPruneFn = tasks.vecPrune ?? pruneStaleVecEmbeddingsAsync
   const catalogSnapshotFn = tasks.catalogSnapshot ?? buildCatalogSnapshotAsync
   const healthFn = tasks.health ?? runHealthCheckGuarded
+  const quarantineFn = tasks.healthQuarantine ?? evaluateQuarantine
 
   const bazaarFn = pollers.bazaar ?? runBazaarPoll
   const satringFn = pollers.satring ?? runSatringPoll
@@ -551,6 +573,7 @@ export function startScheduler({
   const satringDelay = resolveDelayMs(delays.satring, undefined, DEFAULT_SCHEDULER_DELAYS_MS.satring)
   const mppscanDelay = resolveDelayMs(delays.mppscan, undefined, DEFAULT_SCHEDULER_DELAYS_MS.mppscan)
   const bazaarDelay = resolveDelayMs(delays.bazaar, undefined, DEFAULT_SCHEDULER_DELAYS_MS.bazaar)
+  const healthQuarantineDelay = resolveDelayMs(delays.healthQuarantine, undefined, DEFAULT_SCHEDULER_DELAYS_MS.healthQuarantine)
 
   const bazaarInterval = resolveIntervalMs(intervals.bazaar, env.BAZAAR_POLL_INTERVAL_MS, 3_600_000)
   const satringInterval = resolveIntervalMs(intervals.satring, env.SATRING_POLL_INTERVAL_MS ?? env.BAZAAR_POLL_INTERVAL_MS, 3_600_000)
@@ -560,6 +583,7 @@ export function startScheduler({
   const mppInterval = resolveIntervalMs(intervals.mpp, env.MPP_POLL_INTERVAL_MS, 3_600_000)
   const mppscanInterval = resolveIntervalMs(intervals.mppscan, env.MPPSCAN_POLL_INTERVAL_MS, 86_400_000)
   const healthInterval = resolveIntervalMs(intervals.health, env.HEALTH_CHECK_INTERVAL_MS, 3_600_000)
+  const healthQuarantineInterval = resolveOptionalIntervalMs(intervals.healthQuarantine, env.HEALTH_QUARANTINE_INTERVAL_MS, 3_600_000)
   const vecPruneInterval = resolveOptionalIntervalMs(intervals.vecPrune, env.VEC_PRUNE_INTERVAL_MS, 3_600_000)
   const catalogSnapshotInterval = resolveOptionalIntervalMs(
     intervals.catalogSnapshot,
@@ -628,6 +652,34 @@ export function startScheduler({
     scheduleStaggeredRecurring(catalogSnapshotDelay, catalogSnapshotInterval, runCatalogSnapshot, gen)
   }
 
+  // Independent hourly host-level quarantine evaluation (decoupled from 50m health sweep).
+  // HEALTH_QUARANTINE_INTERVAL_MS=0 cleanly disables scheduling.
+  if (healthQuarantineInterval > 0) {
+    const runQuarantine = () => {
+      if (isAborted()) return
+      const localShutdown = new AbortController()
+      quarantineShutdownController = localShutdown
+      runExclusive(
+        HEALTH_QUARANTINE_JOB_NAME,
+        (ctx) => {
+          const combinedSignal = AbortSignal.any([ctx.signal, localShutdown.signal])
+          return quarantineFn(database, {
+            signal: combinedSignal,
+            onProbeEnd: () => ctx.heartbeat(),
+          })
+        },
+        { database, maxStallMs: 10 * 60_000 },
+      )
+        .catch(err => console.warn(`[quarantine] evaluation failed: ${err?.message || err}`))
+        .finally(() => {
+          if (quarantineShutdownController === localShutdown) {
+            quarantineShutdownController = null
+          }
+        })
+    }
+    scheduleStaggeredRecurring(healthQuarantineDelay, healthQuarantineInterval, runQuarantine, gen)
+  }
+
   // Health checks: initial sweep at +35s, recurring interval armed inside initial callback.
   healthInitialTimer = setTimeout(() => {
     healthInitialTimer = null
@@ -676,8 +728,11 @@ export function shutdown(
     pollIntervalMs = 200,
     isHealthRunning = isHealthCheckRunning,
     requestHealthAbort = requestHealthCheckShutdown,
+    isQuarantineRunning = () => isJobRunning(HEALTH_QUARANTINE_JOB_NAME),
+    requestQuarantineAbort = requestQuarantineShutdown,
     requestBazaarAbort = () => abortJob('poll.bazaar', 'shutdown'),
     requestMppscanAbort = () => abortJob('poll.mppscan', 'shutdown'),
+    requestSatringAbort = () => abortJob('poll.satring', 'shutdown'),
     isGraphSyncRunning = () => isJobRunning(GRAPH_SYNC_JOB_NAME),
     requestGraphAbort = requestGraphSyncShutdown,
     closeGraphStore = closeManagedGraphStore,
@@ -704,8 +759,10 @@ export function shutdown(
   stopScheduler()
   stopStatsCaches()
   requestHealthAbort()
+  requestQuarantineAbort()
   requestBazaarAbort()
   requestMppscanAbort()
+  requestSatringAbort()
   stopBackupScheduler()
   stopOutcomesSyncScheduler()
   stopGraphSyncScheduler()
@@ -766,6 +823,7 @@ export function shutdown(
 
   const hasActiveJobs = () => (
     isHealthRunning() ||
+    isQuarantineRunning() ||
     isGraphSyncRunning() ||
     isJanitorRunning() ||
     isCuratedClaimCheckRunning() ||

@@ -2,7 +2,7 @@ import db, { isBazaarUrlSuppressed } from '../db.js'
 import { normalizeItem } from './bazaar-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
-import { completePass, currentPassId } from './bazaar-presence.js'
+import { completePassAsync, currentPassId } from './bazaar-presence.js'
 import { writeChunk } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 import { clampTimeoutMs, parsePositiveMs } from '../services/job-lock.js'
@@ -446,11 +446,15 @@ export async function pollBazaar({
     return { new: newCount, updated: updatedCount, errors: errorCount }
   }
 
-  // If we reached the end (or past it), reset offset for next full pass and record timestamp
+  // If we reached the end (or past it), complete the pass cooperatively and only reset
+  // offset / last_full_pass / log completion when the pass finishes without aborting.
   if (total !== null && offset >= total) {
+    const pass = await completePassAsync(db, total, { signal, heartbeat })
+    if (pass?.aborted || signal?.aborted) {
+      return { new: newCount, updated: updatedCount, errors: errorCount }
+    }
     setSyncState().run('bazaar_offset', '0')
     setSyncState().run('bazaar_last_full_pass', new Date().toISOString())
-    const pass = completePass(db, total)
     console.log(`[bazaar] Completed full catalog pass ${pass.passId}: upstream_total=${pass.upstreamTotal} seen=${pass.seen} complete=${pass.complete} marked_missing=${pass.markedMissing} retired=${pass.retired}${pass.vecDeleted ? ` vec_deleted=${pass.vecDeleted}` : ''}, resetting offset to 0`)
   }
 

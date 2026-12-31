@@ -27,6 +27,11 @@ import {
 import {
   JANITOR_JOB_NAME,
   JANITOR_CURSOR_KEY,
+  DEFAULT_JANITOR_BATCH_SIZE,
+  DEFAULT_JANITOR_CONCURRENCY,
+  DEFAULT_JANITOR_TICK_BUDGET_MS,
+  DEFAULT_JANITOR_MAX_STALL_MS,
+  DEFAULT_JANITOR_MAX_CONSECUTIVE_FAILURES,
   readJanitorConfig,
   ensureJanitorCursorIndex,
   buildCursorQuery,
@@ -39,6 +44,7 @@ import {
   startJanitorScheduler,
   stopJanitorScheduler,
 } from '../src/ops/janitor.js'
+import { getDailySpendLedger } from '../src/ops/decide.js'
 import {
   shutdown,
   resetShutdownState,
@@ -629,6 +635,7 @@ describe('Tiered auto-apply, template preservation across classifyServices, prop
     const res = await runJanitorTick({
       database,
       env: { JANITOR_MODE: 'dry-run', JANITOR_BATCH_SIZE: '10', JANITOR_UNDO_DIR: tmpDir },
+      concurrency: 1,
       decide: makeMockDecide({
         classifyCapabilities: async () => {
           calls++
@@ -659,6 +666,7 @@ describe('Tiered auto-apply, template preservation across classifyServices, prop
     const res1 = await runJanitorTick({
       database,
       env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '10', JANITOR_UNDO_DIR: tmpDir },
+      concurrency: 1,
       decide: makeMockDecide({
         classifyCapabilities: async (ep) => {
           seenIds.push(ep.id)
@@ -909,6 +917,7 @@ describe('Cooperative shutdown, partial-chunk cursor fidelity, timer clamping, a
       database,
       env: { JANITOR_MODE: 'dry-run', JANITOR_BATCH_SIZE: '5', JANITOR_UNDO_DIR: tmpDir },
       subChunkSize: 5,
+      concurrency: 1,
       decide: makeMockDecide({
         classifyCapabilities: async (ep, opts) => {
           callIdx++
@@ -1334,5 +1343,297 @@ describe('Additional edge cases: pathname host-cluster, pre-existing row rollbac
       assert.ok(!/from\s+['"][^'"]*job-lock\.js['"]/.test(src), `${name} must not import job-lock.js`)
     }
     assert.doesNotMatch(dbSrc, /process\.on\(\s*['"]SIG(TERM|INT)['"]/, 'src/db.js must not preempt scheduler SIGTERM/SIGINT shutdown')
+  })
+})
+
+describe('Issue #558 janitor stabilization: defaults, budget, concurrency, transient circuit, eviction, caching, and spend batching', () => {
+  let tmpDir
+
+  beforeEach(() => {
+    tmpDir = makeTempDir()
+    resetJanitorShutdown()
+  })
+
+  afterEach(() => {
+    stopJanitorScheduler()
+    resetJanitorShutdown()
+    rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it('uses updated defaults (batchSize=30, concurrency=4, tickBudgetMs=210000, maxStallMs=90000, maxConsecutiveFailures=5) and forwards maxStallMs/heartbeat/signal in startJanitorScheduler', async () => {
+    assert.equal(DEFAULT_JANITOR_BATCH_SIZE, 30)
+    assert.equal(DEFAULT_JANITOR_CONCURRENCY, 4)
+    assert.equal(DEFAULT_JANITOR_TICK_BUDGET_MS, 210_000)
+    assert.equal(DEFAULT_JANITOR_MAX_STALL_MS, 90_000)
+    assert.equal(DEFAULT_JANITOR_MAX_CONSECUTIVE_FAILURES, 5)
+
+    const cfg = readJanitorConfig({ JANITOR_MODE: 'tiered' })
+    assert.equal(cfg.batchSize, 30)
+    assert.equal(cfg.concurrency, 4)
+    assert.equal(cfg.tickBudgetMs, 210_000)
+    assert.equal(cfg.maxStallMs, 90_000)
+    assert.equal(cfg.maxConsecutiveFailures, 5)
+
+    assert.equal(readJanitorConfig({ JANITOR_MODE: 'tiered', JANITOR_CONCURRENCY: '99' }).concurrency, 16)
+    assert.equal(readJanitorConfig({ JANITOR_MODE: 'tiered', JANITOR_CONCURRENCY: '0' }).concurrency, 1)
+
+    let capturedRunExclusiveOpts = null
+    let capturedTickArgs = null
+    const fakeSignal = new AbortController().signal
+    const fakeHeartbeat = () => {}
+
+    startJanitorScheduler({
+      env: { JANITOR_MODE: 'tiered', JANITOR_MAX_STALL_MS: '45000' },
+      initialDelayMs: 5,
+      database: {},
+      runExclusiveFn: (_name, fn, opts) => {
+        capturedRunExclusiveOpts = opts
+        return fn({ heartbeat: fakeHeartbeat, signal: fakeSignal })
+      },
+      tickFn: async (args) => {
+        capturedTickArgs = args
+        return { ok: true }
+      },
+    })
+
+    await new Promise(r => setTimeout(r, 30))
+    assert.equal(capturedRunExclusiveOpts?.maxStallMs, 45_000)
+    assert.equal(capturedTickArgs?.heartbeat, fakeHeartbeat)
+    assert.equal(capturedTickArgs?.signal, fakeSignal)
+  })
+
+  it('stops starting new rows after tickBudgetMs expires and commits completed prefix', async () => {
+    const database = createFullTestDb()
+    for (let i = 0; i < 6; i++) {
+      seedService(database, { id: `bud-${i}`, url: `https://b${i}.example.com/api-${i}`, hostname: `b${i}.example.com` })
+    }
+
+    let fakeNow = 1000
+    const seen = []
+    const res = await runJanitorTick({
+      database,
+      env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '6', JANITOR_UNDO_DIR: tmpDir },
+      concurrency: 1,
+      tickBudgetMs: 100,
+      now: () => fakeNow,
+      decide: makeMockDecide({
+        classifyCapabilities: async (ep) => {
+          seen.push(ep.id)
+          fakeNow += 60
+          return { ok: true, capabilities: [{ slug: 'utilities', confidence: 0.95 }], confidence: 0.95 }
+        },
+      }),
+    })
+
+    assert.equal(res.ok, true)
+    assert.equal(res.budgetExhausted, true)
+    assert.deepEqual(seen, ['bud-0', 'bud-1'])
+    assert.equal(res.processed, 2)
+    const cursor = JSON.parse(database.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY).value)
+    assert.equal(cursor.id, 'bud-1')
+  })
+
+  it('advances cursor and commits writes strictly for the contiguous completed prefix when row 0 fails transiently under concurrency=4', async () => {
+    const database = createFullTestDb()
+    for (let i = 0; i < 4; i++) {
+      seedService(database, { id: `prefix-${i}`, url: `https://p${i}.example.com/api`, hostname: `p${i}.example.com` })
+    }
+
+    const res = await runJanitorTick({
+      database,
+      env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '4', JANITOR_UNDO_DIR: tmpDir },
+      concurrency: 4,
+      decide: makeMockDecide({
+        classifyCapabilities: async (ep) => {
+          if (ep.id === 'prefix-0') {
+            return { ok: false, skipped: true, reason: 'timeout' }
+          }
+          return { ok: true, capabilities: [{ slug: 'data-api', confidence: 0.95 }], confidence: 0.95 }
+        },
+      }),
+    })
+
+    assert.equal(res.ok, true)
+    assert.equal(res.processed, 0, 'row 0 failed so contiguous prefix must be 0')
+    assert.equal(res.applied, 0, 'must not commit writes for rows 1..3 after failed row 0')
+    assert.equal(database.prepare('SELECT COUNT(*) AS c FROM endpoint_capabilities').get().c, 0)
+    assert.equal(database.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY), undefined)
+    assert.equal(readdirSync(tmpDir).length, 0, 'must not write undo logs when contiguous prefix is empty')
+  })
+
+  it('halts after 5 consecutive transient failures, halts immediately on 401/403, and does not pin cursor on 400', async () => {
+    // 1) 5 consecutive transient timeouts halt the tick
+    const db1 = createFullTestDb()
+    for (let i = 0; i < 8; i++) {
+      seedService(db1, { id: `trans-${i}`, url: `https://t${i}.example.com/api-${i}`, hostname: `t${i}.example.com` })
+    }
+    let transCalls = 0
+    const res1 = await runJanitorTick({
+      database: db1,
+      env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '8', JANITOR_UNDO_DIR: tmpDir },
+      concurrency: 1,
+      decide: makeMockDecide({
+        classifyCapabilities: async () => {
+          transCalls++
+          return { ok: false, skipped: true, reason: 'timeout' }
+        },
+      }),
+    })
+    assert.equal(transCalls, 5, 'must halt after 5 consecutive transient failures')
+    assert.equal(res1.decideHaltReason, 'timeout')
+    assert.equal(res1.processed, 0)
+
+    // 2) Immediate halt on api_error status 401 / 403
+    for (const status of [401, 403]) {
+      const dbAuth = createFullTestDb()
+      for (let i = 0; i < 4; i++) {
+        seedService(dbAuth, { id: `auth-${i}`, url: `https://au${i}.example.com/api`, hostname: `au${i}.example.com` })
+      }
+      let authCalls = 0
+      const resAuth = await runJanitorTick({
+        database: dbAuth,
+        env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '4', JANITOR_UNDO_DIR: tmpDir },
+        concurrency: 1,
+        decide: makeMockDecide({
+          classifyCapabilities: async () => {
+            authCalls++
+            return { ok: false, skipped: true, reason: 'api_error', status }
+          },
+        }),
+      })
+      assert.equal(authCalls, 1, `must halt immediately on HTTP ${status}`)
+      assert.equal(resAuth.decideHaltReason, 'api_error')
+      assert.equal(resAuth.processed, 0)
+    }
+
+    // 3) Deterministic 400 skips writes for that row without pinning cursor
+    const db400 = createFullTestDb()
+    seedService(db400, { id: 'bad-row', url: 'https://a.example.com/bad', hostname: 'a.example.com' })
+    seedService(db400, { id: 'good-row', url: 'https://b.example.com/good', hostname: 'b.example.com' })
+    const res400 = await runJanitorTick({
+      database: db400,
+      env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '4', JANITOR_UNDO_DIR: tmpDir },
+      concurrency: 1,
+      decide: makeMockDecide({
+        classifyCapabilities: async (ep) => {
+          if (ep.id === 'bad-row') {
+            return { ok: false, skipped: true, reason: 'api_error', status: 400 }
+          }
+          return { ok: true, capabilities: [{ slug: 'utilities', confidence: 0.95 }], confidence: 0.95 }
+        },
+      }),
+    })
+    assert.equal(res400.ok, true)
+    assert.equal(res400.processed, 2, '400 poison row must not pin cursor')
+    assert.equal(db400.prepare("SELECT COUNT(*) AS c FROM endpoint_capabilities WHERE service_id = 'bad-row'").get().c, 0)
+    assert.equal(db400.prepare("SELECT capability_slug FROM endpoint_capabilities WHERE service_id = 'good-row'").get()?.capability_slug, 'utilities')
+    const cur400 = JSON.parse(db400.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY).value)
+    assert.equal(cur400.id, 'good-row')
+  })
+
+  it('skips all cursor/service/undo writes when externally evicted via signal while still flushing additive spend deltas', async () => {
+    const database = createFullTestDb()
+    seedService(database, { id: 'evict-0', url: 'https://e0.example.com/api', hostname: 'e0.example.com' })
+    seedService(database, { id: 'evict-1', url: 'https://e1.example.com/api', hostname: 'e1.example.com' })
+
+    const ac = new AbortController()
+    const clock = () => Date.parse('2026-06-15T12:00:00Z')
+    let callNum = 0
+
+    const res = await runJanitorTick({
+      database,
+      env: {
+        JANITOR_MODE: 'tiered',
+        JANITOR_BATCH_SIZE: '4',
+        JANITOR_UNDO_DIR: tmpDir,
+        GEMINI_API_KEY: 'test-janitor-key',
+      },
+      concurrency: 1,
+      signal: ac.signal,
+      now: clock,
+      decideOptions: {
+        now: clock,
+        fetchFn: async () => {
+          callNum++
+          if (callNum === 2) {
+            ac.abort(new Error('stall-timeout'))
+            throw new Error('aborted')
+          }
+          return new Response(JSON.stringify({
+            candidates: [{
+              finishReason: 'STOP',
+              content: { parts: [{ text: JSON.stringify({ capabilities: [{ slug: 'utilities', confidence: 0.95 }] }) }] },
+            }],
+            usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 100 },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        },
+      },
+    })
+
+    assert.equal(res.aborted, true)
+    assert.equal(database.prepare('SELECT COUNT(*) AS c FROM endpoint_capabilities').get().c, 0, 'evicted tick must not commit capabilities')
+    assert.equal(database.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY), undefined, 'evicted tick must not persist cursor')
+    assert.equal(readdirSync(tmpDir).length, 0, 'evicted tick must not write undo logs')
+
+    // Spend from the completed Gemini call MUST still be flushed in finally
+    const ledger = getDailySpendLedger(database, { now: clock })
+    assert.equal(ledger.ok, true)
+    assert.equal(ledger.exists, true)
+    assert.ok(ledger.ledger.spent_usd > 0, 'evicted tick must still flush additive spend deltas')
+    assert.ok(ledger.ledger.calls >= 1)
+  })
+
+  it('caches raw fallback candidates per capability_slug per tick while filtering self, same-host, and existing edges', async () => {
+    const database = createFullTestDb()
+    // Seed 3 target rows sharing capability web-search
+    seedService(database, { id: 'src-0', url: 'https://src0.example.com/a', hostname: 'src0.example.com' })
+    seedService(database, { id: 'src-1', url: 'https://src1.example.com/a', hostname: 'src1.example.com' })
+    seedService(database, { id: 'src-2', url: 'https://src2.example.com/a', hostname: 'src2.example.com' })
+    // Seed partner rows (one on same host as src-0, one already linked from src-1)
+    seedService(database, { id: 'cand-samehost', url: 'https://src0.example.com/other', hostname: 'src0.example.com', domain_verified: 1, reliability_score: 99 })
+    seedService(database, { id: 'cand-existing', url: 'https://existing.example.com/a', hostname: 'existing.example.com', domain_verified: 1, reliability_score: 95 })
+    seedService(database, { id: 'cand-good', url: 'https://good.example.com/a', hostname: 'good.example.com', domain_verified: 1, reliability_score: 90 })
+
+    for (const id of ['src-0', 'src-1', 'src-2', 'cand-samehost', 'cand-existing', 'cand-good']) {
+      database.prepare(
+        "INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source) VALUES (?, 'web-search', 0.95, 'janitor')"
+      ).run(id)
+    }
+    database.prepare(
+      "INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source) VALUES ('src-1', 'cand-existing', 'web-search', 50, 'janitor')"
+    ).run()
+
+    let fallbackPoolQueryCount = 0
+    const origPrepare = database.prepare.bind(database)
+    database.prepare = (sql) => {
+      const s = String(sql)
+      if (s.includes('FROM endpoint_capabilities ec') && s.includes('JOIN services s')) {
+        fallbackPoolQueryCount++
+      }
+      return origPrepare(sql)
+    }
+
+    const pairs = []
+    const res = await runJanitorTick({
+      database,
+      env: { JANITOR_MODE: 'tiered', JANITOR_BATCH_SIZE: '10', JANITOR_UNDO_DIR: tmpDir },
+      concurrency: 2,
+      decide: makeMockDecide({
+        classifyFallbackEquivalence: async (a, b) => {
+          pairs.push([a.id, b.id])
+          return { ok: true, equivalent: false, confidence: 0.2 }
+        },
+      }),
+    })
+
+    assert.equal(res.ok, true)
+    assert.equal(fallbackPoolQueryCount, 1, 'raw fallback candidate query must execute once per capability_slug per tick')
+    // src-0 must not pair with itself or cand-samehost
+    assert.ok(!pairs.some(([a, b]) => a === 'src-0' && (b === 'src-0' || b === 'cand-samehost')))
+    // src-1 must not pair with cand-existing (already has fallback edge)
+    assert.ok(!pairs.some(([a, b]) => a === 'src-1' && b === 'cand-existing'))
+    // src-0 and src-1 must both see cand-good
+    assert.ok(pairs.some(([a, b]) => a === 'src-0' && b === 'cand-good'))
+    assert.ok(pairs.some(([a, b]) => a === 'src-1' && b === 'cand-good'))
   })
 })
