@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { randomUUID, randomBytes, createHash } from 'crypto'
-import { mcpAllTime } from '../../services/query-log-rollup.js'
+import { mcpAllTime, MCP_USER_AGENT_PREDICATE } from '../../services/query-log-rollup.js'
 import db, { suppressBazaarUrl, unsuppressBazaarUrl, deleteVecEmbedding } from '../../db.js'
 import { extractHostname } from '../../services/url-normalize.js'
 import { generateEmbedding } from '../../services/embeddings.js'
@@ -472,13 +472,13 @@ router.get('/admin/traffic', (req, res) => {
   ).get().c
 
   const mcpToday = db.prepare(
-    `SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now') AND user_agent LIKE '%402index-mcp%'`
+    `SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now') AND ${MCP_USER_AGENT_PREDICATE}`
   ).get().c
 
   const hourly = db.prepare(
     `SELECT strftime('%Y-%m-%d %H:00', timestamp) as hour,
             COUNT(*) as total,
-            SUM(CASE WHEN user_agent LIKE '%402index-mcp%' THEN 1 ELSE 0 END) as mcp_count
+            SUM(CASE WHEN ${MCP_USER_AGENT_PREDICATE} THEN 1 ELSE 0 END) as mcp_count
      FROM query_log
      WHERE timestamp > datetime('now', '-24 hours')
      GROUP BY hour

@@ -4,7 +4,7 @@ import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { createRequire } from 'module'
 import { createHash } from 'crypto'
-import { ensureQueryLogDaily, rollupQueryLog, QUERY_LOG_RETENTION_DAYS } from './services/query-log-rollup.js'
+import { ensureQueryLogDaily, ensureQueryLogMcpIndexes, rollupQueryLog, QUERY_LOG_RETENTION_DAYS } from './services/query-log-rollup.js'
 import { ensureQuarantineSchema } from './services/visibility.js'
 import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
@@ -1309,6 +1309,7 @@ export function ensureJanitorCursorIndex(database = db) {
 }
 
 ensureQueryLogDaily(db)
+ensureQueryLogMcpIndexes(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
 ensureCuratedColumnsSchema(db)
