@@ -1,0 +1,28 @@
+slug: rentcast-value-estimate
+name: RentCast Property Value Estimate (MPP)
+description: Automated valuation model (AVM) property value estimate and comparable sales data for US real estate over Locus MPP.
+url: https://rentcast.mpp.paywithlocus.com/rentcast/value-estimate
+protocol: MPP
+http_method: POST
+provider: RentCast
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.033
+payment_asset: USDC
+payment_network: Tempo
+category: data-api
+capabilities:
+  - data-api
+probe_body: "{\"address\":\"5500 Grand Lake Dr, San Antonio, TX 78244\"}"
+input_schema:
+  type: object
+  properties:
+    address:
+      type: string
+    propertyType:
+      type: string
+    bedrooms:
+      type: number
+    bathrooms:
+      type: number

@@ -1,0 +1,34 @@
+slug: hunter-combined-enrichment
+name: Hunter Combined Person & Company Enrichment (MPP)
+description: Enrich both person profile and company firmographics from a single email address via Hunter over Locus MPP.
+url: https://hunter.mpp.paywithlocus.com/hunter/combined-enrichment
+protocol: MPP
+http_method: POST
+provider: Hunter
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.023
+payment_asset: USDC
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+probe_body: "{\"email\":\"test@example.com\"}"
+input_schema:
+  type: object
+  properties:
+    email:
+      type: string
+  required:
+    - email
+fallback_for:
+  - target: rox-enrich-company
+    capability: enrichment
+    priority: 20
+  - target: apollo-people-enrichment
+    capability: enrichment
+    priority: 20
+  - target: diffbot-kg-enhance
+    capability: enrichment
+    priority: 10

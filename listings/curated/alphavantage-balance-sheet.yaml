@@ -1,0 +1,31 @@
+slug: alphavantage-balance-sheet
+name: Alpha Vantage Balance Sheets (MPP)
+description: Annual and quarterly corporate balance sheet statements by ticker symbol via Alpha Vantage over Locus MPP.
+url: https://alphavantage.mpp.paywithlocus.com/alphavantage/balance-sheet
+protocol: MPP
+http_method: POST
+provider: Alpha Vantage
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.008
+payment_asset: USDC
+payment_network: Tempo
+category: financial-filings
+capabilities:
+  - financial-filings
+probe_body: "{\"symbol\":\"AAPL\"}"
+input_schema:
+  type: object
+  properties:
+    symbol:
+      type: string
+  required:
+    - symbol
+fallback_for:
+  - target: financial-datasets-balance-sheets
+    capability: financial-filings
+    priority: 20
+  - target: edgar-facts
+    capability: financial-filings
+    priority: 20

@@ -3,7 +3,7 @@ import globals from 'globals'
 
 export default [
   {
-    files: ['src/**/*.js', 'test/**/*.js', 'scripts/**/*.{js,mjs}'],
+    files: ['src/**/*.js', 'test/**/*.js', 'scripts/**/*.{js,mjs}', 'packages/cli/**/*.{js,mjs}'],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: 'module',
@@ -26,6 +26,6 @@ export default [
     },
   },
   {
-    ignores: ['public/**', 'mcp-server/**', 'node_modules/**', 'coverage/**'],
+    ignores: ['public/**', 'mcp-server/**', '**/node_modules/**', 'coverage/**'],
   },
 ]

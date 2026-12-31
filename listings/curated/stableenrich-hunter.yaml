@@ -1,0 +1,31 @@
+slug: stableenrich-hunter
+name: StableEnrich Email Verifier
+description: Verify email deliverability and MX records via Hunter through StableEnrich MPP.
+url: https://stableenrich.dev/api/hunter/email-verifier
+protocol: MPP
+http_method: POST
+provider: StableEnrich
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.03
+payment_asset: USDC
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+probe_body: "{\"email\":\"test@example.com\"}"
+input_schema:
+  type: object
+  properties:
+    email:
+      type: string
+  required:
+    - email
+fallback_for:
+  - target: millionverifier-email
+    capability: enrichment
+    priority: 20
+  - target: rox-enrich-company
+    capability: enrichment
+    priority: 10

@@ -7,6 +7,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openRouterDb } from '../dist/db.js';
 import { createLedger } from '../dist/ledger.js';
+import { createReceiptStore } from '../dist/receipts.js';
 import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
 import { buildRoutes } from '../dist/routes/index.js';
 import { loadConfig } from '../dist/config.js';
@@ -23,9 +24,13 @@ if (pending.length === 0) {
 }
 console.log(`retrying ${pending.length} paid credential(s), ${pending.reduce((n, r) => n + r.settled_sats, 0)} sats at stake:`);
 
+const receiptStore = config.receiptsEnabled
+  ? createReceiptStore(db, { signingKey: config.receiptSigningKey })
+  : null;
+
 const results = await retryUnredeemed({
   db,
-  ledger: createLedger(db),
+  ledger: createLedger(db, { receiptStore }),
   creds,
   routes: buildRoutes(['direct-l402', 'l402space']),
   fetchImpl: fetch,

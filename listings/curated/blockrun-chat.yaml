@@ -1,0 +1,40 @@
+slug: blockrun-chat
+name: BlockRun Chat Completions
+description: OpenAI-compatible multi-model LLM chat completions paid per request over native x402.
+url: https://blockrun.ai/api/v1/chat/completions
+protocol: x402
+http_method: POST
+provider: BlockRun
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.005918
+payment_asset: USDC
+payment_network: Base
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"openai/gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    messages:
+      type: array
+  required:
+    - model
+    - messages
+fallback_for:
+  - target: openai-mpp-chat
+    capability: ai-inference
+    priority: 30
+  - target: anthropic-mpp
+    capability: ai-inference
+    priority: 30
+  - target: openrouter-mpp
+    capability: ai-inference
+    priority: 30
+  - target: sats4ai-text
+    capability: ai-inference
+    priority: 30

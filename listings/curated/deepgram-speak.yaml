@@ -1,0 +1,40 @@
+slug: deepgram-speak
+name: Deepgram Aura Text-to-Speech (MPP)
+description: Low-latency neural text-to-speech audio synthesis via Deepgram Aura over Locus MPP.
+url: https://deepgram.mpp.paywithlocus.com/deepgram/speak
+protocol: MPP
+http_method: POST
+provider: Deepgram
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.023
+payment_asset: USDC
+payment_network: Tempo
+category: voice-speech
+capabilities:
+  - voice-speech
+probe_body: "{\"text\":\"Hello world\"}"
+input_schema:
+  type: object
+  properties:
+    text:
+      type: string
+    model:
+      type: string
+    encoding:
+      type: string
+    container:
+      type: string
+  required:
+    - text
+fallback_for:
+  - target: telnyx
+    capability: voice-speech
+    priority: 30
+  - target: elevenlabs-mpp-tts
+    capability: voice-speech
+    priority: 50
+  - target: sats4ai-tts
+    capability: voice-speech
+    priority: 30

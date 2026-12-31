@@ -1,0 +1,29 @@
+slug: mycelia-btc-usd
+name: Mycelia Signal BTC/USD Spot Oracle (L402)
+description: Ed25519-signed real-time Bitcoin USD median spot price across major exchanges, paid per query over Bitcoin Lightning (L402).
+url: https://api.myceliasignal.com/l402/oracle/price/btc/usd
+protocol: L402
+http_method: GET
+provider: Mycelia Signal
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 10
+payment_asset: BTC
+payment_network: Lightning
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties: {}
+fallback_for:
+  - target: coingecko-simple-price
+    capability: finance-pricing
+    priority: 60
+  - target: coingecko-mpp-simple-price
+    capability: finance-pricing
+    priority: 20
+  - target: blockrun-defillama-prices
+    capability: finance-pricing
+    priority: 50

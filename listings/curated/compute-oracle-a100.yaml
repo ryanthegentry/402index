@@ -1,0 +1,19 @@
+slug: compute-oracle-a100
+name: Compute Arbitrage Oracle A100 Spot Pricing (L402)
+description: Real-time cheapest cloud GPU spot pricing oracle for 1x NVIDIA A100 instances across providers over Bitcoin Lightning (L402).
+url: https://oracle.getfreequote.org/v1/cheapest/compute_gpu_a100_1x
+protocol: L402
+http_method: GET
+provider: Compute Arbitrage Oracle
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 1
+payment_asset: BTC
+payment_network: Lightning
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties: {}

@@ -1,23 +1,76 @@
-import { loadListings, loadFeatured } from './listings.js'
-import { pollBazaar } from './aggregators/bazaar.js'
+import { loadListings, loadCuratedListings, loadFeatured } from './listings.js'
+import { pollBazaar, resolveBazaarStallTimeoutMs } from './aggregators/bazaar.js'
 import { pollSatring } from './aggregators/satring.js'
 import { pollL402Apps } from './aggregators/l402apps.js'
 import { pollSponge } from './aggregators/sponge.js'
 import { pollL402Directory } from './aggregators/l402directory.js'
 import { pollMPP } from './aggregators/mpp.js'
 import { pollMppscan } from './aggregators/mppscan.js'
-import { runHealthChecks } from './health/checker.js'
+import { shouldSkipAggregator, isEnvDisabled } from './aggregators/watchdog.js'
+import {
+  runHealthChecks,
+  parsePositiveMs,
+  resolveHealthHardTimeoutMs,
+  requestHealthCheckShutdown,
+} from './health/checker.js'
 import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
 import db, { runPaymentBackfill, pruneAll } from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
 import { runJob } from './util/diag.js'
+import { runExclusive, isJobRunning, asPromise, abortJob } from './services/job-lock.js'
+import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
+import { startOutcomesSyncScheduler, stopOutcomesSyncScheduler } from './services/outcomes-sync.js'
+import { stopStatsCaches } from './services/stats-cache.js'
+import {
+  startGraphSyncScheduler,
+  stopGraphSyncScheduler,
+  requestGraphSyncShutdown,
+  closeManagedGraphStore,
+  GRAPH_SYNC_JOB_NAME,
+} from './graph/sync.js'
+import {
+  startJanitorScheduler,
+  stopJanitorScheduler,
+  requestJanitorShutdown,
+  JANITOR_JOB_NAME,
+} from './ops/janitor.js'
+import {
+  startCuratedClaimCheckScheduler,
+  stopCuratedClaimCheckScheduler,
+  requestCuratedClaimCheckShutdown,
+  CURATED_CLAIM_CHECK_JOB_NAME,
+} from './aggregators/curated-top10.js'
+
+export { runExclusive, isJobRunning }
 
 let healthCheckRunning = false
+let activeHealthRunToken = 0
 let lastSnapshotDate = null
+let healthInitialTimer = null
+let healthIntervalTimer = null
 
 export function isHealthCheckRunning() {
   return healthCheckRunning
+}
+
+export function stopHealthScheduler() {
+  if (healthInitialTimer) {
+    clearTimeout(healthInitialTimer)
+    healthInitialTimer = null
+  }
+  if (healthIntervalTimer) {
+    clearInterval(healthIntervalTimer)
+    healthIntervalTimer = null
+  }
+}
+
+/** Test-only: reset health scheduler timers, run token, running flag, and snapshot date. */
+export function resetHealthCheckState() {
+  stopHealthScheduler()
+  activeHealthRunToken++
+  healthCheckRunning = false
+  lastSnapshotDate = null
 }
 
 /**
@@ -74,88 +127,218 @@ export function resetDerivedRefresh() {
   lastDerivedRefreshAt = 0
 }
 
+let backupInitialTimer = null
+let backupCheckTimer = null
+
+export function stopBackupScheduler() {
+  if (backupInitialTimer) {
+    clearTimeout(backupInitialTimer)
+    backupInitialTimer = null
+  }
+  if (backupCheckTimer) {
+    clearInterval(backupCheckTimer)
+    backupCheckTimer = null
+  }
+}
+
+export function startBackupScheduler({
+  env = process.env,
+  database = db,
+  tickFn = runScheduledBackupTick,
+} = {}) {
+  stopBackupScheduler()
+  const config = readBackupConfig(env)
+  if (!config.enabled) {
+    return { started: false, reason: 'disabled' }
+  }
+  if (!config.configured) {
+    const msg = `Missing required backup env vars: ${config.missingEnv.join(', ')}`
+    console.error(`[backup] Misconfigured — ${msg}`)
+    recordSchedulerEvent(database, {
+      job: BACKUP_JOB_NAME,
+      event: 'misconfigured',
+      reason: 'missing-env',
+      detail: msg,
+    })
+    return { started: false, reason: 'misconfigured', missingEnv: [...config.missingEnv] }
+  }
+
+  const runTick = () => {
+    Promise.resolve()
+      .then(() => tickFn({ database, env }))
+      .catch(err => console.error('[backup] Scheduled tick failed:', err?.message || err))
+  }
+
+  backupInitialTimer = setTimeout(() => {
+    backupInitialTimer = null
+    runTick()
+    backupCheckTimer = setInterval(runTick, config.checkIntervalMs)
+    backupCheckTimer.unref?.()
+  }, config.initialDelayMs)
+  backupInitialTimer.unref?.()
+
+  return {
+    started: true,
+    initialDelayMs: config.initialDelayMs,
+    checkIntervalMs: config.checkIntervalMs,
+  }
+}
+
+function hasPollerDataChanges(result) {
+  return Boolean(result && !result.skipped && !result.aborted && ((result.new || 0) + (result.updated || 0) + (result.swept || 0) > 0))
+}
+
 /**
- * In-flight guard for scheduled jobs. setInterval does not wait for the previous run, so a
- * Bazaar pass longer than its interval used to start a second one on top of it. A tick that
- * finds its job still running is skipped, logged and recorded in scheduler_events.
- *
- * @returns {Promise} the job's result, or `{ skipped: true }` when the previous run is active.
+ * Run a scheduled aggregator poll through the watchdog backoff gate and in-flight mutex.
+ * Only schedules a derived-state refresh when the poll actually wrote or swept rows.
  */
-const runningJobs = new Set()
-
-export function runExclusive(name, fn) {
-  if (runningJobs.has(name)) {
-    console.warn(`[scheduler] ${name} skipped: previous run still in progress`)
-    recordSchedulerEvent(db, { job: name, event: 'skipped', reason: 'previous-run-active' })
-    return Promise.resolve({ skipped: true })
+export async function runScheduledPoller(
+  source,
+  pollFn,
+  {
+    database = db,
+    now = Date.now,
+    graceMs = 60_000,
+    onDataChanged = scheduleDerivedRefresh,
+    maxStallMs = null,
+    onStall = null,
+  } = {},
+) {
+  if (shouldSkipAggregator(source, database, now(), { graceMs })) {
+    console.log(`[scheduler] poll.${source} skipped: in watchdog backoff`)
+    return { skipped: true, reason: 'backoff' }
   }
-  runningJobs.add(name)
-  return asPromise(() => runJob(name, fn)).finally(() => runningJobs.delete(name))
-}
-
-/** runJob returns fn's value as is when [diag] is off, so a sync job gives a non-promise. */
-function asPromise(call) {
-  try {
-    return Promise.resolve(call())
-  } catch (err) {
-    return Promise.reject(err)
+  const result = await runExclusive(`poll.${source}`, pollFn, { database, maxStallMs, onStall, now })
+  if (hasPollerDataChanges(result)) {
+    onDataChanged?.()
   }
-}
-
-export function isJobRunning(name) {
-  return runningJobs.has(name)
+  return result
 }
 
 function runPolls() {
   return Promise.all([
-    runExclusive('poll.bazaar', pollBazaar).catch(err => console.error('[scheduler] Bazaar poll failed:', err.message)),
-    runExclusive('poll.satring', pollSatring).catch(err => console.error('[scheduler] Satring poll failed:', err.message)),
+    runScheduledPoller('bazaar', pollBazaar, {
+      onDataChanged: null,
+      maxStallMs: resolveBazaarStallTimeoutMs(),
+    })
+      .catch(err => { console.error('[scheduler] Bazaar poll failed:', err.message); return null }),
+    runScheduledPoller('satring', pollSatring, { onDataChanged: null })
+      .catch(err => { console.error('[scheduler] Satring poll failed:', err.message); return null }),
   ])
-    .then(() => scheduleDerivedRefresh())
+    .then((results) => {
+      if (results.some(hasPollerDataChanges)) scheduleDerivedRefresh()
+    })
     .catch(err => console.error('[scheduler] Bazaar/Satring cycle failed:', err.message))
 }
 
 function runL402AppsPoll() {
-  return runExclusive('poll.l402apps', pollL402Apps)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('l402apps', pollL402Apps)
     .catch(err => console.error('[scheduler] l402apps poll failed:', err.message))
 }
 
 function runSpongePoll() {
-  return runExclusive('poll.sponge', pollSponge)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('sponge', pollSponge)
     .catch(err => console.error('[scheduler] sponge poll failed:', err.message))
 }
 
+const DEFAULT_MPPSCAN_STALL_TIMEOUT_MS = 5 * 60_000
+
 function runL402DirectoryPoll() {
-  return runExclusive('poll.l402directory', pollL402Directory)
-    .then(() => scheduleDerivedRefresh())
+  if (isEnvDisabled(process.env.L402DIRECTORY_ENABLED)) {
+    return Promise.resolve({ new: 0, updated: 0, errors: 0, skipped: true })
+  }
+  return runScheduledPoller('l402directory', pollL402Directory)
     .catch(err => console.error('[scheduler] l402directory poll failed:', err.message))
 }
 
 function runMPPPoll() {
-  return runExclusive('poll.mpp', pollMPP)
-    .then(() => scheduleDerivedRefresh())
+  return runScheduledPoller('mpp', pollMPP)
     .catch(err => console.error('[scheduler] MPP poll failed:', err.message))
 }
 
 function runMppscanPoll() {
-  return runExclusive('poll.mppscan', pollMppscan)
-    .then(() => scheduleDerivedRefresh())
+  if (isEnvDisabled(process.env.MPPSCAN_ENABLED)) {
+    return Promise.resolve({ new: 0, updated: 0, errors: 0, swept: 0, skipped: true })
+  }
+  return runScheduledPoller('mppscan', pollMppscan, {
+    maxStallMs: DEFAULT_MPPSCAN_STALL_TIMEOUT_MS,
+  })
     .catch(err => console.error('[scheduler] MPPscan poll failed:', err.message))
 }
 
-function runHealthCheckGuarded() {
+export function runHealthCheckGuarded({
+  runChecks = runHealthChecks,
+  runSnapshot = runDailySnapshot,
+  database = db,
+  safetyTimeoutMs = resolveHealthHardTimeoutMs() + 60_000,
+} = {}) {
   if (healthCheckRunning) {
     // A sweep longer than the interval swallows ticks; record each one so the digest shows it.
-    recordSchedulerEvent(db, { job: 'health', event: 'skipped', reason: 'previous-run-active' })
-    return
+    recordSchedulerEvent(database, { job: 'health', event: 'skipped', reason: 'previous-run-active' })
+    return Promise.resolve({ skipped: true, reason: 'previous-run-active' })
   }
   healthCheckRunning = true
-  runJob('health.sweep', runHealthChecks)
-    .then(() => runJob('daily-snapshot', runDailySnapshot))
-    .catch(err => console.error('[scheduler] Health check failed:', err.message))
-    .finally(() => { healthCheckRunning = false })
+  const token = ++activeHealthRunToken
+  const startedAt = Date.now()
+  const effectiveSafetyMs = parsePositiveMs(safetyTimeoutMs) ?? (resolveHealthHardTimeoutMs() + 60_000)
+
+  let safetyTimer = null
+  let resolveSafety
+  const safetyPromise = new Promise((resolve) => {
+    resolveSafety = resolve
+  })
+
+  safetyTimer = setTimeout(() => {
+    if (activeHealthRunToken !== token) return
+    activeHealthRunToken++
+    healthCheckRunning = false
+    const elapsed_ms = Date.now() - startedAt
+    console.error(`[scheduler] Health check safety watchdog fired after ${elapsed_ms}ms (limit ${effectiveSafetyMs}ms)`)
+    recordSchedulerEvent(database, {
+      job: 'health',
+      event: 'aborted',
+      reason: 'scheduler-watchdog',
+      detail: JSON.stringify({ elapsed_ms, safety_timeout_ms: effectiveSafetyMs }),
+    })
+    resolveSafety({ __safetyTimeout: true, elapsed_ms })
+  }, effectiveSafetyMs)
+  safetyTimer.unref?.()
+
+  const sweepPromise = asPromise(() => runJob('health.sweep', () => runChecks()))
+  const guardedSweep = sweepPromise.then(
+    (result) => ({ __outcome: 'fulfilled', result }),
+    (err) => ({ __outcome: 'rejected', err }),
+  )
+
+  return Promise.race([guardedSweep, safetyPromise])
+    .then((raceResult) => {
+      if (raceResult.__safetyTimeout) {
+        return { aborted: true, reason: 'scheduler-watchdog', elapsed_ms: raceResult.elapsed_ms }
+      }
+      if (raceResult.__outcome === 'rejected') {
+        console.error('[scheduler] Health check failed:', raceResult.err?.message || raceResult.err)
+        return { aborted: true, reason: 'error', error: raceResult.err?.message || String(raceResult.err) }
+      }
+      const result = raceResult.result
+      if (result?.aborted || activeHealthRunToken !== token) {
+        return result
+      }
+      return asPromise(() => runJob('daily-snapshot', () => runSnapshot()))
+        .then(() => result)
+        .catch((err) => {
+          console.error('[scheduler] Daily snapshot failed:', err?.message || err)
+          return result
+        })
+    })
+    .finally(() => {
+      if (safetyTimer) {
+        clearTimeout(safetyTimer)
+        safetyTimer = null
+      }
+      if (activeHealthRunToken === token) {
+        healthCheckRunning = false
+      }
+    })
 }
 
 function runDailySnapshot() {
@@ -172,7 +355,7 @@ function runDailySnapshot() {
 
 /** Call once after the HTTP server is listening. */
 export function startScheduler() {
-  runJob('boot.listings', () => { loadListings(); loadFeatured() })
+  runJob('boot.listings', () => { loadListings(); loadCuratedListings(); loadFeatured() })
   runPolls()
   runL402AppsPoll()
   runSpongePoll()
@@ -220,31 +403,174 @@ export function startScheduler() {
   }, bootPruneDelay).unref?.()
 
   // Delay health checks 30s to let polls finish first
-  setTimeout(runHealthCheckGuarded, 30000)
+  stopHealthScheduler()
+  healthInitialTimer = setTimeout(() => {
+    healthInitialTimer = null
+    runHealthCheckGuarded()
+  }, 30000)
+  healthInitialTimer.unref?.()
   const healthInterval = parseInt(process.env.HEALTH_CHECK_INTERVAL_MS) || 3600000
-  setInterval(runHealthCheckGuarded, healthInterval)
+  healthIntervalTimer = setInterval(() => {
+    runHealthCheckGuarded()
+  }, healthInterval)
+  healthIntervalTimer.unref?.()
+
+  // Opt-in persisted-timestamp restic backup & weekly verify scheduler (never runs at boot)
+  startBackupScheduler()
+
+  // Opt-in router outcomes mirror puller (disabled unless ROUTER_INTERNAL_URL & ROUTER_INTERNAL_SECRET are set)
+  startOutcomesSyncScheduler()
+
+  // Trigger-free SQLite-to-LadybugDB projection sync (runs after listen, yields between chunks)
+  startGraphSyncScheduler()
+
+  // Opt-in deterministic tree-order cursor janitor (JANITOR_MODE=off by default)
+  startJanitorScheduler({ env: process.env, database: db, runExclusiveFn: runExclusive })
+
+  // Opt-in curated Group A Claim -> Check refresher (CURATED_CLAIM_CHECK_ENABLED=false by default)
+  startCuratedClaimCheckScheduler({ env: process.env, database: db, runExclusiveFn: runExclusive })
 }
 
-export function shutdown(server, signal) {
+let shutdownPromise = null
+
+/** Test-only: reset idempotent shutdown guard. */
+export function resetShutdownState() {
+  shutdownPromise = null
+}
+
+export function shutdown(
+  server,
+  signal,
+  {
+    exit = process.exit,
+    timeoutMs = 30_000,
+    pollIntervalMs = 200,
+    isHealthRunning = isHealthCheckRunning,
+    requestHealthAbort = requestHealthCheckShutdown,
+    requestBazaarAbort = () => abortJob('poll.bazaar', 'shutdown'),
+    requestMppscanAbort = () => abortJob('poll.mppscan', 'shutdown'),
+    isGraphSyncRunning = () => isJobRunning(GRAPH_SYNC_JOB_NAME),
+    requestGraphAbort = requestGraphSyncShutdown,
+    closeGraphStore = closeManagedGraphStore,
+    isJanitorRunning = () => isJobRunning(JANITOR_JOB_NAME),
+    requestJanitorAbort = requestJanitorShutdown,
+    isCuratedClaimCheckRunning = () => isJobRunning(CURATED_CLAIM_CHECK_JOB_NAME),
+    requestCuratedClaimCheckAbort = requestCuratedClaimCheckShutdown,
+    closeDatabase = exit === process.exit ? () => { if (db?.open) db.close() } : null,
+  } = {}
+) {
+  if (shutdownPromise) {
+    return shutdownPromise
+  }
+
   console.log(`[scheduler] ${signal} received, shutting down gracefully...`)
-  server.close(() => {
-    console.log('[scheduler] HTTP server closed')
-    if (!healthCheckRunning) {
-      process.exit(0)
+  resetDerivedRefresh()
+  stopStatsCaches()
+  stopHealthScheduler()
+  requestHealthAbort()
+  requestBazaarAbort()
+  requestMppscanAbort()
+  stopBackupScheduler()
+  stopOutcomesSyncScheduler()
+  stopGraphSyncScheduler()
+  requestGraphAbort()
+  stopJanitorScheduler()
+  requestJanitorAbort()
+  stopCuratedClaimCheckScheduler()
+  requestCuratedClaimCheckAbort()
+
+  let exited = false
+  let pollTimer = null
+  let forceExitTimer = null
+  let resolveDone = null
+
+  const finish = (code) => {
+    if (exited) return
+    exited = true
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+    if (forceExitTimer) {
+      clearTimeout(forceExitTimer)
+      forceExitTimer = null
+    }
+    try {
+      exit(code)
+    } finally {
+      if (resolveDone) resolveDone()
+    }
+  }
+
+  shutdownPromise = new Promise((resolve) => {
+    resolveDone = resolve
+  })
+
+  // Unconditionally arm bounded forced-exit timeout so a hung HTTP socket or background job
+  // never traps Railway SIGTERM shutdown past its grace window.
+  forceExitTimer = setTimeout(() => {
+    console.warn(`[scheduler] Forced exit after ${timeoutMs}ms timeout`)
+    finish(1)
+  }, timeoutMs)
+
+  const serverClosed = new Promise((resolve) => {
+    if (!server || typeof server.close !== 'function') {
+      resolve()
+      return
+    }
+    try {
+      server.close(() => {
+        console.log('[scheduler] HTTP server closed')
+        resolve()
+      })
+    } catch {
+      resolve()
     }
   })
-  if (healthCheckRunning) {
-    console.log('[scheduler] Waiting for health check batch to finish...')
-    const check = setInterval(() => {
-      if (!healthCheckRunning) {
-        clearInterval(check)
-        console.log('[scheduler] Health check complete, exiting')
-        process.exit(0)
+
+  const waitForJobs = () => new Promise((resolve) => {
+    if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning() && !isCuratedClaimCheckRunning()) {
+      resolve()
+      return
+    }
+    console.log('[scheduler] Waiting for in-flight health/graph/janitor/curated jobs to finish...')
+    pollTimer = setInterval(() => {
+      if (exited) {
+        clearInterval(pollTimer)
+        pollTimer = null
+        resolve()
+        return
       }
-    }, 500)
-    setTimeout(() => {
-      console.warn('[scheduler] Forced exit after 30s timeout')
-      process.exit(1)
-    }, 30000)
-  }
+      if (!isHealthRunning() && !isGraphSyncRunning() && !isJanitorRunning() && !isCuratedClaimCheckRunning()) {
+        clearInterval(pollTimer)
+        pollTimer = null
+        resolve()
+      }
+    }, pollIntervalMs)
+    pollTimer.unref?.()
+  })
+
+  Promise.all([serverClosed, waitForJobs()])
+    .then(async () => {
+      if (exited) return
+      try {
+        await closeGraphStore()
+      } catch (err) {
+        console.error('[scheduler] Failed to close graph store:', err?.message || err)
+      }
+      if (typeof closeDatabase === 'function') {
+        try {
+          closeDatabase()
+        } catch (err) {
+          console.error('[scheduler] Failed to close SQLite database:', err?.message || err)
+        }
+      }
+      finish(0)
+    })
+    .catch((err) => {
+      console.error('[scheduler] Shutdown error:', err?.message || err)
+      finish(1)
+    })
+
+  return shutdownPromise
 }

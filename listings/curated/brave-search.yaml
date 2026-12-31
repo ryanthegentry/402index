@@ -1,0 +1,31 @@
+slug: brave-search
+name: "Brave Search"
+description: "Independent web search index for AI agents paying per query over x402."
+url: "https://search.agent.s.brave.app/res/v1/web/search"
+protocol: "x402"
+http_method: "GET"
+provider: "Brave"
+supply_tier: "tier1_curated"
+resale_tier: "open_x402"
+probe_status: "probeable"
+payment_asset: "USDC"
+payment_network: "Base"
+category: "web-search"
+capabilities:
+  - web-search
+input_schema:
+  type: object
+  properties:
+    q:
+      type: string
+  required:
+    - q
+  queryParams:
+    q: "bitcoin"
+fallback_for:
+  - target: exa
+    capability: web-search
+    priority: 20
+  - target: parallel
+    capability: web-search
+    priority: 10

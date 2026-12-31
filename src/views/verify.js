@@ -135,13 +135,17 @@ export function verifyPage() {
         <pre>curl -X POST https://402index.io/api/v1/services/bulk-delete \\
   -H 'Content-Type: application/json' \\
   -d '{
-  "ids": [101, 102, 103],
+  "service_ids": [
+    "550e8400-e29b-41d4-a716-446655440000",
+    "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+  ],
   "domain": "api.example.com",
   "verification_token": "a1b2c3d4e5f6..."
 }'</pre>
         <p>
-          Bulk delete returns which IDs were deleted, which were skipped (wrong domain, not found),
-          and reasons for each skip.
+          Pass your service UUID strings in <code>service_ids</code> (<code>ids</code> is also accepted as an alias;
+          <code>service_ids</code> takes precedence if both are sent). Bulk delete returns which IDs were deleted,
+          which were skipped (wrong domain, not found), and reasons for each skip.
         </p>
 
         <h2>7. Revoke access</h2>

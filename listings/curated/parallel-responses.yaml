@@ -1,0 +1,30 @@
+slug: parallel-responses
+name: Parallel Cited Web Responses
+description: Answer natural-language research questions with live web citations over Parallel MPP.
+url: https://parallelmpp.dev/api/responses
+protocol: MPP
+http_method: POST
+provider: Parallel
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: web-search
+capabilities:
+  - web-search
+probe_body: "{\"input\":\"what is bitcoin\"}"
+input_schema:
+  type: object
+  properties:
+    input:
+      type: string
+  required:
+    - input
+fallback_for:
+  - target: serper-mpp-search
+    capability: web-search
+    priority: 30
+  - target: tako-search
+    capability: web-search
+    priority: 30

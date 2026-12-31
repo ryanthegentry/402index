@@ -1,0 +1,32 @@
+slug: apify
+name: "Apify Actors"
+description: "Run hosted web scraping and browser extraction actors on demand via MPP."
+url: "https://agi.apify.com/v2/acts"
+protocol: "MPP"
+http_method: "POST"
+provider: "Apify"
+supply_tier: "tier1_curated"
+resale_tier: "open_mpp"
+probe_status: "probeable"
+payment_asset: "USDC"
+payment_network: "Tempo"
+category: "web-scraping"
+capabilities:
+  - web-scraping
+probe_body: '{"actorId":"apify/web-scraper"}'
+input_schema:
+  type: object
+  properties:
+    actorId:
+      type: string
+    input:
+      type: object
+  required:
+    - actorId
+fallback_for:
+  - target: firecrawl
+    capability: web-scraping
+    priority: 10
+  - target: lightning-enable-extract
+    capability: web-scraping
+    priority: 20

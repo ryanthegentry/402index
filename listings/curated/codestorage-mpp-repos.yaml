@@ -1,0 +1,25 @@
+slug: codestorage-mpp-repos
+name: Tempo Code Storage Git Repos (MPP)
+description: Provision hosted Git repositories scoped to an agent wallet namespace over Tempo MPP.
+url: https://codestorage.mpp.tempo.xyz/repos
+protocol: MPP
+http_method: POST
+provider: Tempo Code Storage
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 1
+payment_asset: OUSD
+payment_network: Tempo
+category: utilities
+capabilities:
+  - utilities
+  - code-sandbox
+probe_body: "{\"id\":\"demo-repo\"}"
+input_schema:
+  type: object
+  properties:
+    id:
+      type: string
+  required:
+    - id

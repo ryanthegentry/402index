@@ -1,0 +1,33 @@
+slug: openai-mpp-responses
+name: OpenAI Responses API (MPP)
+description: OpenAI Responses API for agentic multi-turn reasoning and tool use paid per session over Tempo MPP.
+url: https://openai.mpp.tempo.xyz/v1/responses
+protocol: MPP
+http_method: POST
+provider: OpenAI
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"gpt-4o-mini\",\"input\":\"hi\",\"max_output_tokens\":16}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    input:
+      type: string
+    max_output_tokens:
+      type: integer
+  required:
+    - model
+    - input
+    - max_output_tokens
+fallback_for:
+  - target: anthropic-mpp-chat
+    capability: ai-inference
+    priority: 10

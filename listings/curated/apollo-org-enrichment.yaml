@@ -1,0 +1,36 @@
+slug: apollo-org-enrichment
+name: Apollo Organization Enrichment (MPP)
+description: Enrich company firmographics, headcount, funding, and technology stack by domain via Apollo over Locus MPP.
+url: https://apollo.mpp.paywithlocus.com/apollo/org-enrichment
+protocol: MPP
+http_method: POST
+provider: Apollo
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.038
+payment_asset: USDC
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+probe_body: "{\"domain\":\"example.com\"}"
+input_schema:
+  type: object
+  properties:
+    domain:
+      type: string
+    name:
+      type: string
+    linkedin_url:
+      type: string
+fallback_for:
+  - target: rox-enrich-company
+    capability: enrichment
+    priority: 30
+  - target: diffbot-kg-enhance
+    capability: enrichment
+    priority: 20
+  - target: builtwith-domain
+    capability: enrichment
+    priority: 10

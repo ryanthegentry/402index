@@ -1,0 +1,29 @@
+slug: ipinfo-lite
+name: IPinfo IP Geolocation & ASN (MPP)
+description: Look up country, continent, ASN name, and domain metadata for any IPv4 or IPv6 address over Locus MPP.
+url: https://ipinfo.mpp.paywithlocus.com/ipinfo/ip-lite
+protocol: MPP
+http_method: POST
+provider: IPinfo
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.001
+payment_asset: USDC
+payment_network: Tempo
+category: weather-geo
+capabilities:
+  - weather-geo
+  - domain-intel
+probe_body: "{\"ip\":\"8.8.8.8\"}"
+input_schema:
+  type: object
+  properties:
+    ip:
+      type: string
+  required:
+    - ip
+fallback_for:
+  - target: virustotal-ip
+    capability: domain-intel
+    priority: 10

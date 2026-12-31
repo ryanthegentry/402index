@@ -264,11 +264,14 @@ describe('health checker service filter (regression guard)', () => {
         consecutive_latency_spikes INTEGER DEFAULT 0,
         registered_at TEXT NOT NULL DEFAULT (datetime('now')),
         x402_payment_valid INTEGER,
+        x402_facilitator_reachable INTEGER,
+        x402_asset_known INTEGER,
         status TEXT DEFAULT 'active',
         provider_deleted INTEGER DEFAULT 0,
         probe_status TEXT DEFAULT 'probeable',
         source TEXT DEFAULT 'test',
         domain_verified INTEGER DEFAULT 0,
+        supply_tier TEXT,
         last_checked TEXT
       )
     `)
@@ -396,5 +399,12 @@ describe('formatProbeSteps — POST method display', () => {
     const request = Buffer.from(JSON.stringify(payload)).toString('base64url')
     const step = formatProbeSteps.mppValidation(true, { method: 'tempo', intent: 'charge', request })
     assert.ok(step.message.includes('$0.2000'), 'should decode and format price')
+  })
+
+  it('formats Stripe MPP USD price using 2 decimals when methodDetails.decimals is omitted', () => {
+    const payload = { amount: '100', currency: 'usd' }
+    const request = Buffer.from(JSON.stringify(payload)).toString('base64url')
+    const step = formatProbeSteps.mppValidation(true, { method: 'stripe', intent: 'charge', request })
+    assert.ok(step.message.includes('$1.0000'), `expected $1.0000, got: ${step.message}`)
   })
 })

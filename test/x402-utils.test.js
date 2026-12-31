@@ -13,6 +13,10 @@ import {
   isLightningEntry,
   isNanoEntry,
   isValidNanoAddress,
+  isXrplEntry,
+  isValidXrplAddress,
+  isCardanoEntry,
+  isValidCardanoAddress,
   extractFacilitatorUrl,
 } from '../src/services/x402-utils.js'
 
@@ -836,5 +840,264 @@ describe('isNanoEntry / isValidNanoAddress', () => {
     assert.equal(isValidNanoAddress(null), false)
     assert.equal(isValidNanoAddress(12345), false)
     assert.equal(isValidNanoAddress(''), false)
+  })
+})
+
+// ─── validatePaymentRequirements — XRPL entries ─────────────────────────────
+
+describe('validatePaymentRequirements — XRPL entries', () => {
+  const XRPL_PAY_TO = 'rPHoEiC7muKnc6AcyLw2xCLysethtVfdcM'
+  const RLUSD_HEX = '524C555344000000000000000000000000000000'
+  const RLUSD_ISSUER = 'rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De'
+  const USDC_HEX = '5553444300000000000000000000000000000000'
+  const USDC_ISSUER = 'rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE'
+
+  const xrpNativeEntry = {
+    scheme: 'exact',
+    network: 'xrpl:0',
+    asset: 'XRP',
+    amount: '6250',
+    payTo: XRPL_PAY_TO,
+    maxTimeoutSeconds: 300,
+  }
+
+  const rlusdEntry = {
+    scheme: 'exact',
+    network: 'xrpl:0',
+    asset: RLUSD_HEX,
+    amount: '0.005',
+    payTo: XRPL_PAY_TO,
+    maxTimeoutSeconds: 300,
+    extra: { issuer: RLUSD_ISSUER, name: 'RLUSD' },
+  }
+
+  const usdcEntry = {
+    scheme: 'exact',
+    network: 'xrpl:0',
+    asset: USDC_HEX,
+    amount: '0.005',
+    payTo: XRPL_PAY_TO,
+    maxTimeoutSeconds: 300,
+    extra: { issuer: USDC_ISSUER, name: 'USDC' },
+  }
+
+  it('accepts native XRP on xrpl:0 and sets assetKnown + assetChain XRPL', () => {
+    const result = validatePaymentRequirements([xrpNativeEntry])
+    assert.equal(result.valid, true)
+    assert.equal(result.assetKnown, true)
+    assert.equal(result.entries[0].valid, true)
+    assert.equal(result.entries[0].payToValid, true)
+    assert.equal(result.entries[0].assetValid, true)
+    assert.equal(result.entries[0].assetKnown, true)
+    assert.equal(result.entries[0].assetChain, 'XRPL')
+    assert.equal(result.entries[0].hasNetwork, true)
+    assert.equal(result.entries[0].hasAmount, true)
+    assert.deepEqual(isKnownNativeAsset('XRP'), { known: true, chain: 'XRPL' })
+  })
+
+  it('accepts multi-entry XRPL payload (XRP + RLUSD + USDC) with verified issuers', () => {
+    const result = validatePaymentRequirements([xrpNativeEntry, rlusdEntry, usdcEntry])
+    assert.equal(result.valid, true)
+    assert.equal(result.assetKnown, true)
+    assert.equal(result.entries.length, 3)
+    for (const entry of result.entries) {
+      assert.equal(entry.valid, true)
+      assert.equal(entry.assetKnown, true)
+      assert.equal(entry.assetChain, 'XRPL')
+    }
+  })
+
+  it('accepts arbitrary valid 3-char and 40-hex XRPL IOUs with valid issuer (assetKnown=false)', () => {
+    const stdIou = { ...rlusdEntry, asset: 'EUR', extra: { issuer: XRPL_PAY_TO } }
+    const hexIou = { ...rlusdEntry, asset: '4555524F00000000000000000000000000000000', extra: { issuer: XRPL_PAY_TO } }
+    const res = validatePaymentRequirements([stdIou, hexIou])
+    assert.equal(res.valid, true)
+    assert.equal(res.assetKnown, false)
+    assert.equal(res.entries[0].valid, true)
+    assert.equal(res.entries[1].valid, true)
+  })
+
+  it('rejects XRPL IOU missing or invalid extra.issuer', () => {
+    const noIssuer = { ...rlusdEntry, extra: { name: 'RLUSD' } }
+    const badIssuer = { ...rlusdEntry, extra: { issuer: '0x1234567890abcdef1234567890abcdef12345678' } }
+    const zeroPrefixHex = { ...rlusdEntry, asset: '004C555344000000000000000000000000000000' }
+    for (const entry of [noIssuer, badIssuer, zeroPrefixHex]) {
+      const result = validatePaymentRequirements([entry])
+      assert.equal(result.valid, false)
+      assert.equal(result.entries[0].assetValid, false)
+    }
+  })
+
+  it('rejects non-mainnet XRPL network or XRP on wrong/missing network', () => {
+    for (const network of ['xrpl:1', 'xrpl:2', 'eip155:8453', undefined]) {
+      const result = validatePaymentRequirements([{ ...xrpNativeEntry, network }])
+      assert.equal(result.valid, false, `network=${network}`)
+    }
+  })
+
+  it('rejects malformed XRPL payTo addresses', () => {
+    for (const payTo of [
+      '0x1234567890abcdef1234567890abcdef12345678',
+      'XPHoEiC7muKnc6AcyLw2xCLysethtVfdcM', // does not start with r
+      'rShort12345', // too short
+      'r0HoEiC7muKnc6AcyLw2xCLysethtVfdcM', // '0' not in base58
+      'rOHoEiC7muKnc6AcyLw2xCLysethtVfdcM', // 'O' not in base58
+    ]) {
+      const result = validatePaymentRequirements([{ ...xrpNativeEntry, payTo }])
+      assert.equal(result.valid, false, payTo)
+      assert.equal(result.entries[0].payToValid, false, payTo)
+    }
+  })
+
+  it('rejects XRPL entry with no amount', () => {
+    const { amount, ...noAmount } = xrpNativeEntry
+    const result = validatePaymentRequirements([noAmount])
+    assert.equal(result.valid, false)
+    assert.equal(result.entries[0].hasAmount, false)
+  })
+})
+
+describe('isXrplEntry / isValidXrplAddress', () => {
+  it('matches xrpl: networks and XRP asset', () => {
+    assert.equal(isXrplEntry({ network: 'xrpl:0', asset: 'XRP' }), true)
+    assert.equal(isXrplEntry({ network: 'xrpl:0', asset: '524C555344000000000000000000000000000000' }), true)
+    assert.equal(isXrplEntry({ asset: 'xrp' }), true)
+    assert.equal(isXrplEntry({ network: 'eip155:8453', asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' }), false)
+    assert.equal(isXrplEntry(null), false)
+  })
+
+  it('validates classic r-addresses and rejects non-strings', () => {
+    assert.equal(isValidXrplAddress('rPHoEiC7muKnc6AcyLw2xCLysethtVfdcM'), true)
+    assert.equal(isValidXrplAddress(null), false)
+    assert.equal(isValidXrplAddress(123), false)
+    assert.equal(isValidXrplAddress(''), false)
+  })
+})
+
+// ─── validatePaymentRequirements — Cardano entries ──────────────────────────
+
+describe('validatePaymentRequirements — Cardano entries', () => {
+  const CARDANO_PAY_TO = 'addr1qy384tgja4s8fd63a27xwz8659w4m2pumpnjxt9apcctwzarm0t749upxqxxg9rg79679g4k8h728yty3mrqyq7p6tdsxar0eq'
+  const USDM_ASSET = 'c48cbb3d5e57ed56e276bc45f99ab39abe94e6cd7ac39fb402da47ad.0014df105553444d'
+  const USDCX_ASSET = '1f3aec8bfe7ea4fe14c5f121e2a92e301afe414147860d557cac7e34.5553444378'
+
+  const lovelaceEntry = {
+    scheme: 'exact',
+    network: 'cardano:mainnet',
+    asset: 'lovelace',
+    amount: '1200000',
+    payTo: CARDANO_PAY_TO,
+    maxTimeoutSeconds: 300,
+  }
+
+  const usdmEntry = {
+    scheme: 'exact',
+    network: 'cardano:mainnet',
+    asset: USDM_ASSET,
+    amount: '10000',
+    payTo: CARDANO_PAY_TO,
+    maxTimeoutSeconds: 300,
+    extra: { name: 'USDM' },
+  }
+
+  const usdcxEntry = {
+    scheme: 'exact',
+    network: 'cardano:mainnet',
+    asset: USDCX_ASSET,
+    amount: '10000',
+    payTo: CARDANO_PAY_TO,
+    maxTimeoutSeconds: 300,
+    extra: { name: 'USDCx' },
+  }
+
+  it('accepts native lovelace and ADA on cardano:mainnet with assetKnown=true', () => {
+    for (const asset of ['lovelace', 'ADA']) {
+      const result = validatePaymentRequirements([{ ...lovelaceEntry, asset }])
+      assert.equal(result.valid, true, asset)
+      assert.equal(result.assetKnown, true, asset)
+      assert.equal(result.entries[0].assetChain, 'Cardano', asset)
+    }
+    assert.deepEqual(isKnownNativeAsset('lovelace'), { known: true, chain: 'Cardano' })
+    assert.deepEqual(isKnownNativeAsset('ADA'), { known: true, chain: 'Cardano' })
+  })
+
+  it('accepts multi-entry Cardano payload (lovelace + USDM + USDCx)', () => {
+    const result = validatePaymentRequirements([lovelaceEntry, usdmEntry, usdcxEntry])
+    assert.equal(result.valid, true)
+    assert.equal(result.assetKnown, true)
+    assert.equal(result.entries.length, 3)
+    for (const entry of result.entries) {
+      assert.equal(entry.valid, true)
+      assert.equal(entry.assetKnown, true)
+      assert.equal(entry.assetChain, 'Cardano')
+    }
+  })
+
+  it('accepts arbitrary valid Cardano policyId.assetNameHex and bare policyId (assetKnown=false)', () => {
+    const policy = 'a'.repeat(56)
+    const res = validatePaymentRequirements([
+      { ...lovelaceEntry, asset: `${policy}.544f4b454e` },
+      { ...lovelaceEntry, asset: policy },
+    ])
+    assert.equal(res.valid, true)
+    assert.equal(res.assetKnown, false)
+    assert.equal(res.entries[0].valid, true)
+    assert.equal(res.entries[1].valid, true)
+  })
+
+  it('rejects malformed Cardano assets', () => {
+    const policy = 'a'.repeat(56)
+    for (const asset of [
+      'USDC',
+      'a'.repeat(55), // policyId too short
+      `${policy}.abc`, // odd-length hex asset name
+      `${policy}.${'aa'.repeat(33)}`, // >32 bytes asset name
+      `${policy}.zzzz`, // non-hex
+    ]) {
+      const result = validatePaymentRequirements([{ ...lovelaceEntry, asset }])
+      assert.equal(result.valid, false, asset)
+      assert.equal(result.entries[0].assetValid, false, asset)
+    }
+  })
+
+  it('rejects Cardano testnet/wrong/missing networks and malformed addresses', () => {
+    for (const network of ['cardano:preprod', 'cardano:preview', 'eip155:8453', undefined]) {
+      const result = validatePaymentRequirements([{ ...lovelaceEntry, network }])
+      assert.equal(result.valid, false, `network=${network}`)
+    }
+    for (const payTo of [
+      'addr_test1qy384tgja4s8fd63a27xwz8659w4m2pumpnjxt9apcctwzarm0t749upxqxxg9rg79679g4k8h728yty3mrqyq7p6tdsxar0eq',
+      '0x1234567890abcdef1234567890abcdef12345678',
+      'addr1short',
+      CARDANO_PAY_TO.toUpperCase(),
+      CARDANO_PAY_TO.slice(0, -1) + 'b', // 'b' not in bech32 charset
+    ]) {
+      const result = validatePaymentRequirements([{ ...lovelaceEntry, payTo }])
+      assert.equal(result.valid, false, payTo)
+      assert.equal(result.entries[0].payToValid, false, payTo)
+    }
+  })
+
+  it('rejects Cardano entry with no amount', () => {
+    const { amount, ...noAmount } = lovelaceEntry
+    const result = validatePaymentRequirements([noAmount])
+    assert.equal(result.valid, false)
+    assert.equal(result.entries[0].hasAmount, false)
+  })
+})
+
+describe('isCardanoEntry / isValidCardanoAddress', () => {
+  it('matches cardano: networks and lovelace/ADA assets', () => {
+    assert.equal(isCardanoEntry({ network: 'cardano:mainnet', asset: 'lovelace' }), true)
+    assert.equal(isCardanoEntry({ asset: 'ADA' }), true)
+    assert.equal(isCardanoEntry({ network: 'eip155:8453', asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' }), false)
+    assert.equal(isCardanoEntry(null), false)
+  })
+
+  it('validates mainnet Shelley addr1 addresses and rejects non-strings', () => {
+    assert.equal(isValidCardanoAddress('addr1qy384tgja4s8fd63a27xwz8659w4m2pumpnjxt9apcctwzarm0t749upxqxxg9rg79679g4k8h728yty3mrqyq7p6tdsxar0eq'), true)
+    assert.equal(isValidCardanoAddress(null), false)
+    assert.equal(isValidCardanoAddress(42), false)
+    assert.equal(isValidCardanoAddress(''), false)
   })
 })

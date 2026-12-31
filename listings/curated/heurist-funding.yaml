@@ -1,0 +1,30 @@
+slug: heurist-funding
+name: Heurist Perpetual Funding Rates
+description: Perpetual futures funding rates, annualized APR, and open interest analytics via Heurist Mesh x402.
+url: https://mesh.heurist.xyz/x402/agents/FundingRateAgent/get_all_funding_rates
+protocol: x402
+http_method: POST
+provider: Heurist
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.001
+payment_asset: USDC
+payment_network: Base
+category: finance-pricing
+capabilities:
+  - finance-pricing
+probe_body: "{}"
+input_schema:
+  type: object
+  properties: {}
+fallback_for:
+  - target: coingecko-simple-price
+    capability: finance-pricing
+    priority: 40
+  - target: messari-assets-timeseries
+    capability: finance-pricing
+    priority: 30
+  - target: satspipe-funding-rates
+    capability: finance-pricing
+    priority: 10

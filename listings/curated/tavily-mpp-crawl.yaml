@@ -1,0 +1,42 @@
+slug: tavily-mpp-crawl
+name: Tavily Web Crawl (MPP)
+description: Multi-page site crawling and structured markdown content extraction via Tavily over Locus MPP.
+url: https://tavily.mpp.paywithlocus.com/tavily/crawl
+protocol: MPP
+http_method: POST
+provider: Tavily
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: web-scraping
+capabilities:
+  - web-scraping
+probe_body: "{\"url\":\"https://example.com\",\"limit\":1}"
+input_schema:
+  type: object
+  properties:
+    url:
+      type: string
+    max_depth:
+      type: integer
+    limit:
+      type: integer
+    instructions:
+      type: string
+  required:
+    - url
+fallback_for:
+  - target: firecrawl
+    capability: web-scraping
+    priority: 50
+  - target: apify
+    capability: web-scraping
+    priority: 50
+  - target: exa-contents
+    capability: web-scraping
+    priority: 40
+  - target: diffbot-article
+    capability: web-scraping
+    priority: 10

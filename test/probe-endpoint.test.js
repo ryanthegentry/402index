@@ -171,6 +171,72 @@ describe('probeEndpoint — core fetch', () => {
     assert.equal(capturedOpts.body, '{"test":1}')
   })
 
+  it('sends PUT with Content-Type and body directly without HEAD/GET fallback', async () => {
+    const calls = []
+    globalThis.fetch = async (_url, opts) => {
+      calls.push({ method: opts?.method, headers: opts?.headers, body: opts?.body })
+      return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH }, '{"put":true}')
+    }
+
+    const result = await probeEndpoint('https://example.com/api', { method: 'PUT', body: '{"a":1}' })
+    assert.equal(calls.length, 1, 'PUT must not attempt HEAD or GET fallback')
+    assert.equal(calls[0].method, 'PUT')
+    assert.equal(calls[0].headers['Content-Type'], 'application/json')
+    assert.equal(calls[0].headers['Idempotency-Key'], undefined)
+    assert.equal(calls[0].body, '{"a":1}')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.methodUsed, 'PUT')
+    assert.equal(result.responseBody, '{"put":true}')
+    assert.equal(result.detection[0]?.protocol, 'MPP')
+    assert.equal(result.detection[0]?.valid, true)
+  })
+
+  it('sends DELETE directly without HEAD/GET fallback and normalizes lowercase methods', async () => {
+    const calls = []
+    globalThis.fetch = async (_url, opts) => {
+      calls.push({ method: opts?.method, headers: opts?.headers, body: opts?.body })
+      return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
+    }
+
+    const delRes = await probeEndpoint('https://example.com/api/item', { method: 'DELETE' })
+    assert.equal(calls.length, 1, 'DELETE must not attempt HEAD or GET fallback')
+    assert.equal(calls[0].method, 'DELETE')
+    assert.equal(calls[0].headers['Content-Type'], undefined)
+    assert.equal(calls[0].headers['Idempotency-Key'], undefined)
+    assert.equal(calls[0].body, undefined)
+    assert.equal(delRes.httpStatus, 402)
+    assert.equal(delRes.methodUsed, 'DELETE')
+
+    const lowerPutRes = await probeEndpoint('https://example.com/api/item', { method: 'put', body: '{"ok":true}' })
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].method, 'PUT')
+    assert.equal(calls[1].headers['Content-Type'], 'application/json')
+    assert.equal(calls[1].body, '{"ok":true}')
+    assert.equal(lowerPutRes.methodUsed, 'PUT')
+  })
+
+  it('sends a fresh Idempotency-Key on every POST probe and omits it on GET/HEAD', async () => {
+    const seen = []
+    globalThis.fetch = async (_url, opts) => {
+      seen.push({ method: opts?.method, key: opts?.headers?.['Idempotency-Key'] })
+      return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
+    }
+
+    await probeEndpoint('https://example.com/api', { method: 'GET' })
+    await probeEndpoint('https://example.com/api', { method: 'POST', body: '{}' })
+    await probeEndpoint('https://example.com/api', { method: 'POST', body: '{}' })
+
+    const headOrGet = seen.filter(s => s.method !== 'POST')
+    const posts = seen.filter(s => s.method === 'POST')
+    assert.ok(headOrGet.length >= 1)
+    for (const req of headOrGet) assert.equal(req.key, undefined)
+    assert.equal(posts.length, 2)
+    for (const req of posts) {
+      assert.match(req.key, /^[a-zA-Z0-9_-]{24,100}$/)
+    }
+    assert.notEqual(posts[0].key, posts[1].key, 'each POST probe must send a fresh Idempotency-Key')
+  })
+
   it('uses 8s timeout by default', async () => {
     let capturedSignal
     globalThis.fetch = async (url, opts) => {
@@ -244,6 +310,40 @@ describe('probeEndpoint — core fetch', () => {
 
     await probeEndpoint('https://example.com/api')
     assert.equal(capturedHeaders['ngrok-skip-browser-warning'], 'true')
+  })
+
+  it('treats HTTP 402 with x-vercel-error as a hosting error instead of a live paywall', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'x-vercel-error': 'DEPLOYMENT_DISABLED',
+    })
+
+    const result = await probeEndpoint('https://disabled.vercel.app/api')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+    assert.equal(result.detection.length, 0)
+  })
+
+  it('treats POST HTTP 402 with x-vercel-error as a hosting error', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'x-vercel-error': 'DEPLOYMENT_DISABLED',
+    })
+
+    const result = await probeEndpoint('https://disabled.vercel.app/api', { method: 'POST' })
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)')
+    assert.equal(result.detection.length, 0)
+  })
+
+  it('does not flag a normal 402 x402 response without x-vercel-error', async () => {
+    globalThis.fetch = async () => mockResponse(402, {
+      'payment-required': VALID_X402_HEADER,
+    })
+
+    const result = await probeEndpoint('https://live.vercel.app/api')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.errorMessage, null)
+    assert.equal(result.detection[0].protocol, 'x402')
+    assert.equal(result.detection[0].valid, true)
   })
 })
 

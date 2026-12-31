@@ -1,0 +1,11 @@
+node_modules/
+data/
+dist/
+demo/
+test/
+.env
+.env.*
+*.db
+*.db-*
+.git/
+.DS_Store

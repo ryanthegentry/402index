@@ -1,0 +1,37 @@
+slug: builtwith-domain
+name: BuiltWith Domain Technology Lookup (MPP)
+description: Detect web frameworks, analytics, CDN, hosting, and SaaS technologies installed on any domain via BuiltWith over Locus MPP.
+url: https://builtwith.mpp.paywithlocus.com/builtwith/domain
+protocol: MPP
+http_method: POST
+provider: BuiltWith
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.055
+payment_asset: USDC
+payment_network: Tempo
+category: domain-intel
+capabilities:
+  - domain-intel
+  - enrichment
+probe_body: "{\"LOOKUP\":\"example.com\"}"
+input_schema:
+  type: object
+  properties:
+    LOOKUP:
+      type: string
+    LIVEONLY:
+      type: string
+  required:
+    - LOOKUP
+fallback_for:
+  - target: rox-enrich-company
+    capability: enrichment
+    priority: 50
+  - target: apollo-org-enrichment
+    capability: enrichment
+    priority: 20
+  - target: virustotal-domain
+    capability: domain-intel
+    priority: 10

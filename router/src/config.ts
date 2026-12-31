@@ -1,4 +1,62 @@
+import { getAddress as checksumAddress } from 'viem';
 import { join } from 'node:path';
+import {
+  DEFAULT_BACKUP_INTERVAL_MS,
+  DEFAULT_CHECK_INTERVAL_MS,
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  DEFAULT_INITIAL_DELAY_MS,
+  DEFAULT_RETRY_BACKOFF_MS,
+  DEFAULT_VERIFY_INTERVAL_MS,
+  REQUIRED_BACKUP_ENV,
+  parsePositiveIntMs
+} from './backup.js';
+import { parseEd25519PrivateKey } from './receipts.js';
+import {
+  DEFAULT_SPREAD_BPS,
+  DEFAULT_ZERO_COGS_FEE_MICROS,
+  MAX_SPREAD_BPS,
+  MAX_ZERO_COGS_FEE_MICROS
+} from './billing/pricing.js';
+import {
+  assertStripeBootSafety,
+  DEFAULT_STRIPE_OVERAGE_METER_EVENT_NAME,
+  isLiveStripeKey
+} from './billing/stripe-plans.js';
+import { assertX402TopupBootSafety } from './routes/x402-topup.js';
+import { usdToMicros } from './spend-caps.js';
+
+export { assertStripeBootSafety, assertX402TopupBootSafety, isLiveStripeKey };
+
+export interface BackupConfig {
+  enabled: boolean;
+  configured: boolean;
+  missingEnv: string[];
+  repository: string;
+  password: string;
+  awsAccessKeyId: string;
+  awsSecretAccessKey: string;
+  awsDefaultRegion: string;
+  awsRegion: string;
+  awsSessionToken: string;
+  sslCertFile: string;
+  sslCertDir: string;
+  initialDelayMs: number;
+  checkIntervalMs: number;
+  backupIntervalMs: number;
+  verifyIntervalMs: number;
+  retryBackoffMs: number;
+  commandTimeoutMs: number;
+  pathEnv: string;
+}
+
+export interface PrivyConfig {
+  appId: string;
+  appSecret: string;
+  authorizationKey: string;
+  baseWalletId: string;
+  tempoWalletId: string;
+  timeoutMs: number;
+}
 
 export interface RouterConfig {
   port: number;
@@ -33,8 +91,223 @@ export interface RouterConfig {
   // public base URL of this deployment (setup redirects + mcp add snippet);
   // empty falls back to the requesting host
   publicUrl: string;
+  // public base URL of the developer console on 402index (default https://402index.io)
+  consolePublicUrl: string;
   // Host-header allow-list for /mcp; empty allows any host
   allowedHosts: string[];
+  // Operator bearer secret for /admin/* endpoints; empty or whitespace-only fails closed (503)
+  adminSecret: string;
+  // Shared bearer secret for /internal/outcomes; empty or whitespace-only fails closed (503)
+  internalSecret: string;
+  // Base URL for the 402index API (default https://402index.io/api/v1)
+  indexApiBase: string;
+  // Optional Redis URL for multi-replica SpendCapStore (default '' -> SQLite)
+  redisUrl: string;
+  // Rolling-24h per-principal refund-abuse count cap (default 10)
+  maxDailyRefundCount: number;
+  // Rolling-24h per-principal refund-abuse USD cap (default 25, max 2000)
+  maxDailyRefundUsd: number;
+  // Spend reservation TTL in milliseconds (default 300_000, max 86_400_000)
+  reservationTtlMs: number;
+  // Bilateral Ed25519-signed Merkle delivery receipts (default false when both env vars unset)
+  receiptsEnabled: boolean;
+  // Ed25519 PKCS8 private key (PEM, \n-escaped PEM, or base64 DER) for signing receipt STHs
+  receiptSigningKey: string;
+  // Automated restic backup + weekly verify configuration
+  backup: BackupConfig;
+  // Optional Privy server-wallet signer configuration (Base + Tempo)
+  privy: PrivyConfig;
+  // Tempo Mainnet JSON-RPC endpoint (default https://rpc.tempo.xyz)
+  tempoRpcUrl: string;
+  // Opt-in Track 2 commercial wholesale vendor keys loaded from VENDOR_KEY_[A-Z0-9_]+
+  vendorKeys: Record<string, string>;
+  // Reseller spread in basis points (default 500 = 5%, range 0..10000)
+  spreadBps: number;
+  // Default zero-COGS fee in micro-USD (default 2000 = $0.002, range 1..1000000)
+  zeroCogsFeeMicros: number;
+  // Opt-in flag enabling live Stripe billing & live SetupIntent verification (default false)
+  stripeLiveBillingEnabled: boolean;
+  // Explicit fintech counsel sign-off required alongside STRIPE_LIVE_BILLING_ENABLED=true for live Stripe keys
+  fintechCounselSignedOff: boolean;
+  // Non-production test-mode Stripe billing flag (default false; forbidden in NODE_ENV=production or with live keys)
+  stripeTestBillingEnabled: boolean;
+  // Stripe webhook endpoint signing secret (trimmed; empty fails closed 503)
+  stripeWebhookSecret: string;
+  // Optional Stripe Price IDs for monthly plans and metered overages
+  stripePriceStarter: string;
+  stripePriceBuilder: string;
+  stripePriceScale: string;
+  stripePriceOverage: string;
+  // Stripe Billing Meter event name for micro-USD overage reporting
+  stripeOverageMeterEventName: string;
+  // Opt-in retry interval (ms) for failed overage meter events; 0 disables background timer
+  stripeOverageRetryIntervalMs: number;
+  // Global UTC-day paid-trial COGS circuit breaker cap in USD (default 25, range 0..50)
+  trialDailyCogsCapUsd: number;
+  // Integer micro-USD equivalent of trialDailyCogsCapUsd
+  trialDailyCogsCapMicros: number;
+  // Feature-flagged closed-loop Base USDC x402 top-up endpoint (default false)
+  x402TopupEnabled: boolean;
+  // Destination EVM address receiving Base USDC top-up payments (checksummed when enabled)
+  x402TopupPayTo: string;
+  // x402 facilitator base URL (trailing slashes stripped)
+  x402FacilitatorUrl: string;
+  // Optional Bearer API key for authenticating to the x402 facilitator
+  x402FacilitatorApiKey: string;
+}
+
+const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
+
+const DEFAULT_INDEX_API_BASE = 'https://402index.io/api/v1';
+export const DEFAULT_CONSOLE_PUBLIC_URL = 'https://402index.io';
+export const DEFAULT_TEMPO_RPC_URL = 'https://rpc.tempo.xyz';
+const DEFAULT_MAX_DAILY_REFUND_COUNT = 10;
+const DEFAULT_MAX_DAILY_REFUND_USD = 25;
+const DEFAULT_RESERVATION_TTL_MS = 300_000;
+const MAX_DAILY_REFUND_USD_CEILING = 2000;
+const MAX_RESERVATION_TTL_MS = 86_400_000;
+export const DEFAULT_PRIVY_SIGNER_TIMEOUT_MS = 20_000;
+export const MAX_PRIVY_SIGNER_TIMEOUT_MS = 120_000;
+export const DEFAULT_TRIAL_DAILY_COGS_CAP_USD = 25;
+export const MAX_TRIAL_DAILY_COGS_CAP_USD = 50;
+
+function parseStrictBooleanFlag(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: boolean
+): boolean {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed === '') return defaultValue;
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  throw new Error(`${envName} must be "true" or "false"`);
+}
+
+function parseTrialDailyCogsCapUsd(raw: string | undefined): number {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed === '') return DEFAULT_TRIAL_DAILY_COGS_CAP_USD;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > MAX_TRIAL_DAILY_COGS_CAP_USD) {
+    throw new Error(
+      `TRIAL_DAILY_COGS_CAP_USD must be a finite number between 0 and ${MAX_TRIAL_DAILY_COGS_CAP_USD}`
+    );
+  }
+  return n;
+}
+
+function parseRedisUrl(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('REDIS_URL must be a valid redis:// or rediss:// URL with a non-empty hostname');
+  }
+  if ((parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') || parsed.hostname.length === 0) {
+    throw new Error('REDIS_URL must be a valid redis:// or rediss:// URL with a non-empty hostname');
+  }
+  return trimmed;
+}
+
+function parseStrictIntRange(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: number,
+  minValue: number,
+  maxValue: number
+): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${envName} must be an integer between ${minValue} and ${maxValue}`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < minValue || n > maxValue) {
+    throw new Error(`${envName} must be an integer between ${minValue} and ${maxValue}`);
+  }
+  return n;
+}
+
+function parseStrictPositiveInt(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: number,
+  maxValue?: number
+): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${envName} must be a positive integer`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n <= 0 || (maxValue !== undefined && n > maxValue)) {
+    throw new Error(
+      maxValue !== undefined
+        ? `${envName} must be a positive integer <= ${maxValue}`
+        : `${envName} must be a positive integer`
+    );
+  }
+  return n;
+}
+
+function parseStrictPositiveUsd(
+  raw: string | undefined,
+  envName: string,
+  defaultValue: number,
+  maxValue: number
+): number {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n <= 0 || n > maxValue) {
+    throw new Error(`${envName} must be a positive finite number <= ${maxValue}`);
+  }
+  return n;
+}
+
+function parseHttpUrl(raw: string | undefined, envName: string, defaultValue: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return defaultValue;
+  const cleaned = trimmed.replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`${envName} must be a valid http(s) URL (got "${trimmed}")`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${envName} must use http: or https: scheme (got "${parsed.protocol}")`);
+  }
+  return cleaned;
+}
+
+function parseIndexApiBase(raw: string | undefined): string {
+  return parseHttpUrl(raw, 'ROUTER_INDEX_API_BASE', DEFAULT_INDEX_API_BASE);
+}
+
+function parseTempoRpcUrl(raw: string | undefined): string {
+  return parseHttpUrl(raw, 'TEMPO_RPC_URL', DEFAULT_TEMPO_RPC_URL);
+}
+
+function parseConsolePublicUrl(raw: string | undefined): string {
+  return parseHttpUrl(raw, 'CONSOLE_PUBLIC_URL', DEFAULT_CONSOLE_PUBLIC_URL);
+}
+
+export function loadPrivyConfig(env: NodeJS.ProcessEnv = process.env): PrivyConfig {
+  return {
+    appId: (env.PRIVY_APP_ID ?? '').trim(),
+    appSecret: (env.PRIVY_APP_SECRET ?? '').trim(),
+    authorizationKey: (env.PRIVY_AUTHORIZATION_KEY ?? '').trim(),
+    baseWalletId: (env.PRIVY_BASE_WALLET_ID ?? '').trim(),
+    tempoWalletId: (env.PRIVY_TEMPO_WALLET_ID ?? '').trim(),
+    timeoutMs: parseStrictPositiveInt(
+      env.PRIVY_SIGNER_TIMEOUT_MS,
+      'PRIVY_SIGNER_TIMEOUT_MS',
+      DEFAULT_PRIVY_SIGNER_TIMEOUT_MS,
+      MAX_PRIVY_SIGNER_TIMEOUT_MS
+    )
+  };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
@@ -59,11 +332,111 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   if (settlementAdapter === 'golem-http' && (!golemHttpUrl || !golemHttpApiKey)) {
     throw new Error('SETTLEMENT_ADAPTER=golem-http requires GOLEM_HTTP_URL and GOLEM_HTTP_API_KEY');
   }
-  return {
+
+  const receiptSigningKey = (env.ROUTER_RECEIPT_SIGNING_KEY ?? '').trim();
+  const rawReceiptsEnabled = (env.ROUTER_RECEIPTS_ENABLED ?? '').trim();
+  let receiptsEnabled: boolean;
+  if (rawReceiptsEnabled === '') {
+    receiptsEnabled = receiptSigningKey.length > 0;
+  } else if (rawReceiptsEnabled === 'true') {
+    receiptsEnabled = true;
+  } else if (rawReceiptsEnabled === 'false') {
+    receiptsEnabled = false;
+  } else {
+    throw new Error('ROUTER_RECEIPTS_ENABLED must be "true" or "false"');
+  }
+  if (receiptsEnabled) {
+    if (receiptSigningKey.length > 0) {
+      parseEd25519PrivateKey(receiptSigningKey);
+    } else if (env.NODE_ENV === 'production') {
+      throw new Error(
+        'ROUTER_RECEIPT_SIGNING_KEY is required when ROUTER_RECEIPTS_ENABLED=true in production'
+      );
+    }
+  }
+  const backupEnabled = env.BACKUP_ENABLED === 'true';
+  const missingBackupEnv = REQUIRED_BACKUP_ENV.filter(
+    (key) => typeof env[key] !== 'string' || env[key]!.trim() === ''
+  );
+  const backup: BackupConfig = {
+    enabled: backupEnabled,
+    configured: backupEnabled && missingBackupEnv.length === 0,
+    missingEnv: missingBackupEnv,
+    repository: String(env.RESTIC_REPOSITORY || '').trim(),
+    password: String(env.RESTIC_PASSWORD || ''),
+    awsAccessKeyId: String(env.AWS_ACCESS_KEY_ID || '').trim(),
+    awsSecretAccessKey: String(env.AWS_SECRET_ACCESS_KEY || ''),
+    awsDefaultRegion: String(env.AWS_DEFAULT_REGION || '').trim(),
+    awsRegion: String(env.AWS_REGION || '').trim(),
+    awsSessionToken: String(env.AWS_SESSION_TOKEN || '').trim(),
+    sslCertFile: String(env.SSL_CERT_FILE || '').trim(),
+    sslCertDir: String(env.SSL_CERT_DIR || '').trim(),
+    initialDelayMs: parsePositiveIntMs(env.BACKUP_INITIAL_DELAY_MS, DEFAULT_INITIAL_DELAY_MS),
+    checkIntervalMs: parsePositiveIntMs(env.BACKUP_CHECK_INTERVAL_MS, DEFAULT_CHECK_INTERVAL_MS),
+    backupIntervalMs: parsePositiveIntMs(env.BACKUP_INTERVAL_MS, DEFAULT_BACKUP_INTERVAL_MS),
+    verifyIntervalMs: parsePositiveIntMs(env.BACKUP_VERIFY_INTERVAL_MS, DEFAULT_VERIFY_INTERVAL_MS),
+    retryBackoffMs: parsePositiveIntMs(env.BACKUP_RETRY_BACKOFF_MS, DEFAULT_RETRY_BACKOFF_MS),
+    commandTimeoutMs: parsePositiveIntMs(env.BACKUP_COMMAND_TIMEOUT_MS, DEFAULT_COMMAND_TIMEOUT_MS),
+    pathEnv: env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+  };
+
+  const privy = loadPrivyConfig(env);
+  const vendorKeys: Record<string, string> = {};
+  for (const [key, rawVal] of Object.entries(env)) {
+    if (!VENDOR_KEY_ENV_RE.test(key)) continue;
+    if (typeof rawVal !== 'string') continue;
+    const trimmed = rawVal.trim();
+    if (trimmed.length > 0) {
+      vendorKeys[key] = trimmed;
+    }
+  }
+
+  const stripeLiveBillingEnabled = parseStrictBooleanFlag(
+    env.STRIPE_LIVE_BILLING_ENABLED,
+    'STRIPE_LIVE_BILLING_ENABLED',
+    false
+  );
+  const fintechCounselSignedOff = parseStrictBooleanFlag(
+    env.FINTECH_COUNSEL_SIGNED_OFF,
+    'FINTECH_COUNSEL_SIGNED_OFF',
+    false
+  );
+  const stripeTestBillingEnabled = parseStrictBooleanFlag(
+    env.STRIPE_TEST_BILLING_ENABLED,
+    'STRIPE_TEST_BILLING_ENABLED',
+    false
+  );
+  const stripeSecretKey = (env.STRIPE_SECRET_KEY ?? '').trim();
+  const stripeWebhookSecret = (env.STRIPE_WEBHOOK_SECRET ?? '').trim();
+  const stripePriceStarter = (env.STRIPE_PRICE_STARTER ?? '').trim();
+  const stripePriceBuilder = (env.STRIPE_PRICE_BUILDER ?? '').trim();
+  const stripePriceScale = (env.STRIPE_PRICE_SCALE ?? '').trim();
+  const stripePriceOverage = (env.STRIPE_PRICE_OVERAGE ?? '').trim();
+  const stripeOverageMeterEventName =
+    (env.STRIPE_OVERAGE_METER_EVENT_NAME ?? '').trim() || DEFAULT_STRIPE_OVERAGE_METER_EVENT_NAME;
+  const stripeOverageRetryIntervalMs = parseStrictIntRange(
+    env.STRIPE_OVERAGE_RETRY_INTERVAL_MS,
+    'STRIPE_OVERAGE_RETRY_INTERVAL_MS',
+    0,
+    0,
+    86_400_000
+  );
+  const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
+  const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
+  const x402TopupEnabled = parseStrictBooleanFlag(
+    env.X402_TOPUP_ENABLED,
+    'X402_TOPUP_ENABLED',
+    false
+  );
+  const x402TopupPayToRaw = (env.X402_TOPUP_PAY_TO ?? '').trim();
+  const x402FacilitatorUrl = (env.X402_FACILITATOR_URL ?? '').trim().replace(/\/+$/, '');
+  const x402FacilitatorApiKey = (env.X402_FACILITATOR_API_KEY ?? '').trim();
+
+  const cfg: RouterConfig = {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
     dataDir: env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data'),
     stateKeyHex,
-    stripeSecretKey: env.STRIPE_SECRET_KEY || '',
+    stripeSecretKey,
     settlementAdapter,
     golemHttpUrl,
     golemHttpApiKey,
@@ -80,6 +453,70 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     principalMaxTotalSats: Number(env.ROUTER_PRINCIPAL_MAX_TOTAL_SATS || maxTotalSats),
     retryIntervalMinutes: Number(env.ROUTER_RETRY_INTERVAL_MINUTES || 0),
     publicUrl: env.ROUTER_PUBLIC_URL || '',
-    allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean)
+    consolePublicUrl: parseConsolePublicUrl(env.CONSOLE_PUBLIC_URL),
+    allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean),
+    adminSecret: env.ROUTER_ADMIN_SECRET || '',
+    internalSecret: env.ROUTER_INTERNAL_SECRET || '',
+    indexApiBase: parseIndexApiBase(env.ROUTER_INDEX_API_BASE),
+    redisUrl: parseRedisUrl(env.REDIS_URL),
+    maxDailyRefundCount: parseStrictPositiveInt(
+      env.ROUTER_MAX_DAILY_REFUND_COUNT,
+      'ROUTER_MAX_DAILY_REFUND_COUNT',
+      DEFAULT_MAX_DAILY_REFUND_COUNT
+    ),
+    maxDailyRefundUsd: parseStrictPositiveUsd(
+      env.ROUTER_MAX_DAILY_REFUND_USD,
+      'ROUTER_MAX_DAILY_REFUND_USD',
+      DEFAULT_MAX_DAILY_REFUND_USD,
+      MAX_DAILY_REFUND_USD_CEILING
+    ),
+    reservationTtlMs: parseStrictPositiveInt(
+      env.ROUTER_RESERVATION_TTL_MS,
+      'ROUTER_RESERVATION_TTL_MS',
+      DEFAULT_RESERVATION_TTL_MS,
+      MAX_RESERVATION_TTL_MS
+    ),
+    receiptsEnabled,
+    receiptSigningKey,
+    backup,
+    privy,
+    tempoRpcUrl: parseTempoRpcUrl(env.TEMPO_RPC_URL),
+    vendorKeys,
+    spreadBps: parseStrictIntRange(
+      env.ROUTER_SPREAD_BPS,
+      'ROUTER_SPREAD_BPS',
+      DEFAULT_SPREAD_BPS,
+      0,
+      MAX_SPREAD_BPS
+    ),
+    zeroCogsFeeMicros: parseStrictIntRange(
+      env.ROUTER_ZERO_COGS_FEE_MICROS,
+      'ROUTER_ZERO_COGS_FEE_MICROS',
+      DEFAULT_ZERO_COGS_FEE_MICROS,
+      1,
+      MAX_ZERO_COGS_FEE_MICROS
+    ),
+    stripeLiveBillingEnabled,
+    fintechCounselSignedOff,
+    stripeTestBillingEnabled,
+    stripeWebhookSecret,
+    stripePriceStarter,
+    stripePriceBuilder,
+    stripePriceScale,
+    stripePriceOverage,
+    stripeOverageMeterEventName,
+    stripeOverageRetryIntervalMs,
+    trialDailyCogsCapUsd,
+    trialDailyCogsCapMicros,
+    x402TopupEnabled,
+    x402TopupPayTo: x402TopupPayToRaw,
+    x402FacilitatorUrl,
+    x402FacilitatorApiKey
   };
+  assertStripeBootSafety(cfg, env);
+  assertX402TopupBootSafety(cfg, env);
+  if (cfg.x402TopupEnabled) {
+    cfg.x402TopupPayTo = checksumAddress(cfg.x402TopupPayTo);
+  }
+  return cfg;
 }

@@ -1,0 +1,41 @@
+slug: diffbot-article
+name: Diffbot Article Extraction (MPP)
+description: Extract clean article text, author, publication date, tags, and structured metadata from any web page over Locus MPP.
+url: https://diffbot.mpp.paywithlocus.com/diffbot/article
+protocol: MPP
+http_method: POST
+provider: Diffbot
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.0042
+payment_asset: USDC
+payment_network: Tempo
+category: web-scraping
+capabilities:
+  - web-scraping
+probe_body: "{\"url\":\"https://example.com\"}"
+input_schema:
+  type: object
+  properties:
+    url:
+      type: string
+    fields:
+      type: string
+    timeout:
+      type: integer
+  required:
+    - url
+fallback_for:
+  - target: firecrawl
+    capability: web-scraping
+    priority: 40
+  - target: apify
+    capability: web-scraping
+    priority: 40
+  - target: exa-contents
+    capability: web-scraping
+    priority: 30
+  - target: tavily-mpp-crawl
+    capability: web-scraping
+    priority: 10

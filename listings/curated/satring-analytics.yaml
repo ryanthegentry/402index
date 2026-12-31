@@ -1,0 +1,19 @@
+slug: satring-analytics
+name: Satring L402 Directory Analytics (L402)
+description: Paid analytics and traffic telemetry across listed Lightning L402 APIs from the Satring directory over Bitcoin Lightning (L402).
+url: https://satring.com/api/v1/analytics
+protocol: L402
+http_method: GET
+provider: Satring
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 500
+payment_asset: BTC
+payment_network: Lightning
+category: protocol-tooling
+capabilities:
+  - protocol-tooling
+input_schema:
+  type: object
+  properties: {}

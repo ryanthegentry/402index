@@ -17,7 +17,11 @@ const CATEGORY_MAP = {
 const NETWORK_MAP = {
   tempo: 'Tempo',
   stripe: 'Stripe',
+  lightning: 'Lightning',
+  kaspa: 'Kaspa',
 }
+
+const USD_PEGGED_ASSETS = new Set(['USD', 'USDC', 'USDT', 'USDC.E', 'PATHUSD', 'OUSD'])
 
 /**
  * Map MPP categories array to internal category string.
@@ -30,17 +34,25 @@ export function mapMppCategory(categories) {
 }
 
 /**
- * Parse MPP currency address to asset name.
- * Currently only USDC on Tempo chain 4217.
+ * Parse MPP currency address or ticker to asset name.
  */
 export function parseMppCurrency(currencyAddress) {
   if (!currencyAddress) return 'USDC'
+  const trimmed = String(currencyAddress).trim()
+  const lower = trimmed.toLowerCase()
   // Known: 0x20c000000000000000000000b9537d11c60e8b50 = USDC on Tempo
+  if (lower === '0x20c000000000000000000000b9537d11c60e8b50') return 'USDC'
+  // Known: 0x20c0000000000000000000006a37da5c996874be = OUSD (Open USD) on Tempo
+  if (lower === '0x20c0000000000000000000006a37da5c996874be') return 'OUSD'
+  // Known: 0x833589fcd6edb6e08f4c7c32d4f71b54bda02913 = USDC on Base
+  if (lower === '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913') return 'USDC'
   // Stripe services use 'usd' string instead of contract address
-  if (currencyAddress === 'usd') return 'USD'
-  if (currencyAddress !== '0x20c000000000000000000000b9537d11c60e8b50') {
-    console.warn(`[mpp] Unknown currency address: ${currencyAddress}`)
+  if (lower === 'usd') return 'USD'
+  if (lower === 'kas') return 'KAS'
+  if (!lower.startsWith('0x')) {
+    return /^[A-Za-z]+$/.test(trimmed) ? trimmed.toUpperCase() : trimmed
   }
+  console.warn(`[mpp] Unknown currency address: ${currencyAddress}`)
   return 'USDC'
 }
 
@@ -53,10 +65,16 @@ export function normalizeMppEndpoint(service, endpoint) {
   if (!service.url) throw new Error('missing service URL')
 
   const payment = endpoint.payment
+  const paymentAsset = parseMppCurrency(payment.currency)
+  const isUsdPegged = USD_PEGGED_ASSETS.has(paymentAsset.toUpperCase())
   const decimals = payment.decimals || 6
-  const priceUsd = payment.dynamic
+  const priceUsd = payment.dynamic || !isUsdPegged
     ? null
     : parseFloat(payment.amount) / Math.pow(10, decimals)
+  const methodDetailsNetwork =
+    typeof payment.methodDetails?.network === 'string' && payment.methodDetails.network.trim()
+      ? payment.methodDetails.network.trim()
+      : null
 
   const fullUrl = normalizeUrl(`${service.serviceUrl || service.url}${endpoint.path}`)
   const category = mapMppCategory(service.categories)
@@ -70,8 +88,8 @@ export function normalizeMppEndpoint(service, endpoint) {
     description: endpoint.description || service.description || null,
     url: fullUrl,
     price_usd: priceUsd,
-    payment_asset: parseMppCurrency(payment.currency),
-    payment_network: NETWORK_MAP[payment.method] || payment.method,
+    payment_asset: paymentAsset,
+    payment_network: methodDetailsNetwork || NETWORK_MAP[payment.method] || payment.method,
     category: finalCategory,
     provider: service.provider?.name || service.name,
     source_id: `${service.id}:${endpoint.path}`,

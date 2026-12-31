@@ -19,6 +19,14 @@ before(async () => {
   health = await import('../src/routes/api/health.js')
   db.prepare(`INSERT OR REPLACE INTO services (id, name, url, protocol, source, status, health_status, hostname, category)
     VALUES ('elbr-1', 'elbr-1', 'https://elbr.example.test/x', 'L402', 'satring', 'active', 'healthy', 'elbr.example.test', 'data/weather')`).run()
+  db.prepare(`INSERT OR REPLACE INTO services (id, name, url, protocol, source, status, health_status, hostname, category)
+    VALUES ('elbr-mpp-1', 'elbr-mpp-1', 'https://mpp-solo.example.test/1', 'MPP', 'mpp', 'active', 'healthy', 'mpp-solo.example.test', 'ai/mpp-only')`).run()
+  db.prepare(`INSERT OR REPLACE INTO services (id, name, url, protocol, source, status, health_status, hostname, category)
+    VALUES ('elbr-mpp-2', 'elbr-mpp-2', 'https://mpp-solo.example.test/2', 'MPP', 'mpp', 'active', 'healthy', 'mpp-solo.example.test', 'ai/mpp-only')`).run()
+  db.prepare(`INSERT OR REPLACE INTO services (id, name, url, protocol, source, status, health_status, hostname, category)
+    VALUES ('elbr-x402-1', 'elbr-x402-1', 'https://x402-solo.example.test/1', 'x402', 'bazaar', 'active', 'healthy', 'x402-solo.example.test', 'data/x402-only')`).run()
+  db.prepare(`INSERT OR REPLACE INTO services (id, name, url, protocol, source, status, health_status, hostname, category)
+    VALUES ('elbr-x402-2', 'elbr-x402-2', 'https://x402-solo.example.test/2', 'x402', 'bazaar', 'active', 'healthy', 'x402-solo.example.test', 'data/x402-only')`).run()
 })
 after(async () => {
   db.prepare("DELETE FROM services WHERE id LIKE 'elbr-%'").run()
@@ -74,12 +82,43 @@ describe('before the first background refresh', () => {
     assert.equal(r.headers.get('cache-control'), 'no-store')
     assert.deepEqual(await r.json(), { categories: {}, computing: true })
   })
+
+  it('/sitemap.xml and /sitemap-services-1.xml return 503 with Retry-After while warming up; invalid shard pages return 404; /sitemap-core.xml returns 200', async () => {
+    for (const path of ['/sitemap.xml', '/sitemap-services-1.xml']) {
+      const r = await fetch(`${BASE}${path}`)
+      assert.equal(r.status, 503, path)
+      assert.equal(r.headers.get('retry-after'), '30', path)
+      assert.equal(r.headers.get('cache-control'), 'no-store', path)
+    }
+    for (const bad of ['/sitemap-services-0.xml', '/sitemap-services-1a.xml']) {
+      const r = await fetch(`${BASE}${bad}`)
+      assert.equal(r.status, 404, bad)
+    }
+    const core = await fetch(`${BASE}/sitemap-core.xml`)
+    assert.equal(core.status, 200)
+    assert.match(core.headers.get('content-type'), /application\/xml/)
+  })
+
+  it('/llms.txt serves no-store while warming up and /llms-full.txt serves cached static markdown', async () => {
+    const llms = await fetch(`${BASE}/llms.txt`)
+    assert.equal(llms.status, 200)
+    assert.match(llms.headers.get('content-type'), /text\/markdown/)
+    assert.equal(llms.headers.get('cache-control'), 'no-store')
+    assert.match(await llms.text(), /endpoint counts are being computed/)
+
+    const full = await fetch(`${BASE}/llms-full.txt`)
+    assert.equal(full.status, 200)
+    assert.match(full.headers.get('content-type'), /text\/markdown/)
+    assert.equal(full.headers.get('cache-control'), 'public, max-age=3600')
+    assert.ok((await full.text()).includes('/api/v2/discover'))
+  })
 })
 
 describe('after the background refresh', () => {
   before(async () => {
     await Promise.all([
       pages.homepageCache.refresh(), pages.statsPageCache.refresh(), pages.opportunitiesCache.refresh(),
+      pages.sitemapCache.refresh(),
       health.healthStatsCache.refresh(), health.categoriesCache.refresh(),
     ])
   })
@@ -115,5 +154,34 @@ describe('after the background refresh', () => {
     assert.ok(Array.isArray(api.opportunities))
     const cats = await (await fetch(`${BASE}/api/v1/categories`)).json()
     assert.ok(cats.categories.data)
+  })
+
+  it('sitemap index, sitemap shard, and MPP-filtered opportunities serve distinct cached data', async () => {
+    const idxRes = await fetch(`${BASE}/sitemap.xml`)
+    assert.equal(idxRes.status, 200)
+    const idxXml = await idxRes.text()
+    assert.ok(idxXml.includes('<sitemapindex'))
+    assert.ok(idxXml.includes('sitemap-services-1.xml'))
+
+    const shardRes = await fetch(`${BASE}/sitemap-services-1.xml`)
+    assert.equal(shardRes.status, 200)
+    const shardXml = await shardRes.text()
+    assert.ok(shardXml.includes('elbr-1'))
+
+    const mppCached = pages.getCachedOpportunities('MPP')
+    const x402Cached = pages.getCachedOpportunities('x402')
+    assert.ok(Array.isArray(mppCached) && mppCached.some(o => o.category === 'ai/mpp-only'))
+    assert.ok(!mppCached.some(o => o.category === 'data/x402-only'))
+    assert.ok(Array.isArray(x402Cached) && x402Cached.some(o => o.category === 'data/x402-only'))
+    assert.ok(!x402Cached.some(o => o.category === 'ai/mpp-only'))
+
+    const apiMpp = await (await fetch(`${BASE}/api/v1/opportunities?protocol=MPP`)).json()
+    assert.ok(apiMpp.opportunities.some(o => o.category === 'ai/mpp-only'))
+    assert.ok(!apiMpp.opportunities.some(o => o.category === 'data/x402-only'))
+
+    const pageMpp = await (await fetch(`${BASE}/opportunities?protocol=MPP`)).text()
+    assert.ok(pageMpp.includes('ai/mpp-only'))
+    assert.ok(!pageMpp.includes('data/x402-only'))
+    assert.ok(pageMpp.includes('<option value="MPP" selected>MPP</option>'))
   })
 })

@@ -691,21 +691,22 @@ describe('pollMPP reconciliation harness', () => {
       'apiEndpointCount must reflect API response even on normalization anomaly')
   })
 
-  it('logs WARN when DB count drifts > 5% from services.length', async () => {
-    // Create a fixture where services.length (20) >> DB endpoint rows (5).
-    // 15 services are all-free (no paid endpoints → no DB rows), 5 have paid endpoints.
-    // After poll: DB = 5 rows, services.length = 20, delta = |5-20|/20 = 75% > 5% ✓
-    const driftFixture = { version: 1, services: [] }
+  it('logs WARN when DB count drifts > 5% from paid API endpoints and does NOT warn on free-only services', async () => {
+    // 1. Free-only services alongside matching paid endpoints -> 0% paid-endpoint drift -> zero WARN
+    const multiWithFreeFixture = { version: 1, services: [] }
     for (let i = 0; i < 5; i++) {
-      driftFixture.services.push({
+      multiWithFreeFixture.services.push({
         id: `paid-${i}`, name: `Paid ${i}`,
         url: `https://paid${i}.mpp.tempo.xyz`, serviceUrl: `https://paid${i}.mpp.tempo.xyz`,
         categories: ['ai'], provider: { name: `Provider ${i}` },
-        endpoints: [{ method: 'GET', path: '/v1/data', payment: { amount: '1000', decimals: 6, method: 'tempo', currency: '0x20c000000000000000000000b9537d11c60e8b50' } }],
+        endpoints: [
+          { method: 'GET', path: '/v1/data-a', payment: { amount: '1000', decimals: 6, method: 'tempo', currency: '0x20c000000000000000000000b9537d11c60e8b50' } },
+          { method: 'POST', path: '/v1/data-b', payment: { amount: '2000', decimals: 6, method: 'tempo', currency: '0x20c000000000000000000000b9537d11c60e8b50' } },
+        ],
       })
     }
     for (let i = 0; i < 15; i++) {
-      driftFixture.services.push({
+      multiWithFreeFixture.services.push({
         id: `free-${i}`, name: `Free ${i}`,
         url: `https://free${i}.mpp.tempo.xyz`,
         categories: ['data'], provider: { name: `FreeCo ${i}` },
@@ -722,16 +723,45 @@ describe('pollMPP reconciliation harness', () => {
 
     globalThis.fetch = async () => ({
       ok: true,
-      json: async () => driftFixture,
+      json: async () => multiWithFreeFixture,
     })
 
     try {
       const { pollMPP } = await import('../src/aggregators/mpp.js')
-      await pollMPP()
+      const cleanRes = await pollMPP()
+      assert.equal(cleanRes.apiEndpointCount, 10, 'apiEndpointCount must equal paid endpoint count (10), not services.length (20)')
+      assert.equal(
+        warnCalls.filter(m => m.includes('[mpp] WARN: row/api drift detected:')).length,
+        0,
+        'should NOT warn when free-only services are present alongside matching paid endpoints',
+      )
 
+      // 2. Genuine paid-endpoint drift (>5% discrepancy): 10 valid paid endpoints + 2 un-normalizable paid endpoints (missing url) -> DB=10, API=12, delta=16.7% > 5%
+      warnCalls.length = 0
+      const genuineDriftFixture = {
+        version: 1,
+        services: [
+          ...multiWithFreeFixture.services.slice(0, 5),
+          {
+            id: 'broken-paid-1', name: 'Broken Paid 1',
+            categories: ['ai'], provider: { name: 'BrokenCo' },
+            endpoints: [
+              { method: 'GET', path: '/v1/fail-1', payment: { amount: '1000', decimals: 6, method: 'tempo', currency: '0x20c000000000000000000000b9537d11c60e8b50' } },
+              { method: 'GET', path: '/v1/fail-2', payment: { amount: '1000', decimals: 6, method: 'tempo', currency: '0x20c000000000000000000000b9537d11c60e8b50' } },
+            ],
+          },
+        ],
+      }
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => genuineDriftFixture,
+      })
+
+      const driftRes = await pollMPP()
+      assert.equal(driftRes.apiEndpointCount, 12)
       const driftWarns = warnCalls.filter(m => m.includes('[mpp] WARN: row/api drift detected:'))
       assert.ok(driftWarns.length > 0,
-        'should log WARN when DB count drifts > 5% from services.length')
+        'should log WARN when DB count drifts > 5% from paid API endpoints')
     } finally {
       console.warn = originalWarn
     }

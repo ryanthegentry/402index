@@ -1,0 +1,29 @@
+slug: tempo-storage-put
+name: Tempo Object Storage Upload (MPP)
+description: Upload objects directly via HTTP PUT to Tempo cloud object storage with size-based MPP pricing.
+url: https://storage.mpp.tempo.xyz/:key+
+protocol: MPP
+http_method: PUT
+provider: Tempo Object Storage
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: utilities
+capabilities:
+  - utilities
+probe_body: "{\"hello\":\"world\"}"
+input_schema:
+  pathParams:
+    key: probe-test
+fallback_for:
+  - target: pinata-mpp-pin
+    capability: utilities
+    priority: 10
+  - target: pinata-pin-public
+    capability: utilities
+    priority: 20
+  - target: stableupload-slot
+    capability: utilities
+    priority: 20

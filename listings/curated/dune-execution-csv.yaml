@@ -1,0 +1,22 @@
+slug: dune-execution-csv
+name: Dune Execution CSV Export
+description: Download CSV query results for a completed Dune SQL execution ID over MPP.
+url: https://api.dune.com/api/v1/execution/:execution_id/csv
+protocol: MPP
+http_method: GET
+provider: Dune
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: unprobeable
+payment_asset: USDC
+payment_network: Tempo
+category: onchain-data
+capabilities:
+  - onchain-data
+input_schema:
+  type: object
+  properties:
+    execution_id:
+      type: string
+  required:
+    - execution_id

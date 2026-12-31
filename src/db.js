@@ -74,6 +74,12 @@ if (process.env.DISABLE_SQLITE_VEC === '1') {
 console.log(`[db] SQLITE_VEC_AVAILABLE=${SQLITE_VEC_AVAILABLE}`)
 export { SQLITE_VEC_AVAILABLE }
 
+// Allowed values for health_checks.status (must cover every checkStatus emitted by classifyHealthStatus).
+export const HEALTH_CHECK_STATUSES = [
+  'healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed', 'not_acceptable',
+]
+const HEALTH_CHECK_STATUSES_SQL = HEALTH_CHECK_STATUSES.map(s => `'${s}'`).join(', ')
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS services (
     id TEXT PRIMARY KEY,
@@ -112,13 +118,14 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     service_id TEXT NOT NULL REFERENCES services(id),
     checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-    status TEXT NOT NULL CHECK(status IN ('healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed')),
+    status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES_SQL})),
     response_time_ms INTEGER,
     http_status INTEGER,
     error_message TEXT
   );
 
   CREATE INDEX IF NOT EXISTS idx_health_checks_service ON health_checks(service_id, checked_at);
+  CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at);
 
   CREATE TABLE IF NOT EXISTS sync_state (
     key TEXT PRIMARY KEY,
@@ -374,10 +381,7 @@ try {
   console.warn(`[db] Homepage cleanup note: ${err.message}`)
 }
 
-// Migration: expand health_checks status CHECK constraint to include rate_limited, method_not_allowed
-export const HEALTH_CHECK_STATUSES = [
-  'healthy', 'degraded', 'down', 'timeout', 'error', 'rate_limited', 'method_not_allowed',
-]
+// Migration: expand health_checks status CHECK constraint to cover all HEALTH_CHECK_STATUSES
 
 /**
  * Rebuild health_checks if its status CHECK constraint is missing any allowed value.
@@ -408,7 +412,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         service_id TEXT NOT NULL REFERENCES services(id),
         checked_at TEXT NOT NULL DEFAULT (datetime('now')),
-        status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES.map(s => `'${s}'`).join(', ')})),
+        status TEXT NOT NULL CHECK(status IN (${HEALTH_CHECK_STATUSES_SQL})),
         response_time_ms INTEGER,
         http_status INTEGER,
         error_message TEXT
@@ -417,6 +421,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
       DROP TABLE health_checks;
       ALTER TABLE health_checks_new RENAME TO health_checks;
       CREATE INDEX IF NOT EXISTS idx_health_checks_service ON health_checks(service_id, checked_at);
+      CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at);
     `)
   })
   rebuild()
@@ -426,6 +431,7 @@ export function migrateHealthChecksStatusConstraint(database = db) {
 
 try {
   migrateHealthChecksStatusConstraint(db)
+  db.exec('CREATE INDEX IF NOT EXISTS idx_health_checks_checked_at ON health_checks(checked_at)')
 } catch (err) {
   console.warn(`[db] health_checks migration note: ${err.message}`)
 }
@@ -504,9 +510,9 @@ try {
   console.warn(`[db] Hostname index note: ${err.message}`)
 }
 
-// DEPRECATED: l402_compliant is no longer written by the health checker (since f3d9a1a relaxation).
-// Kept for backward-compat reads. Format data lives in l402_format column.
-// Payment hash issues tracked via health_status='degraded' + l402_degrade_reason.
+// l402_compliant is derived from l402_format (1 = binary v2_tlv/v1_binary, 0 = legacy/non-binary
+// v0_text/json/unknown, NULL = non-L402 or unprobed). Format-only metadata does not degrade
+// health_status (per BLIP-0026); payment-hash mismatches degrade health_status + l402_degrade_reason.
 // Migration: L402 spec compliance columns
 try {
   db.exec('ALTER TABLE services ADD COLUMN l402_compliant INTEGER')
@@ -547,6 +553,34 @@ try {
   }
 } catch (e) {
   console.warn('[db] l402_format backfill skipped:', e.message)
+}
+
+export const BACKFILL_L402_COMPLIANT_SQL = `
+  UPDATE services SET l402_compliant = CASE
+    WHEN l402_format IN ('v2_tlv', 'v1_binary') THEN 1
+    WHEN l402_format IN ('v0_text', 'json', 'unknown') THEN 0
+  END
+  WHERE protocol = 'L402'
+    AND l402_format IN ('v2_tlv', 'v1_binary', 'v0_text', 'json', 'unknown')
+    AND l402_compliant IS NULL
+`
+
+/**
+ * Idempotent, indexed startup backfill deriving l402_compliant from l402_format for L402 rows.
+ * Uses idx_services_protocol and performs zero writes once rows are populated.
+ */
+export function backfillL402Compliant(database = db) {
+  const result = database.prepare(BACKFILL_L402_COMPLIANT_SQL).run()
+  if (result.changes > 0) {
+    console.log(`[db] Backfilled l402_compliant for ${result.changes} L402 services`)
+  }
+  return result
+}
+
+try {
+  backfillL402Compliant(db)
+} catch (e) {
+  console.warn('[db] l402_compliant backfill skipped:', e.message)
 }
 
 // Migration: consecutive latency spike counter (buffer before degrading on slow 402s)
@@ -774,8 +808,17 @@ export function getVecIndexStats(database = db) {
   try {
     // One store since 2026-10-27: service_embeddings is no longer written, so both counters
     // come from the vec index. embeddings is kept for /health readers that compare the two.
+    // Count via sqlite-vec's compact rowids shadow table (covering PK index) instead of scanning
+    // the full vec0 virtual table, which reads gigabytes of float32 chunks (~5s synchronous block).
     if (hasVecIndex(database)) {
-      stats.indexed = database.prepare('SELECT COUNT(*) AS c FROM vec_service_embeddings').get().c
+      const hasRowids = database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_service_embeddings_rowids'"
+      ).get()
+      stats.indexed = database.prepare(
+        hasRowids
+          ? 'SELECT COUNT(*) AS c FROM vec_service_embeddings_rowids'
+          : 'SELECT COUNT(*) AS c FROM vec_service_embeddings'
+      ).get().c
       stats.embeddings = stats.indexed
     }
   } catch (err) {
@@ -1072,11 +1115,171 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_query_log_timestamp ON query_log(timestamp);
 `)
+export function ensureRouterOutcomesSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS router_outcomes (
+      id INTEGER PRIMARY KEY,
+      resolution_seq INTEGER,
+      service_id TEXT,
+      upstream TEXT,
+      rail TEXT,
+      network TEXT,
+      route TEXT,
+      delivered INTEGER NOT NULL CHECK(delivered IN (0, 1)),
+      latency_ms INTEGER,
+      settled_sats INTEGER,
+      charged_usd REAL,
+      loss_sats INTEGER NOT NULL DEFAULT 0,
+      failure_reason TEXT,
+      resolved_at TEXT,
+      app_referer TEXT,
+      app_title TEXT,
+      synced_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_service_id ON router_outcomes(service_id);
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolved_at ON router_outcomes(resolved_at);
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolution_seq ON router_outcomes(resolution_seq);
+  `)
+  const cols = new Set(database.prepare('PRAGMA table_info(router_outcomes)').all().map(c => c.name))
+  if (!cols.has('app_referer')) {
+    database.exec('ALTER TABLE router_outcomes ADD COLUMN app_referer TEXT')
+  }
+  if (!cols.has('app_title')) {
+    database.exec('ALTER TABLE router_outcomes ADD COLUMN app_title TEXT')
+  }
+}
+
+export function ensureGraphTablesSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS endpoint_capabilities (
+      service_id TEXT NOT NULL,
+      capability_slug TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 1.0,
+      source TEXT NOT NULL DEFAULT 'category',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (service_id, capability_slug)
+    );
+    CREATE INDEX IF NOT EXISTS idx_endpoint_capabilities_slug ON endpoint_capabilities(capability_slug);
+
+    CREATE TABLE IF NOT EXISTS fallback_edges (
+      from_service_id TEXT NOT NULL,
+      to_service_id TEXT NOT NULL,
+      capability_slug TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 100,
+      source TEXT NOT NULL DEFAULT 'derived',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (from_service_id, to_service_id, capability_slug)
+    );
+    CREATE INDEX IF NOT EXISTS idx_fallback_edges_from_cap ON fallback_edges(from_service_id, capability_slug);
+
+    CREATE TABLE IF NOT EXISTS graph_endpoint_scores (
+      service_id TEXT PRIMARY KEY,
+      authority_score REAL NOT NULL DEFAULT 0,
+      host_fanout_score REAL NOT NULL DEFAULT 0,
+      is_template_cluster INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    DROP INDEX IF EXISTS idx_graph_scores_cluster_auth;
+  `)
+}
+
+export function ensureAggregatorHealthSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS aggregator_health (
+      source TEXT PRIMARY KEY,
+      last_run_at TEXT,
+      last_success_at TEXT,
+      last_error TEXT,
+      last_http_status INTEGER,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      backoff_until TEXT,
+      last_api_count INTEGER,
+      last_db_count INTEGER,
+      last_drift_pct REAL,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+  `)
+}
+
+export function ensureEndpointVerificationsSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS endpoint_verifications (
+      service_id TEXT PRIMARY KEY,
+      checked_at TEXT NOT NULL,
+      claims_json TEXT NOT NULL,
+      checks_json TEXT NOT NULL,
+      pass_score REAL NOT NULL,
+      evidence_hash TEXT NOT NULL,
+      error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_endpoint_verifications_checked_at
+      ON endpoint_verifications(checked_at);
+  `)
+}
+
+export function ensureJanitorSchema(database = db) {
+  const hasTable = Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+  ).get())
+  const cols = database.prepare('PRAGMA table_info(services)').all()
+  const needsCol = cols.length > 0 && !cols.some(c => c.name === 'janitor_flagged_template')
+  if (hasTable && !needsCol) return
+
+  database.transaction(() => {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS janitor_proposals (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        service_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        reason TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        reviewed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_janitor_proposals_status_created
+        ON janitor_proposals(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_janitor_proposals_service_id
+        ON janitor_proposals(service_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_janitor_proposals_pending_dedup
+        ON janitor_proposals(service_id, action) WHERE status = 'pending';
+    `)
+    if (needsCol) {
+      database.exec('ALTER TABLE services ADD COLUMN janitor_flagged_template INTEGER DEFAULT 0')
+    }
+  })()
+}
+
+export function ensureCuratedColumnsSchema(database = db) {
+  const cols = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+  if (cols.size === 0) return
+  if (!cols.has('supply_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+    console.log('[db] Added column: supply_tier')
+  }
+  if (!cols.has('resale_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN resale_tier TEXT')
+    console.log('[db] Added column: resale_tier')
+  }
+}
+
+export function ensureJanitorCursorIndex(database = db) {
+  database.exec('CREATE INDEX IF NOT EXISTS idx_services_janitor_tree ON services(hostname, url, id)')
+}
+
 ensureQueryLogDaily(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
+ensureCuratedColumnsSchema(db)
 syncVerifiedDomainFlags(db)
 ensureSchedulerEvents(db)
+ensureRouterOutcomesSchema(db)
+ensureGraphTablesSchema(db)
+ensureAggregatorHealthSchema(db)
+ensureEndpointVerificationsSchema(db)
+ensureJanitorSchema(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
 try {
@@ -1159,16 +1362,33 @@ export function purgeSoftDeleted(database = db, retentionDays = 30) {
       ).all(cutoff).map(r => r.id)
       if (doomed.length === 0) return 0
 
-      const placeholders = doomed.map(() => '?').join(', ')
-      database.prepare(`DELETE FROM health_checks WHERE service_id IN (${placeholders})`).run(...doomed)
-      database.prepare(`DELETE FROM service_embeddings WHERE service_id IN (${placeholders})`).run(...doomed)
-      // vec_service_embeddings is a virtual table and cannot carry a foreign key, so
-      // its rows would otherwise outlive the services they describe and keep scoring
-      // in KNN results. Same id list, same transaction as the blob store.
-      if (hasVecIndex(database)) {
-        database.prepare(`DELETE FROM vec_service_embeddings WHERE service_id IN (${placeholders})`).run(...doomed)
+      const hasVerifications = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'endpoint_verifications'"
+      ).get())
+      const hasJanitorProposals = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+      ).get())
+      const vecExists = hasVecIndex(database)
+      const CHUNK_SIZE = 900
+      for (let i = 0; i < doomed.length; i += CHUNK_SIZE) {
+        const chunk = doomed.slice(i, i + CHUNK_SIZE)
+        const placeholders = chunk.map(() => '?').join(', ')
+        database.prepare(`DELETE FROM health_checks WHERE service_id IN (${placeholders})`).run(...chunk)
+        database.prepare(`DELETE FROM service_embeddings WHERE service_id IN (${placeholders})`).run(...chunk)
+        // vec_service_embeddings is a virtual table and cannot carry a foreign key, so
+        // its rows would otherwise outlive the services they describe and keep scoring
+        // in KNN results. Same id list, same transaction as the blob store.
+        if (vecExists) {
+          database.prepare(`DELETE FROM vec_service_embeddings WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        if (hasVerifications) {
+          database.prepare(`DELETE FROM endpoint_verifications WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        if (hasJanitorProposals) {
+          database.prepare(`DELETE FROM janitor_proposals WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...chunk)
       }
-      database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...doomed)
       return doomed.length
     })
 
@@ -1229,8 +1449,7 @@ try {
   console.warn(`[db] Disk diagnostics failed: ${err.message}`)
 }
 
-// Graceful shutdown
-process.on('SIGTERM', () => { db.close(); process.exit(0) })
-process.on('SIGINT', () => { db.close(); process.exit(0) })
+// SQLite closure is coordinated by src/scheduler.js shutdown() so SIGTERM/SIGINT
+// drains HTTP and in-flight jobs before closing the database.
 
 export default db

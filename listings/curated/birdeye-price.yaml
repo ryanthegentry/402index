@@ -1,0 +1,35 @@
+slug: birdeye-price
+name: Birdeye DeFi Token Price
+description: Real-time Solana and multi-chain DEX token pricing and liquidity data via Birdeye x402.
+url: https://public-api.birdeye.so/x402/defi/price
+protocol: x402
+http_method: GET
+provider: Birdeye
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.003
+payment_asset: USDC
+payment_network: Solana
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    address:
+      type: string
+  required:
+    - address
+  queryParams:
+    address: So11111111111111111111111111111111111111112
+fallback_for:
+  - target: coingecko-onchain-token-price
+    capability: finance-pricing
+    priority: 10
+  - target: coingecko-simple-price
+    capability: finance-pricing
+    priority: 20
+  - target: blockrun-defillama-prices
+    capability: finance-pricing
+    priority: 30

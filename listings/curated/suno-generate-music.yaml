@@ -1,0 +1,39 @@
+slug: suno-generate-music
+name: Suno AI Music Generation (MPP)
+description: Generate original instrumental or vocal music tracks from text prompts and style tags via Suno over Locus MPP.
+url: https://suno.mpp.paywithlocus.com/suno/generate-music
+protocol: MPP
+http_method: POST
+provider: Suno
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.105
+payment_asset: USDC
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+  - voice-speech
+probe_body: "{\"customMode\":false,\"instrumental\":true,\"model\":\"V5\",\"prompt\":\"calm acoustic guitar melody\"}"
+input_schema:
+  type: object
+  properties:
+    customMode:
+      type: boolean
+    instrumental:
+      type: boolean
+    model:
+      type: string
+    prompt:
+      type: string
+    style:
+      type: string
+  required:
+    - customMode
+    - instrumental
+    - model
+fallback_for:
+  - target: sats4ai-music
+    capability: media-gen
+    priority: 10

@@ -1,0 +1,42 @@
+slug: replicate-run
+name: Replicate Hosted Model Run (MPP)
+description: Run open-source image, video, audio, and language models on demand via Replicate over Locus MPP.
+url: https://replicate.mpp.paywithlocus.com/replicate/run
+protocol: MPP
+http_method: POST
+provider: Replicate
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+  - ai-inference
+probe_body: "{\"model_owner\":\"black-forest-labs\",\"model_name\":\"flux-schnell\",\"input\":{\"prompt\":\"a cat\"}}"
+input_schema:
+  type: object
+  properties:
+    model_owner:
+      type: string
+    model_name:
+      type: string
+    input:
+      type: object
+  required:
+    - model_owner
+    - model_name
+fallback_for:
+  - target: fal-mpp-flux
+    capability: media-gen
+    priority: 40
+  - target: openai-mpp-images
+    capability: media-gen
+    priority: 40
+  - target: blockrun-images
+    capability: media-gen
+    priority: 40
+  - target: stability-ai-core
+    capability: media-gen
+    priority: 10

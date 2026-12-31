@@ -1,0 +1,38 @@
+slug: massive-10k-sections
+name: Massive SEC 10-K Sections
+description: Extracted raw text sections from SEC Form 10-K filings for US equities over x402.
+url: https://agent.massive.com/stocks/filings/10-K/vX/sections
+protocol: x402
+http_method: GET
+provider: Massive
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.01
+payment_asset: USDC
+payment_network: Base
+category: financial-filings
+capabilities:
+  - financial-filings
+input_schema:
+  type: object
+  properties:
+    ticker:
+      type: string
+    section:
+      type: string
+  queryParams:
+    ticker: AAPL
+fallback_for:
+  - target: financial-datasets
+    capability: financial-filings
+    priority: 10
+  - target: financial-datasets-filings
+    capability: financial-filings
+    priority: 10
+  - target: financial-datasets-balance-sheets
+    capability: financial-filings
+    priority: 10
+  - target: financial-datasets-cash-flow
+    capability: financial-filings
+    priority: 10

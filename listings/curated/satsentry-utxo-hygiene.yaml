@@ -1,0 +1,28 @@
+slug: satsentry-utxo-hygiene
+name: SatSentry UTXO Hygiene Audit (L402)
+description: Bitcoin UTXO hygiene and dust/consolidation risk audit paid per request over Bitcoin Lightning (L402).
+url: https://satsentry.vercel.app/api/v1/l402/utxo-hygiene
+protocol: L402
+http_method: GET
+provider: SatSentry
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 25
+payment_asset: BTC
+payment_network: Lightning
+category: token-security
+capabilities:
+  - token-security
+input_schema:
+  type: object
+  properties:
+    address:
+      type: string
+fallback_for:
+  - target: bitrovas-psbtcheck
+    capability: token-security
+    priority: 10
+  - target: bitrovas-poisoncheck
+    capability: token-security
+    priority: 20
