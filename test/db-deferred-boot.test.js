@@ -38,6 +38,13 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
       assert.ok(preListenFeatIdx, 'idx_services_featured must exist immediately after src/db.js import')
       assert.match(preListenFeatIdx.sql, /WHERE\s+featured\s*=\s*1/i)
 
+      // Verify pre-listen partial index idx_services_curated_source_id already exists right after import
+      const preListenCuratedIdx = seedDb.prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_curated_source_id'"
+      ).get()
+      assert.ok(preListenCuratedIdx, 'idx_services_curated_source_id must exist immediately after src/db.js import')
+      assert.match(preListenCuratedIdx.sql, /WHERE\s+source_id\s+GLOB\s+'curated\/\*'/i)
+
       seedDb.prepare(`
         INSERT INTO domain_claims (id, domain, verification_token, token_hashed, status, expires_at, verified_at)
         VALUES ('dc-boot-1', 'boot-defer.example.test', 'deadbeef', 1, 'verified', datetime('now', '+72 hours'), datetime('now'))
@@ -100,6 +107,16 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
         assert.ok(
           featPlanText.includes('idx_services_featured'),
           `expected EXPLAIN QUERY PLAN to use idx_services_featured, got: ${featPlanText}`,
+        )
+
+        // EXPLAIN QUERY PLAN for listCuratedTaggedServices must use idx_services_curated_source_id
+        const curatedPlan = tempDb.prepare(
+          "EXPLAIN QUERY PLAN SELECT id, url, protocol, source, status FROM services WHERE source_id GLOB 'curated/*'"
+        ).all()
+        const curatedPlanText = curatedPlan.map(r => r.detail || '').join(' | ')
+        assert.ok(
+          curatedPlanText.includes('SEARCH services USING INDEX idx_services_curated_source_id'),
+          `expected EXPLAIN QUERY PLAN to use idx_services_curated_source_id, got: ${curatedPlanText}`,
         )
 
         // EXPLAIN QUERY PLAN for BOTH syncVerifiedDomainFlags UPDATEs must use idx_services_hostname (zero full scan)
@@ -388,5 +405,11 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
       "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_featured'"
     ).get()
     assert.ok(featIdx, 'appDb must create idx_services_featured pre-listen')
+
+    const curatedIdx = appDb.prepare(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_curated_source_id'"
+    ).get()
+    assert.ok(curatedIdx, 'appDb must create idx_services_curated_source_id pre-listen and preserve it after MPP migration')
+    assert.match(curatedIdx.sql, /WHERE\s+source_id\s+GLOB\s+'curated\/\*'/i)
   })
 })
