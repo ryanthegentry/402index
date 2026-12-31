@@ -34,7 +34,6 @@ import {
 import {
   createRestV1Router,
   extractAttributionHeaders,
-  recordAppAttribution,
   type RestV1RateLimitConfig
 } from './routes/rest-v1.js';
 import { createSaasResellerRoute } from './routes/saas-reseller.js';
@@ -56,7 +55,8 @@ import {
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
 import { createRegistration, type Registration } from './registration.js';
-import { attributionContext, registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
+import { attributionContext, type InvokeDeps } from './tools/invoke.js';
+import { registerMetaRouterTools } from './mcp-meta.js';
 import {
   authContext,
   resolveToken,
@@ -112,6 +112,8 @@ export interface RouterOverrides {
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   x402TopupRateLimit?: X402TopupRateLimitConfig;
   restV1RateLimit?: RestV1RateLimitConfig;
+  mcpRateLimit?: RestV1RateLimitConfig;
+  mcpDiscoverTimeoutMs?: number;
   vendorRegistry?: VendorRegistry;
   resolveDns?: ResolveDnsFn;
   signerProvider?: SignerProvider;
@@ -189,7 +191,7 @@ function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterR
 
 export function buildServer(deps: InvokeDeps): McpServer {
   const server = new McpServer({ name: '402index-router', version: '0.2.0' });
-  registerInvokeTool(server, deps);
+  registerMetaRouterTools(server, deps);
   return server;
 }
 
@@ -309,6 +311,10 @@ export function createRouterApp(
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs
     });
+  deps.vendorRegistry = vendorRegistry;
+  deps.saasResellerRoute = saasResellerRoute;
+  deps.receiptStore = receiptStore;
+  deps.mcpDiscoverTimeoutMs = overrides.mcpDiscoverTimeoutMs;
   const recovery =
     config.retryIntervalMinutes > 0
       ? startRecoverySchedule({
@@ -1114,15 +1120,79 @@ export function createRouterApp(
     ...(config.allowedHosts.length > 0 ? { allowedHosts: config.allowedHosts } : {})
   });
   const nodeHandler = toNodeHandler(handler);
+  const mcpRateCfg: RestV1RateLimitConfig = {
+    maxRequests: overrides.mcpRateLimit?.maxRequests ?? 120,
+    windowMs: overrides.mcpRateLimit?.windowMs ?? 60_000,
+    maxBuckets: overrides.mcpRateLimit?.maxBuckets ?? 10_000
+  };
+  const createBoundedKeyLimiter = (cfg: RestV1RateLimitConfig) => {
+    const maxBuckets = cfg.maxBuckets ?? 10_000;
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } => {
+      let bucket = buckets.get(key);
+      if (!bucket || nowMs >= bucket.resetAt) {
+        if (!bucket && buckets.size >= maxBuckets) {
+          for (const [k, b] of buckets) {
+            if (nowMs >= b.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
+        }
+        bucket = { count: 1, resetAt: nowMs + cfg.windowMs };
+        buckets.set(key, bucket);
+        return { allowed: true };
+      }
+      if (bucket.count >= cfg.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+        return { allowed: false, retryAfterSec };
+      }
+      bucket.count += 1;
+      return { allowed: true };
+    };
+  };
+  const mcpIpLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const mcpKeyLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const mcpAccountLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const stmtGetMcpAccountFrozen = routerDb.prepare(
+    'SELECT frozen_at_ms FROM accounts WHERE account_id = ?'
+  );
+
   // express.json() has already drained the stream; hand the parsed body over explicitly.
   // With auth required, the bearer token names the principal (D3) and the
   // AsyncLocalStorage context carries it into the tool handler.
   mcpApp.all('/mcp', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const origWriteHead = res.writeHead.bind(res);
+    res.writeHead = ((statusCode: number, ...rest: unknown[]) => {
+      const last = rest[rest.length - 1];
+      if (last && typeof last === 'object' && !Array.isArray(last)) {
+        const hdrs = { ...(last as Record<string, unknown>) };
+        for (const k of Object.keys(hdrs)) {
+          if (k.toLowerCase() === 'cache-control') delete hdrs[k];
+        }
+        hdrs['cache-control'] = 'no-store';
+        rest[rest.length - 1] = hdrs;
+      } else {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      return (origWriteHead as (...args: unknown[]) => Response)(statusCode, ...rest);
+    }) as typeof res.writeHead;
+    const nowMs = currentNowMs();
+    const clientIp = extractProofClientIp(req);
+    const ipRl = mcpIpLimiter(clientIp, nowMs);
+    if (!ipRl.allowed) {
+      res.setHeader('Retry-After', String(ipRl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return;
+    }
+
     let auth = null;
     if (req.headers.authorization) {
       try {
         auth = resolveToken(routerDb, req.headers.authorization, {
-          ...(overrides.nowMs ? { nowMs: overrides.nowMs() } : {}),
+          ...(overrides.nowMs ? { nowMs } : {}),
           encryptionKeyHex: config.stateKeyHex
         });
       } catch {
@@ -1134,17 +1204,27 @@ export function createRouterApp(
       return;
     }
     if (auth) {
+      const accountRow = stmtGetMcpAccountFrozen.get(auth.principal) as
+        | { frozen_at_ms: number | null }
+        | undefined;
+      if (accountRow && accountRow.frozen_at_ms !== null) {
+        res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
+        return;
+      }
+      const keyBucketId = auth.vkId ?? auth.tokenHash ?? auth.principal;
+      const keyRl = mcpKeyLimiter(keyBucketId, nowMs);
+      if (!keyRl.allowed) {
+        res.setHeader('Retry-After', String(keyRl.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return;
+      }
+      const acctRl = mcpAccountLimiter(auth.principal, nowMs);
+      if (!acctRl.allowed) {
+        res.setHeader('Retry-After', String(acctRl.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return;
+      }
       const attribution = extractAttributionHeaders(req.headers);
-      recordAppAttribution(routerDb, {
-        accountId: auth.principal,
-        vkId: auth.vkId,
-        surface: 'mcp',
-        route: '/mcp',
-        attribution,
-        delivered: false,
-        chargedMicros: 0,
-        nowMs: currentNowMs()
-      });
       attributionContext.run(attribution, () =>
         authContext.run(auth!, () => nodeHandler(req, res, req.body))
       );

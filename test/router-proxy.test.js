@@ -112,6 +112,7 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
           'mcp-session-id': 'sess-123',
           'mcp-protocol-version': '2025-11-25',
           'idempotency-replayed': 'false',
+          allow: 'POST, GET, DELETE',
           'set-cookie': 'evil=should-be-stripped',
         })
         res.end(JSON.stringify({
@@ -461,5 +462,124 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
     assert.equal(wrongMethod.headers.get('allow'), 'POST')
     const wrongMethodBody = await wrongMethod.json()
     assert.equal(wrongMethodBody.error, 'method_not_allowed')
+  })
+
+  it('forwards MCP 2026-07-28 mcp-method, mcp-name request headers and allow response header', async () => {
+    const res = await fetch(`${API}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'discover',
+        'mcp-protocol-version': '2026-07-28',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'discover', arguments: {} } }),
+    })
+
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('allow'), 'POST, GET, DELETE')
+    assert.equal(upstreamSeen.length, 1)
+    assert.equal(upstreamSeen[0].headers['mcp-method'], 'tools/call')
+    assert.equal(upstreamSeen[0].headers['mcp-name'], 'discover')
+  })
+
+  it('forwards end-to-end MCP 2026-07-28 tools/list and tools/call through createRouterProxy to real createRouterApp', async (t) => {
+    if (!existsSync(ROUTER_DIST_INDEX)) {
+      t.skip('router/dist not built in this CI job (covered unconditionally in router/test/ws5-mcp-meta.test.js)')
+      return
+    }
+    const { createRouterApp } = await import(pathToFileURL(ROUTER_DIST_INDEX).href)
+    const { loadConfig } = await import(pathToFileURL(join(__dirname, '..', 'router', 'dist', 'config.js')).href)
+    const { issueVerificationKey } = await import(pathToFileURL(join(__dirname, '..', 'router', 'dist', 'auth.js')).href)
+    const dataDir = mkdtempSync(join(tmpdir(), 'proxy-real-mcp-2026-'))
+    const meshSecret = 'test-real-mcp-2026-mesh-secret'
+
+    const cfg = loadConfig({
+      ROUTER_STATE_KEY: 'cd'.repeat(32),
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+      ROUTER_INTERNAL_SECRET: meshSecret,
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      SETTLEMENT_ADAPTER: 'mock',
+    })
+    const router = createRouterApp(cfg)
+    const routerSrv = await new Promise(resolve => {
+      const s = router.app.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const routerPort = routerSrv.address().port
+
+    try {
+      const accountId = 'acct_' + '22'.repeat(16)
+      const now = Date.now()
+      router.routerDb.prepare(
+        'INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
+      ).run(accountId, 'mcp2026@example.com', now, now)
+      const { token } = issueVerificationKey(router.routerDb, accountId, { encryptionKeyHex: cfg.stateKeyHex })
+
+      process.env.ROUTER_INTERNAL_URL = `http://127.0.0.1:${routerPort}`
+      process.env.ROUTER_INTERNAL_SECRET = meshSecret
+
+      const listRes = await fetch(`${API}/mcp`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-method': 'tools/list',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/list',
+          params: {
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+              'io.modelcontextprotocol/clientInfo': { name: 'proxy-e2e-client', version: '1.0.0' },
+            },
+          },
+        }),
+      })
+      assert.equal(listRes.status, 200, `Expected 200 for 2026-07-28 tools/list via proxy, got ${listRes.status}`)
+      assert.equal(listRes.headers.get('cache-control'), 'no-store')
+      const listBody = await listRes.json()
+      const toolNames = (listBody.result?.tools || []).map(x => x.name).sort()
+      assert.deepEqual(toolNames, ['account_status', 'describe_and_quote', 'discover', 'invoke'])
+
+      const callRes = await fetch(`${API}/mcp`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-method': 'tools/call',
+          'mcp-name': 'account_status',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'account_status',
+            arguments: {},
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+              'io.modelcontextprotocol/clientInfo': { name: 'proxy-e2e-client', version: '1.0.0' },
+            },
+          },
+        }),
+      })
+      assert.equal(callRes.status, 200, `Expected 200 for 2026-07-28 tools/call via proxy, got ${callRes.status}`)
+      const callBody = await callRes.json()
+      assert.ok(!callBody.result?.isError, JSON.stringify(callBody).slice(0, 300))
+      assert.equal(callBody.result?.structuredContent?.account_id, accountId)
+    } finally {
+      await new Promise(r => routerSrv.close(r))
+      await router.shutdown()
+      rmSync(dataDir, { recursive: true, force: true })
+    }
   })
 })

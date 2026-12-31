@@ -31,11 +31,13 @@ import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
 import {
   computeToolSchemaHash,
   deriveUpstreamPaymentProof,
-  type AppendedReceiptSummary
+  type AppendedReceiptSummary,
+  type ReceiptStore
 } from '../receipts.js';
 import { buildUpstreamRequest, RequestBuildError } from '../request-builder.js';
 import { readAndValidateResponse } from '../response-validator.js';
 import { VendorError, type ResolveDnsFn } from '../vendors/safe-fetch.js';
+import type { VendorRegistry } from '../vendors/registry.js';
 
 // The MRTR state machine, multirail edition. Cold call: pick a candidate from
 // the live index, quote it over the configured routes (direct first — cheaper,
@@ -61,6 +63,7 @@ export interface PrepareJobOverrides {
   candidatesOverride?: Candidate[];
   resolveCandidateRequest?: CandidateRequestResolver;
   extraRoutes?: Route[];
+  skipDegrade?: boolean;
 }
 
 export interface DirectLedgerCallOptions {
@@ -74,6 +77,7 @@ export interface DirectLedgerCallOptions {
   extraRoutes?: Route[];
   attribution?: AttributionInfo;
   reserveFloorMicros?: number;
+  skipDegrade?: boolean;
 }
 
 export interface DirectLedgerSuccess {
@@ -152,11 +156,15 @@ export interface InvokeDeps {
   billingLedger?: BillingLedger;
   stripePlans?: StripePlansService;
   resolveDns?: ResolveDnsFn;
+  vendorRegistry?: VendorRegistry;
+  saasResellerRoute?: Route;
+  receiptStore?: ReceiptStore | null;
+  mcpDiscoverTimeoutMs?: number;
 }
 
 type EffectiveInvokeDeps = InvokeDeps & { spendCapStore: SpendCapStore; billingLedger: BillingLedger };
 
-interface McpReqSurface {
+export interface McpReqSurface {
   requestState?: <T>() => T | undefined;
   inputResponses?: Record<string, unknown>;
   envelope?: Record<string, unknown>;
@@ -178,7 +186,7 @@ type InvokeArgs = z.infer<typeof invokeArgs>;
 // auto-append fires only for non-object structuredContent, so the text line
 // is authored deliberately. The SDK owns the era projection — nothing here
 // branches on protocol revision.
-const merkleReceiptSummarySchema = z.object({
+export const merkleReceiptSummarySchema = z.object({
   receipt_seq: z.number(),
   buyer_vk_id: z.string().nullable(),
   tool_schema_hash: z.string().nullable(),
@@ -188,7 +196,7 @@ const merkleReceiptSummarySchema = z.object({
   public_key_id: z.string()
 });
 
-const receiptSchema = z.object({
+export const receiptSchema = z.object({
   upstream: z.string(),
   rail: z.string(),
   route: z.string(),
@@ -199,7 +207,10 @@ const receiptSchema = z.object({
   candidates_considered: z.number(),
   mandated: z.boolean(),
   stage_timings: z.record(z.string(), z.number()),
-  receipt: merkleReceiptSummarySchema.optional()
+  receipt: merkleReceiptSummarySchema.optional(),
+  service_id: z.string().optional(),
+  canonical_route: z.string().optional(),
+  data: z.unknown().optional()
 });
 
 interface FailoverCandidateDescriptor {
@@ -257,7 +268,7 @@ interface JobMaterial {
   args: InvokeArgs;
 }
 
-function errResult(text: string, meta?: Record<string, unknown>) {
+export function errResult(text: string, meta?: Record<string, unknown>) {
   return {
     content: [{ type: 'text' as const, text }],
     isError: true,
@@ -298,7 +309,7 @@ function mandateCoversMicros(mandate: { budgetUsd: number; spentUsd: number } | 
   return budgetMicros - spentMicros >= neededMicros;
 }
 
-function killSwitchMessage(ks: { scope: string | null; reason: string | null }): string {
+export function killSwitchMessage(ks: { scope: string | null; reason: string | null }): string {
   const detail = ks.reason ? `${ks.scope ?? 'active'} (${ks.reason})` : (ks.scope ?? 'active');
   return `KILL_SWITCH_ACTIVE: spend blocked by kill switch ${detail}`;
 }
@@ -307,7 +318,7 @@ function currentNowMs(deps: InvokeDeps): number {
   return deps.nowMs ? deps.nowMs() : Date.now();
 }
 
-function isTokenExpired(auth: AuthPrincipal | undefined, nowMs: number): boolean {
+export function isTokenExpired(auth: AuthPrincipal | undefined, nowMs: number): boolean {
   return auth?.expiresAtMs !== null && auth?.expiresAtMs !== undefined && nowMs >= auth.expiresAtMs;
 }
 
@@ -594,7 +605,7 @@ function shouldDegradeOnRedeemError(err: unknown): boolean {
 // clientInfo-derived identity is a dev-mode convenience only. It is
 // self-asserted, so it never names a principal when auth is required (D3) —
 // there the bearer token decides and this function is not consulted.
-function principalOf(mcpReq: McpReqSurface): string {
+export function principalOf(mcpReq: McpReqSurface): string {
   const env = mcpReq.envelope ?? {};
   const info = (env['io.modelcontextprotocol/clientInfo'] ?? env['clientInfo']) as
     | { name?: string }
@@ -609,21 +620,42 @@ function getMandate(db: Database, principal: string): { budgetUsd: number; spent
   return row ? { budgetUsd: row.budget_usd, spentUsd: row.spent_usd } : null;
 }
 
-export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
-  const spendCapStore: SpendCapStore =
-    deps.spendCapStore ??
-    new SqliteSpendCapStore(deps.routerDb, {
-      maxDailyRefundCount: deps.config.maxDailyRefundCount,
-      maxDailyRefundUsd: deps.config.maxDailyRefundUsd,
-      reservationTtlMs: deps.config.reservationTtlMs
-    });
-  const billingLedger: BillingLedger =
-    deps.billingLedger ??
-    createBillingLedger(deps.routerDb, {
-      trialDailyCogsCapMicros: deps.config.trialDailyCogsCapMicros
-    });
-  const effectiveDeps: EffectiveInvokeDeps = { ...deps, spendCapStore, billingLedger };
+export async function executeLegacyInvoke(
+  deps: InvokeDeps,
+  args: InvokeArgs,
+  ctx: unknown
+) {
+  const effectiveDeps = makeEffectiveDeps(deps);
+  const mcpReq = (ctx as { mcpReq?: McpReqSurface }).mcpReq ?? {};
+  const auth = authContext.getStore();
+  const principal = auth?.principal ?? principalOf(mcpReq);
+  const limits: PrincipalLimits = {
+    principal,
+    maxSatsPerJob: auth?.maxSatsPerJob ?? effectiveDeps.config.principalMaxSatsPerJob,
+    maxTotalSats: auth?.maxTotalSats ?? effectiveDeps.config.principalMaxTotalSats,
+    vkId: auth?.vkId ?? null,
+    maxUsdPerRun: auth?.maxUsdPerRun ?? null,
+    maxUsdDaily: auth?.maxUsdDaily ?? null,
+    stateTtlSeconds: effectiveDeps.config.stateTtlSeconds
+  };
+  if (isTokenExpired(auth, currentNowMs(effectiveDeps))) {
+    return errResult('TOKEN_EXPIRED: delegated token has expired');
+  }
+  if (URL_SHAPED_CAPABILITY_RE.test(args.capability)) {
+    return errResult('VALIDATION_ERROR: capability must be a capability slug, not a URL');
+  }
+  if (args.input !== undefined && args.params !== undefined) {
+    return errResult('VALIDATION_ERROR: provide either "input" or "params", not both');
+  }
+  const argsDigest = canonicalArgsDigest(args);
+  const rawState = mcpReq.requestState?.<string>();
+  if (typeof rawState === 'string') {
+    return handleRetry(effectiveDeps, mcpReq, args, principal, limits, argsDigest, rawState, auth);
+  }
+  return handleColdCall(effectiveDeps, args, principal, limits, argsDigest, auth);
+}
 
+export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
   server.registerTool(
     'invoke',
     {
@@ -632,37 +664,14 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
         'asks your consent (or spends under a standing budget you granted), then pays the provider ' +
         'on its own rail and returns the result. You are charged only when the result is delivered.',
       inputSchema: invokeArgs,
-      outputSchema: receiptSchema
+      outputSchema: receiptSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        openWorldHint: true
+      }
     },
-    async (args: InvokeArgs, ctx: unknown) => {
-      const mcpReq = (ctx as { mcpReq?: McpReqSurface }).mcpReq ?? {};
-      const auth = authContext.getStore();
-      const principal = auth?.principal ?? principalOf(mcpReq);
-      const limits: PrincipalLimits = {
-        principal,
-        maxSatsPerJob: auth?.maxSatsPerJob ?? effectiveDeps.config.principalMaxSatsPerJob,
-        maxTotalSats: auth?.maxTotalSats ?? effectiveDeps.config.principalMaxTotalSats,
-        vkId: auth?.vkId ?? null,
-        maxUsdPerRun: auth?.maxUsdPerRun ?? null,
-        maxUsdDaily: auth?.maxUsdDaily ?? null,
-        stateTtlSeconds: effectiveDeps.config.stateTtlSeconds
-      };
-      if (isTokenExpired(auth, currentNowMs(effectiveDeps))) {
-        return errResult('TOKEN_EXPIRED: delegated token has expired');
-      }
-      if (URL_SHAPED_CAPABILITY_RE.test(args.capability)) {
-        return errResult('VALIDATION_ERROR: capability must be a capability slug, not a URL');
-      }
-      if (args.input !== undefined && args.params !== undefined) {
-        return errResult('VALIDATION_ERROR: provide either "input" or "params", not both');
-      }
-      const argsDigest = canonicalArgsDigest(args);
-      const rawState = mcpReq.requestState?.<string>();
-      if (typeof rawState === 'string') {
-        return handleRetry(effectiveDeps, mcpReq, args, principal, limits, argsDigest, rawState, auth);
-      }
-      return handleColdCall(effectiveDeps, args, principal, limits, argsDigest, auth);
-    }
+    async (args: InvokeArgs, ctx: unknown) => executeLegacyInvoke(deps, args, ctx)
   );
 }
 
@@ -888,7 +897,7 @@ async function prepareJob(
         });
       } catch (err) {
         const safeMsg = sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv);
-        if (shouldDegradeOnQuoteError(err)) {
+        if (overrides?.skipDegrade !== true && shouldDegradeOnQuoteError(err)) {
           recordDegradedCandidate(deps.routerDb, {
             serviceId: candidate.id,
             route: route.name,
@@ -2789,7 +2798,8 @@ export async function quoteDirectCandidates(
 
   const prepared = await prepareJob(effectiveDeps, args, limits, 'ledger', auth, {
     candidatesOverride: options.candidatesOverride,
-    resolveCandidateRequest: options.resolveCandidateRequest
+    resolveCandidateRequest: options.resolveCandidateRequest,
+    skipDegrade: options.skipDegrade ?? true
   });
   if (!prepared.ok) {
     const { code, status } = parseErrorCodeAndStatus(prepared.error);
@@ -2885,7 +2895,8 @@ export async function executeDirectLedgerCall(
 
   const prepared = await prepareJob(effectiveDeps, args, limits, 'ledger', auth, {
     candidatesOverride: options.candidatesOverride,
-    resolveCandidateRequest: options.resolveCandidateRequest
+    resolveCandidateRequest: options.resolveCandidateRequest,
+    skipDegrade: options.skipDegrade ?? false
   });
   if (!prepared.ok) {
     const { code, status } = parseErrorCodeAndStatus(prepared.error);
