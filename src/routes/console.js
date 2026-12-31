@@ -1731,4 +1731,20 @@ deviceAuthRouter.post('/poll', async (req, res) => {
   return res.status(200).json(result.data)
 })
 
+// Catch-all so unmatched /v1/auth/device/* requests never fall through to routerProxy
+// after express.json() has already drained the request stream.
+deviceAuthRouter.use((req, res) => {
+  if ((req.path === '/start' || req.path === '/poll') && req.method !== 'POST') {
+    res.set('Allow', 'POST')
+    return res.status(405).json({
+      error: 'method_not_allowed',
+      error_description: 'Use POST for device authorization endpoints',
+    })
+  }
+  return res.status(404).json({
+    error: 'not_found',
+    error_description: 'Unknown device authorization endpoint',
+  })
+})
+
 export { consoleRouter, deviceAuthRouter }

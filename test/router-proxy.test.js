@@ -1,0 +1,465 @@
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import net from 'node:net'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import express from 'express'
+import { startServer, stopServer } from './helpers/server.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const ROUTER_DIST_INDEX = join(__dirname, '..', 'router', 'dist', 'index.js')
+
+function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body = '' }) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+      const hdrLines = [
+        `${method} ${path} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        'Connection: close',
+      ]
+      for (const [k, v] of Object.entries(headers)) {
+        hdrLines.push(`${k}: ${v}`)
+      }
+      if (body && !Object.keys(headers).some(k => k.toLowerCase() === 'content-length')) {
+        hdrLines.push(`Content-Length: ${Buffer.byteLength(body, 'utf8')}`)
+      }
+      socket.write(`${hdrLines.join('\r\n')}\r\n\r\n${body}`)
+    })
+    const chunks = []
+    socket.on('data', chunk => chunks.push(chunk))
+    socket.on('error', reject)
+    socket.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const idx = raw.indexOf('\r\n\r\n')
+      const head = idx === -1 ? raw : raw.slice(0, idx)
+      const bodyStr = idx === -1 ? '' : raw.slice(idx + 4)
+      const lines = head.split('\r\n')
+      const statusMatch = /^HTTP\/\d\.\d\s+(\d+)/.exec(lines[0] || '')
+      const status = statusMatch ? Number(statusMatch[1]) : 0
+      const respHeaders = {}
+      for (const line of lines.slice(1)) {
+        const sep = line.indexOf(':')
+        if (sep === -1) continue
+        respHeaders[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim()
+      }
+      resolve({ status, headers: respHeaders, body: bodyStr })
+    })
+  })
+}
+
+describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
+  let API
+  let apiPort
+  let originalEnv
+  let upstreamServer
+  let upstreamUrl
+  let upstreamSeen = []
+  let sseAborted = false
+  let sseFirstChunkSent = null
+  let sseFirstChunkPromise = null
+
+  before(async () => {
+    originalEnv = { ...process.env }
+
+    upstreamServer = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', c => chunks.push(c))
+
+      if (req.url.startsWith('/mcp/sse-stream')) {
+        sseAborted = false
+        req.on('close', () => {
+          if (!res.writableEnded) sseAborted = true
+        })
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          'mcp-session-id': 'sess-sse-1',
+        })
+        res.write('event: ping\ndata: {"seq":1}\n\n')
+        if (sseFirstChunkSent) sseFirstChunkSent()
+        const timer = setInterval(() => {
+          if (res.writableEnded || res.destroyed) {
+            clearInterval(timer)
+            return
+          }
+          res.write('event: tick\ndata: {"seq":2}\n\n')
+        }, 50)
+        res.on('close', () => clearInterval(timer))
+        return
+      }
+
+      if (req.url.startsWith('/v1/echo-redirect')) {
+        res.writeHead(302, { location: 'https://evil.example/steal', 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, redirected: true }))
+        return
+      }
+
+      req.on('end', () => {
+        const bodyStr = Buffer.concat(chunks).toString('utf8')
+        upstreamSeen.push({
+          method: req.method,
+          url: req.url,
+          headers: { ...req.headers },
+          body: bodyStr,
+        })
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+          'payment-required': 'x402-challenge-val',
+          'mcp-session-id': 'sess-123',
+          'mcp-protocol-version': '2025-11-25',
+          'idempotency-replayed': 'false',
+          'set-cookie': 'evil=should-be-stripped',
+        })
+        res.end(JSON.stringify({
+          ok: true,
+          echoed_path: req.url,
+          echoed_method: req.method,
+          echoed_headers: req.headers,
+          echoed_body: bodyStr,
+        }))
+      })
+    })
+
+    await new Promise(resolve => {
+      upstreamServer.listen(0, '127.0.0.1', () => {
+        upstreamUrl = `http://127.0.0.1:${upstreamServer.address().port}`
+        resolve()
+      })
+    })
+
+    API = await startServer()
+    apiPort = Number(new URL(API).port)
+  })
+
+  after(async () => {
+    process.env = originalEnv
+    await stopServer()
+    await new Promise(r => upstreamServer.close(r))
+  })
+
+  beforeEach(() => {
+    upstreamSeen = []
+    sseAborted = false
+    sseFirstChunkPromise = new Promise(r => { sseFirstChunkSent = r })
+    process.env.ROUTER_INTERNAL_URL = upstreamUrl
+    process.env.ROUTER_INTERNAL_SECRET = 'test-internal-mesh-secret-value'
+  })
+
+  afterEach(() => {
+    process.env = { ...originalEnv }
+  })
+
+  it('returns 503 JSON with Cache-Control: no-store when ROUTER_INTERNAL_URL is unset or invalid', async () => {
+    delete process.env.ROUTER_INTERNAL_URL
+    const r1 = await fetch(`${API}/v1/discover`)
+    assert.equal(r1.status, 503)
+    assert.equal(r1.headers.get('cache-control'), 'no-store')
+    assert.match(r1.headers.get('content-type') || '', /application\/json/)
+    const b1 = await r1.json()
+    assert.equal(b1.ok, false)
+
+    process.env.ROUTER_INTERNAL_URL = 'ftp://router.railway.internal:4402'
+    const r2 = await fetch(`${API}/mcp`, { method: 'POST', body: '{}' })
+    assert.equal(r2.status, 503)
+    assert.equal(r2.headers.get('cache-control'), 'no-store')
+    const b2 = await r2.json()
+    assert.equal(b2.ok, false)
+  })
+
+  it('keeps /v1/auth/device/start routed to deviceAuthRouter instead of reverse proxy', async () => {
+    delete process.env.ROUTER_INTERNAL_URL
+    const res = await fetch(`${API}/v1/auth/device/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    // deviceAuthRouter handles this (returns 503 from console router unavailable, NOT upstreamSeen)
+    assert.equal(upstreamSeen.length, 0)
+    const body = await res.json()
+    assert.ok(body && typeof body === 'object')
+  })
+
+  it('rejects path traversal and double-slash paths with 400 JSON and Cache-Control: no-store', async () => {
+    const badPaths = [
+      '/v1/../internal/outcomes',
+      '/v1/%2e%2e/internal/outcomes',
+      '/v1/%2E%2E/internal/outcomes',
+      '/v1/foo%5cbar',
+      '/v1/foo%00bar',
+      '/v1//evil.example',
+      '/mcp/../internal/outcomes',
+      '/mcp/%2e%2e/internal/outcomes',
+    ]
+
+    for (const badPath of badPaths) {
+      const res = await rawHttpRequest({ port: apiPort, method: 'GET', path: badPath })
+      assert.equal(res.status, 400, `Expected 400 for ${badPath}, got ${res.status}: ${res.body}`)
+      assert.equal(res.headers['cache-control'], 'no-store', `Expected no-store for ${badPath}`)
+      assert.match(res.headers['content-type'] || '', /application\/json/)
+      const parsed = JSON.parse(res.body)
+      assert.equal(parsed.ok, false)
+    }
+    assert.equal(upstreamSeen.length, 0, 'Traversal paths must never reach upstream')
+  })
+
+  it('strips Cookie & spoofed proxy secret, overwrites X-Forwarded-For, injects real secret, and forwards allowlisted headers', async () => {
+    const res = await fetch(`${API}/v1/invoke?foo=bar`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer vk_abc.macaroonpayload',
+        'content-type': 'application/json',
+        cookie: 'c402_session=should-not-forward',
+        'x-402-internal-proxy-secret': 'spoofed-client-secret',
+        'x-forwarded-for': '198.51.100.77',
+        'payment-signature': 'sig-abc-123',
+        'mcp-session-id': 'client-sess-9',
+        'mcp-protocol-version': '2025-11-25',
+        'last-event-id': '42',
+        'idempotency-key': 'idem-key-1',
+        'x-402-referer': 'https://myapp.example/tool',
+        'x-402-title': 'My Agent App',
+      },
+      body: JSON.stringify({ capability: 'mempool-fees' }),
+    })
+
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('payment-required'), 'x402-challenge-val')
+    assert.equal(res.headers.get('mcp-session-id'), 'sess-123')
+    assert.equal(res.headers.get('mcp-protocol-version'), '2025-11-25')
+    assert.equal(res.headers.get('set-cookie'), null, 'Set-Cookie from upstream must be stripped')
+
+    assert.equal(upstreamSeen.length, 1)
+    const seen = upstreamSeen[0]
+    assert.equal(seen.url, '/v1/invoke?foo=bar')
+    assert.equal(seen.headers.cookie, undefined)
+    assert.equal(seen.headers['x-402-internal-proxy-secret'], 'test-internal-mesh-secret-value')
+    assert.notEqual(seen.headers['x-forwarded-for'], '198.51.100.77')
+    assert.match(seen.headers['x-forwarded-for'] || '', /127\.0\.0\.1|::1/)
+    assert.equal(seen.headers['payment-signature'], 'sig-abc-123')
+    assert.equal(seen.headers['mcp-session-id'], 'client-sess-9')
+    assert.equal(seen.headers['mcp-protocol-version'], '2025-11-25')
+    assert.equal(seen.headers['last-event-id'], '42')
+    assert.equal(seen.headers['idempotency-key'], 'idem-key-1')
+    assert.equal(seen.headers['x-402-referer'], 'https://myapp.example/tool')
+    assert.equal(seen.headers['x-402-title'], 'My Agent App')
+  })
+
+  it('does not follow upstream redirects', async () => {
+    const res = await fetch(`${API}/v1/echo-redirect`, { redirect: 'manual' })
+    assert.equal(res.status, 302)
+  })
+
+  it('streams SSE responses unbuffered and aborts upstream when client disconnects', async () => {
+    const controller = new AbortController()
+    const res = await fetch(`${API}/mcp/sse-stream`, {
+      headers: { accept: 'text/event-stream' },
+      signal: controller.signal,
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.headers.get('content-type') || '', /text\/event-stream/)
+    assert.equal(res.headers.get('mcp-session-id'), 'sess-sse-1')
+
+    const reader = res.body.getReader()
+    const first = await reader.read()
+    assert.equal(first.done, false)
+    const text = new TextDecoder().decode(first.value)
+    assert.ok(text.includes('event: ping'), `Expected streamed SSE chunk, got: ${text}`)
+
+    // Disconnect client and confirm upstream sees close/abort
+    await sseFirstChunkPromise
+    controller.abort()
+    await reader.cancel().catch(() => {})
+
+    await new Promise(r => setTimeout(r, 120))
+    assert.equal(sseAborted, true, 'Upstream SSE request must abort on client disconnect')
+  })
+
+  it('rejects request bodies exceeding 1 MiB with 413 JSON and Cache-Control: no-store', async () => {
+    const bigBody = 'x'.repeat(1024 * 1024 + 64)
+    const res = await fetch(`${API}/v1/invoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: bigBody,
+    })
+    assert.equal(res.status, 413)
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+    assert.match(res.headers.get('content-type') || '', /application\/json/)
+    const body = await res.json()
+    assert.equal(body.ok, false)
+    assert.equal(upstreamSeen.length, 0)
+  })
+
+  it('enforces per-IP rate limiting returning 429 JSON with Retry-After and Cache-Control: no-store', async () => {
+    const { createRouterProxy } = await import('../src/routes/router-proxy.js')
+    const isolatedApp = express()
+    isolatedApp.use('/v1', createRouterProxy({ rateLimit: { maxRequests: 2, windowMs: 60_000 } }))
+
+    const srv = await new Promise(resolve => {
+      const s = isolatedApp.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const base = `http://127.0.0.1:${srv.address().port}`
+    try {
+      const r1 = await fetch(`${base}/v1/discover`)
+      assert.equal(r1.status, 200)
+      const r2 = await fetch(`${base}/v1/discover`)
+      assert.equal(r2.status, 200)
+      const r3 = await fetch(`${base}/v1/discover`)
+      assert.equal(r3.status, 429)
+      assert.equal(r3.headers.get('cache-control'), 'no-store')
+      assert.ok(Number(r3.headers.get('retry-after')) >= 1)
+      const b3 = await r3.json()
+      assert.equal(b3.ok, false)
+    } finally {
+      await new Promise(r => srv.close(r))
+    }
+  })
+
+  it('returns JSON with Cache-Control: no-store and redacts ROUTER_INTERNAL_SECRET on /v1 and /mcp errors', async () => {
+    const secret = 'test-super-secret-mesh-token-999'
+    process.env.ROUTER_INTERNAL_SECRET = secret
+    // Point to closed port to trigger upstream connection error
+    const deadSrv = http.createServer()
+    await new Promise(r => deadSrv.listen(0, '127.0.0.1', r))
+    const deadPort = deadSrv.address().port
+    await new Promise(r => deadSrv.close(r))
+
+    process.env.ROUTER_INTERNAL_URL = `http://proxyuser:${secret}@127.0.0.1:${deadPort}`
+    const logged = []
+    const origErr = console.error
+    console.error = (...args) => logged.push(args.join(' '))
+    try {
+      const res = await fetch(`${API}/v1/discover`)
+      assert.equal(res.status, 502)
+      assert.equal(res.headers.get('cache-control'), 'no-store')
+      assert.match(res.headers.get('content-type') || '', /application\/json/)
+      const text = await res.text()
+      assert.equal(text.includes(secret), false, 'Response must not leak ROUTER_INTERNAL_SECRET')
+      assert.equal(logged.join('\n').includes(secret), false, 'Logs must not leak ROUTER_INTERNAL_SECRET')
+    } finally {
+      console.error = origErr
+    }
+
+    // Error handler JSON format on /v1 and /mcp paths
+    const { errorHandler } = await import('../src/middleware/error-handler.js')
+    const errApp = express()
+    errApp.get('/v1/boom', () => { throw new Error(`boom with ${secret}`) })
+    errApp.get('/mcp/boom', () => { throw new Error(`mcp boom with ${secret}`) })
+    errApp.use(errorHandler)
+    const errSrv = await new Promise(resolve => {
+      const s = errApp.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const errBase = `http://127.0.0.1:${errSrv.address().port}`
+    try {
+      for (const p of ['/v1/boom', '/mcp/boom']) {
+        const r = await fetch(`${errBase}${p}`)
+        assert.equal(r.status, 500)
+        assert.equal(r.headers.get('cache-control'), 'no-store')
+        assert.match(r.headers.get('content-type') || '', /application\/json/)
+        const txt = await r.text()
+        assert.equal(txt.includes(secret), false)
+        assert.equal(txt.includes('<html'), false)
+      }
+    } finally {
+      await new Promise(r => errSrv.close(r))
+    }
+  })
+
+  it('bridges authenticated mesh proxy hop to real createRouterApp with ROUTER_ALLOWED_HOSTS while direct Host: router.railway.internal stays 403', async (t) => {
+    if (!existsSync(ROUTER_DIST_INDEX)) {
+      t.skip('router/dist not built in this CI job (covered unconditionally in router/test/ws5-rest-v1.test.js)')
+      return
+    }
+    const { createRouterApp } = await import(pathToFileURL(ROUTER_DIST_INDEX).href)
+    const { loadConfig } = await import(pathToFileURL(join(__dirname, '..', 'router', 'dist', 'config.js')).href)
+    const { issueVerificationKey } = await import(pathToFileURL(join(__dirname, '..', 'router', 'dist', 'auth.js')).href)
+    const dataDir = mkdtempSync(join(tmpdir(), 'proxy-real-router-'))
+    const meshSecret = 'test-real-mesh-secret-xyz'
+
+    const cfg = loadConfig({
+      ROUTER_STATE_KEY: 'ab'.repeat(32),
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+      ROUTER_INTERNAL_SECRET: meshSecret,
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      SETTLEMENT_ADAPTER: 'mock',
+    })
+    const router = createRouterApp(cfg)
+    const routerSrv = await new Promise(resolve => {
+      const s = router.app.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const routerPort = routerSrv.address().port
+
+    try {
+      // Seed account + vk token
+      const accountId = 'acct_' + '11'.repeat(16)
+      const now = Date.now()
+      router.routerDb.prepare(
+        'INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
+      ).run(accountId, 'mesh@example.com', now, now)
+      const { token } = issueVerificationKey(router.routerDb, accountId, { encryptionKeyHex: cfg.stateKeyHex })
+
+      // 1. Direct unauthenticated Host: router.railway.internal on /mcp -> still 403
+      const directMcp = await rawHttpRequest({
+        port: routerPort,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Host: `router.railway.internal:${routerPort}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      })
+      assert.equal(directMcp.status, 403)
+
+      // 2. Proxied through 402index with ROUTER_INTERNAL_SECRET -> succeeds (200)
+      process.env.ROUTER_INTERNAL_URL = `http://127.0.0.1:${routerPort}`
+      process.env.ROUTER_INTERNAL_SECRET = meshSecret
+      const proxied = await fetch(`${API}/v1/account/balance`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      assert.equal(proxied.status, 200)
+      const bal = await proxied.json()
+      assert.equal(bal.ok, true)
+      assert.equal(bal.account_id, accountId)
+    } finally {
+      await new Promise(r => routerSrv.close(r))
+      await router.shutdown()
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  it('returns immediate JSON 404/405 on unmatched /v1/auth/device/* requests without hanging in routerProxy', async () => {
+    const unknownPost = await fetch(`${API}/v1/auth/device/unknown`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hello: 'world' }),
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(unknownPost.status, 404)
+    assert.equal(unknownPost.headers.get('cache-control'), 'no-store')
+    const unknownBody = await unknownPost.json()
+    assert.equal(unknownBody.error, 'not_found')
+
+    const rootPost = await fetch(`${API}/v1/auth/device`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(rootPost.status, 404)
+
+    const wrongMethod = await fetch(`${API}/v1/auth/device/start`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(wrongMethod.status, 405)
+    assert.equal(wrongMethod.headers.get('allow'), 'POST')
+    const wrongMethodBody = await wrongMethod.json()
+    assert.equal(wrongMethodBody.error, 'method_not_allowed')
+  })
+})
