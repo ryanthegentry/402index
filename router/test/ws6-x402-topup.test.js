@@ -59,7 +59,10 @@ function makeConfig(overrides = {}) {
 
 async function startRouter(configOverrides = {}, appOverrides = {}) {
   const config = makeConfig(configOverrides);
-  const instance = createRouterApp(config, appOverrides);
+  const instance = createRouterApp(config, {
+    btcUsd: async () => 100_000,
+    ...appOverrides
+  });
   const server = await new Promise((resolve) => {
     const s = http.createServer({ maxHeaderSize: 64 * 1024 }, instance.app);
     s.listen(0, '127.0.0.1', () => resolve(s));
