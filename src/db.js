@@ -1514,6 +1514,107 @@ export function logDiskDiagnostics(database = db) {
   }
 }
 
+const SERVICES_ANALYZE_LAST_AT_KEY = 'services_analyze_last_at'
+const SERVICES_ANALYZE_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Populate sqlite_stat1 and sqlite_stat4 for `services` indexes one index at a time
+ * with PRAGMA analysis_limit = 0, cooperative event-loop yields, and abort/close safety.
+ * Skips empty or tiny (< minRows) tables via a bounded O(1) probe so degenerate stats are
+ * never written. Never throws (protects against SQLITE_FULL or mid-yield shutdown).
+ */
+export async function analyzeServicesIndexesAsync(
+  database = db,
+  {
+    force = false,
+    minRows = 100,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const analyzed = []
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { analyzed, skipped: true }
+
+  try {
+    const rowFloor = Number.isFinite(minRows) && minRows >= 0 ? Math.floor(minRows) : 100
+    if (rowFloor > 0) {
+      const { c } = database
+        .prepare('SELECT COUNT(*) AS c FROM (SELECT 1 FROM services LIMIT ?)')
+        .get(rowFloor)
+      if (c < rowFloor) return { analyzed, skipped: true }
+    }
+
+    const allIndexes = database
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'services' ORDER BY name")
+      .pluck()
+      .all()
+    if (allIndexes.length === 0) return { analyzed, skipped: true }
+
+    const hasStat4Table = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat4'"
+    ).get())
+    const hasStat1Table = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+    ).get())
+    const hasServicesStat4 = hasStat4Table && Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_stat4 WHERE tbl = 'services' LIMIT 1"
+    ).get())
+
+    let targetIndexes
+    let isFullPass
+    if (force === true || !hasServicesStat4) {
+      targetIndexes = allIndexes
+      isFullPass = true
+    } else {
+      const existingStat1 = hasStat1Table
+        ? new Set(database.prepare("SELECT idx FROM sqlite_stat1 WHERE tbl = 'services'").pluck().all())
+        : new Set()
+      targetIndexes = allIndexes.filter(idx => !existingStat1.has(idx))
+      isFullPass = targetIndexes.length === allIndexes.length
+    }
+
+    if (targetIndexes.length === 0) return { analyzed, skipped: true }
+
+    let aborted = false
+    for (let i = 0; i < targetIndexes.length; i++) {
+      if (stopped()) {
+        aborted = true
+        break
+      }
+      const idx = targetIndexes[i]
+      database.pragma('analysis_limit = 0')
+      database.exec(`ANALYZE "${idx.replace(/"/g, '""')}"`)
+      analyzed.push(idx)
+      if (i < targetIndexes.length - 1) {
+        await pause()
+      }
+    }
+
+    const completedFullPass = !aborted && !stopped() && analyzed.length > 0 && analyzed.length === targetIndexes.length && isFullPass
+    if (completedFullPass) {
+      const hasSyncState = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'"
+      ).get())
+      if (hasSyncState) {
+        database.prepare(`
+          INSERT INTO sync_state (key, value) VALUES (?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+        `).run(SERVICES_ANALYZE_LAST_AT_KEY, new Date().toISOString())
+      }
+    }
+
+    if (analyzed.length > 0) {
+      console.log(`[db] Analyzed ${analyzed.length} services index(es) (fullPass=${completedFullPass})`)
+    }
+    return { analyzed, skipped: false }
+  } catch (err) {
+    if (!database?.open) return { analyzed, skipped: analyzed.length === 0 }
+    console.warn(`[db] analyzeServicesIndexesAsync failed: ${err.message}`)
+    return { analyzed, skipped: analyzed.length === 0 }
+  }
+}
+
 /**
  * Heavy boot maintenance deferred until after HTTP app.listen() so cold boots never 502.
  * Yields via setImmediate and exits cooperatively on shouldAbort() or database close.
@@ -1548,6 +1649,15 @@ export async function runDeferredBootTasks(
     result.vacuumSteps = await drainFreelistAsync(database, {
       pages: vacuumPages,
       maxSteps: maxVacuumSteps,
+      pause,
+      shouldAbort,
+    })
+
+    await pause()
+    if (stopped()) return result
+
+    await analyzeServicesIndexesAsync(database, {
+      force: false,
       pause,
       shouldAbort,
     })
@@ -1757,6 +1867,39 @@ export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
       pruneSchedulerEvents(database)
     } catch (err) {
       if (database?.open) console.warn(`[db] Scheduler events prune failed: ${err.message}`)
+    }
+
+    // 6. Refresh services index statistics at most once every 24h (skipped on boot prune)
+    if (!boot) {
+      await pause()
+      if (stopped()) return summary
+
+      let shouldAnalyze = true
+      try {
+        const hasSyncState = Boolean(database.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'"
+        ).get())
+        if (hasSyncState) {
+          const row = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(SERVICES_ANALYZE_LAST_AT_KEY)
+          if (row?.value) {
+            const lastAtMs = Date.parse(row.value)
+            if (Number.isFinite(lastAtMs) && (Date.now() - lastAtMs) < SERVICES_ANALYZE_INTERVAL_MS) {
+              shouldAnalyze = false
+            }
+          }
+        }
+      } catch (err) {
+        if (stopped()) return summary
+        console.warn(`[db] services_analyze_last_at check failed: ${err.message}`)
+      }
+
+      if (shouldAnalyze && !stopped()) {
+        await analyzeServicesIndexesAsync(database, {
+          force: true,
+          pause,
+          shouldAbort,
+        })
+      }
     }
   } catch (err) {
     if (database?.open) {
