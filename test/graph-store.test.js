@@ -1,7 +1,7 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -994,6 +994,133 @@ describe('on-disk persistence, readOnly reopen, and rebuildGraphStore safety', (
     writeFileSync(innerDb, 'do-not-delete')
     await assert.rejects(() => rebuildGraphStore(mixedDir, { bufferPoolMb: 32 }), /unsafe|refus|non-ladybug|\.db/i)
     assert.equal(readFileSync(innerDb, 'utf8'), 'do-not-delete')
+  })
+
+  it('rebuildGraphStore removes all static + pk_validator sidecars while preserving decoys, SQLite files, and symlinks (#580)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-sidecars-580-')
+    const externalDir = makeTempDir('402index-external-580-')
+    tempDirs.push(dir, externalDir)
+    const dbPath = join(dir, 'graph.lbug')
+    const env = { GRAPH_ENABLED: 'true' }
+
+    const initial = createGraphStore({ dbPath, bufferPoolMb: 32, env })
+    await initial.applySchema()
+    await initial.withWriteBarrier(async (tx) => {
+      await tx.exec('CREATE (:Rail {name: $name})', { name: 'stale-580' })
+    })
+
+    // Plant all static sidecars and dynamic pk_validator regular files
+    const staticSuffixes = [
+      '.wal',
+      '.wal.checkpoint',
+      '.shadow',
+      '.tmp',
+      '.lock',
+      '.pinned.tmp',
+      '.checkpoint.intent.lock',
+      '.checkpoint.apply.lock',
+    ]
+    for (const suffix of staticSuffixes) {
+      writeFileSync(`${dbPath}${suffix}`, `stale-${suffix}`)
+    }
+    const pkValidatorFiles = [
+      join(dir, 'graph.lbug.pk_validator.1.tmp'),
+      join(dir, 'graph.lbug.pk_validator.abc_2-z.tmp'),
+    ]
+    for (const f of pkValidatorFiles) {
+      writeFileSync(f, 'stale-pk-validator')
+    }
+
+    // Plant decoys and an external symlink that must all remain intact
+    const decoys = [
+      { path: join(dir, 'other.lbug.pinned.tmp'), content: 'other-pinned' },
+      { path: join(dir, 'graph.lbug.pk_validator.1.tmp.bak'), content: 'validator-bak' },
+      { path: join(dir, 'graphXlbug.pk_validator.1.tmp'), content: 'dot-not-wildcard' },
+      { path: join(dir, '402index.db'), content: 'sqlite-data' },
+    ]
+    for (const d of decoys) {
+      writeFileSync(d.path, d.content)
+    }
+    const externalTarget = join(externalDir, 'keep-external.txt')
+    writeFileSync(externalTarget, 'external-sentinel')
+    const validatorSymlink = join(dir, 'graph.lbug.pk_validator.2.tmp')
+    symlinkSync(externalTarget, validatorSymlink)
+
+    const rebuilt = await rebuildGraphStore(dbPath, { bufferPoolMb: 32, env })
+    try {
+      assert.ok(rebuilt, 'rebuildGraphStore must return a fresh store')
+      const rows = await rebuilt.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [])
+    } finally {
+      await rebuilt.close()
+    }
+
+    // Every planted static sidecar and matching regular pk_validator file must be removed
+    for (const suffix of staticSuffixes) {
+      assert.equal(existsSync(`${dbPath}${suffix}`), false, `Expected sidecar ${suffix} to be deleted`)
+    }
+    for (const f of pkValidatorFiles) {
+      assert.equal(existsSync(f), false, `Expected pk_validator file ${f} to be deleted`)
+    }
+
+    // Every decoy and symlink (plus external target) must remain untouched
+    for (const d of decoys) {
+      assert.equal(readFileSync(d.path, 'utf8'), d.content, `Expected decoy ${d.path} to remain intact`)
+    }
+    assert.equal(lstatSync(validatorSymlink).isSymbolicLink(), true, 'Expected pk_validator symlink to remain intact')
+    assert.equal(readFileSync(externalTarget, 'utf8'), 'external-sentinel', 'Expected external symlink target to remain intact')
+  })
+
+  it('rebuildGraphStore allows wal.checkpoint entries in directory-mode stores while still rejecting non-Ladybug files (#580)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-dirmode-580-')
+    tempDirs.push(dir)
+    const env = { GRAPH_ENABLED: 'true' }
+
+    const validDirStore = join(dir, 'dir-store.lbug')
+    mkdirSync(validDirStore, { recursive: true })
+    writeFileSync(join(validDirStore, 'data.kz'), 'kz')
+    writeFileSync(join(validDirStore, 'wal.checkpoint'), 'wal-ckpt')
+    writeFileSync(join(validDirStore, 'graph.lbug.wal.checkpoint'), 'lbug-wal-ckpt')
+    writeFileSync(join(validDirStore, 'extra.wal.checkpoint'), 'extra-wal-ckpt')
+    writeFileSync(join(validDirStore, 'graph.lbug.pinned.tmp'), 'pinned')
+    writeFileSync(join(validDirStore, 'graph.lbug.checkpoint.intent.lock'), 'intent')
+    writeFileSync(join(validDirStore, 'graph.lbug.checkpoint.apply.lock'), 'apply')
+
+    const rebuilt = await rebuildGraphStore(validDirStore, { bufferPoolMb: 32, env })
+    try {
+      assert.ok(rebuilt, 'rebuildGraphStore must allow directory-mode wal.checkpoint entries')
+      const rows = await rebuilt.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [])
+    } finally {
+      await rebuilt.close()
+    }
+
+    const unsafeDir = join(dir, 'unsafe-dir.lbug')
+    mkdirSync(unsafeDir, { recursive: true })
+    writeFileSync(join(unsafeDir, 'wal.checkpoint'), 'wal-ckpt')
+    writeFileSync(join(unsafeDir, 'wal.checkpoint.bak'), 'do-not-delete')
+    await assert.rejects(() => rebuildGraphStore(unsafeDir, { bufferPoolMb: 32, env }), /unsafe|refus|non-ladybug/i)
+    assert.equal(readFileSync(join(unsafeDir, 'wal.checkpoint.bak'), 'utf8'), 'do-not-delete')
+  })
+
+  it('rebuildGraphStore succeeds when the parent directory does not yet exist (#580)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-missing-parent-580-')
+    tempDirs.push(dir)
+    const env = { GRAPH_ENABLED: 'true' }
+    const targetPath = join(dir, 'does-not-exist', 'nested', 'graph.lbug')
+
+    assert.equal(existsSync(dirname(targetPath)), false)
+    const rebuilt = await rebuildGraphStore(targetPath, { bufferPoolMb: 32, env })
+    try {
+      assert.ok(rebuilt, 'rebuildGraphStore must create missing parent directory and return fresh store')
+      const rows = await rebuilt.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [])
+    } finally {
+      await rebuilt.close()
+    }
   })
 })
 

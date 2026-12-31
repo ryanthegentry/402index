@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import db from '../db.js'
 import { runExclusive } from '../services/job-lock.js'
 import { getExcludedHosts } from '../services/visibility.js'
@@ -23,6 +25,7 @@ export const FULL_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000 // 24 hours
 export const DEFAULT_GRAPH_SYNC_CHUNK_SIZE = 5000
 export const DEFAULT_GRAPH_SYNC_INITIAL_DELAY_MS = 45_000
 export const DEFAULT_GRAPH_SYNC_INTERVAL_MS = 900_000
+export const DEFAULT_GRAPH_COMPACT_MIN_BYTES = 1073741824 // 1 GiB
 
 const MIN_CHUNK_SIZE = 100
 const MAX_CHUNK_SIZE = 50_000
@@ -78,7 +81,7 @@ const LOCK_CONTENTION_ERROR_PATTERN =
   /could not set lock on file|lock is held by pid|resource temporarily unavailable|eagain|ewouldblock/i
 
 const CORRUPTION_ERROR_PATTERN =
-  /not a valid lbug database file|storage exception|io exception|corrupt|ioerr|i\/o|checksum|malformed|wal\b|catalog|deserialize|unexpected eof|truncated|invalid database/i
+  /not a valid lbug database file|database id for temporary file|storage exception|io exception|corrupt|ioerr|i\/o|checksum|malformed|wal\b|catalog|deserialize|unexpected eof|truncated|invalid database/i
 
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve))
 
@@ -136,6 +139,70 @@ function parseTimerMs(raw, defaultValue, { allowZero = false } = {}) {
   return n
 }
 
+function parseCompactMinBytes(raw, defaultValue = DEFAULT_GRAPH_COMPACT_MIN_BYTES) {
+  if (raw === undefined || raw === null) return defaultValue
+  const trimmed = String(raw).trim()
+  if (!/^\d+$/.test(trimmed)) return defaultValue
+  const n = Number(trimmed)
+  if (!Number.isSafeInteger(n) || n < 0) return defaultValue
+  return n
+}
+
+function isMemoryStorePath(value) {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  return trimmed === ':memory:' || /^file::memory:/i.test(trimmed)
+}
+
+function sumRegularFileBytes(targetPath) {
+  let st
+  try {
+    st = lstatSync(targetPath)
+  } catch (err) {
+    if (err?.code === 'ENOENT') return 0
+    throw err
+  }
+  if (st.isFile()) return st.size
+  if (st.isDirectory()) {
+    let entries
+    try {
+      entries = readdirSync(targetPath)
+    } catch (err) {
+      if (err?.code === 'ENOENT') return 0
+      throw err
+    }
+    let total = 0
+    for (const entry of entries) {
+      total += sumRegularFileBytes(join(targetPath, entry))
+    }
+    return total
+  }
+  return 0
+}
+
+export function getGraphStoreSizeBytes(managedPath) {
+  if (!managedPath || typeof managedPath !== 'string') return 0
+  const trimmed = managedPath.trim()
+  if (!trimmed || isMemoryStorePath(trimmed)) return 0
+  return sumRegularFileBytes(trimmed)
+}
+
+export function shouldCompactGraphStore(
+  managedPath,
+  env = process.env,
+  { isManaged = true, willRunFullReconcile = true, sizeBytes } = {}
+) {
+  if (!isManaged) return false
+  if (typeof managedPath !== 'string') return false
+  const trimmed = managedPath.trim()
+  if (!trimmed || isMemoryStorePath(trimmed)) return false
+  if (willRunFullReconcile !== true) return false
+  const compactMinBytes = parseCompactMinBytes(env?.GRAPH_COMPACT_MIN_BYTES, DEFAULT_GRAPH_COMPACT_MIN_BYTES)
+  if (compactMinBytes <= 0) return false
+  const currentBytes = sizeBytes ?? getGraphStoreSizeBytes(trimmed)
+  return currentBytes >= compactMinBytes
+}
+
 export function readGraphSyncConfig(env = process.env) {
   const source = env || {}
   const enabled = isGraphEnabled(source) && source.DISABLE_LADYBUG !== '1'
@@ -149,6 +216,7 @@ export function readGraphSyncConfig(env = process.env) {
       FULL_RECONCILE_INTERVAL_MS,
       { allowZero: false }
     ),
+    compactMinBytes: parseCompactMinBytes(source.GRAPH_COMPACT_MIN_BYTES, DEFAULT_GRAPH_COMPACT_MIN_BYTES),
   }
 }
 
@@ -249,19 +317,20 @@ export async function closeManagedGraphStore() {
   }
 }
 
-async function ensureManagedStore(env) {
+async function ensureManagedStore(env, createStoreFn = createGraphStore) {
   const targetPath = resolveGraphDbPath(undefined, env)
   if (managedStore && !managedStore.closed && managedStorePath === targetPath) {
-    return { store: managedStore, dbPath: targetPath }
+    return { store: managedStore, dbPath: targetPath, created: false }
   }
   await closeManagedGraphStore()
-  const store = createGraphStore({
+  const existedBeforeOpen = targetPath !== ':memory:' && existsSync(targetPath)
+  const store = createStoreFn({
     dbPath: targetPath,
     bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB,
     readOnly: false,
     env,
   })
-  if (!store) return { store: null, dbPath: targetPath }
+  if (!store) return { store: null, dbPath: targetPath, created: false }
   try {
     await store.applySchema()
   } catch (err) {
@@ -270,7 +339,7 @@ async function ensureManagedStore(env) {
   }
   managedStore = store
   managedStorePath = targetPath
-  return { store, dbPath: targetPath }
+  return { store, dbPath: targetPath, created: targetPath !== ':memory:' && !existedBeforeOpen }
 }
 
 // ─── Type coercion & canonical mapping helpers ───────────────────────────────
@@ -2167,11 +2236,29 @@ async function executeProjection({
 
 // ─── Public sync entrypoint ──────────────────────────────────────────────────
 
+async function isFullReconcilePending({
+  database,
+  store,
+  forceFull,
+  fullReconcileIntervalMs = FULL_RECONCILE_INTERVAL_MS,
+}) {
+  if (forceFull) return true
+  const lastFullSyncAt = readSyncState(database, WATERMARK_FULL_SYNC_AT)
+  const parsedFullSyncMs = lastFullSyncAt ? Date.parse(lastFullSyncAt) : NaN
+  if (Number.isNaN(parsedFullSyncMs) || Date.now() - parsedFullSyncMs >= fullReconcileIntervalMs) {
+    return true
+  }
+  const existingCountRows = await store.query('MATCH (e:Endpoint) RETURN count(e) AS cnt')
+  return Number(existingCountRows[0]?.cnt ?? 0) === 0
+}
+
 export async function syncGraphOnce({
   database = db,
   graphStore,
   forceFull = false,
   env = process.env,
+  createStoreFn = createGraphStore,
+  rebuildStoreFn = rebuildGraphStore,
 } = {}) {
   const config = readGraphSyncConfig(env)
   if (!config.enabled) {
@@ -2193,12 +2280,15 @@ export async function syncGraphOnce({
         checkShutdownAbort()
         let store = graphStore
         let managedPath = null
+        let rebuiltThisTick = false
+        let newlyCreatedStore = false
 
         if (!store) {
           try {
-            const opened = await ensureManagedStore(env)
+            const opened = await ensureManagedStore(env, createStoreFn)
             store = opened.store
             managedPath = opened.dbPath
+            newlyCreatedStore = Boolean(opened.created)
           } catch (openErr) {
             const targetPath = resolveGraphDbPath(undefined, env)
             if (isLockContentionError(openErr)) {
@@ -2207,16 +2297,19 @@ export async function syncGraphOnce({
             }
             if (targetPath !== ':memory:' && isRecoverableCorruptionError(openErr)) {
               console.warn(`[graph-sync] Managed store open failed (${sanitizeGraphError(openErr)}); rebuilding from SQLite...`)
+              checkShutdownAbort()
               rebuilding = true
               telemetry.ready = false
               try {
                 await closeManagedGraphStore()
-                store = await rebuildGraphStore(targetPath, {
+                checkShutdownAbort()
+                rebuiltThisTick = true
+                store = await rebuildStoreFn(targetPath, {
                   bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB,
                   env,
                 })
                 managedStore = store
-                managedStorePath = targetPath
+                managedStorePath = store ? targetPath : null
                 managedPath = targetPath
                 forceFull = true
               } finally {
@@ -2233,26 +2326,88 @@ export async function syncGraphOnce({
 
         let result
         try {
-          result = await executeProjection({
-            database,
-            store,
-            forceFull,
-            chunkSize: config.chunkSize,
-            fullReconcileIntervalMs: config.fullReconcileIntervalMs,
-          })
+          let didCompact = false
+          if (
+            !graphStore &&
+            !rebuiltThisTick &&
+            !newlyCreatedStore &&
+            managedPath &&
+            managedPath !== ':memory:' &&
+            config.compactMinBytes > 0
+          ) {
+            const beforeBytes = getGraphStoreSizeBytes(managedPath)
+            if (beforeBytes >= config.compactMinBytes) {
+              const willRunFullReconcile = await isFullReconcilePending({
+                database,
+                store,
+                forceFull,
+                fullReconcileIntervalMs: config.fullReconcileIntervalMs,
+              })
+              if (shouldCompactGraphStore(managedPath, env, { isManaged: true, willRunFullReconcile, sizeBytes: beforeBytes })) {
+                didCompact = true
+                checkShutdownAbort()
+                rebuilding = true
+                telemetry.ready = false
+                try {
+                  const compactStarted = Date.now()
+                  await closeManagedGraphStore()
+                  checkShutdownAbort()
+                  rebuiltThisTick = true
+                  const rebuilt = await rebuildStoreFn(managedPath, {
+                    bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB,
+                    env,
+                  })
+                  if (!rebuilt) {
+                    return { ok: true, skipped: true, reason: 'unavailable' }
+                  }
+                  managedStore = rebuilt
+                  managedStorePath = managedPath
+                  store = rebuilt
+                  result = await executeProjection({
+                    database,
+                    store: rebuilt,
+                    forceFull: true,
+                    chunkSize: config.chunkSize,
+                    fullReconcileIntervalMs: config.fullReconcileIntervalMs,
+                  })
+                  const afterBytes = getGraphStoreSizeBytes(managedPath)
+                  const compactDurationMs = Date.now() - compactStarted
+                  console.log(
+                    `[graph-sync] Compacted graph store ${managedPath}: ${beforeBytes} -> ${afterBytes} bytes in ${compactDurationMs}ms`
+                  )
+                } finally {
+                  rebuilding = false
+                }
+              }
+            }
+          }
+
+          if (!didCompact) {
+            result = await executeProjection({
+              database,
+              store,
+              forceFull,
+              chunkSize: config.chunkSize,
+              fullReconcileIntervalMs: config.fullReconcileIntervalMs,
+            })
+          }
         } catch (projErr) {
           if (
             !graphStore &&
+            !rebuiltThisTick &&
             managedPath &&
             managedPath !== ':memory:' &&
             isRecoverableCorruptionError(projErr)
           ) {
             console.warn(`[graph-sync] Corruption/IO error during sync (${sanitizeGraphError(projErr)}); rebuilding managed store...`)
+            checkShutdownAbort()
             rebuilding = true
             telemetry.ready = false
             try {
               await closeManagedGraphStore()
-              const rebuilt = await rebuildGraphStore(managedPath, {
+              checkShutdownAbort()
+              rebuiltThisTick = true
+              const rebuilt = await rebuildStoreFn(managedPath, {
                 bufferPoolMb: env?.GRAPH_BUFFER_POOL_MB,
                 env,
               })
