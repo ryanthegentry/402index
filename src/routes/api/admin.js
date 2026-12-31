@@ -338,6 +338,7 @@ router.post('/admin/approve/:id', (req, res) => {
   if (result.changes === 0) {
     return res.status(404).json({ error: 'No pending service with that ID' })
   }
+  setImmediate(() => generateEmbedding(req.params.id).catch(() => {}))
   res.json({ message: 'Service approved', id: req.params.id })
 })
 
@@ -598,11 +599,6 @@ router.post('/admin/protocol-changes/:id/approve', (req, res) => {
 
   const newService = registerUpsert().get(bonusParams)
 
-  // Fire embedding for genuinely new protocol-change rows
-  if (newService.registered_at === newService.updated_at) {
-    setImmediate(() => generateEmbedding(newService.id).catch(() => {}))
-  }
-
   // Set to active with admin-protocol-change approval reason and correct source
   db.prepare(
     "UPDATE services SET status = 'active', approval_reason = 'admin-protocol-change', source = 'protocol-change', updated_at = datetime('now') WHERE id = ?"
@@ -612,6 +608,9 @@ router.post('/admin/protocol-changes/:id/approve', (req, res) => {
   db.prepare(
     "UPDATE protocol_changes SET status = 'approved', reviewed_at = datetime('now'), created_service_id = ? WHERE id = ?"
   ).run(newService.id, pc.id)
+
+  // Schedule embedding after promotion to active (covers both new rows and promoted conflict rows)
+  setImmediate(() => generateEmbedding(newService.id).catch(() => {}))
 
   res.json({ message: 'Protocol change approved', id: pc.id, created_service_id: newService.id })
 })
@@ -1102,6 +1101,9 @@ router.post('/admin/janitor/proposals/:id/approve', async (req, res) => {
       }),
       { database: db }
     )
+    if (!result?.skipped && result?.ok && result.action === 'approve_service' && result.service_id) {
+      setImmediate(() => generateEmbedding(result.service_id).catch(() => {}))
+    }
     if (res.headersSent || res.writableEnded) return
     if (result?.skipped) {
       return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })

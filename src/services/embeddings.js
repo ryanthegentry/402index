@@ -38,7 +38,15 @@ function releaseSlot() {
 }
 
 // ─── Prepared statements ──────────────────────────────────────────────────────
-const getService = db.prepare('SELECT id, name, description, category FROM services WHERE id = ?')
+const getService = db.prepare('SELECT id, name, description, category, status, provider_deleted FROM services WHERE id = ?')
+
+/**
+ * Only publicly active, non-deleted services belong in vec_service_embeddings.
+ * Matches ACTIVE visibility semantics (status = 'active' OR status IS NULL, provider_deleted != 1).
+ */
+export function isEmbeddingEligible(service) {
+  return Boolean(service && (service.status === 'active' || service.status === null) && service.provider_deleted !== 1)
+}
 
 // ─── Composition helper ──────────────────────────────────────────────────────
 
@@ -111,10 +119,23 @@ async function callOpenAI(text, { signal } = {}) {
 
 /**
  * Generate and store embedding for a service.
- * Never throws. No-op if embeddings disabled or service not found.
+ * Never throws. No-op if embeddings disabled, service not found, or service is not active/eligible.
  */
 export async function generateEmbedding(serviceId) {
   if (!process.env.OPENAI_API_KEY) return
+
+  let preCheck
+  try {
+    preCheck = getService.get(serviceId)
+  } catch (err) {
+    console.warn(`[embeddings] generateEmbedding error for ${serviceId}: ${err.message}`)
+    return
+  }
+  if (!preCheck) {
+    console.warn(`[embeddings] service not found: ${serviceId}`)
+    return
+  }
+  if (!isEmbeddingEligible(preCheck)) return
 
   const slot = acquireSlot()
   if (slot === null) {
@@ -125,14 +146,16 @@ export async function generateEmbedding(serviceId) {
 
   try {
     const service = getService.get(serviceId)
-    if (!service) {
-      console.warn(`[embeddings] service not found: ${serviceId}`)
-      return
-    }
+    if (!isEmbeddingEligible(service)) return
 
     const inputText = composeEmbeddingInput(service)
     const embedding = await callOpenAI(inputText)
     if (!embedding) return
+
+    // Re-check eligibility post-await (TOCTOU guard) so rows rejected/soft-deleted mid-flight
+    // are never written to vec_service_embeddings.
+    const current = getService.get(serviceId)
+    if (!isEmbeddingEligible(current)) return
 
     // The vec index is the only vector store. service_embeddings used to hold a float32
     // copy of every vector that nothing in production read (1.7 GB of a 3.9 GB file by

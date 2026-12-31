@@ -50,6 +50,63 @@ const VALID_PROBE_STATUS = new Set(['probeable', 'unprobeable'])
 const OPTIONAL_ENRICH_COLS = ['supply_tier', 'is_template', 'is_demo', 'verified', 'status']
 const SQLITE_IN_CHUNK_SIZE = 900
 const CURSOR_BASE64URL_RE = /^[A-Za-z0-9_-]+$/
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const HTTP_URL_PREFIX_RE = /^https?:\/\//i
+const RFC1123_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+const HOSTNAME_TLD_RE = /^[a-z]{2,24}$/
+const NON_HOSTNAME_EXTENSIONS = new Set([
+  'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx',
+  'py', 'go', 'rs', 'rb', 'php', 'java', 'cpp', 'swift', 'kt', 'vue', 'svelte',
+  'md', 'json', 'yaml', 'yml', 'toml', 'proto', 'graphql', 'sql', 'css', 'html', 'xml', 'csv',
+  'pdf', 'docx', 'xlsx', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'txt', 'log', 'sh', 'env',
+  'sol', 'wasm', 'tf', 'parquet', 'gguf', 'onnx', 'zip', 'tar', 'gz', 'mp3', 'mp4', 'wav',
+])
+
+/**
+ * Classify a search query string into a literal identifier shape ('uuid' | 'url' | 'hostname')
+ * or free text ('text'). Used to bypass semantic/vec0 search on literal identifiers and select
+ * indexed SQL fast paths.
+ */
+export function classifyQueryShape(q) {
+  if (typeof q !== 'string') return { kind: 'text', trimmed: '' }
+  const trimmed = q.normalize('NFC').trim()
+  if (!trimmed || trimmed === '*' || /\s/.test(trimmed)) {
+    return { kind: 'text', trimmed }
+  }
+
+  if (UUID_RE.test(trimmed)) {
+    return { kind: 'uuid', trimmed, uuid: trimmed.toLowerCase() }
+  }
+
+  if (HTTP_URL_PREFIX_RE.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0) {
+        return { kind: 'url', trimmed, hostname: parsed.hostname.toLowerCase() }
+      }
+    } catch {
+      return { kind: 'text', trimmed }
+    }
+    return { kind: 'text', trimmed }
+  }
+
+  const host = trimmed.toLowerCase()
+  if (host.length <= 253 && host.includes('.')) {
+    const labels = host.split('.')
+    if (labels.length >= 2) {
+      const tld = labels[labels.length - 1]
+      if (
+        HOSTNAME_TLD_RE.test(tld) &&
+        !NON_HOSTNAME_EXTENSIONS.has(tld) &&
+        labels.every((label) => RFC1123_LABEL_RE.test(label))
+      ) {
+        return { kind: 'hostname', trimmed, hostname: host }
+      }
+    }
+  }
+
+  return { kind: 'text', trimmed }
+}
 const RESOLVE_MATCHING_SOURCES_SQL =
   "WITH RECURSIVE _ds(source) AS (SELECT MIN(source) FROM services UNION ALL SELECT (SELECT MIN(source) FROM services WHERE services.source > _ds.source) FROM _ds WHERE _ds.source IS NOT NULL) SELECT source FROM _ds WHERE source = @source OR instr(',' || source || ',', ',' || @source || ',') > 0"
 
@@ -171,6 +228,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     _useGraphDemotion,
     _useGraphJoin,
     _resolvedSources,
+    _qFastPath,
     ...rest
   } = input
 
@@ -224,6 +282,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
   if (_useGraphDemotion !== undefined) out._useGraphDemotion = _useGraphDemotion
   if (_useGraphJoin !== undefined) out._useGraphJoin = _useGraphJoin
   if (_resolvedSources !== undefined) out._resolvedSources = _resolvedSources
+  if (_qFastPath !== undefined) out._qFastPath = _qFastPath
 
   return out
 }
@@ -262,6 +321,7 @@ export function buildServiceQuery(opts = {}) {
     _useGraphDemotion,
     _useGraphJoin,
     _resolvedSources,
+    _qFastPath,
   } = normalized
 
   const cursorMode = cursor !== undefined
@@ -339,9 +399,33 @@ export function buildServiceQuery(opts = {}) {
     params.payment_asset = payment_asset
   }
   if (q && q !== '*') {
-    const escaped = q.replace(/[%_\\]/g, '\\$&')
-    conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
-    params.q = `%${escaped}%`
+    if (_qFastPath === 'uuid_id') {
+      const shape = classifyQueryShape(q)
+      if (shape.kind === 'uuid') {
+        conditions.push('services.id = @qId')
+        params.qId = shape.uuid
+      } else {
+        const escaped = q.replace(/[%_\\]/g, '\\$&')
+        conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
+        params.q = `%${escaped}%`
+      }
+    } else if (_qFastPath === 'url_hostname') {
+      const shape = classifyQueryShape(q)
+      if (shape.kind === 'url') {
+        const escaped = shape.trimmed.replace(/[%_\\]/g, '\\$&')
+        conditions.push("(services.hostname = @qHostname AND url LIKE @q ESCAPE '\\')")
+        params.qHostname = shape.hostname
+        params.q = `%${escaped}%`
+      } else {
+        const escaped = q.replace(/[%_\\]/g, '\\$&')
+        conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
+        params.q = `%${escaped}%`
+      }
+    } else {
+      const escaped = q.replace(/[%_\\]/g, '\\$&')
+      conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
+      params.q = `%${escaped}%`
+    }
   }
   if (featured === 'true' || featured === '1') {
     conditions.push('featured = 1')
@@ -513,44 +597,73 @@ function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
 /** Run a paginated service query with COUNT + SELECT (or keyset cursor pagination when opts.cursor !== undefined). */
 export function queryServices(db, opts = {}, columns = API_COLUMNS) {
   const normalized = normalizeServiceQueryOpts(opts)
-  const cursorMode = normalized.cursor !== undefined
+  const shape = (normalized.q && normalized.q !== '*')
+    ? classifyQueryShape(normalized.q)
+    : null
+  const baseNormalized = (shape && shape.kind !== 'text')
+    ? { ...normalized, q: shape.trimmed }
+    : normalized
+  const cursorMode = baseNormalized.cursor !== undefined
   const hasGraphScores = hasTable(db, 'graph_endpoint_scores')
   const useGraphDemotion = !cursorMode && isGraphSearchEnabled() && hasGraphScores
-  const wantsExcludeTemplates = wantsExcludeTemplatesFlag(normalized?.exclude_templates)
+  const wantsExcludeTemplates = wantsExcludeTemplatesFlag(baseNormalized?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
-  const resolvedSources = (normalized.source && VALID_SOURCE.has(normalized.source))
-    ? resolveMatchingSources(db, normalized.source)
+  const resolvedSources = (baseNormalized.source && VALID_SOURCE.has(baseNormalized.source))
+    ? resolveMatchingSources(db, baseNormalized.source)
     : undefined
-  const { join, where, params, orderBy, limit, offset } = buildServiceQuery({
-    ...normalized,
-    _resolvedSources: resolvedSources,
-    _hasGraphScores: hasGraphScores,
-    _useGraphDemotion: useGraphDemotion,
-    _useGraphJoin: useGraphJoin,
-  })
-
   const selectClause = buildSelectClause(db, columns, useGraphJoin)
 
-  if (cursorMode) {
-    const rows = db.prepare(
-      `SELECT ${selectClause} FROM services ${join} ${where} ${orderBy} LIMIT @_cursorLimit`
-    ).all({ ...params, _cursorLimit: limit + 1 })
-    const hasMore = rows.length > limit
-    const services = hasMore ? rows.slice(0, limit) : rows
-    enrichApiServiceRows(db, services, columns, hasGraphScores)
-    const next_cursor = hasMore && services.length > 0
-      ? encodeServiceCursor(services[services.length - 1].id)
-      : null
-    return { services, total: null, limit, offset: 0, next_cursor }
+  const executeQuery = (fastPath) => {
+    const { join, where, params, orderBy, limit, offset } = buildServiceQuery({
+      ...baseNormalized,
+      _qFastPath: fastPath,
+      _resolvedSources: resolvedSources,
+      _hasGraphScores: hasGraphScores,
+      _useGraphDemotion: useGraphDemotion,
+      _useGraphJoin: useGraphJoin,
+    })
+
+    if (cursorMode) {
+      const rows = db.prepare(
+        `SELECT ${selectClause} FROM services ${join} ${where} ${orderBy} LIMIT @_cursorLimit`
+      ).all({ ...params, _cursorLimit: limit + 1 })
+      const hasMore = rows.length > limit
+      const services = hasMore ? rows.slice(0, limit) : rows
+      return { services, hasMore, limit, offset: 0, total: null }
+    }
+
+    const countJoin = wantsExcludeTemplates ? join : ''
+    const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
+    if (fastPath === 'uuid_id' && total === 0) {
+      return { fallback: true }
+    }
+    const services = db.prepare(
+      `SELECT ${selectClause} FROM services ${join} ${where} ${orderBy} LIMIT @limit OFFSET @offset`
+    ).all({ ...params, limit, offset })
+    return { services, total, limit, offset }
   }
 
-  const countJoin = wantsExcludeTemplates ? join : ''
-  const total = db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
-  const services = db.prepare(
-    `SELECT ${selectClause} FROM services ${join} ${where} ${orderBy} LIMIT @limit OFFSET @offset`
-  ).all({ ...params, limit, offset })
-  enrichApiServiceRows(db, services, columns, hasGraphScores)
-  return { services, total, limit, offset }
+  let res
+  if (shape?.kind === 'uuid') {
+    res = executeQuery('uuid_id')
+    if (res.fallback || (cursorMode && res.services.length === 0)) {
+      res = executeQuery(undefined)
+    }
+  } else if (shape?.kind === 'url') {
+    const urlFastPath = getServiceColumnSet(db).has('hostname') ? 'url_hostname' : undefined
+    res = executeQuery(urlFastPath)
+  } else {
+    res = executeQuery(baseNormalized._qFastPath)
+  }
+
+  enrichApiServiceRows(db, res.services, columns, hasGraphScores)
+  if (cursorMode) {
+    const next_cursor = res.hasMore && res.services.length > 0
+      ? encodeServiceCursor(res.services[res.services.length - 1].id)
+      : null
+    return { services: res.services, total: null, limit: res.limit, offset: 0, next_cursor }
+  }
+  return { services: res.services, total: res.total, limit: res.limit, offset: res.offset }
 }
 
 /**
@@ -642,6 +755,13 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   // and ensures all downstream JS comparisons operate on the same normalization form as SQL.
   const qNormalized = (typeof q === 'string' && q) ? q.normalize('NFC') : q
   const normalizedOpts = qNormalized !== q ? { ...baseOpts, q: qNormalized } : baseOpts
+
+  // Literal identifiers (UUID, full URL, bare hostname) bypass OpenAI + vec-cache + vec0
+  // before sort/no-api-key checks and delegate to lexical/indexed queryServices().
+  const shape = classifyQueryShape(qNormalized)
+  if (shape.kind !== 'text') {
+    return { ...queryServices(db, { ...normalizedOpts, q: shape.trimmed }, columns), degradedReason: null, semantic_cap: false }
+  }
 
   // Explicit sort → skip re-rank, run LIKE-only with requested sort
   if (sort && SORT_COLUMNS[sort]) {

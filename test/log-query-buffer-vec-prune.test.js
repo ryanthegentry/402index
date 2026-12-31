@@ -244,6 +244,38 @@ describe('pruneStaleVecEmbeddingsAsync and VEC_PRUNE_INTERVAL_MS scheduling (#55
     }
   })
 
+  it('prunes pending and rejected vectors while preserving active and status IS NULL vectors (#569)', async (t) => {
+    if (!dbMod.SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const mem = createVecPruneDb()
+    try {
+      const insSvc = mem.prepare(`
+        INSERT INTO services (id, name, url, protocol, source, status, provider_deleted, hostname)
+        VALUES (?, ?, ?, 'x402', 'self-registered', ?, 0, 'prune-status.example.com')
+      `)
+      insSvc.run('vp-s-active', 'Active Svc', 'https://active.example/api', 'active')
+      insSvc.run('vp-s-null', 'Legacy Null Status Svc', 'https://null.example/api', null)
+      insSvc.run('vp-s-pending', 'Pending Svc', 'https://pending.example/api', 'pending')
+      insSvc.run('vp-s-rejected', 'Rejected Svc', 'https://rejected.example/api', 'rejected')
+
+      for (const [i, id] of ['vp-s-active', 'vp-s-null', 'vp-s-pending', 'vp-s-rejected'].entries()) {
+        dbMod.syncVecEmbedding(id, makeUnitVec(i + 20), mem)
+      }
+
+      const res = await dbMod.pruneStaleVecEmbeddingsAsync(mem, {
+        scanBatchSize: 10,
+        maxScanRows: 100,
+        maxDeletes: 10,
+        deleteTxSize: 2,
+      })
+      assert.equal(res.deleted, 2, 'must delete pending and rejected vectors')
+      const remaining = mem.prepare('SELECT id FROM vec_service_embeddings_rowids ORDER BY id ASC').all().map(r => r.id)
+      assert.deepEqual(remaining, ['vp-s-active', 'vp-s-null'], 'must preserve active and status IS NULL vectors')
+    } finally {
+      mem.close()
+    }
+  })
+
   it('disables vec-prune scheduling cleanly when VEC_PRUNE_INTERVAL_MS=0 and drains active db.vec-prune during shutdown()', async () => {
     let vecPruneCalls = 0
     const noop = () => {}
