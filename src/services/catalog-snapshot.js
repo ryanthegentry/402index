@@ -103,6 +103,7 @@ export async function buildCatalogSnapshotAsync(database = db, opts = {}) {
     env = process.env,
     filePath: overrideFilePath,
     mode: overrideMode,
+    createWriteStreamFn = createWriteStream,
   } = opts
 
   const isAborted = () => Boolean(shouldAbort?.() || database?.open === false)
@@ -124,6 +125,9 @@ export async function buildCatalogSnapshotAsync(database = db, opts = {}) {
   let streamError = null
   const onStreamError = (err) => {
     if (!streamError) streamError = err
+    for (const s of streams) {
+      if (s && !s.destroyed) s.destroy()
+    }
   }
   gzip.on('error', onStreamError)
 
@@ -138,7 +142,10 @@ export async function buildCatalogSnapshotAsync(database = db, opts = {}) {
 
   if (mode === 'file') {
     await mkdir(dirname(targetPath), { recursive: true })
-    if (isAborted()) return { aborted: true }
+    if (isAborted()) {
+      gzip.destroy()
+      return { aborted: true }
+    }
     tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${++tmpSeq}`
     hasher = new Transform({
       transform(chunk, _enc, cb) {
@@ -146,7 +153,7 @@ export async function buildCatalogSnapshotAsync(database = db, opts = {}) {
         cb(null, chunk)
       },
     })
-    fileStream = createWriteStream(tmpPath)
+    fileStream = createWriteStreamFn(tmpPath)
     hasher.on('error', onStreamError)
     fileStream.on('error', onStreamError)
     streams.push(hasher, fileStream)

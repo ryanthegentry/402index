@@ -1,7 +1,9 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { gunzipSync } from 'node:zlib'
-import { mkdtempSync, readdirSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, existsSync, writeFileSync } from 'node:fs'
+import { Writable } from 'node:stream'
+import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import db from '../src/db.js'
@@ -243,6 +245,60 @@ describe('GET /api/v1/catalog.jsonl.gz and buildCatalogSnapshotAsync (#557)', ()
     const missing = await fetch(`${BASE}/api/v1/catalog.jsonl.gz`)
     assert.equal(missing.status, 503)
     assert.equal(missing.headers.get('cache-control'), 'no-store')
+  })
+
+  it('destroys upstream streams, rejects without deadlock, and unlinks .tmp on downstream write error during gzip backpressure', async () => {
+    // Seed enough incompressible rows to force gzip.write() backpressure when fileStream stalls
+    const ins = db.prepare(`
+      INSERT OR REPLACE INTO services
+        (id, name, description, url, protocol, source, status, provider_deleted, hostname, health_status, category)
+      VALUES (?, ?, ?, ?, 'x402', 'bazaar', 'active', 0, 'bp.example.test', 'healthy', 'data')
+    `)
+    for (let i = 0; i < 40; i++) {
+      const payload = randomBytes(4096).toString('base64')
+      ins.run(`cs-bp-${i}`, `BP ${i}`, payload, `https://bp.example.test/${i}`)
+    }
+
+    let createdTmpPath = null
+    const targetPath = join(tempDir, 'bp-enospc.jsonl.gz')
+    try {
+      await assert.rejects(
+        () => Promise.race([
+          buildCatalogSnapshotAsync(db, {
+            chunkRows: 50,
+            filePath: targetPath,
+            createWriteStreamFn: (p) => {
+              createdTmpPath = p
+              writeFileSync(p, 'partial')
+              let writes = 0
+              return new Writable({
+                highWaterMark: 16,
+                write(_chunk, _enc, cb) {
+                  writes++
+                  if (writes === 1) {
+                    setTimeout(() => {
+                      const err = new Error('simulated ENOSPC')
+                      err.code = 'ENOSPC'
+                      cb(err)
+                    }, 30)
+                  } else {
+                    cb()
+                  }
+                },
+              })
+            },
+          }),
+          delay(2000).then(() => { throw new Error('DEADLOCK: buildCatalogSnapshotAsync hung on downstream write error') }),
+        ]),
+        (err) => err?.code === 'ENOSPC'
+      )
+
+      assert.ok(createdTmpPath, 'test must have created a temp path')
+      assert.equal(existsSync(createdTmpPath), false, 'partial .tmp file must be unlinked on downstream error')
+      assert.deepEqual(readdirSync(tempDir).filter(f => f.includes('.tmp.')), [], 'no .tmp files left behind')
+    } finally {
+      db.prepare("DELETE FROM services WHERE id LIKE 'cs-bp-%'").run()
+    }
   })
 
   it('documents GET /api/v1/catalog.jsonl.gz (200, 304, 503, If-None-Match) in OpenAPI spec', async () => {
