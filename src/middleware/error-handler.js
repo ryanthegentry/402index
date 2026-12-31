@@ -23,6 +23,12 @@ export function notFoundHandler(req, res, next) {
  * @param {import('express').NextFunction} _next
  */
 export function errorHandler(err, req, res, _next) {
+  if (typeof res.set === 'function') {
+    res.set('Cache-Control', 'no-store')
+  } else if (typeof res.setHeader === 'function') {
+    res.setHeader('Cache-Control', 'no-store')
+  }
+
   const status = err.status || 500
   const message = status === 404 ? 'Not Found' : 'Internal Server Error'
   const internalSecret = process.env.ROUTER_INTERNAL_SECRET || ''
@@ -40,9 +46,6 @@ export function errorHandler(err, req, res, _next) {
 
   // JSON for API, /v1/*, and /mcp routes
   if (pathOnly.startsWith('/api/') || isV1OrMcp) {
-    if (isV1OrMcp) {
-      res.set('Cache-Control', 'no-store')
-    }
     return res.status(status).json({
       error: message,
       ...(isProduction ? {} : { detail: redactSecrets(err.message, internalSecret) }),

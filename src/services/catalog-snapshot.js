@@ -7,13 +7,14 @@ import { Transform } from 'node:stream'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createGzip } from 'node:zlib'
 import db from '../db.js'
-import { API_COLUMNS } from '../queries/services.js'
+import { API_COLUMNS, buildSelectClause, enrichApiServiceRows } from '../queries/services.js'
+import { hasTable } from '../queries/graph-search.js'
 import { LISTED } from './visibility.js'
 import { isEnvDisabled } from '../aggregators/watchdog.js'
 
 export const CATALOG_SNAPSHOT_JOB_NAME = 'catalog.snapshot'
 export const DEFAULT_CATALOG_SNAPSHOT_INTERVAL_MS = 3_600_000
-export const DEFAULT_CATALOG_SNAPSHOT_CHUNK_ROWS = 5_000
+export const DEFAULT_CATALOG_SNAPSHOT_CHUNK_ROWS = 1_000
 
 let currentSnapshot = null
 let tmpSeq = 0
@@ -209,9 +210,11 @@ export async function buildCatalogSnapshotAsync(database = db, opts = {}) {
   finishPromise.catch(() => {})
 
   try {
+    const hasGraphScores = hasTable(database, 'graph_endpoint_scores')
+    const selectClause = buildSelectClause(database, API_COLUMNS, false)
     const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
     const chunkStmt = database.prepare(`
-      SELECT ${API_COLUMNS}
+      SELECT ${selectClause}
       FROM services NOT INDEXED
       WHERE rowid > ? AND rowid <= ? AND ${LISTED}
       ORDER BY rowid ASC
@@ -223,6 +226,7 @@ export async function buildCatalogSnapshotAsync(database = db, opts = {}) {
       if (isAborted()) return { aborted: true }
 
       const rows = chunkStmt.all(from, from + effectiveChunkRows)
+      enrichApiServiceRows(database, rows, API_COLUMNS, hasGraphScores)
       for (const row of rows) {
         const line = `${JSON.stringify(row)}\n`
         const ok = await writeWithBackpressure(gzip, line, () => isAborted() || Boolean(streamError))

@@ -57,6 +57,10 @@ export const openapiSpec = {
                 description: "'true' when semantic neighbors were truncated at the top-K boundary. Consumers should treat pagination beyond this window as unreliable. Always present on every /api/v1/services response.",
                 schema: { type: 'string', enum: ['true', 'false'] },
               },
+              Link: {
+                description: 'RFC 8288 Link header advertising </api/v1/catalog.jsonl.gz>; rel="alternate"; type="application/gzip", plus rel="next" when cursor pagination has another page.',
+                schema: { type: 'string' },
+              },
             },
             content: { 'application/json': { schema: {
               type: 'object',
@@ -500,7 +504,7 @@ export const openapiSpec = {
         ],
         responses: {
           '200': {
-            description: 'Raw gzipped NDJSON stream of all listed services (API_COLUMNS only, no Content-Encoding header). Rebuilt hourly in the background.',
+            description: 'Raw gzipped NDJSON stream of all listed services with full 32-field Service schema parity (including capabilities, related_protocols, and supply_tier; no Content-Encoding header). Rebuilt hourly in the background.',
             headers: {
               ETag: { schema: { type: 'string' }, description: 'Strong SHA-256 ETag of the compressed snapshot bytes' },
               'Last-Modified': { schema: { type: 'string' }, description: 'UTC timestamp when the snapshot was built' },
@@ -582,6 +586,7 @@ export const openapiSpec = {
                 reason: { type: 'string', enum: ['l402_gateway_unavailable'] },
                 message: { type: 'string' },
                 retry_after: { type: 'integer' },
+                catalog_url: { type: 'string', description: 'Free bulk NDJSON snapshot alternative (/api/v1/catalog.jsonl.gz)' },
               },
             } } },
           },

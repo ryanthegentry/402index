@@ -364,6 +364,16 @@ export function buildServiceQuery(opts = {}) {
         conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
         params.q = `%${escaped}%`
       }
+    } else if (_qFastPath === 'hostname') {
+      const shape = classifyQueryShape(q)
+      if (shape.kind === 'hostname') {
+        conditions.push('services.hostname = @qHostname')
+        params.qHostname = shape.hostname
+      } else {
+        const escaped = q.replace(/[%_\\]/g, '\\$&')
+        conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
+        params.q = `%${escaped}%`
+      }
     } else {
       const escaped = q.replace(/[%_\\]/g, '\\$&')
       conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
@@ -434,7 +444,7 @@ export function buildServiceQuery(opts = {}) {
   return { join, where, params, orderBy, limit, offset }
 }
 
-function buildSelectClause(db, columns, useGraphJoin) {
+export function buildSelectClause(db, columns, useGraphJoin) {
   if (columns !== API_COLUMNS) return columns
   const colSet = getServiceColumnSet(db)
   const extra = []
@@ -490,7 +500,7 @@ export function attachRelatedProtocols(db, rows) {
   return rows
 }
 
-function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
+export function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
   if (columns !== API_COLUMNS || !Array.isArray(rows) || rows.length === 0) return rows
 
   const missingClusterIds = []
@@ -583,7 +593,8 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
 
     const countJoin = wantsExcludeTemplates ? join : ''
     const computeCount = () => db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
-    const total = fastPath === 'uuid_id'
+    const isFallbackFastPath = fastPath === 'uuid_id' || fastPath === 'hostname'
+    const total = isFallbackFastPath
       ? computeCount()
       : getOrComputeServicesCount({
         db,
@@ -592,7 +603,7 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
         params,
         compute: computeCount,
       })
-    if (fastPath === 'uuid_id' && total === 0) {
+    if (isFallbackFastPath && total === 0) {
       return { fallback: true }
     }
     const services = db.prepare(
@@ -610,6 +621,15 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
   } else if (shape?.kind === 'url') {
     const urlFastPath = getServiceColumnSet(db).has('hostname') ? 'url_hostname' : undefined
     res = executeQuery(urlFastPath)
+  } else if (shape?.kind === 'hostname') {
+    if (getServiceColumnSet(db).has('hostname')) {
+      res = executeQuery('hostname')
+      if (res.fallback || (cursorMode && res.services.length === 0)) {
+        res = executeQuery(undefined)
+      }
+    } else {
+      res = executeQuery(undefined)
+    }
   } else {
     res = executeQuery(baseNormalized._qFastPath)
   }

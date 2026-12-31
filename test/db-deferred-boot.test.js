@@ -8,6 +8,7 @@ import Database from 'better-sqlite3'
 import appDb, {
   runDeferredBootTasks,
   syncVerifiedDomainFlags,
+  SYNC_VERIFIED_DOMAIN_SQL,
   drainFreelistAsync,
   pruneAll,
   pruneAllAsync,
@@ -119,35 +120,36 @@ describe('deferred DB boot tasks, indexes, and chunked async maintenance (#554)'
           `expected EXPLAIN QUERY PLAN to use idx_services_curated_source_id, got: ${curatedPlanText}`,
         )
 
-        // EXPLAIN QUERY PLAN for BOTH syncVerifiedDomainFlags UPDATEs must use idx_services_hostname (zero full scan)
-        const flagPlan = tempDb.prepare(`
-          EXPLAIN QUERY PLAN
-          UPDATE services
-          SET domain_verified = 1, updated_at = datetime('now')
-          WHERE (domain_verified = 0 OR domain_verified IS NULL)
-            AND (status = 'active' OR status IS NULL)
-            AND (provider_deleted = 0 OR provider_deleted IS NULL)
-            AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-        `).all().map(r => r.detail || '').join(' | ')
+        // EXPLAIN QUERY PLAN for chunked syncVerifiedDomainFlags SQL must use COVERING INDEX idx_services_hostname
+        // and INTEGER PRIMARY KEY (rowid=?) with zero full table scan.
+        const chunkPlan = tempDb
+          .prepare(`EXPLAIN QUERY PLAN ${SYNC_VERIFIED_DOMAIN_SQL.domainRowidChunk}`)
+          .all('boot-defer.example.test', 0, 500)
+          .map(r => r.detail || '')
+          .join(' | ')
         assert.ok(
-          flagPlan.includes('idx_services_hostname'),
-          `syncVerifiedDomainFlags Query 1 must use idx_services_hostname, got: ${flagPlan}`,
+          /COVERING INDEX idx_services_hostname/i.test(chunkPlan),
+          `syncVerifiedDomainFlags chunk scan must use COVERING INDEX idx_services_hostname, got: ${chunkPlan}`,
         )
 
-        const restorePlan = tempDb.prepare(`
-          EXPLAIN QUERY PLAN
-          UPDATE services
-          SET status = 'active', domain_verified = 1, retired_batch = NULL,
-              retired_at = NULL, upstream_missing_since = NULL, updated_at = datetime('now')
-          WHERE status = 'retired'
-            AND retired_batch LIKE 'auto-pass-%'
-            AND +health_status = 'healthy'
-            AND (provider_deleted = 0 OR provider_deleted IS NULL)
-            AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-        `).all().map(r => r.detail || '').join(' | ')
+        const flagPlan = tempDb
+          .prepare(`EXPLAIN QUERY PLAN ${SYNC_VERIFIED_DOMAIN_SQL.flagByRowid}`)
+          .all(1)
+          .map(r => r.detail || '')
+          .join(' | ')
         assert.ok(
-          restorePlan.includes('idx_services_hostname'),
-          `syncVerifiedDomainFlags Query 2 must use idx_services_hostname, got: ${restorePlan}`,
+          /INTEGER PRIMARY KEY \(rowid=\?\)/i.test(flagPlan),
+          `syncVerifiedDomainFlags flagByRowid must seek INTEGER PRIMARY KEY (rowid=?), got: ${flagPlan}`,
+        )
+
+        const restorePlan = tempDb
+          .prepare(`EXPLAIN QUERY PLAN ${SYNC_VERIFIED_DOMAIN_SQL.restoreByRowid}`)
+          .all(1)
+          .map(r => r.detail || '')
+          .join(' | ')
+        assert.ok(
+          /INTEGER PRIMARY KEY \(rowid=\?\)/i.test(restorePlan),
+          `syncVerifiedDomainFlags restoreByRowid must seek INTEGER PRIMARY KEY (rowid=?), got: ${restorePlan}`,
         )
 
         // Disk diagnostics works cleanly on both file DB and :memory: DB without warnings

@@ -141,14 +141,14 @@ ${sitemaps.join('\n')}
 </sitemapindex>`
 
   res.set('Content-Type', 'application/xml; charset=utf-8')
-  res.set('Cache-Control', 'public, max-age=3600')
+  res.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=300')
   res.send(xml)
 })
 
 // sitemap-core.xml — static core URLs (zero DB queries)
 router.get('/sitemap-core.xml', (req, res) => {
   res.set('Content-Type', 'application/xml; charset=utf-8')
-  res.set('Cache-Control', 'public, max-age=3600')
+  res.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=300')
   res.send(SITEMAP_CORE_XML)
 })
 
@@ -188,7 +188,7 @@ ${urls.join('\n')}
 </urlset>`
 
   res.set('Content-Type', 'application/xml; charset=utf-8')
-  res.set('Cache-Control', 'public, max-age=3600')
+  res.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=300')
   res.send(xml)
 })
 
@@ -440,7 +440,7 @@ router.get('/llms.txt', (req, res) => {
   const indexing = s
     ? `${s.totalIndexed} endpoints (${s.l402.endpoints} L402, ${s.x402.endpoints} x402, ${s.mpp.endpoints} MPP)`
     : 'endpoint counts are being computed, retry in a minute'
-  res.set('Cache-Control', s ? 'public, max-age=3600' : 'no-store')
+  res.set('Cache-Control', s ? 'public, max-age=3600, stale-while-revalidate=300' : 'no-store')
 
   res.set('Content-Type', 'text/markdown; charset=utf-8')
   res.send(`# 402 Index
@@ -498,7 +498,7 @@ Setup: See mcp-server/ directory or npm install @402index/mcp-server
 // llms-full.txt — full static machine-readable API reference with examples
 router.get('/llms-full.txt', (req, res) => {
   res.set('Content-Type', 'text/markdown; charset=utf-8')
-  res.set('Cache-Control', 'public, max-age=3600')
+  res.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=300')
   res.send(LLMS_FULL_TXT)
 })
 
@@ -891,6 +891,7 @@ router.get('/demo', (req, res) => {
 // this HTML page (if ever desired) must use cookie-session or HTTP Basic
 // Auth, not Bearer.
 router.get('/admin', (req, res) => {
+  res.set('Cache-Control', 'no-store')
   res.send(adminPage())
 })
 

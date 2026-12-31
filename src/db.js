@@ -1045,25 +1045,20 @@ for (const col of ['rotation_token TEXT', 'rotation_expires_at TEXT']) {
   }
 }
 
-/**
- * Sync domain_verified=1 onto active services whose hostname has a verified claim,
- * and restore healthy verified rows that Bazaar presence churn auto-retired.
- * Both statements are indexed via idx_services_hostname and idx_domain_claims_status.
- */
-export function syncVerifiedDomainFlags(database = db) {
-  if (!database?.open) return { flagged: 0, restored: 0 }
-  const flagged = database.prepare(`
+export const SYNC_VERIFIED_DOMAIN_SQL = Object.freeze({
+  verifiedDomains: "SELECT domain FROM domain_claims WHERE status = 'verified' ORDER BY domain ASC",
+  domainRowidChunk: 'SELECT rowid FROM services WHERE hostname = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?',
+  flagByRowid: `
     UPDATE services
     SET domain_verified = 1, updated_at = datetime('now')
-    WHERE (domain_verified = 0 OR domain_verified IS NULL)
+    WHERE rowid = ?
+      AND (domain_verified = 0 OR domain_verified IS NULL)
       AND (status = 'active' OR status IS NULL)
       AND (provider_deleted = 0 OR provider_deleted IS NULL)
-      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-  `).run().changes
-
-  // Unary + on health_status disqualifies low-selectivity idx_services_health so SQLite
-  // always probes via idx_services_hostname (the small verified domain_claims set).
-  const restored = database.prepare(`
+  `,
+  // Unary + on health_status disqualifies low-selectivity idx_services_health while preserving
+  // primary-key rowid seek semantics.
+  restoreByRowid: `
     UPDATE services
     SET status = 'active',
         domain_verified = 1,
@@ -1071,12 +1066,122 @@ export function syncVerifiedDomainFlags(database = db) {
         retired_at = NULL,
         upstream_missing_since = NULL,
         updated_at = datetime('now')
-    WHERE status = 'retired'
+    WHERE rowid = ?
+      AND status = 'retired'
       AND retired_batch LIKE 'auto-pass-%'
       AND +health_status = 'healthy'
       AND (provider_deleted = 0 OR provider_deleted IS NULL)
-      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-  `).run().changes
+  `,
+})
+
+function prepareVerifiedDomainSync(database) {
+  const verifiedDomainsStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.verifiedDomains)
+  const domainRowidChunkStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.domainRowidChunk)
+  const flagByRowidStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.flagByRowid)
+  const restoreByRowidStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.restoreByRowid)
+  const applyChunk = database.transaction((rowids) => {
+    let flagged = 0
+    let restored = 0
+    for (const rowid of rowids) {
+      flagged += flagByRowidStmt.run(rowid).changes
+      restored += restoreByRowidStmt.run(rowid).changes
+    }
+    return { flagged, restored }
+  })
+  return { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk }
+}
+
+/**
+ * Sync domain_verified=1 onto active services whose hostname has a verified claim,
+ * and restore healthy verified rows that Bazaar presence churn auto-retired.
+ * Iterates verified domains in bounded rowid chunks using COVERING INDEX idx_services_hostname
+ * and INTEGER PRIMARY KEY (rowid=?) updates.
+ */
+export function syncVerifiedDomainFlags(database = db, { chunkRows = 500 } = {}) {
+  if (!database?.open) return { flagged: 0, restored: 0 }
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 500
+  const { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk } = prepareVerifiedDomainSync(database)
+  const domains = verifiedDomainsStmt.pluck().all()
+  let flagged = 0
+  let restored = 0
+
+  for (const domain of domains) {
+    let lastRowid = 0
+    while (true) {
+      const rowids = domainRowidChunkStmt.pluck().all(domain, lastRowid, chunkSize)
+      if (rowids.length > 0) {
+        const res = applyChunk(rowids)
+        flagged += res.flagged
+        restored += res.restored
+        lastRowid = rowids[rowids.length - 1]
+      }
+      if (rowids.length < chunkSize) break
+    }
+  }
+
+  if (flagged > 0 || restored > 0) {
+    console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
+  }
+  return { flagged, restored }
+}
+
+/**
+ * Async yielding variant of syncVerifiedDomainFlags for deferred boot maintenance.
+ * Yields via `pause()` after every rowid chunk and between verified domains whenever more work
+ * remains, and exits cleanly without throwing if `shouldAbort()` trips or `database` closes.
+ */
+export async function syncVerifiedDomainFlagsAsync(
+  database = db,
+  {
+    chunkRows = 500,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { flagged: 0, restored: 0 }
+
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 500
+  let flagged = 0
+  let restored = 0
+
+  try {
+    const { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk } = prepareVerifiedDomainSync(database)
+    const domains = verifiedDomainsStmt.pluck().all()
+
+    for (let di = 0; di < domains.length; di++) {
+      if (stopped()) break
+      const domain = domains[di]
+      let lastRowid = 0
+
+      while (true) {
+        if (stopped()) break
+        const rowids = domainRowidChunkStmt.pluck().all(domain, lastRowid, chunkSize)
+        if (rowids.length > 0) {
+          const res = applyChunk(rowids)
+          flagged += res.flagged
+          restored += res.restored
+          lastRowid = rowids[rowids.length - 1]
+        }
+
+        const hasMoreChunksInDomain = rowids.length >= chunkSize
+        const hasMoreDomains = di + 1 < domains.length
+        if (hasMoreChunksInDomain) {
+          await pause()
+          if (stopped()) break
+          continue
+        }
+        if (hasMoreDomains) {
+          await pause()
+          if (stopped()) break
+        }
+        break
+      }
+    }
+  } catch (err) {
+    if (!database?.open) return { flagged, restored }
+    throw err
+  }
 
   if (flagged > 0 || restored > 0) {
     console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
@@ -1810,7 +1915,7 @@ export async function runDeferredBootTasks(
     await pause()
     if (stopped()) return result
 
-    result.verifiedSync = syncVerifiedDomainFlags(database)
+    result.verifiedSync = await syncVerifiedDomainFlagsAsync(database, { pause, shouldAbort })
 
     await pause()
     if (stopped()) return result
