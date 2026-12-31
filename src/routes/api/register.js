@@ -12,8 +12,40 @@ import { emit } from '../../services/events.js'
 import { discoverProbeConfig } from '../../services/wellknown-discovery.js'
 import { generateEmbedding } from '../../services/embeddings.js'
 import { registerUpsert } from '../../services/service-registration.js'
+import { PUBLIC_DETAIL_COLUMNS } from './services.js'
 
 const router = Router()
+
+const REGISTER_PUBLIC_FIELDS = [...PUBLIC_DETAIL_COLUMNS.split(', '), 'status']
+
+function sanitizeRegisteredService(row) {
+  if (!row || typeof row !== 'object') return row
+  const sanitized = {}
+  for (const key of REGISTER_PUBLIC_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(row, key)) {
+      sanitized[key] = row[key]
+    }
+  }
+  return sanitized
+}
+
+function parseSubmittedPriceUsd(raw) {
+  if (raw === undefined || raw === null) {
+    return { valid: true, value: null }
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '') return { valid: true, value: null }
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed) || parsed < 0) return { valid: false, value: null }
+    return { valid: true, value: parsed }
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return { valid: false, value: null }
+    return { valid: true, value: raw }
+  }
+  return { valid: false, value: null }
+}
 
 // ─── Per-domain probe serialization & request budget ────────────────────────
 // Prevents rapid-fire registration probes from DDoS'ing target servers.
@@ -249,6 +281,7 @@ function extractBonusPricing(detection) {
         price_usd: parsed.price_usd,
         payment_asset: parsed.payment_asset,
         payment_network: parsed.payment_network,
+        decimals: parsed.decimals,
       }
     }
   } catch {
@@ -440,6 +473,13 @@ router.post('/register', async (req, res) => {
       })
     }
 
+    // Validate price_usd upfront (before probing)
+    const parsedPriceUsd = parseSubmittedPriceUsd(body.price_usd)
+    if (!parsedPriceUsd.valid) {
+      return res.status(400).json({ error: 'price_usd must be a non-negative finite number' })
+    }
+    const submittedPriceUsd = parsedPriceUsd.value
+
     // Validate probe_body (optional, must be valid JSON)
     let probeBody = '{}'
     if (body.probe_body != null) {
@@ -609,7 +649,25 @@ router.post('/register', async (req, res) => {
     const primaryDetection = getPrimaryDetection(probe.detections || [], protocol)
     const primaryMppPricing = protocol === 'MPP' && primaryDetection.valid
       ? extractBonusPricing(primaryDetection)
-      : { price_sats: null, price_usd: null, payment_asset: null, payment_network: null }
+      : { price_sats: null, price_usd: null, payment_asset: null, payment_network: null, decimals: null }
+
+    let resolvedPriceUsd = submittedPriceUsd
+    if (protocol === 'MPP' && primaryMppPricing.price_usd != null && primaryMppPricing.price_usd > 0) {
+      const probedUsd = primaryMppPricing.price_usd
+      const decimals = primaryMppPricing.decimals
+      const expectedAtomic = Number.isInteger(decimals) && decimals > 0
+        ? probedUsd * Math.pow(10, decimals)
+        : null
+      const matchesAtomic = expectedAtomic != null &&
+        submittedPriceUsd != null &&
+        Math.abs(submittedPriceUsd - expectedAtomic) <= expectedAtomic * 0.01
+      const exceeds100x = submittedPriceUsd != null && submittedPriceUsd >= probedUsd * 100
+      if (submittedPriceUsd == null || matchesAtomic || exceeds100x) {
+        resolvedPriceUsd = probedUsd
+      }
+    } else if (resolvedPriceUsd == null) {
+      resolvedPriceUsd = primaryMppPricing.price_usd
+    }
 
     // Insert with status='pending' for admin review
     const params = {
@@ -619,7 +677,7 @@ router.post('/register', async (req, res) => {
       url,
       protocol,
       price_sats: body.price_sats != null ? Number(body.price_sats) : primaryMppPricing.price_sats,
-      price_usd: body.price_usd != null ? Number(body.price_usd) : primaryMppPricing.price_usd,
+      price_usd: resolvedPriceUsd,
       payment_asset: body.payment_asset || primaryMppPricing.payment_asset,
       payment_network: body.payment_network || primaryMppPricing.payment_network,
       category: body.category || 'uncategorized',
@@ -826,8 +884,8 @@ router.post('/register', async (req, res) => {
 
     const responseBody = {
       message,
-      service,
-      also_registered: alsoRegistered,
+      service: sanitizeRegisteredService(service),
+      also_registered: alsoRegistered.map(sanitizeRegisteredService),
       verification: {
         protocol,
         httpStatus: probe.httpStatus,

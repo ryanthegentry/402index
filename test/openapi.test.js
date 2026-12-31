@@ -353,9 +353,80 @@ describe('OpenAPI route — cache headers', async () => {
   // Verify the route source sets Cache-Control
   const docsRouteSource = readFileSync(join(__dirname, '../src/routes/api/docs.js'), 'utf-8')
 
-  it('openapi.json route sets Cache-Control public max-age=86400', () => {
+  it('openapi.json and docs.md routes set Cache-Control public max-age=300 stale-while-revalidate=3600', () => {
     assert.ok(docsRouteSource.includes('openapi.json'), 'Missing openapi.json route')
-    assert.ok(docsRouteSource.includes('86400'), 'Missing 86400 max-age for openapi.json route')
+    assert.ok(docsRouteSource.includes('public, max-age=300, stale-while-revalidate=3600'), 'Expected 5m SWR Cache-Control on docs routes')
+    assert.ok(!docsRouteSource.includes('86400'), 'Must not retain 24h max-age=86400 on docs routes')
+  })
+})
+
+// ─── Issue #587: Public OpenAPI hygiene, detail 39-key schema, sort & 50/hr docs ─
+
+describe('OpenAPI & api-docs hygiene, 39-key detail schema, sort defaults, and 50/hr register limit (#587)', async () => {
+  const { openapiSpec, generateMarkdownDocs } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+
+  const REMOVED_ADMIN_SCHEMAS = [
+    'PublicBackupStatus',
+    'LossLedgerSummary',
+    'LossLedgerSync',
+    'LossLedgerRouteRow',
+    'LossLedgerServiceRow',
+    'MerkleReceiptsSummary',
+    'KillSwitchRecord',
+    'JanitorUndoBatch',
+    'JanitorProposal',
+  ]
+
+  it('contains zero /api/v1/admin/* paths in openapiSpec and docs.md', () => {
+    const adminPaths = Object.keys(openapiSpec.paths).filter(p => p.startsWith('/api/v1/admin'))
+    assert.deepEqual(adminPaths, [], `Public OpenAPI must not expose admin paths: ${adminPaths.join(', ')}`)
+    const md = generateMarkdownDocs(openapiSpec)
+    assert.equal(md.includes('/api/v1/admin/'), false, 'docs.md must not expose /api/v1/admin/ paths')
+  })
+
+  it('contains zero orphaned admin-only schemas in components.schemas', () => {
+    const schemas = openapiSpec.components.schemas
+    for (const name of REMOVED_ADMIN_SCHEMAS) {
+      assert.equal(Object.prototype.hasOwnProperty.call(schemas, name), false, `Admin schema ${name} must be removed`)
+    }
+  })
+
+  it('documents 50 registrations per hour per IP in OpenAPI and /api-docs', () => {
+    const desc429 = openapiSpec.paths['/api/v1/register'].post.responses['429'].description
+    assert.match(desc429, /50 registrations per hour per IP/)
+    assert.doesNotMatch(desc429, /10 registrations per hour per IP/)
+
+    const html = apiDocsPage()
+    assert.match(html, /50 registrations per hour per IP/)
+    assert.doesNotMatch(html, /10 registrations per hour per IP/)
+  })
+
+  it('documents per-column sort default directions and NULLS LAST in OpenAPI and /api-docs', () => {
+    const params = openapiSpec.paths['/api/v1/services'].get.parameters
+    const sortDesc = params.find(p => p.name === 'sort').description
+    const orderDesc = params.find(p => p.name === 'order').description
+    const combined = `${sortDesc} ${orderDesc}`
+    assert.match(combined, /reliability.*desc|desc.*reliability/i)
+    assert.match(combined, /NULL/i)
+
+    const html = apiDocsPage()
+    const servicesSection = html.slice(html.indexOf('/api/v1/services</span>'), html.indexOf('/api/v1/services/:id</span>'))
+    assert.match(servicesSection, /NULL/i)
+    assert.match(servicesSection, /reliability/i)
+  })
+
+  it('GET /api/v1/services/{id} 200 schema declares exact 39 public keys via allOf', () => {
+    const schema200 = openapiSpec.paths['/api/v1/services/{id}'].get.responses['200'].content['application/json'].schema
+    assert.equal(schema200.allOf.length, 2)
+    assert.equal(schema200.allOf[0].$ref, '#/components/schemas/Service')
+    const baseKeys = Object.keys(openapiSpec.components.schemas.Service.properties)
+    const extraKeys = Object.keys(schema200.allOf[1].properties)
+    const combined = new Set([...baseKeys, ...extraKeys])
+    assert.equal(combined.size, 39, `Expected 39 detail keys, got ${combined.size}`)
+    for (const k of ['input_schema', 'output_schema', 'agent_spec_url', 'verified', 'resale_tier', 'health_checks', 'related_services']) {
+      assert.ok(extraKeys.includes(k), `Detail schema missing ${k}`)
+    }
   })
 })
 

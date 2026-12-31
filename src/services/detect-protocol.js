@@ -160,6 +160,7 @@ export function extractMppPaymentDetails(details) {
     nativeAmount: null,
     formattedAmount: null,
     methodDetailsNetwork: null,
+    decimals: null,
   }
   if (!details?.request) return empty
 
@@ -216,6 +217,7 @@ export function extractMppPaymentDetails(details) {
     nativeAmount,
     formattedAmount,
     methodDetailsNetwork,
+    decimals: currInfo.usdPegged ? (decimals ?? 6) : decimals,
   }
 }
 

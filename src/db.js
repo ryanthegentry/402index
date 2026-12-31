@@ -1563,6 +1563,128 @@ export function logDiskDiagnostics(database = db) {
 
 const SERVICES_ANALYZE_LAST_AT_KEY = 'services_analyze_last_at'
 const SERVICES_ANALYZE_INTERVAL_MS = 24 * 60 * 60 * 1000
+export const MPP_PRICE_CLEANUP_VERSION = '1'
+const MPP_PRICE_CLEANUP_KEY = 'mpp_price_cleanup_version'
+const MPP_PRICE_CLEANUP_REQUIRED_COLS = [
+  'id',
+  'protocol',
+  'source',
+  'price_usd',
+  'payment_asset',
+  'payment_network',
+  'supply_tier',
+  'updated_at',
+]
+const MPP_PRICE_CLEANUP_CANDIDATES_SQL = `
+  SELECT id FROM services
+  WHERE protocol = 'MPP'
+    AND (
+      instr(',' || COALESCE(source, '') || ',', ',self-registered,') > 0
+      OR instr(',' || COALESCE(source, '') || ',', ',mppscan,') > 0
+    )
+    AND COALESCE(supply_tier, '') != 'tier1_curated'
+    AND (
+      payment_asset IN ('USDC', 'USDT', 'USDC.e', 'OUSD', 'pathUSD')
+      OR (payment_asset IS NULL AND payment_network = 'Tempo')
+    )
+    AND price_usd >= 100
+    AND price_usd = CAST(price_usd AS INTEGER)
+`
+
+export function mppPriceCleanupNeeded(database = db) {
+  if (!database?.open) return false
+  try {
+    const hasSyncState = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'"
+    ).get())
+    if (!hasSyncState) return false
+
+    const hasServices = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'services'"
+    ).get())
+    if (!hasServices) return false
+
+    const colSet = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+    for (const col of MPP_PRICE_CLEANUP_REQUIRED_COLS) {
+      if (!colSet.has(col)) return false
+    }
+
+    const marker = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(MPP_PRICE_CLEANUP_KEY)
+    return marker?.value !== MPP_PRICE_CLEANUP_VERSION
+  } catch {
+    return false
+  }
+}
+
+/**
+ * One-time versioned post-listen cleanup normalizing unscaled micro-USDC MPP rows
+ * (self-registered / mppscan) via idx_services_protocol in bounded PK chunks.
+ * Advances updated_at so incremental graph.sync picks up repaired rows.
+ * Never throws; honors shouldAbort() and database.open without writing marker on abort.
+ */
+export async function runMppPriceCleanup(
+  database = db,
+  {
+    chunkRows = 500,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { updated: 0, skipped: true, aborted: true }
+  if (!mppPriceCleanupNeeded(database)) return { updated: 0, skipped: true, aborted: false }
+
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1
+    ? Math.min(500, Math.floor(chunkRows))
+    : 500
+
+  let updated = 0
+  try {
+    const ids = database.prepare(MPP_PRICE_CLEANUP_CANDIDATES_SQL).pluck().all()
+    if (ids.length > 0) {
+      const updateStmt = database.prepare(`
+        UPDATE services
+        SET price_usd = price_usd / 1000000.0,
+            updated_at = datetime('now')
+        WHERE id = ?
+          AND price_usd >= 100
+          AND price_usd = CAST(price_usd AS INTEGER)
+      `)
+      const applyChunk = database.transaction((chunk) => {
+        let count = 0
+        for (const id of chunk) {
+          count += updateStmt.run(id).changes
+        }
+        return count
+      })
+
+      for (let i = 0; i < ids.length; i += chunkSize) {
+        if (stopped()) return { updated, skipped: false, aborted: true }
+        updated += applyChunk(ids.slice(i, i + chunkSize))
+        if (i + chunkSize < ids.length) {
+          await pause()
+        }
+      }
+    }
+
+    if (stopped()) return { updated, skipped: false, aborted: true }
+
+    database.prepare(`
+      INSERT INTO sync_state (key, value, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `).run(MPP_PRICE_CLEANUP_KEY, MPP_PRICE_CLEANUP_VERSION)
+
+    if (updated > 0) {
+      console.log(`[db] MPP micro-USDC price cleanup v${MPP_PRICE_CLEANUP_VERSION} normalized ${updated} row(s)`)
+    }
+    return { updated, skipped: false, aborted: false }
+  } catch (err) {
+    if (!database?.open) return { updated, skipped: false, aborted: true }
+    console.warn(`[db] runMppPriceCleanup failed: ${err.message}`)
+    return { updated, skipped: false, aborted: false }
+  }
+}
 
 /**
  * Populate sqlite_stat1 and sqlite_stat4 for `services` indexes one index at a time
@@ -1705,6 +1827,14 @@ export async function runDeferredBootTasks(
 
     await analyzeServicesIndexesAsync(database, {
       force: false,
+      pause,
+      shouldAbort,
+    })
+
+    await pause()
+    if (stopped()) return result
+
+    await runMppPriceCleanup(database, {
       pause,
       shouldAbort,
     })
