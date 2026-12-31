@@ -17,6 +17,8 @@ import { installProcessGuards } from './util/process-guards.js'
 import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
 import { diagConfig, diagHttpMiddleware, startDiagnostics } from './util/diag.js'
 import { startStatsCaches } from './services/stats-cache.js'
+import db, { DB_PATH } from './db.js'
+import { startVecWorker } from './services/vec-worker.js'
 
 const app = express()
 const PORT = process.env.PORT || 3402
@@ -156,6 +158,8 @@ if (isDirectRun) {
     // Homepage, /stats, /opportunities, categories and /api/v1/health stats: computed in the
     // background from a few seconds after listen, never in the request path.
     startStatsCaches()
+    // Opt-in off-thread quantized vector search worker (no-op unless VEC_WORKER_ENABLED=true).
+    startVecWorker({ database: db, dbPath: DB_PATH })
   })
 
   process.on('SIGTERM', () => shutdown(server, 'SIGTERM'))

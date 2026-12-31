@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, createHash } from 'crypto'
 import { constantTimeEqual } from '../util/constant-time.js'
 import db, { suppressBazaarUrl, deleteVecEmbedding } from '../db.js'
+import { notifyVecWorkerDeleteBatch } from './vec-worker.js'
 import { generateEmbedding } from './embeddings.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
 
@@ -730,6 +731,7 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
   }
 
   const deleted = []
+  const newlyDeletedIds = []
   const skipped = []
   const reasons = Object.create(null)
 
@@ -765,15 +767,19 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
       db.prepare(
         "UPDATE services SET provider_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
       ).run(id)
-      deleteVecEmbedding(id)
+      deleteVecEmbedding(id, db, { notifyWorker: false })
       if (service.protocol === 'x402') {
         suppressBazaarUrl(service.url, 'provider-deleted')
       }
       deleted.push(id)
+      newlyDeletedIds.push(id)
     }
   })
 
   bulkDelete()
+  if (newlyDeletedIds.length > 0) {
+    notifyVecWorkerDeleteBatch(db, newlyDeletedIds)
+  }
 
   return { status: 200, data: { deleted, skipped, reasons } }
 }

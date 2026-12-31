@@ -51,7 +51,7 @@ export const openapiSpec = {
             headers: {
               'X-402index-Search-Degraded': {
                 description: 'Present when semantic search was attempted but failed. Indicates the reason the response was served from LIKE-only fallback.',
-                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable', 'vec-slow-circuit'] },
+                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable', 'vec-slow-circuit', 'vec-warming', 'vec-worker-unavailable'] },
               },
               'X-402index-Semantic-Cap': {
                 description: "'true' when semantic neighbors were truncated at the top-K boundary. Consumers should treat pagination beyond this window as unreliable. Always present on every /api/v1/services response.",
@@ -407,6 +407,16 @@ export const openapiSpec = {
                     size: { type: 'integer' },
                     hits: { type: 'integer' },
                     misses: { type: 'integer' },
+                  },
+                },
+                vec_worker: {
+                  type: 'object',
+                  properties: {
+                    enabled: { type: 'boolean' },
+                    ready: { type: 'boolean' },
+                    warming: { type: 'boolean' },
+                    count: { type: 'integer' },
+                    engine: { type: ['string', 'null'], enum: ['wasm-simd', 'js', null] },
                   },
                 },
                 backup: {
