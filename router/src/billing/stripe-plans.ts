@@ -353,6 +353,24 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
        AND expires_at_ms > ?
        AND (stripe_session_id IS NULL OR stripe_session_id != ?)`
   );
+  const stmtExpireStaleX402Reservations = db.prepare(
+    `UPDATE x402_topup_reservations
+     SET status = 'expired'
+     WHERE account_id = ? AND status = 'pending' AND expires_at_ms <= ?`
+  );
+  const stmtSumOpenX402Topups = db.prepare(
+    `SELECT COALESCE(SUM(amount_micros), 0) AS total
+     FROM x402_topup_reservations
+     WHERE account_id = ? AND status = 'pending' AND expires_at_ms > ?`
+  );
+  const stmtSumOpenX402TopupsExcludingReservation = db.prepare(
+    `SELECT COALESCE(SUM(amount_micros), 0) AS total
+     FROM x402_topup_reservations
+     WHERE account_id = ?
+       AND status = 'pending'
+       AND expires_at_ms > ?
+       AND reservation_id != ?`
+  );
   const stmtGetPaidBalance = db.prepare(
     'SELECT paid_micros FROM account_balances WHERE account_id = ?'
   );
@@ -422,9 +440,17 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
   function readCapComponentsInTx(
     accountId: string,
     nowMs: number,
-    excludeSessionId?: string | null
-  ): { completedLoads24hMicros: number; openCheckoutLoadsMicros: number; currentPaidMicros: number } {
+    excludeSessionId?: string | null,
+    excludeX402ReservationId?: string | null
+  ): {
+    completedLoads24hMicros: number;
+    openCheckoutLoadsMicros: number;
+    openX402TopupLoadsMicros: number;
+    openLoadsMicros: number;
+    currentPaidMicros: number;
+  } {
     stmtExpireStaleCheckouts.run(accountId, nowMs);
+    stmtExpireStaleX402Reservations.run(accountId, nowMs);
     billingLedger.reapAllForAccountInTx(accountId, nowMs);
     const cutoffMs = nowMs - ROLLING_WINDOW_MS;
     const completedLoads24hMicros = (
@@ -437,10 +463,22 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
           }
         ).total
       : (stmtSumOpenCheckouts.get(accountId, nowMs) as { total: number }).total;
+    const openX402TopupLoadsMicros = excludeX402ReservationId
+      ? (
+          stmtSumOpenX402TopupsExcludingReservation.get(
+            accountId,
+            nowMs,
+            excludeX402ReservationId
+          ) as { total: number }
+        ).total
+      : (stmtSumOpenX402Topups.get(accountId, nowMs) as { total: number }).total;
+    const openLoadsMicros = openCheckoutLoadsMicros + openX402TopupLoadsMicros;
     const balRow = stmtGetPaidBalance.get(accountId) as { paid_micros: number } | undefined;
     return {
       completedLoads24hMicros,
       openCheckoutLoadsMicros,
+      openX402TopupLoadsMicros,
+      openLoadsMicros,
       currentPaidMicros: balRow?.paid_micros ?? 0
     };
   }
@@ -514,13 +552,13 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
         );
       }
 
-      const { completedLoads24hMicros, openCheckoutLoadsMicros, currentPaidMicros } =
+      const { completedLoads24hMicros, openLoadsMicros, currentPaidMicros } =
         readCapComponentsInTx(params.accountId, params.nowMs);
 
       const projectedDailyMicros =
         params.usageTotalMicros +
         completedLoads24hMicros +
-        openCheckoutLoadsMicros +
+        openLoadsMicros +
         params.requestedMicros;
       if (projectedDailyMicros > CLOSED_LOOP_DAILY_CAP_MICROS) {
         throw new StripeBillingError(
@@ -532,7 +570,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
 
       if (params.kind === 'credit_pack') {
         const projectedBalanceMicros =
-          currentPaidMicros + openCheckoutLoadsMicros + params.requestedMicros;
+          currentPaidMicros + openLoadsMicros + params.requestedMicros;
         if (projectedBalanceMicros > CLOSED_LOOP_MAX_BALANCE_MICROS) {
           throw new StripeBillingError(
             'CLOSED_LOOP_BALANCE_CAP_EXCEEDED',
@@ -800,7 +838,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     const usage = await spendCapStore.getPrincipalUsageMicros(accountId, resolvedNow);
     const { account, caps, sub } = readSummaryDbTxn.immediate(accountId, resolvedNow);
     const usedTotal =
-      usage.totalMicros + caps.completedLoads24hMicros + caps.openCheckoutLoadsMicros;
+      usage.totalMicros + caps.completedLoads24hMicros + caps.openLoadsMicros;
     const remainingDailyCapMicros = Math.max(0, CLOSED_LOOP_DAILY_CAP_MICROS - usedTotal);
     return {
       billing_enabled: isStripeBillingActive(config),

@@ -590,6 +590,32 @@ export function openRouterDb(dataDir: string): Database.Database {
       ON stripe_checkout_sessions (account_id, status, expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_stripe_checkout_sessions_account_completed
       ON stripe_checkout_sessions (account_id, status, completed_at_ms);
+    CREATE TABLE IF NOT EXISTS x402_topup_txs (
+      tx_hash TEXT PRIMARY KEY CHECK (tx_hash = lower(tx_hash) AND length(tx_hash) = 66),
+      account_id TEXT NOT NULL,
+      pack_id TEXT NOT NULL CHECK (pack_id IN ('pack_10', 'pack_25', 'pack_100')),
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      network TEXT NOT NULL,
+      asset TEXT NOT NULL,
+      pay_to TEXT NOT NULL,
+      payer TEXT,
+      status TEXT NOT NULL CHECK (status IN ('credited', 'over_cap_review', 'frozen_review')),
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_x402_topup_txs_account_time
+      ON x402_topup_txs (account_id, created_at_ms);
+    CREATE TABLE IF NOT EXISTS x402_topup_reservations (
+      reservation_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      pack_id TEXT NOT NULL CHECK (pack_id IN ('pack_10', 'pack_25', 'pack_100')),
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0),
+      status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'released', 'expired')),
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      completed_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_x402_topup_reservations_account_pending
+      ON x402_topup_reservations (account_id, status, expires_at_ms);
     CREATE TABLE IF NOT EXISTS account_subscriptions (
       subscription_id TEXT PRIMARY KEY,
       account_id TEXT NOT NULL,
