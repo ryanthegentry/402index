@@ -34,7 +34,9 @@ const LEDGER_COLUMNS: [string, string][] = [
   ['resolution_seq', 'INTEGER'],
   ['vk_id', 'TEXT'],
   ['upstream_payment_proof', 'TEXT'],
-  ['tool_schema_hash', 'TEXT']
+  ['tool_schema_hash', 'TEXT'],
+  ['app_referer', 'TEXT'],
+  ['app_title', 'TEXT']
 ];
 
 export function backfillResolutionSeq(db: Database.Database): void {
@@ -702,6 +704,37 @@ export function openRouterDb(dataDir: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_cli_device_codes_expires
       ON cli_device_codes (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS rest_idempotency_keys (
+      account_id TEXT NOT NULL,
+      route TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('in_flight', 'completed')),
+      status_code INTEGER,
+      response_json TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (account_id, route, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rest_idempotency_expires
+      ON rest_idempotency_keys (expires_at_ms);
+    CREATE TABLE IF NOT EXISTS app_attribution (
+      day_utc TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      vk_id TEXT NOT NULL,
+      surface TEXT NOT NULL,
+      route TEXT NOT NULL,
+      referer_origin_path TEXT NOT NULL,
+      app_title TEXT NOT NULL,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      delivered_count INTEGER NOT NULL DEFAULT 0,
+      charged_micros INTEGER NOT NULL DEFAULT 0,
+      first_seen_at_ms INTEGER NOT NULL,
+      last_seen_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (day_utc, account_id, vk_id, surface, route, referer_origin_path, app_title)
+    );
+    CREATE INDEX IF NOT EXISTS idx_app_attribution_last_seen
+      ON app_attribution (last_seen_at_ms);
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);

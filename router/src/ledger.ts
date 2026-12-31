@@ -27,6 +27,8 @@ export interface SettlementRecord {
   jobNonce: string | null;
   upstreamPaymentProof?: string | null;
   toolSchemaHash?: string | null;
+  appReferer?: string | null;
+  appTitle?: string | null;
 }
 
 export interface DeliveryOutcome {
@@ -60,6 +62,8 @@ export interface ResolvedOutcome {
   loss_sats: number;
   failure_reason: string | null;
   resolved_at: string | null;
+  app_referer: string | null;
+  app_title: string | null;
 }
 
 export interface ListResolvedSinceResult {
@@ -75,12 +79,12 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
       (sats, upstream, principal, vk_id, service_id, rail, network, route, adapter,
        quoted_sats, settled_sats, fee_sats, charged_usd, cogs_usd, btc_usd,
        payment_intent, job_nonce, upstream_payment_proof, tool_schema_hash,
-       delivered, loss_sats, loss_usd, settled_at)
+       app_referer, app_title, delivered, loss_sats, loss_usd, settled_at)
     VALUES
       (@sats, @upstream, @principal, @vkId, @serviceId, @rail, @network, @route, @adapter,
        @quotedSats, @settledSats, @feeSats, @chargedUsd, @cogsUsd, @btcUsd,
        @paymentIntent, @jobNonce, @upstreamPaymentProof, @toolSchemaHash,
-       NULL, 0, 0, datetime('now'))
+       @appReferer, @appTitle, NULL, 0, 0, datetime('now'))
   `);
   const nowStmt = db.prepare("SELECT datetime('now') AS ts");
   const resolve = db.prepare(`
@@ -107,7 +111,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
   const listResolvedStmt = db.prepare(`
     SELECT id, resolution_seq, service_id, upstream, rail, network, route,
            delivered, latency_ms, settled_sats, charged_usd, loss_sats,
-           failure_reason, resolved_at
+           failure_reason, resolved_at, app_referer, app_title
     FROM spend_ledger
     WHERE resolution_seq IS NOT NULL
       AND resolution_seq > @sinceSeq
@@ -181,6 +185,8 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
         cogsUsd: normalizedCogsUsd,
         upstreamPaymentProof: rec.upstreamPaymentProof ?? null,
         toolSchemaHash: rec.toolSchemaHash ?? null,
+        appReferer: rec.appReferer ?? null,
+        appTitle: rec.appTitle ?? null,
         sats: rec.settledSats + rec.feeSats
       });
       return Number(result.lastInsertRowid);

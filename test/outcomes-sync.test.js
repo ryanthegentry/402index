@@ -476,4 +476,58 @@ describe('syncOutcomesOnce cursor puller', () => {
 
     testDb.close()
   })
+
+  it('syncs nullable app_referer and app_title into router_outcomes and stays backward-compatible with legacy payloads', async () => {
+    const testDb = createTestDb()
+    const env = {
+      ROUTER_INTERNAL_URL: 'http://router.railway.internal:4402',
+      ROUTER_INTERNAL_SECRET: 'test-sync-secret',
+    }
+
+    // Verify columns exist on router_outcomes
+    const cols = testDb.prepare('PRAGMA table_info(router_outcomes)').all().map(c => c.name)
+    assert.ok(cols.includes('app_referer'), 'router_outcomes must have app_referer column')
+    assert.ok(cols.includes('app_title'), 'router_outcomes must have app_title column')
+
+    // Sync batch containing one row WITH attribution and one legacy row WITHOUT those keys
+    const fetchImpl = async () => new Response(JSON.stringify({
+      outcomes: [
+        makeOutcome({
+          id: 501,
+          resolution_seq: 1,
+          app_referer: 'https://agent.example/app',
+          app_title: 'Agent Runner',
+        }),
+        makeOutcome({
+          id: 502,
+          resolution_seq: 2,
+        }),
+      ],
+      next_since_seq: 2,
+      has_more: false,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+
+    const res = await syncOutcomesOnce({ env, database: testDb, fetchImpl })
+    assert.equal(res.ok, true)
+    assert.equal(res.synced, 2)
+
+    const r1 = testDb.prepare('SELECT app_referer, app_title FROM router_outcomes WHERE id = 501').get()
+    assert.equal(r1.app_referer, 'https://agent.example/app')
+    assert.equal(r1.app_title, 'Agent Runner')
+
+    const r2 = testDb.prepare('SELECT app_referer, app_title FROM router_outcomes WHERE id = 502').get()
+    assert.equal(r2.app_referer, null)
+    assert.equal(r2.app_title, null)
+
+    // Reject non-string attribution values
+    const badFetch = async () => new Response(JSON.stringify({
+      outcomes: [makeOutcome({ id: 503, resolution_seq: 3, app_referer: 12345 })],
+      next_since_seq: 3,
+      has_more: false,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const badRes = await syncOutcomesOnce({ env, database: testDb, fetchImpl: badFetch })
+    assert.equal(badRes.ok, false)
+
+    testDb.close()
+  })
 })

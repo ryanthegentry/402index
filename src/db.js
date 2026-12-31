@@ -1132,12 +1132,21 @@ export function ensureRouterOutcomesSchema(database = db) {
       loss_sats INTEGER NOT NULL DEFAULT 0,
       failure_reason TEXT,
       resolved_at TEXT,
+      app_referer TEXT,
+      app_title TEXT,
       synced_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_router_outcomes_service_id ON router_outcomes(service_id);
     CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolved_at ON router_outcomes(resolved_at);
     CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolution_seq ON router_outcomes(resolution_seq);
   `)
+  const cols = new Set(database.prepare('PRAGMA table_info(router_outcomes)').all().map(c => c.name))
+  if (!cols.has('app_referer')) {
+    database.exec('ALTER TABLE router_outcomes ADD COLUMN app_referer TEXT')
+  }
+  if (!cols.has('app_title')) {
+    database.exec('ALTER TABLE router_outcomes ADD COLUMN app_title TEXT')
+  }
 }
 
 export function ensureGraphTablesSchema(database = db) {

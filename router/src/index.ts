@@ -32,6 +32,13 @@ import {
   type X402TopupRateLimitConfig
 } from './routes/x402-topup.js';
 import {
+  createRestV1Router,
+  extractAttributionHeaders,
+  recordAppAttribution,
+  type RestV1RateLimitConfig
+} from './routes/rest-v1.js';
+import { createSaasResellerRoute } from './routes/saas-reseller.js';
+import {
   buildRegistry,
   createAdapterRegistry,
   type SettlementAdapter,
@@ -49,7 +56,7 @@ import {
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
 import { createRegistration, type Registration } from './registration.js';
-import { registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
+import { attributionContext, registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
 import {
   authContext,
   resolveToken,
@@ -104,6 +111,7 @@ export interface RouterOverrides {
   deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   x402TopupRateLimit?: X402TopupRateLimitConfig;
+  restV1RateLimit?: RestV1RateLimitConfig;
   vendorRegistry?: VendorRegistry;
   resolveDns?: ResolveDnsFn;
   signerProvider?: SignerProvider;
@@ -292,6 +300,15 @@ export function createRouterApp(
                 ? createRegistration(routerDb, { stripeSecretKey: config.stripeSecretKey })
                 : undefined))
   };
+  const saasResellerRoute =
+    deps.routes.find((r) => r.name === 'saas-reseller') ??
+    createSaasResellerRoute({
+      registry: vendorRegistry,
+      vendorKeys: config.vendorKeys,
+      fetchImpl: overrides.fetchImpl,
+      resolveDns: overrides.resolveDns,
+      nowMs: overrides.nowMs
+    });
   const recovery =
     config.retryIntervalMinutes > 0
       ? startRecoverySchedule({
@@ -1101,8 +1118,8 @@ export function createRouterApp(
   // With auth required, the bearer token names the principal (D3) and the
   // AsyncLocalStorage context carries it into the tool handler.
   mcpApp.all('/mcp', (req, res) => {
-    if (config.authMode === 'required') {
-      let auth = null;
+    let auth = null;
+    if (req.headers.authorization) {
       try {
         auth = resolveToken(routerDb, req.headers.authorization, {
           ...(overrides.nowMs ? { nowMs: overrides.nowMs() } : {}),
@@ -1111,11 +1128,26 @@ export function createRouterApp(
       } catch {
         auth = null;
       }
-      if (!auth) {
-        res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
-        return;
-      }
-      authContext.run(auth, () => nodeHandler(req, res, req.body));
+    }
+    if (config.authMode === 'required' && !auth) {
+      res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
+      return;
+    }
+    if (auth) {
+      const attribution = extractAttributionHeaders(req.headers);
+      recordAppAttribution(routerDb, {
+        accountId: auth.principal,
+        vkId: auth.vkId,
+        surface: 'mcp',
+        route: '/mcp',
+        attribution,
+        delivered: false,
+        chargedMicros: 0,
+        nowMs: currentNowMs()
+      });
+      attributionContext.run(attribution, () =>
+        authContext.run(auth!, () => nodeHandler(req, res, req.body))
+      );
       return;
     }
     nodeHandler(req, res, req.body);
@@ -1448,6 +1480,21 @@ export function createRouterApp(
     })
   );
 
+  mcpApp.use(
+    createRestV1Router({
+      db: routerDb,
+      config,
+      invokeDeps: deps,
+      billingLedger,
+      spendCapStore,
+      receiptStore,
+      vendorRegistry,
+      saasResellerRoute,
+      rateLimit: overrides.restV1RateLimit,
+      nowMs: overrides.nowMs
+    })
+  );
+
   // The legacy unauthenticated /setup surface MUST NOT be bound when a live
   // Stripe key is configured.
   if (!liveStripeKey) {
@@ -1483,6 +1530,53 @@ export function createRouterApp(
       }
     });
   }
+
+  // 4-argument JSON error handler on mcpApp: converts body-parse errors to 400/413 JSON
+  mcpApp.use((err: unknown, _req: Request, res: Response, next: NextFunction): void => {
+    if (!err) {
+      next();
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const e = err as { type?: string; status?: number; message?: string };
+    if (e?.type === 'entity.too.large' || e?.status === 413) {
+      res.status(413).json({ ok: false, error: 'Request body too large' });
+      return;
+    }
+    if (err instanceof SyntaxError || e?.type === 'entity.parse.failed' || e?.status === 400) {
+      res.status(400).json({ ok: false, error: 'Invalid JSON body' });
+      return;
+    }
+    const msg = sanitizeBackupText(e?.message || String(err), backupSecretEnv);
+    res.status(500).json({ ok: false, error: msg });
+  });
+
+  // Narrow pre-mcpApp bridge for authenticated 402index -> router private mesh hops on /v1/* & /mcp.
+  // Always strips x-402-internal-proxy-secret; ONLY rewrites Host to allowedHosts[0] when all
+  // three checks pass (configured secret + private/loopback peer IP + constant-time match).
+  app.use((req: Request, _res: Response, next: NextFunction): void => {
+    const rawProxySecret = req.headers['x-402-internal-proxy-secret'];
+    delete req.headers['x-402-internal-proxy-secret'];
+
+    const isProxiedSurface =
+      req.path === '/v1' ||
+      req.path.startsWith('/v1/') ||
+      req.path === '/mcp' ||
+      req.path.startsWith('/mcp/');
+
+    if (
+      isProxiedSurface &&
+      config.allowedHosts.length > 0 &&
+      config.internalSecret.trim().length > 0 &&
+      isPrivateOrLoopbackIp(req.socket?.remoteAddress) &&
+      typeof rawProxySecret === 'string' &&
+      rawProxySecret.trim().length > 0 &&
+      constantTimeSecretEqual(rawProxySecret.trim(), config.internalSecret.trim())
+    ) {
+      req.headers.host = config.allowedHosts[0];
+    }
+    next();
+  });
 
   app.use(mcpApp);
   return {
