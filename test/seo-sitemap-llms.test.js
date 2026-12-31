@@ -193,7 +193,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     const res = await fetch(`${BASE}/sitemap-core.xml`)
     assert.equal(res.status, 200)
     assert.match(res.headers.get('content-type'), /application\/xml/)
-    assert.equal(res.headers.get('cache-control'), 'public, max-age=3600')
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=300')
     const xml = await res.text()
     assert.ok(xml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'))
     for (const path of ['/', '/directory', '/stats', '/about', '/api-docs', '/verify', '/opportunities', '/SKILL.md', '/llms.txt', '/llms-full.txt']) {
@@ -211,7 +211,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
       const idxRes = await fetch(`${BASE}/sitemap.xml`)
       assert.equal(idxRes.status, 200)
       assert.match(idxRes.headers.get('content-type'), /application\/xml/)
-      assert.equal(idxRes.headers.get('cache-control'), 'public, max-age=3600')
+      assert.equal(idxRes.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=300')
       const idxXml = await idxRes.text()
       assert.ok(idxXml.includes('<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'))
       assert.ok(idxXml.includes('<loc>https://402index.io/sitemap-core.xml</loc>'))
@@ -244,7 +244,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     const shardRes = await fetch(`${BASE}/sitemap-services-1.xml`)
     assert.equal(shardRes.status, 200)
     assert.match(shardRes.headers.get('content-type'), /application\/xml/)
-    assert.equal(shardRes.headers.get('cache-control'), 'public, max-age=3600')
+    assert.equal(shardRes.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=300')
     const shardXml = await shardRes.text()
     assert.ok(shardXml.includes('<urlset'))
     assert.ok(shardXml.includes('<loc>https://402index.io/service/ws73-a%26&apos;b</loc>'), 'service id must be URL-encoded and XML-escaped')
@@ -266,7 +266,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     const res = await fetch(`${BASE}/llms.txt`)
     assert.equal(res.status, 200)
     assert.match(res.headers.get('content-type'), /text\/markdown/)
-    assert.equal(res.headers.get('cache-control'), 'public, max-age=3600')
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=300')
     const text = await res.text()
 
     assert.match(text, /Currently indexing: \d+ endpoints \(\d+ L402, \d+ x402, \d+ MPP\)/)
@@ -284,7 +284,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     const res = await fetch(`${BASE}/llms-full.txt`)
     assert.equal(res.status, 200)
     assert.match(res.headers.get('content-type'), /text\/markdown/)
-    assert.equal(res.headers.get('cache-control'), 'public, max-age=3600')
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=300')
     const text = await res.text()
 
     for (const token of [

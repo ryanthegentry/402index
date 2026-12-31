@@ -48,8 +48,9 @@ export function unavailableRetryAfterSeconds() {
  *
  * @param {import('express').Response} res
  * @param {string} [detail] Optional operator-facing hint appended to the message.
+ * @param {Record<string, unknown>} [extraFields] Optional plain object merged into the 503 JSON body.
  */
-export function sendGatewayUnavailable(res, detail) {
+export function sendGatewayUnavailable(res, detail, extraFields) {
   const retryAfter = unavailableRetryAfterSeconds()
 
   const message =
@@ -57,13 +58,19 @@ export function sendGatewayUnavailable(res, detail) {
     'This is an upstream failure with no estimated restoration time, not a rate limit — ' +
     'retrying will not clear it. Unpaid free-tier endpoints are unaffected.'
 
+  const extra = extraFields && typeof extraFields === 'object' && !Array.isArray(extraFields)
+    ? extraFields
+    : null
+
   return res
     .status(503)
     .set('Retry-After', String(retryAfter))
+    .set('Cache-Control', 'no-store')
     .json({
       error: 'Service Unavailable',
       reason: 'l402_gateway_unavailable',
       message: detail ? `${message} (${detail})` : message,
       retry_after: retryAfter,
+      ...(extra || {}),
     })
 }

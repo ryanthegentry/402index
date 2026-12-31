@@ -43,6 +43,25 @@ export const PUBLIC_DETAIL_COLUMNS = `${API_COLUMNS}, ${PUBLIC_DETAIL_EXTRA_COLU
 
 const SORTED_SUPPORTED_SERVICE_QUERY_PARAMS = [...SUPPORTED_SERVICE_QUERY_PARAMS].sort()
 const MAX_HYBRID_SEARCH_OFFSET = 1_000
+const CATALOG_LINK_HEADER = '</api/v1/catalog.jsonl.gz>; rel="alternate"; type="application/gzip"'
+const EXCLUDED_NEXT_LINK_KEYS = new Set(['cursor', 'offset', 'l402'])
+
+function buildServicesLinkHeader(normalizedFilters, clampedLimit, nextCursor) {
+  if (typeof nextCursor !== 'string' || nextCursor.length === 0) {
+    return CATALOG_LINK_HEADER
+  }
+  const nextParams = new URLSearchParams()
+  for (const key of Object.keys(normalizedFilters).sort()) {
+    if (EXCLUDED_NEXT_LINK_KEYS.has(key)) continue
+    const val = normalizedFilters[key]
+    if (typeof val === 'string' && val.length > 0) {
+      nextParams.set(key, val)
+    }
+  }
+  nextParams.set('limit', String(clampedLimit))
+  nextParams.set('cursor', nextCursor)
+  return `${CATALOG_LINK_HEADER}, </api/v1/services?${nextParams.toString()}>; rel="next"`
+}
 
 function validateServicesRequestQuery(query, env = process.env) {
   const unsupported = findUnsupportedServiceQueryParams(query)
@@ -206,8 +225,10 @@ router.get('/services', async (req, res) => {
     const { degradedReason, semantic_cap, ...responseBody } = result
     if (degradedReason) {
       res.set('X-402index-Search-Degraded', degradedReason)
+      res.set('Cache-Control', 'no-store')
     }
     res.set('X-402index-Semantic-Cap', String(semantic_cap ?? false))
+    res.set('Link', buildServicesLinkHeader(normalizedFilters, clampedLimit, responseBody.next_cursor))
     res.json(responseBody)
 
     const { q, ...filterParams } = normalizedFilters
@@ -304,6 +325,9 @@ router.get('/services/:id/fallbacks', async (req, res) => {
     if (!result) {
       return res.status(404).json({ error: 'Service not found' })
     }
+    if (result.degraded_reason === 'graph-error' || result.degraded_reason === 'graph-rebuilding') {
+      res.set('Cache-Control', 'no-store')
+    }
     res.json(result)
   } catch (err) {
     console.error('GET /api/v1/services/:id/fallbacks error:', err)
@@ -349,7 +373,7 @@ router.get('/export.csv', async (req, res) => {
       // the old bare 402 sent agents to `?l402=require`, which answered 429. Say what is
       // actually true instead.
       console.error('[export.csv] L402 challenge creation failed:', err.message)
-      return sendGatewayUnavailable(res)
+      return sendGatewayUnavailable(res, undefined, { catalog_url: '/api/v1/catalog.jsonl.gz' })
     }
     // No challenge and no error: the provider is the stub, meaning this deployment has no
     // payment gateway wired at all. That is a configuration state, not an outage, so it

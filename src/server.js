@@ -52,6 +52,41 @@ app.use(helmet({
 // spending the loop on answers nobody would read and so never catching up.
 app.use(dropAbandonedRequests)
 
+// Never allow CDN/edge caches to store any 4xx/5xx response (400, single-use 402, 404, 429, 500, 503).
+app.use((_req, res, next) => {
+  const origWriteHead = res.writeHead
+  res.writeHead = function guardedWriteHead(statusCode, ...args) {
+    if (Number(statusCode) >= 400 && !res.headersSent) {
+      res.setHeader('Cache-Control', 'no-store')
+      const headersIdx = typeof args[0] === 'string' ? 1 : 0
+      const explicitHeaders = args[headersIdx]
+      if (explicitHeaders && typeof explicitHeaders === 'object') {
+        if (Array.isArray(explicitHeaders)) {
+          const filtered = []
+          for (let i = 0; i < explicitHeaders.length; i += 2) {
+            const k = explicitHeaders[i]
+            if (typeof k === 'string' && k.toLowerCase() === 'cache-control') continue
+            filtered.push(k)
+            if (i + 1 < explicitHeaders.length) filtered.push(explicitHeaders[i + 1])
+          }
+          filtered.push('Cache-Control', 'no-store')
+          args[headersIdx] = filtered
+        } else {
+          const cloned = {}
+          for (const [k, v] of Object.entries(explicitHeaders)) {
+            if (k.toLowerCase() === 'cache-control') continue
+            cloned[k] = v
+          }
+          cloned['Cache-Control'] = 'no-store'
+          args[headersIdx] = cloned
+        }
+      }
+    }
+    return origWriteHead.call(this, statusCode, ...args)
+  }
+  next()
+})
+
 app.use(express.static('public'))
 
 // Trust proxy in production (Railway, Fly.io)
@@ -60,13 +95,26 @@ if (process.env.NODE_ENV === 'production') {
 }
 
 // ─── Cache-Control Headers ───────────────────────────────────────────────────
-// Homepage: 5 min (stats change on health checker cycle)
-app.use(/^\/$/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=300'); next() })
-// Static-ish pages: 1 hour
-app.use(/^\/(about|api-docs|opportunities|stats)$/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=3600'); next() })
-// API reads: 1 min (not register, probe-live, webhooks, or admin)
-app.use(/^\/api\/v1\/(services|health|categories|opportunities|capabilities)/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=60'); next() })
-app.use('/api/v2', (req, res, next) => { res.set('Cache-Control', 'public, max-age=60'); next() })
+const isReadMethod = (req) => req.method === 'GET' || req.method === 'HEAD'
+// Homepage: 5 min + SWR (stats change on health checker cycle)
+app.use(/^\/$/, (req, res, next) => {
+  if (isReadMethod(req)) res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=300')
+  next()
+})
+// Static-ish pages: 1 hour + SWR
+app.use(/^\/(about|api-docs|opportunities|stats|verify)$/, (req, res, next) => {
+  if (isReadMethod(req)) res.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=300')
+  next()
+})
+// API reads: 1 min + SWR on GET/HEAD, no-store on mutations (excludes health, register, webhooks, admin)
+app.use(/^\/api\/v1\/(services|categories|opportunities|capabilities)(?=\/|$)/, (req, res, next) => {
+  res.set('Cache-Control', isReadMethod(req) ? 'public, max-age=60, stale-while-revalidate=300' : 'no-store')
+  next()
+})
+app.use('/api/v2', (req, res, next) => {
+  res.set('Cache-Control', isReadMethod(req) ? 'public, max-age=60, stale-while-revalidate=300' : 'no-store')
+  next()
+})
 
 // Registration endpoint: JSON body parsing + IP-based rate limit (50/hour)
 // Per-domain limits (20 unverified / 100 verified) are the real abuse brake;

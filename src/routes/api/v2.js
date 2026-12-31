@@ -25,6 +25,9 @@ v2Routes.get('/discover', async (req, res) => {
       includeTemplates: scalarParam(req.query.include_templates),
       limit: scalarParam(req.query.limit),
     })
+    if (result.degraded_reason === 'graph-error' || result.degraded_reason === 'graph-rebuilding') {
+      res.set('Cache-Control', 'no-store')
+    }
     res.json(result)
   } catch (err) {
     console.error('GET /api/v2/discover error:', err)
@@ -43,6 +46,9 @@ capabilityRoutes.get('/capabilities/:slug/routes', async (req, res) => {
       maxPriceUsd: scalarParam(req.query.max_price_usd),
       limit: scalarParam(req.query.limit),
     })
+    if (result.degraded_reason === 'graph-error' || result.degraded_reason === 'graph-rebuilding') {
+      res.set('Cache-Control', 'no-store')
+    }
     res.json(result)
   } catch (err) {
     console.error('GET /api/v1/capabilities/:slug/routes error:', err)
