@@ -20,7 +20,8 @@ let purgeSoftDeleted, pruneStaleVecEmbeddingsAsync, ensureGraphTablesSchema
 let queryServicesHybrid, API_COLUMNS, resetVecKnnCache, resetVecCircuitState, setVecClock
 let getVecCircuitState, recordVecScanTiming
 let resetQueryEmbeddingCache
-let pruneRetiredVectors, ensureBazaarPresenceSchema
+let pruneRetiredVectors, pruneRetiredVectorsAsync, ensureBazaarPresenceSchema
+let pollMPP, pollMppscan
 let initiateClaim, verifyClaim, bulkDeleteServices
 let shutdown, resetShutdownState
 let startServer, stopServer, API
@@ -122,7 +123,14 @@ before(async () => {
 
   const bpMod = await import('../src/aggregators/bazaar-presence.js')
   pruneRetiredVectors = bpMod.pruneRetiredVectors
+  pruneRetiredVectorsAsync = bpMod.pruneRetiredVectorsAsync
   ensureBazaarPresenceSchema = bpMod.ensureBazaarPresenceSchema
+
+  const mppMod = await import('../src/aggregators/mpp.js')
+  pollMPP = mppMod.pollMPP
+
+  const mppscanMod = await import('../src/aggregators/mppscan.js')
+  pollMppscan = mppscanMod.pollMppscan
 
   const dvMod = await import('../src/services/domain-verify.js')
   initiateClaim = dvMod.initiateClaim
@@ -943,5 +951,621 @@ describe('vec-worker crash respawn, in-flight cap & scheduler shutdown drain (#5
     assert.equal(ctrl.getStatus().ready, false)
     assert.equal(ctrl.getStatus().warming, false)
     assert.equal(mem.open, false)
+  })
+})
+
+describe('vec-worker pre-flag-flip fixes (#586): aggregator deletes & hydration recovery', () => {
+  it('pruneRetiredVectorsAsync deletes retired embedded vectors from worker and skips deleteBatch for unembedded-only batches', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    process.env.VEC_WORKER_ENABLED = 'true'
+    const ctrl = startVecWorker({ database: db, dbPath: ':memory:', env: process.env })
+    assert.ok(ctrl)
+    await ctrl.waitForReady()
+
+    const cleanupIds = [
+      'retire-async-active',
+      'retire-async-embedded',
+      'retire-async-unembedded',
+      'retire-async-only-unembedded',
+    ]
+    const deleteBatchCalls = []
+    const origDeleteBatch = ctrl.deleteBatch
+    ctrl.deleteBatch = (ids) => {
+      deleteBatchCalls.push([...ids])
+      return origDeleteBatch(ids)
+    }
+
+    try {
+      insertService(db, 'retire-async-active', 'Active Bazaar Service', { source: 'bazaar', status: 'active' })
+      insertService(db, 'retire-async-embedded', 'Retired Embedded Bazaar', { source: 'bazaar', status: 'retired' })
+      insertService(db, 'retire-async-unembedded', 'Retired Unembedded Bazaar', { source: 'bazaar', status: 'retired' })
+      insertService(db, 'retire-async-only-unembedded', 'Retired Only Unembedded', { source: 'bazaar', status: 'retired' })
+
+      db.prepare("UPDATE services SET retired_batch = 'batch-586-mixed' WHERE id IN ('retire-async-embedded', 'retire-async-unembedded')").run()
+      db.prepare("UPDATE services SET retired_batch = 'batch-586-unembedded' WHERE id = 'retire-async-only-unembedded'").run()
+
+      syncVecEmbedding('retire-async-active', Buffer.from(makeBasisVec(40).buffer), db)
+      syncVecEmbedding('retire-async-embedded', Buffer.from(makeBasisVec(41).buffer), db)
+
+      const mixedRes = await pruneRetiredVectorsAsync(db, 'batch-586-mixed')
+      assert.equal(mixedRes.aborted, false)
+      assert.equal(mixedRes.deleted, 1)
+      assert.deepEqual(deleteBatchCalls, [['retire-async-embedded']], 'must forward only changes > 0 deleted IDs')
+
+      const searchRetired = await ctrl.search(makeBasisVec(41), { k: 10 })
+      assert.ok(!searchRetired.results.some(([id]) => id === 'retire-async-embedded'), 'retired embedded vector must be removed from worker')
+      const searchActive = await ctrl.search(makeBasisVec(40), { k: 10 })
+      assert.ok(searchActive.results.some(([id]) => id === 'retire-async-active'), 'active vector must remain in worker')
+
+      deleteBatchCalls.length = 0
+      const unembeddedRes = await pruneRetiredVectorsAsync(db, 'batch-586-unembedded')
+      assert.equal(unembeddedRes.aborted, false)
+      assert.equal(unembeddedRes.deleted, 0)
+      assert.equal(deleteBatchCalls.length, 0, 'unembedded-only batch must not invoke ctrl.deleteBatch')
+    } finally {
+      ctrl.deleteBatch = origDeleteBatch
+      for (const id of cleanupIds) {
+        deleteVecEmbedding(id, db)
+        db.prepare('DELETE FROM services WHERE id = ?').run(id)
+      }
+    }
+  })
+
+  it('pollMPP stale sweep removes stale vectors from both SQLite and active vec worker while preserving surviving vectors', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    process.env.VEC_WORKER_ENABLED = 'true'
+    const ctrl = startVecWorker({ database: db, dbPath: ':memory:', env: process.env })
+    assert.ok(ctrl)
+    await ctrl.waitForReady()
+
+    const keepId = 'mpp-586-keep'
+    const staleId = 'mpp-586-stale'
+    const staleUnembeddedId = 'mpp-586-stale-unembedded'
+    const keepUrl = 'https://keep-mpp-586.example.com/v1/chat'
+    const staleUrl = 'https://stale-mpp-586.example.com/v1/old'
+    const staleUnembeddedUrl = 'https://stale-unembedded-mpp-586.example.com/v1/old'
+
+    const deleteBatchCalls = []
+    const origDeleteBatch = ctrl.deleteBatch
+    ctrl.deleteBatch = (ids) => {
+      deleteBatchCalls.push([...ids])
+      return origDeleteBatch(ids)
+    }
+
+    try {
+      insertService(db, keepId, 'Keep MPP 586', {
+        url: keepUrl,
+        hostname: 'keep-mpp-586.example.com',
+        protocol: 'MPP',
+        source: 'mpp',
+      })
+      insertService(db, staleId, 'Stale MPP 586', {
+        url: staleUrl,
+        hostname: 'stale-mpp-586.example.com',
+        protocol: 'MPP',
+        source: 'mpp',
+      })
+      insertService(db, staleUnembeddedId, 'Stale Unembedded MPP 586', {
+        url: staleUnembeddedUrl,
+        hostname: 'stale-unembedded-mpp-586.example.com',
+        protocol: 'MPP',
+        source: 'mpp',
+      })
+      syncVecEmbedding(keepId, Buffer.from(makeBasisVec(42).buffer), db)
+      syncVecEmbedding(staleId, Buffer.from(makeBasisVec(43).buffer), db)
+
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('mpp.dev/api/services')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              version: 1,
+              services: [
+                {
+                  id: 'keep-mpp-586',
+                  name: 'Keep MPP 586',
+                  url: 'https://keep-mpp-586.example.com',
+                  serviceUrl: 'https://keep-mpp-586.example.com',
+                  description: 'Surviving MPP service',
+                  categories: ['ai'],
+                  status: 'active',
+                  provider: { name: 'Keep Co' },
+                  endpoints: [
+                    {
+                      method: 'POST',
+                      path: '/v1/chat',
+                      description: 'Chat endpoint',
+                      payment: {
+                        intent: 'charge',
+                        method: 'tempo',
+                        currency: '0x20c000000000000000000000b9537d11c60e8b50',
+                        decimals: 6,
+                        amount: '10000',
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+          }
+        }
+        return originalFetch(url)
+      }
+
+      const pollRes = await pollMPP()
+      assert.ok(pollRes.swept >= 2)
+      assert.deepEqual(deleteBatchCalls, [[staleId]], 'pollMPP must forward only changes > 0 deleted IDs')
+
+      const staleVecRow = db.prepare('SELECT service_id FROM vec_service_embeddings WHERE service_id = ?').get(staleId)
+      assert.equal(staleVecRow, undefined, 'stale MPP vector must be deleted from vec_service_embeddings')
+
+      const searchStale = await ctrl.search(makeBasisVec(43), { k: 10 })
+      assert.ok(!searchStale.results.some(([id]) => id === staleId), 'stale MPP vector must be deleted from active worker')
+
+      const searchKeep = await ctrl.search(makeBasisVec(42), { k: 10 })
+      assert.ok(searchKeep.results.some(([id]) => id === keepId), 'surviving MPP vector must remain in active worker')
+    } finally {
+      ctrl.deleteBatch = origDeleteBatch
+      for (const id of [keepId, staleId, staleUnembeddedId]) {
+        deleteVecEmbedding(id, db)
+        db.prepare('DELETE FROM services WHERE id = ?').run(id)
+      }
+    }
+  })
+
+  it('pollMppscan stale sweep removes stale vectors from both SQLite and active vec worker while preserving surviving vectors', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    delete process.env.MPPSCAN_ENABLED
+    process.env.VEC_WORKER_ENABLED = 'true'
+    const ctrl = startVecWorker({ database: db, dbPath: ':memory:', env: process.env })
+    assert.ok(ctrl)
+    await ctrl.waitForReady()
+
+    const keepId = 'mppscan-586-keep'
+    const staleId = 'mppscan-586-stale'
+    const staleUnembeddedId = 'mppscan-586-stale-unembedded'
+    const keepUrl = 'https://keep-mppscan-586.example.com/v1/run'
+    const staleUrl = 'https://stale-mppscan-586.example.com/v1/old'
+    const staleUnembeddedUrl = 'https://stale-unembedded-mppscan-586.example.com/v1/old'
+
+    const deleteBatchCalls = []
+    const origDeleteBatch = ctrl.deleteBatch
+    ctrl.deleteBatch = (ids) => {
+      deleteBatchCalls.push([...ids])
+      return origDeleteBatch(ids)
+    }
+
+    try {
+      insertService(db, keepId, 'Keep MPPscan 586', {
+        url: keepUrl,
+        hostname: 'keep-mppscan-586.example.com',
+        protocol: 'MPP',
+        source: 'mppscan',
+      })
+      insertService(db, staleId, 'Stale MPPscan 586', {
+        url: staleUrl,
+        hostname: 'stale-mppscan-586.example.com',
+        protocol: 'MPP',
+        source: 'mppscan',
+      })
+      insertService(db, staleUnembeddedId, 'Stale Unembedded MPPscan 586', {
+        url: staleUnembeddedUrl,
+        hostname: 'stale-unembedded-mppscan-586.example.com',
+        protocol: 'MPP',
+        source: 'mppscan',
+      })
+      syncVecEmbedding(keepId, Buffer.from(makeBasisVec(44).buffer), db)
+      syncVecEmbedding(staleId, Buffer.from(makeBasisVec(45).buffer), db)
+
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('mppscan.com/api/trpc/servers.list')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              result: {
+                data: {
+                  json: [
+                    {
+                      id: 'srv-keep-586',
+                      name: 'Keep MPPscan 586',
+                      url: 'https://keep-mppscan-586.example.com',
+                      description: 'Surviving MPPscan service',
+                      category: 'ai',
+                      endpoints: [
+                        {
+                          method: 'POST',
+                          path: '/v1/run',
+                          description: 'Run endpoint',
+                          price: 0.01,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            }),
+          }
+        }
+        return originalFetch(url)
+      }
+
+      const pollRes = await pollMppscan()
+      assert.ok(pollRes.swept >= 2)
+      assert.deepEqual(deleteBatchCalls, [[staleId]], 'pollMppscan must forward only changes > 0 deleted IDs')
+
+      const staleVecRow = db.prepare('SELECT service_id FROM vec_service_embeddings WHERE service_id = ?').get(staleId)
+      assert.equal(staleVecRow, undefined, 'stale MPPscan vector must be deleted from vec_service_embeddings')
+
+      const searchStale = await ctrl.search(makeBasisVec(45), { k: 10 })
+      assert.ok(!searchStale.results.some(([id]) => id === staleId), 'stale MPPscan vector must be deleted from active worker')
+
+      const searchKeep = await ctrl.search(makeBasisVec(44), { k: 10 })
+      assert.ok(searchKeep.results.some(([id]) => id === keepId), 'surviving MPPscan vector must remain in active worker')
+    } finally {
+      ctrl.deleteBatch = origDeleteBatch
+      for (const id of [keepId, staleId, staleUnembeddedId]) {
+        deleteVecEmbedding(id, db)
+        db.prepare('DELETE FROM services WHERE id = ?').run(id)
+      }
+    }
+  })
+
+  it('transient SQLITE_BUSY on initial sqlite_master probe preserves snapshot and recovers without cold rebuild', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const dir = mkdtempSync(join(tmpdir(), 'vec-busy-master-'))
+    const snapPath = join(dir, 'vec-index-q8.bin')
+    const mem = createIsolatedVecDb()
+    try {
+      insertService(mem, 'bm-1', 'Busy Master 1')
+      insertService(mem, 'bm-2', 'Busy Master 2')
+      insertService(mem, 'bm-3', 'Busy Master 3')
+      syncVecEmbedding('bm-1', Buffer.from(makeBasisVec(0).buffer), mem)
+      syncVecEmbedding('bm-2', Buffer.from(makeBasisVec(1).buffer), mem)
+      syncVecEmbedding('bm-3', Buffer.from(makeBasisVec(2).buffer), mem)
+
+      // Persist a valid 3-vector snapshot on disk first
+      const ctrl1 = createVecWorkerController({
+        database: mem,
+        snapshotPath: snapPath,
+        minHeadroomBytes: 0,
+      })
+      await ctrl1.start()
+      await ctrl1.waitForReady()
+      const flushRes = await ctrl1.flushSnapshot()
+      assert.equal(flushRes.written, true)
+      assert.equal(flushRes.count, 3)
+      await ctrl1.stop()
+
+      // Inject a single SQLITE_BUSY on the first sqlite_master probe and count embedding blob reads
+      let sqliteMasterCalls = 0
+      let busyInjected = 0
+      let blobReadCount = 0
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        const sqlStr = String(sql)
+        if (sqlStr.includes('sqlite_master')) {
+          sqliteMasterCalls++
+          if (sqliteMasterCalls === 1) {
+            busyInjected++
+            const err = new Error('database is locked')
+            err.code = 'SQLITE_BUSY'
+            throw err
+          }
+        }
+        const stmt = origPrepare(sql)
+        if (sqlStr.includes('SELECT embedding FROM vec_service_embeddings WHERE service_id = ?')) {
+          const origGet = stmt.get.bind(stmt)
+          return {
+            ...stmt,
+            get: (...args) => {
+              blobReadCount++
+              return origGet(...args)
+            },
+          }
+        }
+        return stmt
+      }
+
+      const ctrl2 = createVecWorkerController({
+        database: mem,
+        snapshotPath: snapPath,
+        baseBackoffMs: 60,
+        maxBackoffMs: 100,
+        flushDebounceMs: 20,
+        minHeadroomBytes: 0,
+      })
+      try {
+        await ctrl2.start()
+        // Wait briefly so worker exits and arms respawnTimer, then confirm start() does not spawn a duplicate worker
+        await new Promise(r => setTimeout(r, 15))
+        await ctrl2.start()
+        await ctrl2.waitForReady(3000)
+
+        assert.equal(busyInjected, 1, 'must inject SQLITE_BUSY on first sqlite_master probe')
+        assert.equal(sqliteMasterCalls, 4, 'must run 1 failed probe + 3 probes on single respawn (no duplicate worker)')
+        assert.equal(ctrl2.getStatus().ready, true)
+        assert.equal(ctrl2.getStatus().warming, false)
+        assert.equal(ctrl2.getStatus().count, 3, 'snapshot vectors must be preserved after retry')
+        assert.equal(blobReadCount, 0, 'retry must reuse healthy snapshot with 0 cold SELECT embedding reads')
+
+        // Wait briefly past flushDebounceMs to verify snapshot on disk was NOT overwritten to 0
+        await new Promise(r => setTimeout(r, 60))
+        const snapBytes = readFileSync(snapPath)
+        assert.equal(snapBytes.readUInt32LE(16), 3, 'on-disk snapshot header count must remain 3')
+
+        const sr = await ctrl2.search(makeBasisVec(1), { k: 5 })
+        assert.equal(sr.ok, true)
+        assert.equal(sr.results[0][0], 'bm-2')
+      } finally {
+        await ctrl2.stop()
+      }
+    } finally {
+      mem.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('transient SQLITE_BUSY mid-hydration on vec_service_embeddings_rowids terminates, clears buffers, and recovers cleanly', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const mem = createIsolatedVecDb()
+    try {
+      insertService(mem, 'mh-1', 'Mid Hydrate 1')
+      insertService(mem, 'mh-2', 'Mid Hydrate 2')
+      insertService(mem, 'mh-3', 'Mid Hydrate 3')
+      syncVecEmbedding('mh-1', Buffer.from(makeBasisVec(5).buffer), mem)
+      syncVecEmbedding('mh-2', Buffer.from(makeBasisVec(6).buffer), mem)
+      syncVecEmbedding('mh-3', Buffer.from(makeBasisVec(7).buffer), mem)
+
+      let rowidsCalls = 0
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        const sqlStr = String(sql)
+        const stmt = origPrepare(sql)
+        if (sqlStr.includes('FROM vec_service_embeddings_rowids')) {
+          const origAll = stmt.all.bind(stmt)
+          return {
+            ...stmt,
+            all: (...args) => {
+              rowidsCalls++
+              if (rowidsCalls === 1) {
+                const err = new Error('database is locked')
+                err.code = 'SQLITE_BUSY'
+                throw err
+              }
+              return origAll(...args)
+            },
+          }
+        }
+        return stmt
+      }
+
+      const ctrl = createVecWorkerController({
+        database: mem,
+        dbPath: ':memory:',
+        baseBackoffMs: 25,
+        maxBackoffMs: 50,
+      })
+      try {
+        await ctrl.start()
+        // Immediately after attempt 1 fails, mutations must NOT buffer into a dead/terminating worker
+        assert.equal(ctrl.upsert('should-not-buffer', makeBasisVec(9), 999), false)
+
+        await ctrl.waitForReady(3000)
+        assert.ok(rowidsCalls >= 2, 'attempt 2 must retry rowids scan after backoff respawn')
+        assert.equal(ctrl.getStatus().ready, true)
+        assert.equal(ctrl.getStatus().warming, false)
+        assert.equal(ctrl.getStatus().count, 3)
+
+        const sr = await ctrl.search(makeBasisVec(6), { k: 5 })
+        assert.equal(sr.ok, true)
+        assert.equal(sr.results[0][0], 'mh-2')
+        assert.ok(!sr.results.some(([id]) => id === 'should-not-buffer'))
+      } finally {
+        await ctrl.stop()
+      }
+    } finally {
+      mem.close()
+    }
+  })
+
+  it('persistent hydration failure up to maxRespawnAttempts halts respawn and does not leak mutationBuffer', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const mem = createIsolatedVecDb()
+    try {
+      insertService(mem, 'pf-1', 'Persist Fail 1')
+      syncVecEmbedding('pf-1', Buffer.from(makeBasisVec(0).buffer), mem)
+
+      let attempts = 0
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        if (String(sql).includes('sqlite_master')) {
+          attempts++
+          const err = new Error('database is locked')
+          err.code = 'SQLITE_BUSY'
+          throw err
+        }
+        return origPrepare(sql)
+      }
+
+      const ctrl = createVecWorkerController({
+        database: mem,
+        dbPath: ':memory:',
+        maxRespawnAttempts: 2,
+        baseBackoffMs: 10,
+        maxBackoffMs: 20,
+      })
+      try {
+        await ctrl.start()
+        // Wait for initial attempt + 2 respawns (3 total attempts) to exhaust backoff
+        const deadline = Date.now() + 3000
+        while (attempts < 3 && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 15))
+        }
+        // Allow final worker exit + halt to settle and ensure no 4th attempt fires
+        await new Promise(r => setTimeout(r, 120))
+
+        assert.equal(attempts, 3, 'must run initial attempt + maxRespawnAttempts (2) = 3 total attempts')
+        assert.equal(ctrl.getStatus().ready, false)
+        assert.equal(ctrl.getStatus().warming, false)
+        assert.equal(ctrl.upsert('leak-1', makeBasisVec(0), 1), false, 'upsert must return false after backoff exhaustion')
+        assert.equal(ctrl.delete('leak-1'), false, 'delete must return false after backoff exhaustion')
+        assert.equal(ctrl.deleteBatch(['leak-1', 'leak-2']), false, 'deleteBatch must return false after backoff exhaustion')
+      } finally {
+        await ctrl.stop()
+      }
+    } finally {
+      mem.close()
+    }
+  })
+
+  it('closing DB mid-hydration terminates worker cleanly and schedules zero respawns', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const mem = createIsolatedVecDb()
+    for (let i = 0; i < 40; i++) {
+      insertService(mem, `cdb-${i}`, `Closed DB ${i}`)
+      syncVecEmbedding(`cdb-${i}`, Buffer.from(makeBasisVec(i).buffer), mem)
+    }
+
+    let pauseCalls = 0
+    let prepareAfterClose = 0
+    const origPrepare = mem.prepare.bind(mem)
+    mem.prepare = (sql) => {
+      if (!mem.open) prepareAfterClose++
+      return origPrepare(sql)
+    }
+
+    const ctrl = createVecWorkerController({
+      database: mem,
+      dbPath: ':memory:',
+      baseBackoffMs: 15,
+      maxBackoffMs: 30,
+      pause: async () => {
+        pauseCalls++
+        if (pauseCalls === 1 && mem.open) {
+          mem.close()
+        }
+        await new Promise(r => setImmediate(r))
+      },
+    })
+
+    try {
+      await ctrl.start()
+      assert.equal(pauseCalls, 1)
+      assert.equal(ctrl.getStatus().ready, false)
+      assert.equal(ctrl.getStatus().warming, false)
+      assert.equal(ctrl.upsert('after-close', makeBasisVec(0), 1), false)
+      assert.equal(ctrl.delete('after-close'), false)
+      assert.equal(ctrl.deleteBatch(['after-close']), false)
+
+      // Wait well past backoff window to prove zero respawns were scheduled
+      await new Promise(r => setTimeout(r, 120))
+      assert.equal(pauseCalls, 1, 'must not respawn after DB closes')
+      assert.equal(prepareAfterClose, 0, 'must not query closed DB on respawn')
+      assert.equal(ctrl.getStatus().ready, false)
+      assert.equal(ctrl.getStatus().warming, false)
+    } finally {
+      await ctrl.stop()
+      if (mem.open) mem.close()
+    }
+  })
+
+  it('unexpected worker crash before everReadyForRun still triggers skipSnapshotOnNextStart and rebuilds from SQLite', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const dir = mkdtempSync(join(tmpdir(), 'vec-pre-ready-crash-'))
+    const snapPath = join(dir, 'vec-index-q8.bin')
+    const mem = createIsolatedVecDb()
+    try {
+      insertService(mem, 'prc-1', 'Pre Ready Crash 1')
+      insertService(mem, 'prc-2', 'Pre Ready Crash 2')
+      insertService(mem, 'prc-3', 'Pre Ready Crash 3')
+      syncVecEmbedding('prc-1', Buffer.from(makeBasisVec(0).buffer), mem)
+      syncVecEmbedding('prc-2', Buffer.from(makeBasisVec(1).buffer), mem)
+      syncVecEmbedding('prc-3', Buffer.from(makeBasisVec(2).buffer), mem)
+
+      // Persist valid snapshot for all 3 vectors
+      const ctrl1 = createVecWorkerController({
+        database: mem,
+        snapshotPath: snapPath,
+        minHeadroomBytes: 0,
+      })
+      await ctrl1.start()
+      await ctrl1.waitForReady()
+      const flushRes = await ctrl1.flushSnapshot()
+      assert.equal(flushRes.written, true)
+      await ctrl1.stop()
+
+      // Re-embed prc-1 so attempt 1 enters the blob loop and hits pause() via wall budget,
+      // letting us trigger ctrl2._crashForTest() deterministically before hydration finishes.
+      syncVecEmbedding('prc-1', Buffer.from(makeBasisVec(10).buffer), mem)
+
+      let crashed = false
+      let blobReadsAfterCrash = 0
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        const stmt = origPrepare(sql)
+        if (String(sql).includes('SELECT embedding FROM vec_service_embeddings WHERE service_id = ?')) {
+          const origGet = stmt.get.bind(stmt)
+          return {
+            ...stmt,
+            get: (...args) => {
+              if (!crashed) {
+                // Exceed WALL_BUDGET_MS_PER_TURN (20ms) on attempt 1 so pause() runs pre-ready
+                const end = performance.now() + 25
+                while (performance.now() < end) { /* busy wait */ }
+              } else {
+                blobReadsAfterCrash++
+              }
+              return origGet(...args)
+            },
+          }
+        }
+        return stmt
+      }
+
+      const ctrl2 = createVecWorkerController({
+        database: mem,
+        snapshotPath: snapPath,
+        baseBackoffMs: 25,
+        maxBackoffMs: 50,
+        minHeadroomBytes: 0,
+        pause: async () => {
+          if (!crashed) {
+            crashed = true
+            blobReadsAfterCrash = 0
+            await ctrl2._crashForTest()
+          }
+          await new Promise(r => setImmediate(r))
+        },
+      })
+
+      try {
+        await ctrl2.start()
+        await ctrl2.waitForReady(3000)
+
+        assert.equal(crashed, true, 'attempt 1 must have triggered _crashForTest() inside pause')
+        assert.equal(ctrl2.getStatus().ready, true)
+        assert.equal(ctrl2.getStatus().count, 3)
+        assert.equal(blobReadsAfterCrash, 3, 'respawn after pre-ready worker crash must skip snapshot and read all 3 blobs from SQLite')
+
+        const sr = await ctrl2.search(makeBasisVec(10), { k: 5 })
+        assert.equal(sr.ok, true)
+        assert.equal(sr.results[0][0], 'prc-1')
+      } finally {
+        await ctrl2.stop()
+      }
+    } finally {
+      mem.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

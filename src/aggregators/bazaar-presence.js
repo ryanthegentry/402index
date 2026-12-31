@@ -138,11 +138,27 @@ export async function pruneRetiredVectorsAsync(database, batch, { signal = null,
     if (ids.length === 0) return { deleted: 0, aborted: false }
 
     const del = database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+    const delBatch = database.transaction((chunk) => {
+      let count = 0
+      const deletedIds = []
+      for (const id of chunk) {
+        const changes = del.run(id).changes
+        if (changes > 0) {
+          count += changes
+          deletedIds.push(id)
+        }
+      }
+      return { count, deletedIds }
+    })
     let deleted = 0
     for (let i = 0; i < ids.length; i += VEC_DELETE_CHUNK) {
       if (!database?.open || signal?.aborted) return { deleted, aborted: true }
       const slice = ids.slice(i, i + VEC_DELETE_CHUNK)
-      deleted += database.transaction(chunk => chunk.reduce((acc, id) => acc + del.run(id).changes, 0)).immediate(slice)
+      const { count, deletedIds } = delBatch.immediate(slice)
+      deleted += count
+      if (deletedIds.length > 0 && !database.inTransaction) {
+        notifyVecWorkerDeleteBatch(database, deletedIds)
+      }
       try {
         if (database.pragma('freelist_count', { simple: true }) > 0) {
           database.pragma('incremental_vacuum(1000)')

@@ -3,6 +3,7 @@ import db, { hasVecIndex } from '../db.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { notifyVecWorkerDeleteBatch } from '../services/vec-worker.js'
 import { writeInBatches, yieldToEventLoop } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure, isEnvDisabled } from './watchdog.js'
 
@@ -474,11 +475,18 @@ export async function pollMppscan(ctx = {}) {
       try {
         const delVec = db.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
         const delBatch = db.transaction((rows) => {
-          for (const r of rows) delVec.run(r.id)
+          const deletedIds = []
+          for (const r of rows) {
+            if (delVec.run(r.id).changes > 0) deletedIds.push(r.id)
+          }
+          return deletedIds
         })
         for (let i = 0; i < sweptRows.length; i += VEC_DELETE_BATCH_SIZE) {
           if (!db?.open) break
-          delBatch.immediate(sweptRows.slice(i, i + VEC_DELETE_BATCH_SIZE))
+          const deletedIds = delBatch.immediate(sweptRows.slice(i, i + VEC_DELETE_BATCH_SIZE))
+          if (deletedIds.length > 0 && !db.inTransaction) {
+            notifyVecWorkerDeleteBatch(db, deletedIds)
+          }
           if (i + VEC_DELETE_BATCH_SIZE < sweptRows.length) {
             await yieldToEventLoop()
           }

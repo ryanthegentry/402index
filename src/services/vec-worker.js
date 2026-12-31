@@ -68,13 +68,9 @@ function decodeBlobToFloat32(blobOrVec) {
 }
 
 function hasSqliteTable(database, tableName) {
-  try {
-    return Boolean(
-      database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName)
-    )
-  } catch {
-    return false
-  }
+  return Boolean(
+    database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName)
+  )
 }
 
 export function createVecWorkerController({
@@ -220,7 +216,7 @@ export function createVecWorkerController({
     flushPeriodicTimer.unref?.()
   }
 
-  async function hydrateAndReconcile(gen, currentWorker, skipSnapshot) {
+  async function hydrateAndReconcile(gen, currentWorker, skipSnapshot, { onSnapshotStepComplete } = {}) {
     const isAborted = () => shuttingDown || gen !== generation || worker !== currentWorker || !database?.open
 
     let loadedSnapshot = false
@@ -229,6 +225,9 @@ export function createVecWorkerController({
     if (resolvedSnapshotPath && !skipSnapshot && !isAborted()) {
       const snapRes = await sendRpc({ type: 'loadSnapshot', snapshotPath: resolvedSnapshotPath })
       if (isAborted()) return
+      if (snapRes?.ok) {
+        onSnapshotStepComplete?.()
+      }
       if (snapRes?.ok && snapRes.loaded) {
         loadedSnapshot = true
         count = snapRes.count ?? 0
@@ -401,27 +400,35 @@ export function createVecWorkerController({
     const finalRes = await sendRpc({ type: 'finalizeHydration' })
     if (isAborted()) return
 
-    if (finalRes?.ok) {
-      count = finalRes.count ?? count
-      if (finalRes.engine) engine = finalRes.engine
-      ready = true
-      warming = false
-      everReadyForRun = true
-      consecutiveCrashes = 0
-      skipSnapshotOnNextStart = false
-      resolveReadyWaiters()
-      armPeriodicFlush()
-      if (!loadedSnapshot || upsertsCount > 0 || staleDeletesCount > 0) {
-        scheduleDebouncedFlush()
-      }
+    if (!finalRes?.ok) {
+      throw new Error(`finalizeHydration failed: ${finalRes?.error || finalRes?.reason || 'unknown'}`)
+    }
+
+    count = finalRes.count ?? count
+    if (finalRes.engine) engine = finalRes.engine
+    ready = true
+    warming = false
+    everReadyForRun = true
+    consecutiveCrashes = 0
+    skipSnapshotOnNextStart = false
+    resolveReadyWaiters()
+    armPeriodicFlush()
+    if (!loadedSnapshot || upsertsCount > 0 || staleDeletesCount > 0) {
+      scheduleDebouncedFlush()
     }
   }
 
   function spawnWorker({ skipSnapshot = false } = {}) {
-    if (shuttingDown) return null
+    if (respawnTimer) {
+      clearTimeout(respawnTimer)
+      respawnTimer = null
+    }
+    if (shuttingDown || !database?.open) return null
 
     generation++
     const gen = generation
+    let snapshotStepComplete = !resolvedSnapshotPath || skipSnapshot
+    let terminatedForHydrationError = false
     ready = false
     warming = true
     everReadyForRun = false
@@ -480,9 +487,8 @@ export function createVecWorkerController({
       if (worker === w) {
         worker = null
       }
-      if (gen === generation) {
-        generation++
-      }
+      if (gen !== generation) return
+      generation++
       ready = false
       warming = false
       bufferingMutations = false
@@ -497,10 +503,10 @@ export function createVecWorkerController({
       }
       failAllPending('vec-worker-unavailable')
 
-      if (shuttingDown) return
+      if (shuttingDown || !database?.open) return
 
       consecutiveCrashes++
-      if (!everReadyForRun) {
+      if (!everReadyForRun && !terminatedForHydrationError) {
         skipSnapshotOnNextStart = true
       }
 
@@ -517,13 +523,26 @@ export function createVecWorkerController({
       )
       respawnTimer = setTimeout(() => {
         respawnTimer = null
-        if (shuttingDown) return
+        if (shuttingDown || !database?.open) return
         spawnWorker({ skipSnapshot: skipSnapshotOnNextStart })
       }, delay)
       respawnTimer.unref?.()
     })
 
-    const hydPromise = hydrateAndReconcile(gen, w, skipSnapshot)
+    const hydPromise = hydrateAndReconcile(gen, w, skipSnapshot, {
+      onSnapshotStepComplete: () => {
+        snapshotStepComplete = true
+      },
+    })
+      .then(() => {
+        if (!shuttingDown && !database?.open && gen === generation && worker === w) {
+          warming = false
+          ready = false
+          bufferingMutations = false
+          mutationBuffer.clear()
+          w.terminate().catch(() => {})
+        }
+      })
       .catch((err) => {
         if (!shuttingDown && database?.open) {
           console.warn(`[vec-worker] hydration failed: ${err?.message || err}`)
@@ -531,6 +550,10 @@ export function createVecWorkerController({
         if (gen === generation && !shuttingDown) {
           warming = false
           ready = false
+          bufferingMutations = false
+          mutationBuffer.clear()
+          terminatedForHydrationError = snapshotStepComplete
+          w.terminate().catch(() => {})
         }
       })
       .finally(() => {
@@ -543,8 +566,8 @@ export function createVecWorkerController({
   }
 
   function start() {
-    if (shuttingDown) return Promise.resolve()
-    if (worker) return activeHydrationPromise || Promise.resolve()
+    if (shuttingDown || !database?.open) return Promise.resolve()
+    if (worker || respawnTimer) return activeHydrationPromise || Promise.resolve()
     return spawnWorker({ skipSnapshot: skipSnapshotOnNextStart }) || Promise.resolve()
   }
 
@@ -607,7 +630,7 @@ export function createVecWorkerController({
       mutationBuffer.set(serviceId, { type: 'upsert', vector: vec, rowid })
       return true
     }
-    if (!worker) return false
+    if (!worker || (!ready && !warming)) return false
     try {
       const seq = ++mutationSeq
       lastUpsertSeq = seq
@@ -625,7 +648,7 @@ export function createVecWorkerController({
       mutationBuffer.set(serviceId, { type: 'delete' })
       return true
     }
-    if (!worker) return false
+    if (!worker || (!ready && !warming)) return false
     try {
       const seq = ++mutationSeq
       worker.postMessage({ type: 'delete', serviceId, seq, reportCount: true })
@@ -647,7 +670,7 @@ export function createVecWorkerController({
       }
       return true
     }
-    if (!worker) return false
+    if (!worker || (!ready && !warming)) return false
     try {
       const seq = ++mutationSeq
       worker.postMessage({ type: 'deleteBatch', serviceIds, seq, reportCount: true })
