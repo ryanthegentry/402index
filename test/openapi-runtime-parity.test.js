@@ -489,6 +489,261 @@ describe('OpenAPI runtime schema parity', () => {
     }
   })
 
+  it('GET /api/v1/services/:id returns exact 39-key OpenAPI parity, computed supply_tier/capabilities/related_protocols, and zero PII/internal columns (#587)', async () => {
+    const EXCLUDED_KEYS = [
+      'contact_email',
+      'approval_reason',
+      'bazaar_seen_pass',
+      'consecutive_failures',
+      'consecutive_latency_spikes',
+      'deleted_at',
+      'hostname',
+      'is_demo',
+      'is_template',
+      'janitor_flagged_template',
+      'probe_body',
+      'provider_deleted',
+      'retired_at',
+      'retired_batch',
+      'source_id',
+      'status',
+      'upstream_missing_since',
+      'last_seen_healthy',
+      'updated_at',
+      'l402_version',
+      'token_format',
+      'invoice_type',
+      'pricing_model',
+      'content_domain',
+    ]
+
+    const detailIds = [
+      'detail-standard',
+      'detail-standard-sibling',
+      'detail-template',
+      'detail-demo',
+      'detail-cluster',
+      'detail-quarantined',
+      'detail-tier1',
+    ]
+    const insertDetail = db.prepare(`
+      INSERT INTO services (
+        id, name, description, url, hostname, protocol, category, source, status,
+        contact_email, approval_reason, probe_body, source_id,
+        is_template, is_demo, verified, domain_verified, featured,
+        supply_tier, resale_tier, input_schema, output_schema, agent_spec_url,
+        health_status, reliability_score, provider_deleted
+      ) VALUES (
+        @id, @name, @description, @url, @hostname, @protocol, @category, @source, 'active',
+        'private-owner@secret.example', 'manual-internal', '{"secret":true}', 'src-internal-1',
+        @is_template, @is_demo, @verified, @domain_verified, @featured,
+        @supply_tier, @resale_tier, @input_schema, @output_schema, @agent_spec_url,
+        'healthy', 92, 0
+      )
+    `)
+
+    try {
+      insertDetail.run({
+        id: 'detail-standard',
+        name: 'Detail Standard',
+        description: 'Active endpoint with dual rail',
+        url: 'https://detail-std.example.com/api',
+        hostname: 'detail-std.example.com',
+        protocol: 'L402',
+        category: 'ai/llm',
+        source: 'satring',
+        is_template: 0,
+        is_demo: 0,
+        verified: 1,
+        domain_verified: 0,
+        featured: 0,
+        supply_tier: null,
+        resale_tier: 'direct',
+        input_schema: '{"type":"object"}',
+        output_schema: '{"type":"string"}',
+        agent_spec_url: 'https://detail-std.example.com/agent-spec.md',
+      })
+      insertDetail.run({
+        id: 'detail-standard-sibling',
+        name: 'Detail Standard x402',
+        description: 'Sibling protocol on same URL',
+        url: 'https://detail-std.example.com/api',
+        hostname: 'detail-std.example.com',
+        protocol: 'x402',
+        category: 'ai/llm',
+        source: 'bazaar',
+        is_template: 0,
+        is_demo: 0,
+        verified: 0,
+        domain_verified: 0,
+        featured: 0,
+        supply_tier: null,
+        resale_tier: null,
+        input_schema: null,
+        output_schema: null,
+        agent_spec_url: null,
+      })
+      insertDetail.run({
+        id: 'detail-template',
+        name: 'Detail Template',
+        description: 'Template row',
+        url: 'https://detail-tpl.example.com/api',
+        hostname: 'detail-tpl.example.com',
+        protocol: 'x402',
+        category: 'tools',
+        source: 'bazaar',
+        is_template: 1,
+        is_demo: 0,
+        verified: 0,
+        domain_verified: 0,
+        featured: 0,
+        supply_tier: null,
+        resale_tier: null,
+        input_schema: null,
+        output_schema: null,
+        agent_spec_url: null,
+      })
+      insertDetail.run({
+        id: 'detail-demo',
+        name: 'Detail Demo',
+        description: 'Demo row',
+        url: 'https://detail-demo.example.com/api',
+        hostname: 'detail-demo.example.com',
+        protocol: 'x402',
+        category: 'tools',
+        source: 'bazaar',
+        is_template: 0,
+        is_demo: 1,
+        verified: 0,
+        domain_verified: 0,
+        featured: 0,
+        supply_tier: null,
+        resale_tier: null,
+        input_schema: null,
+        output_schema: null,
+        agent_spec_url: null,
+      })
+      insertDetail.run({
+        id: 'detail-cluster',
+        name: 'Detail Cluster Template',
+        description: 'Cluster template row',
+        url: 'https://detail-cluster.example.com/api',
+        hostname: 'detail-cluster.example.com',
+        protocol: 'x402',
+        category: 'tools',
+        source: 'bazaar',
+        is_template: 0,
+        is_demo: 0,
+        verified: 0,
+        domain_verified: 0,
+        featured: 0,
+        supply_tier: null,
+        resale_tier: null,
+        input_schema: null,
+        output_schema: null,
+        agent_spec_url: null,
+      })
+      insertDetail.run({
+        id: 'detail-quarantined',
+        name: 'Detail Quarantined',
+        description: 'Quarantined host row',
+        url: 'https://detail-quar.example.com/api',
+        hostname: 'detail-quar.example.com',
+        protocol: 'x402',
+        category: 'tools',
+        source: 'bazaar',
+        is_template: 0,
+        is_demo: 0,
+        verified: 0,
+        domain_verified: 0,
+        featured: 1,
+        supply_tier: 'tier1_curated',
+        resale_tier: null,
+        input_schema: null,
+        output_schema: null,
+        agent_spec_url: null,
+      })
+      insertDetail.run({
+        id: 'detail-tier1',
+        name: 'Detail Tier 1 Curated',
+        description: 'Tier 1 curated row',
+        url: 'https://detail-t1.example.com/api',
+        hostname: 'detail-t1.example.com',
+        protocol: 'MPP',
+        category: 'data',
+        source: 'exclusive',
+        is_template: 0,
+        is_demo: 0,
+        verified: 1,
+        domain_verified: 1,
+        featured: 1,
+        supply_tier: 'tier1_curated',
+        resale_tier: 'tier1',
+        input_schema: null,
+        output_schema: null,
+        agent_spec_url: null,
+      })
+
+      db.prepare('INSERT INTO graph_endpoint_scores (service_id, authority_score, is_template_cluster) VALUES (?, 0.1, 1)').run('detail-cluster')
+      db.prepare("INSERT INTO quarantined_hosts (hostname, state, reason) VALUES ('detail-quar.example.com', 'quarantined', 'test')").run()
+      db.prepare("INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source) VALUES ('detail-standard', 'web-search', 0.95, 'janitor')").run()
+
+      const detailSchema = spec.paths['/api/v1/services/{id}'].get.responses['200'].content['application/json'].schema
+      const serviceProps = spec.components.schemas.Service.properties
+      const extraProps = detailSchema.allOf[1].properties
+      const declaredDetailKeys = [...new Set([...Object.keys(serviceProps), ...Object.keys(extraProps)])].sort()
+      assert.equal(declaredDetailKeys.length, 39, `Expected 39 OpenAPI detail keys, got ${declaredDetailKeys.length}`)
+
+      const expectations = [
+        ['detail-standard', 'verified'],
+        ['detail-template', 'template'],
+        ['detail-demo', 'template'],
+        ['detail-cluster', 'template'],
+        ['detail-quarantined', 'quarantined'],
+        ['detail-tier1', 'tier1_curated'],
+      ]
+
+      for (const [id, expectedTier] of expectations) {
+        const res = await fetch(`${API}/api/v1/services/${id}`)
+        assert.equal(res.status, 200, `Expected 200 for ${id}`)
+        const body = await res.json()
+
+        assert.deepEqual(
+          sortedKeys(body),
+          declaredDetailKeys,
+          `GET /api/v1/services/${id} runtime keys drifted from 39-key OpenAPI schema`
+        )
+        assert.equal(body.supply_tier, expectedTier, `${id} supply_tier mismatch`)
+        assert.ok(Array.isArray(body.capabilities), `${id} capabilities must be array`)
+        assert.ok(Array.isArray(body.related_protocols), `${id} related_protocols must be array`)
+
+        for (const forbidden of EXCLUDED_KEYS) {
+          assert.equal(Object.prototype.hasOwnProperty.call(body, forbidden), false, `${id} leaked excluded key: ${forbidden}`)
+        }
+        for (const key of Object.keys(body)) {
+          assert.equal(key.startsWith('__'), false, `${id} leaked internal helper key: ${key}`)
+        }
+      }
+
+      // Verify enriched fields on detail-standard
+      const stdBody = await (await fetch(`${API}/api/v1/services/detail-standard`)).json()
+      assert.deepEqual(stdBody.related_protocols, ['x402'])
+      assert.equal(stdBody.related_services.length, 1)
+      assert.equal(stdBody.related_services[0].id, 'detail-standard-sibling')
+      assert.ok(stdBody.capabilities.includes('web-search'), `expected web-search in ${JSON.stringify(stdBody.capabilities)}`)
+      assert.equal(stdBody.input_schema, '{"type":"object"}')
+      assert.equal(stdBody.output_schema, '{"type":"string"}')
+      assert.equal(stdBody.agent_spec_url, 'https://detail-std.example.com/agent-spec.md')
+      assert.equal(stdBody.verified, 1)
+      assert.equal(stdBody.resale_tier, 'direct')
+    } finally {
+      db.prepare(`DELETE FROM endpoint_capabilities WHERE service_id IN (${detailIds.map(() => '?').join(',')})`).run(...detailIds)
+      db.prepare(`DELETE FROM graph_endpoint_scores WHERE service_id IN (${detailIds.map(() => '?').join(',')})`).run(...detailIds)
+      db.prepare("DELETE FROM quarantined_hosts WHERE hostname = 'detail-quar.example.com'").run()
+      db.prepare(`DELETE FROM services WHERE id IN (${detailIds.map(() => '?').join(',')})`).run(...detailIds)
+    }
+  })
+
   it('proxied /v1/* endpoints match OpenAPI 3.1 response schemas against real createRouterApp (#535)', async (t) => {
     const { existsSync, mkdtempSync, rmSync } = await import('node:fs')
     const { dirname, join } = await import('node:path')

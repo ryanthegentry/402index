@@ -28,6 +28,12 @@ import { categoriesCache, flattenCategoryTree } from './api/health.js'
 
 const router = Router()
 
+// Redirect root /openapi.json to canonical /api/v1/openapi.json
+router.get('/openapi.json', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600')
+  res.redirect(301, '/api/v1/openapi.json')
+})
+
 // robots.txt
 router.get('/robots.txt', (req, res) => {
   res.set('Content-Type', 'text/plain')
@@ -752,7 +758,7 @@ router.get('/directory', (req, res) => {
   const clampedOffset = Math.min(Math.max(Number.isNaN(parsedOffset) ? 0 : parsedOffset, 0), maxOffset)
 
   const { services, total, limit, offset } = queryServices(db, {
-    protocol, category, health, source, q, featured, sort, payment_valid, order: sort ? 'desc' : undefined, rawLimit: clampedLimit, rawOffset: clampedOffset,
+    protocol, category, health, source, q, featured, sort, payment_valid, order: req.query.order, rawLimit: clampedLimit, rawOffset: clampedOffset,
   }, PAGE_COLUMNS)
 
   const stats = { verified: 0, totalIndexed: 0, healthy: 0, degraded: 0, down: 0, unknown: 0 }

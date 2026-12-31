@@ -59,13 +59,20 @@ function getOriginKey(origin) {
   }
 }
 
-function parsePriceUsd(raw) {
+export function parsePriceUsd(raw) {
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw >= 0 ? raw : null
+    if (!Number.isFinite(raw) || raw < 0) return null
+    if (Number.isSafeInteger(raw) && raw >= 100) return raw / 1e6
+    return raw
   }
-  if (typeof raw === 'string' && raw.trim() !== '') {
-    const parsed = Number(raw.trim())
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '') return null
+    const hasDecimalOrExp = trimmed.includes('.') || trimmed.includes('e') || trimmed.includes('E')
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed) || parsed < 0) return null
+    if (!hasDecimalOrExp && Number.isSafeInteger(parsed) && parsed >= 100) return parsed / 1e6
+    return parsed
   }
   return null
 }

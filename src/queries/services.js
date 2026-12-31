@@ -12,6 +12,7 @@ import {
 import {
   VALID_SOURCE,
   SORT_COLUMNS,
+  DEFAULT_SORT_ORDER,
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
@@ -418,10 +419,16 @@ export function buildServiceQuery(opts = {}) {
     orderBy = 'ORDER BY services.id ASC'
   } else {
     const sortCol = SORT_COLUMNS[sort]
-    const sortDir = order === 'desc' ? 'DESC' : 'ASC'
-    orderBy = sortCol
-      ? `ORDER BY featured DESC, ${sortCol} ${sortDir}`
-      : (_useGraphDemotion ? (useJoin ? GRAPH_DEMOTED_JOIN_ORDER : GRAPH_DEMOTED_DEFAULT_ORDER) : DEFAULT_ORDER)
+    if (sortCol) {
+      const sortDir = order === 'asc'
+        ? 'ASC'
+        : (order === 'desc' ? 'DESC' : DEFAULT_SORT_ORDER[sort])
+      orderBy = `ORDER BY services.${sortCol} ${sortDir} NULLS LAST, services.id ASC`
+    } else {
+      orderBy = _useGraphDemotion
+        ? (useJoin ? GRAPH_DEMOTED_JOIN_ORDER : GRAPH_DEMOTED_DEFAULT_ORDER)
+        : DEFAULT_ORDER
+    }
   }
 
   return { join, where, params, orderBy, limit, offset }
