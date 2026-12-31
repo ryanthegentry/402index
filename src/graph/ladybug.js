@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
-import { dirname, join, parse, resolve } from 'node:path'
+import { basename, dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { applyGraphSchema } from './schema.js'
 
@@ -19,11 +19,24 @@ const MIN_QUERY_TIMEOUT_MS = 500
 const MAX_QUERY_TIMEOUT_MS = 60_000
 const MAX_PREPARED_STMT_CACHE = 128
 
-const SIDECAR_SUFFIXES = Object.freeze(['.wal', '.shadow', '.tmp', '.lock'])
+const SIDECAR_SUFFIXES = Object.freeze([
+  '.wal',
+  '.wal.checkpoint',
+  '.shadow',
+  '.tmp',
+  '.lock',
+  '.pinned.tmp',
+  '.checkpoint.intent.lock',
+  '.checkpoint.apply.lock',
+])
 
 // Strict allowlist of filenames expected inside a LadybugDB directory if one exists on disk.
-const LADYBUG_DIR_ENTRY_PATTERN = /^(?:data\.kz|metadata\.kz|catalog\.kz|wal|\.lock|.*\.lbug(?:\.(?:wal|shadow|tmp|lock))?|.*\.(?:wal|shadow|tmp|lock))$/i
+const LADYBUG_DIR_ENTRY_PATTERN = /^(?:data\.kz|metadata\.kz|catalog\.kz|wal(?:\.checkpoint)?|\.lock|.*\.lbug(?:\.(?:wal(?:\.checkpoint)?|shadow|tmp|lock))?|.*\.(?:wal(?:\.checkpoint)?|shadow|tmp|lock))$/i
 const SQLITE_FILE_PATTERN = /\.db(?:-(?:wal|shm|journal))?$/i
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
 export function isGraphEnabled(env = process.env) {
   const raw = String(env?.GRAPH_ENABLED ?? '').trim().toLowerCase()
@@ -671,6 +684,31 @@ async function performOnDiskRebuild(resolvedPath, canonicalPath, opts, env) {
 
   for (const suffix of SIDECAR_SUFFIXES) {
     unlinkIfExists(`${canonicalPath}${suffix}`)
+  }
+
+  const parentDir = dirname(canonicalPath)
+  const pkValidatorPattern = new RegExp(`^${escapeRegExp(basename(canonicalPath))}\\.pk_validator\\.[A-Za-z0-9_-]+\\.tmp$`)
+  let parentEntries = null
+  try {
+    parentEntries = readdirSync(parentDir)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+  if (parentEntries) {
+    for (const entry of parentEntries) {
+      if (!pkValidatorPattern.test(entry)) continue
+      const fullPath = join(parentDir, entry)
+      let entryStat
+      try {
+        entryStat = lstatSync(fullPath)
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue
+        throw err
+      }
+      if (entryStat.isFile()) {
+        unlinkIfExists(fullPath)
+      }
+    }
   }
 
   const fresh = createGraphStore({ ...opts, env, dbPath: resolvedPath, readOnly: false })
