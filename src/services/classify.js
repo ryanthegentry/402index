@@ -17,16 +17,49 @@ function isTier1Curated(row) {
   return row?.supply_tier === 'tier1_curated'
 }
 
+function hasSourceToken(source, token) {
+  if (typeof source !== 'string' || !source) return false
+  return source.split(',').some(part => part.trim() === token)
+}
+
+export function isTemplateExempt(row) {
+  return (
+    isTier1Curated(row) ||
+    Number(row?.domain_verified) === 1 ||
+    Number(row?.featured) === 1 ||
+    hasSourceToken(row?.source, 'exclusive')
+  )
+}
+
+function isActiveRow(row) {
+  if (Number(row?.provider_deleted) === 1) return false
+  if (row?.status != null && row.status !== 'active') return false
+  return true
+}
+
+function buildActiveWhereClause(cols) {
+  const clauses = []
+  if (cols.has('status')) clauses.push("(status = 'active' OR status IS NULL)")
+  if (cols.has('provider_deleted')) clauses.push('(provider_deleted = 0 OR provider_deleted IS NULL)')
+  return clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : ''
+}
+
 export function flagTemplates(database = db) {
   const cols = getServicesColumnSet(database)
-  const hasSupplyTier = cols.has('supply_tier')
-  const rows = hasSupplyTier
-    ? database.prepare('SELECT id, url, supply_tier FROM services').all()
-    : database.prepare('SELECT id, url FROM services').all()
+  const selectCols = [
+    'id',
+    'url',
+    ...(cols.has('supply_tier') ? ['supply_tier'] : []),
+    ...(cols.has('domain_verified') ? ['domain_verified'] : []),
+    ...(cols.has('featured') ? ['featured'] : []),
+    ...(cols.has('source') ? ['source'] : []),
+  ].join(', ')
+  const whereClause = buildActiveWhereClause(cols)
+  const rows = database.prepare(`SELECT ${selectCols} FROM services${whereClause}`).all()
   const byPathname = new Map()
 
   for (const row of rows) {
-    if (hasSupplyTier && isTier1Curated(row)) continue
+    if (!isActiveRow(row) || isTemplateExempt(row)) continue
     let pathname
     try {
       pathname = new URL(row.url).pathname
@@ -52,7 +85,7 @@ export function flagTemplates(database = db) {
       }
       if (distinctHosts.size >= TEMPLATE_THRESHOLD) {
         for (const row of group) {
-          if (hasSupplyTier && isTier1Curated(row)) continue
+          if (!isActiveRow(row) || isTemplateExempt(row)) continue
           update.run(row.id)
           count++
         }
@@ -106,7 +139,7 @@ export function computeClassification(rows) {
     let parsed
     try { parsed = new URL(row.url) } catch { continue }
     hostById.set(row.id, parsed.hostname)
-    if (GENERIC_PATHNAMES.has(parsed.pathname)) continue
+    if (!isActiveRow(row) || isTemplateExempt(row) || GENERIC_PATHNAMES.has(parsed.pathname)) continue
     if (!byPathname.has(parsed.pathname)) byPathname.set(parsed.pathname, [])
     byPathname.get(parsed.pathname).push(row.id)
   }
@@ -154,8 +187,12 @@ export function classifyServices(database = db) {
     'is_demo',
     ...(hasJanitorTemplateCol ? ['janitor_flagged_template'] : []),
     ...(hasSupplyTierCol ? ['supply_tier'] : []),
+    ...(cols.has('domain_verified') ? ['domain_verified'] : []),
+    ...(cols.has('featured') ? ['featured'] : []),
+    ...(cols.has('source') ? ['source'] : []),
   ].join(', ')
-  const rows = database.prepare(`SELECT ${selectCols} FROM services`).all()
+  const whereClause = buildActiveWhereClause(cols)
+  const rows = database.prepare(`SELECT ${selectCols} FROM services${whereClause}`).all()
   const desired = computeClassification(rows)
   const update = database.prepare('UPDATE services SET is_template = ?, is_demo = ? WHERE id = ?')
 
@@ -165,11 +202,10 @@ export function classifyServices(database = db) {
   const txn = database.transaction(() => {
     for (const row of rows) {
       const want = desired.get(row.id)
-      const curatedRow = hasSupplyTierCol && isTier1Curated(row)
-      const wantTemplate = curatedRow
+      const wantTemplate = isTemplateExempt(row)
         ? 0
         : ((want.is_template || (hasJanitorTemplateCol && row.janitor_flagged_template ? 1 : 0)) ? 1 : 0)
-      const wantDemo = curatedRow ? 0 : want.is_demo
+      const wantDemo = (hasSupplyTierCol && isTier1Curated(row)) ? 0 : want.is_demo
       if (wantTemplate) templates++
       if (wantDemo) demos++
       if ((row.is_template ? 1 : 0) !== wantTemplate || (row.is_demo ? 1 : 0) !== wantDemo) {
