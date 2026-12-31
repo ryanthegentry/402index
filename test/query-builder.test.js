@@ -53,9 +53,11 @@ describe('buildServiceQuery', () => {
   it('builds category filter with prefix match', () => {
     const result = buildServiceQuery({ category: 'crypto' })
     assert.ok(result.where.includes('@category'))
-    assert.ok(result.where.includes('@categoryPrefix'))
+    assert.ok(result.where.includes('@categoryPrefixStart'))
+    assert.ok(result.where.includes('@categoryPrefixEnd'))
     assert.equal(result.params.category, 'crypto')
-    assert.equal(result.params.categoryPrefix, 'crypto/%')
+    assert.equal(result.params.categoryPrefixStart, 'crypto/')
+    assert.equal(result.params.categoryPrefixEnd, 'crypto0')
   })
 
   it('builds health filter for valid values', () => {

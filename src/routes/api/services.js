@@ -4,8 +4,10 @@ import {
   queryServicesHybrid,
   buildServiceQuery,
   normalizeServiceQueryOpts,
+  resolveMatchingSources,
   decodeServiceCursor,
   API_COLUMNS,
+  VALID_SOURCE,
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
@@ -297,7 +299,16 @@ router.get('/export.csv', async (req, res) => {
   }
 
   const publicFilters = pickPublicServiceFilters(req.query)
-  const { where, params, orderBy } = buildServiceQuery({ ...publicFilters, rawLimit: 10000, rawOffset: 0 })
+  const normalizedFilters = normalizeServiceQueryOpts(publicFilters)
+  const resolvedSources = (normalizedFilters.source && VALID_SOURCE.has(normalizedFilters.source))
+    ? resolveMatchingSources(db, normalizedFilters.source)
+    : undefined
+  const { where, params, orderBy } = buildServiceQuery({
+    ...normalizedFilters,
+    _resolvedSources: resolvedSources,
+    rawLimit: 10000,
+    rawOffset: 0,
+  })
   const services = db.prepare(`SELECT ${CSV_COLUMNS} FROM services ${where} ${orderBy}`).all(params)
 
   const btcUsdRate = getCachedBtcUsdRate()

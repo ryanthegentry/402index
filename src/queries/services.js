@@ -50,6 +50,18 @@ const VALID_PROBE_STATUS = new Set(['probeable', 'unprobeable'])
 const OPTIONAL_ENRICH_COLS = ['supply_tier', 'is_template', 'is_demo', 'verified', 'status']
 const SQLITE_IN_CHUNK_SIZE = 900
 const CURSOR_BASE64URL_RE = /^[A-Za-z0-9_-]+$/
+const RESOLVE_MATCHING_SOURCES_SQL =
+  "WITH RECURSIVE _ds(source) AS (SELECT MIN(source) FROM services UNION ALL SELECT (SELECT MIN(source) FROM services WHERE services.source > _ds.source) FROM _ds WHERE _ds.source IS NOT NULL) SELECT source FROM _ds WHERE source = @source OR instr(',' || source || ',', ',' || @source || ',') > 0"
+
+/**
+ * Resolve concrete `services.source` strings matching `source` (exact or comma-separated)
+ * via a loose index scan over idx_services_source. Exposes concrete literal strings to
+ * buildServiceQuery() so sqlite_stat4 can estimate true selectivity for rare sources.
+ */
+export function resolveMatchingSources(db, source) {
+  if (typeof source !== 'string' || !VALID_SOURCE.has(source)) return []
+  return db.prepare(RESOLVE_MATCHING_SOURCES_SQL).pluck().all({ source })
+}
 
 export const API_COLUMNS = 'id, name, description, url, protocol, price_sats, price_usd, payment_asset, payment_network, category, provider, source, featured, health_status, probe_status, uptime_30d, latency_p50_ms, last_checked, registered_at, http_method, reliability_score, x402_payment_valid, domain_verified, x402_facilitator_reachable, x402_asset_known, l402_compliant, l402_degrade_reason, l402_format, lnget_compatible'
 export const PAGE_COLUMNS = 'id, name, url, protocol, price_sats, price_usd, payment_asset, payment_network, category, provider, source, featured, health_status, probe_status, latency_p50_ms, reliability_score, x402_payment_valid, domain_verified'
@@ -158,6 +170,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     _hasGraphScores,
     _useGraphDemotion,
     _useGraphJoin,
+    _resolvedSources,
     ...rest
   } = input
 
@@ -210,6 +223,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
   if (_hasGraphScores !== undefined) out._hasGraphScores = _hasGraphScores
   if (_useGraphDemotion !== undefined) out._useGraphDemotion = _useGraphDemotion
   if (_useGraphJoin !== undefined) out._useGraphJoin = _useGraphJoin
+  if (_resolvedSources !== undefined) out._resolvedSources = _resolvedSources
 
   return out
 }
@@ -247,6 +261,7 @@ export function buildServiceQuery(opts = {}) {
     _hasGraphScores,
     _useGraphDemotion,
     _useGraphJoin,
+    _resolvedSources,
   } = normalized
 
   const cursorMode = cursor !== undefined
@@ -278,19 +293,35 @@ export function buildServiceQuery(opts = {}) {
     params.cursorId = decoded.id
   }
   if (category) {
-    conditions.push('(category = @category OR category LIKE @categoryPrefix)')
+    conditions.push('(category = @category OR (category >= @categoryPrefixStart AND category < @categoryPrefixEnd))')
     params.category = category
-    params.categoryPrefix = category + '/%'
+    params.categoryPrefixStart = category + '/'
+    params.categoryPrefixEnd = category + '0'
   }
   if (health && VALID_HEALTH.has(health)) {
     conditions.push('health_status = @health')
     params.health = health
   }
   if (source && VALID_SOURCE.has(source)) {
-    conditions.push(
-      "services.source IN (WITH RECURSIVE _ds(source) AS (SELECT MIN(source) FROM services UNION ALL SELECT (SELECT MIN(source) FROM services WHERE services.source > _ds.source) FROM _ds WHERE _ds.source IS NOT NULL) SELECT source FROM _ds WHERE source = @source OR instr(',' || source || ',', ',' || @source || ',') > 0)"
-    )
-    params.source = source
+    if (Array.isArray(_resolvedSources) && _resolvedSources.length <= 50) {
+      const resolved = _resolvedSources.filter(s => typeof s === 'string')
+      if (resolved.length === 0) {
+        conditions.push('1 = 0')
+      } else if (resolved.length === 1) {
+        conditions.push('services.source = @__src0')
+        params.__src0 = resolved[0]
+      } else {
+        const placeholders = resolved.map((val, i) => {
+          const key = `__src${i}`
+          params[key] = val
+          return `@${key}`
+        })
+        conditions.push(`services.source IN (${placeholders.join(', ')})`)
+      }
+    } else {
+      conditions.push(`services.source IN (${RESOLVE_MATCHING_SOURCES_SQL})`)
+      params.source = source
+    }
   }
   if (probe_status && VALID_PROBE_STATUS.has(probe_status)) {
     conditions.push('probe_status = @probe_status')
@@ -487,8 +518,12 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
   const useGraphDemotion = !cursorMode && isGraphSearchEnabled() && hasGraphScores
   const wantsExcludeTemplates = wantsExcludeTemplatesFlag(normalized?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
+  const resolvedSources = (normalized.source && VALID_SOURCE.has(normalized.source))
+    ? resolveMatchingSources(db, normalized.source)
+    : undefined
   const { join, where, params, orderBy, limit, offset } = buildServiceQuery({
     ...normalized,
+    _resolvedSources: resolvedSources,
     _hasGraphScores: hasGraphScores,
     _useGraphDemotion: useGraphDemotion,
     _useGraphJoin: useGraphJoin,
@@ -618,8 +653,12 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
   const wantsExcludeTemplates = wantsExcludeTemplatesFlag(normalizedOpts?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
+  const resolvedSources = (normalizedOpts.source && VALID_SOURCE.has(normalizedOpts.source))
+    ? resolveMatchingSources(db, normalizedOpts.source)
+    : undefined
   const { join, where, params, orderBy, limit, offset } = buildServiceQuery({
     ...normalizedOpts,
+    _resolvedSources: resolvedSources,
     _hasGraphScores: hasGraphScores,
     _useGraphDemotion: useGraphDemotion,
     _useGraphJoin: useGraphJoin,
@@ -776,6 +815,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
       search: undefined,
       rawLimit: undefined,
       rawOffset: undefined,
+      _resolvedSources: resolvedSources,
       _hasGraphScores: hasGraphScores,
       _useGraphJoin: semUseGraphJoin,
     }
