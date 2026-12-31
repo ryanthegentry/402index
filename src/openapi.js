@@ -62,7 +62,7 @@ export const openapiSpec = {
               type: 'object',
               properties: {
                 services: { type: 'array', items: { $ref: '#/components/schemas/Service' } },
-                total: { type: ['integer', 'null'], description: 'Total matching services, or null in keyset cursor mode (?cursor=)' },
+                total: { type: ['integer', 'null'], description: 'Total matching services, or null in keyset cursor mode (?cursor=). In offset mode, cached per filter set for up to 60 s (up to ~90 s at origin when layered with the 30 s response cache).' },
                 limit: { type: 'integer' },
                 offset: { type: 'integer' },
                 next_cursor: { type: ['string', 'null'], description: 'Present only in cursor mode (?cursor=). Opaque cursor for the next page, or null on the final page.' },

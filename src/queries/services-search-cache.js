@@ -6,10 +6,22 @@
 
 export const DEFAULT_SERVICES_SEARCH_CACHE_TTL_MS = 30_000
 export const MAX_SERVICES_SEARCH_CACHE_ENTRIES = 300
+export const MAX_SERVICES_BROWSE_CACHE_ENTRIES = 100
 export const MAX_SERVICES_SEARCH_CACHE_QUERY_LENGTH = 256
+export const MAX_SERVICES_SEARCH_CACHE_KEY_LENGTH = 2048
 
-const entries = new Map()
-const inFlight = new Map()
+const partitions = {
+  search: {
+    entries: new Map(),
+    inFlight: new Map(),
+    maxEntries: MAX_SERVICES_SEARCH_CACHE_ENTRIES,
+  },
+  browse: {
+    entries: new Map(),
+    inFlight: new Map(),
+    maxEntries: MAX_SERVICES_BROWSE_CACHE_ENTRIES,
+  },
+}
 const dbIds = new WeakMap()
 
 let nextDbId = 0
@@ -75,20 +87,32 @@ export function buildServicesSearchCacheKey({
 
 export function resetServicesSearchCache() {
   generation += 1
-  entries.clear()
-  inFlight.clear()
+  for (const bucket of Object.values(partitions)) {
+    bucket.entries.clear()
+    bucket.inFlight.clear()
+  }
 }
 
 export async function getOrComputeServicesSearchCache({
   key,
   ttlMs,
   shouldSkip = false,
+  partition = 'search',
   compute,
   isCacheable,
 }) {
-  if (ttlMs <= 0 || shouldSkip) {
+  if (
+    !Number.isFinite(ttlMs) ||
+    ttlMs <= 0 ||
+    shouldSkip ||
+    typeof key !== 'string' ||
+    key.length > MAX_SERVICES_SEARCH_CACHE_KEY_LENGTH
+  ) {
     return compute()
   }
+
+  const bucket = partition === 'browse' ? partitions.browse : partitions.search
+  const { entries, inFlight, maxEntries } = bucket
 
   const now = Date.now()
   const cached = entries.get(key)
@@ -117,7 +141,7 @@ export async function getOrComputeServicesSearchCache({
         if (entries.has(key)) {
           entries.delete(key)
         } else {
-          while (entries.size >= MAX_SERVICES_SEARCH_CACHE_ENTRIES) {
+          while (entries.size >= maxEntries) {
             const oldestKey = entries.keys().next().value
             if (oldestKey === undefined) break
             entries.delete(oldestKey)

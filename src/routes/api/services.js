@@ -14,7 +14,14 @@ import {
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
 } from '../../queries/services.js'
-import { SORT_COLUMNS } from '../../queries/service-params.js'
+import {
+  SORT_COLUMNS,
+  asciiLower,
+  classifyQueryShape,
+  resolveMaxServicesOffset,
+} from '../../queries/service-params.js'
+
+export { resolveMaxServicesOffset }
 import { isGraphSearchEnabled } from '../../graph/sync.js'
 import {
   MAX_SERVICES_SEARCH_CACHE_QUERY_LENGTH,
@@ -30,18 +37,7 @@ import { sendGatewayUnavailable } from '../../services/l402-degraded.js'
 const router = Router()
 
 const SORTED_SUPPORTED_SERVICE_QUERY_PARAMS = [...SUPPORTED_SERVICE_QUERY_PARAMS].sort()
-const DEFAULT_MAX_SERVICES_OFFSET = 10_000
 const MAX_HYBRID_SEARCH_OFFSET = 1_000
-
-export function resolveMaxServicesOffset(env = process.env) {
-  const raw = env === process.env ? process.env.MAX_SERVICES_OFFSET : env?.MAX_SERVICES_OFFSET
-  if (raw === undefined || raw === null || typeof raw === 'boolean') return DEFAULT_MAX_SERVICES_OFFSET
-  const trimmed = String(raw).trim()
-  if (trimmed === '') return DEFAULT_MAX_SERVICES_OFFSET
-  const parsed = Number(trimmed)
-  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_MAX_SERVICES_OFFSET
-  return Math.trunc(parsed)
-}
 
 function validateServicesRequestQuery(query, env = process.env) {
   const unsupported = findUnsupportedServiceQueryParams(query)
@@ -147,23 +143,25 @@ router.get('/services', async (req, res) => {
     const rawLimit = scalarParam(req.query.limit)
     const rawOffset = scalarParam(req.query.offset)
     const hasCursor = Object.prototype.hasOwnProperty.call(req.query, 'cursor')
+    const parsedLimit = parseInt(rawLimit, 10)
+    const clampedLimit = Math.min(Math.max(Number.isNaN(parsedLimit) ? 50 : parsedLimit, 1), 200)
+    const parsedOffset = parseInt(rawOffset, 10)
+    const clampedOffset = Math.max(Number.isNaN(parsedOffset) ? 0 : parsedOffset, 0)
     const queryOpts = {
       ...normalizedFilters,
-      rawLimit,
-      rawOffset,
+      rawLimit: clampedLimit,
+      rawOffset: hasCursor ? 0 : clampedOffset,
       ...(hasCursor ? { cursor: scalarParam(req.query.cursor) ?? '' } : {}),
     }
 
     let result
     if (!hasCursor && normalizedFilters.q && normalizedFilters.q !== '*') {
       const qNfc = normalizedFilters.q.normalize('NFC')
-      const parsedLimit = parseInt(rawLimit, 10)
-      const clampedLimit = Math.min(Math.max(Number.isNaN(parsedLimit) ? 50 : parsedLimit, 1), 200)
-      const parsedOffset = parseInt(rawOffset, 10)
-      const clampedOffset = Math.max(Number.isNaN(parsedOffset) ? 0 : parsedOffset, 0)
+      const shape = classifyQueryShape(qNfc)
+      const cacheQ = shape.kind !== 'text' ? asciiLower(shape.trimmed) : qNfc
       const cacheKey = buildServicesSearchCacheKey({
         db,
-        q: qNfc,
+        q: cacheQ,
         filters: normalizedFilters,
         limit: clampedLimit,
         offset: clampedOffset,
@@ -174,6 +172,24 @@ router.get('/services', async (req, res) => {
         key: cacheKey,
         ttlMs: resolveServicesSearchCacheTtlMs(),
         shouldSkip: qNfc.length > MAX_SERVICES_SEARCH_CACHE_QUERY_LENGTH,
+        partition: 'search',
+        compute: () => queryServicesHybrid(db, queryOpts, API_COLUMNS),
+        isCacheable: (value) => Boolean(value && !value.degradedReason),
+      })
+    } else if (!hasCursor && (!normalizedFilters.q || normalizedFilters.q === '*') && clampedOffset === 0) {
+      const cacheKey = buildServicesSearchCacheKey({
+        db,
+        q: '',
+        filters: normalizedFilters,
+        limit: clampedLimit,
+        offset: 0,
+        graphSearchEnabled: isGraphSearchEnabled(),
+        hasOpenAiKey: Boolean(process.env.OPENAI_API_KEY),
+      })
+      result = await getOrComputeServicesSearchCache({
+        key: cacheKey,
+        ttlMs: resolveServicesSearchCacheTtlMs(),
+        partition: 'browse',
         compute: () => queryServicesHybrid(db, queryOpts, API_COLUMNS),
         isCacheable: (value) => Boolean(value && !value.degradedReason),
       })
