@@ -1,8 +1,20 @@
+import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { readCredentials } from './config-merge.mjs'
 
+function readCliVersion() {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.1.0'
+  } catch {
+    return '0.1.0'
+  }
+}
+
+export const CLI_VERSION = readCliVersion()
+export const CLI_USER_AGENT = `402index-cli/${CLI_VERSION}`
 export const DEFAULT_BASE_URL = 'https://402index.io'
-const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024 // 5 MiB
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
@@ -155,7 +167,7 @@ export async function apiRequest({
 
   const reqHeaders = {
     Accept: 'application/json',
-    'User-Agent': '402index-cli/0.1.0',
+    'User-Agent': CLI_USER_AGENT,
     ...headers,
   }
   if (resolvedToken) {

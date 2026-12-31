@@ -39,6 +39,7 @@ const filesToScan = [
   ...walkDir('packages/cli', ['.mjs', '.js', '.json', '.md', '.txt']),
   '.env.example',
   'SKILL.md',
+  'docs/SKILL.v2.md',
   'README.md',
   'CONTRIBUTING.md',
   'SECURITY.md',

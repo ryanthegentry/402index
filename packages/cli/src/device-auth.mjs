@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import {
+  CLI_USER_AGENT,
   DEFAULT_BASE_URL,
   readBoundedText,
   redactSecrets,
@@ -117,7 +118,7 @@ async function postDeviceJson({ url, body, fetchImpl, timeoutMs }) {
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        'User-Agent': '402index-cli/0.1.0',
+        'User-Agent': CLI_USER_AGENT,
       },
       body: JSON.stringify(body),
       redirect: 'error',

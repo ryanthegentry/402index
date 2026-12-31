@@ -6,6 +6,7 @@ import { join } from 'node:path'
 const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
 const skillPaths = [
   'SKILL.md',
+  'docs/SKILL.v2.md',
   'skills/402index/SKILL.md',
   'packages/cli/SKILL.md',
 ]

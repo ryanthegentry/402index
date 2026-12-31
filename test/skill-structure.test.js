@@ -5,11 +5,12 @@ import { join, resolve } from 'node:path'
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
 const ROOT_SKILL_PATH = join(ROOT, 'SKILL.md')
+const STAGED_V2_SKILL_PATH = join(ROOT, 'docs', 'SKILL.v2.md')
 const MIRROR_SKILL_PATH = join(ROOT, 'skills', '402index', 'SKILL.md')
 const CLI_SKILL_PATH = join(ROOT, 'packages', 'cli', 'SKILL.md')
 const MARKETPLACE_PATH = join(ROOT, '.claude-plugin', 'marketplace.json')
 
-const skill = readFileSync(ROOT_SKILL_PATH, 'utf8')
+const skill = readFileSync(STAGED_V2_SKILL_PATH, 'utf8')
 const lines = skill.split('\n')
 
 describe('SKILL.md v2 structure & 3-way parity', () => {
@@ -74,16 +75,19 @@ describe('SKILL.md v2 structure & 3-way parity', () => {
     )
   })
 
-  it('keeps SKILL.md, skills/402index/SKILL.md, and packages/cli/SKILL.md byte-for-byte identical', () => {
+  it('keeps docs/SKILL.v2.md, skills/402index/SKILL.md, and packages/cli/SKILL.md byte-for-byte identical while keeping live SKILL.md intact', () => {
+    assert.ok(existsSync(ROOT_SKILL_PATH), 'live root SKILL.md must exist')
+    assert.ok(readFileSync(ROOT_SKILL_PATH, 'utf8').trim().length > 0, 'live root SKILL.md must be non-empty')
+    assert.ok(existsSync(STAGED_V2_SKILL_PATH), 'docs/SKILL.v2.md must exist')
     assert.ok(existsSync(MIRROR_SKILL_PATH), 'skills/402index/SKILL.md must exist')
     assert.ok(existsSync(CLI_SKILL_PATH), 'packages/cli/SKILL.md must exist')
 
-    const rootBuf = readFileSync(ROOT_SKILL_PATH)
+    const stagedBuf = readFileSync(STAGED_V2_SKILL_PATH)
     const mirrorBuf = readFileSync(MIRROR_SKILL_PATH)
     const cliBuf = readFileSync(CLI_SKILL_PATH)
 
-    assert.ok(rootBuf.equals(mirrorBuf), 'skills/402index/SKILL.md must be byte-for-byte identical to SKILL.md')
-    assert.ok(rootBuf.equals(cliBuf), 'packages/cli/SKILL.md must be byte-for-byte identical to SKILL.md')
+    assert.ok(stagedBuf.equals(mirrorBuf), 'skills/402index/SKILL.md must be byte-for-byte identical to docs/SKILL.v2.md')
+    assert.ok(stagedBuf.equals(cliBuf), 'packages/cli/SKILL.md must be byte-for-byte identical to docs/SKILL.v2.md')
   })
 
   it('validates .claude-plugin/marketplace.json referencing ./skills/402index', () => {
