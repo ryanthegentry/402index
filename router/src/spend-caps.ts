@@ -605,17 +605,19 @@ export class SqliteSpendCapStore implements SpendCapStore {
 
       this.assertCapsSync(principal, vkId, caps, nowMs, runId);
 
+      const effectiveExpiresAtMs = Math.max(row.expires_at_ms, newExpiresAtMs);
       this.db
-        .prepare('UPDATE spend_reservations SET reserved_micros = ?, expires_at_ms = ? WHERE run_id = ? AND status = \'pending\'')
-        .run(caps.amountMicros, newExpiresAtMs, runId);
+        .prepare("UPDATE spend_reservations SET reserved_micros = ?, expires_at_ms = ? WHERE run_id = ? AND status = 'pending'")
+        .run(caps.amountMicros, effectiveExpiresAtMs, runId);
+      return effectiveExpiresAtMs;
     });
-    txn.immediate();
+    const effectiveExpiresAtMs = txn.immediate();
 
     return {
       runId,
       reservedMicros: caps.amountMicros,
       reservedUsd: microsToUsd(caps.amountMicros),
-      expiresAtMs: newExpiresAtMs
+      expiresAtMs: effectiveExpiresAtMs
     };
   }
 
@@ -1227,16 +1229,17 @@ if vkId ~= '' and vkLimit >= 0 then
   end
 end
 
-redis.call('HSET', resKey, 'expires_at_ms', tostring(newExpiresAtMs), 'reserved_micros', tostring(amountMicros))
-redis.call('PEXPIRE', resKey, math.max(${RES_TTL_MS}, (newExpiresAtMs - nowMs) + ${RES_TTL_MS}))
-redis.call('ZADD', pPendingKey, newExpiresAtMs, runId)
+local effectiveExpiresAtMs = math.max(expiresAtMs, newExpiresAtMs)
+redis.call('HSET', resKey, 'expires_at_ms', tostring(effectiveExpiresAtMs), 'reserved_micros', tostring(amountMicros))
+redis.call('PEXPIRE', resKey, math.max(${RES_TTL_MS}, (effectiveExpiresAtMs - nowMs) + ${RES_TTL_MS}))
+redis.call('ZADD', pPendingKey, effectiveExpiresAtMs, runId)
 redis.call('HSET', pPendingAmtKey, runId, tostring(amountMicros))
 if vkId ~= '' then
-  redis.call('ZADD', vkPendingKey, newExpiresAtMs, runId)
+  redis.call('ZADD', vkPendingKey, effectiveExpiresAtMs, runId)
   redis.call('HSET', vkPendingAmtKey, runId, tostring(amountMicros))
 end
 
-return {'OK', tostring(newExpiresAtMs)}
+return {'OK', tostring(effectiveExpiresAtMs)}
 `;
 
 const COMMIT_LUA = `
@@ -1594,11 +1597,12 @@ export class RedisSpendCapStore implements SpendCapStore {
       throwLuaError(String(res?.[1] ?? 'REDIS_ERROR'), String(res?.[2] ?? 'extend failed'));
     }
 
+    const effectiveExpiresAtMs = Number(res[1]);
     return {
       runId,
       reservedMicros: caps.amountMicros,
       reservedUsd: microsToUsd(caps.amountMicros),
-      expiresAtMs: newExpiresAtMs
+      expiresAtMs: Number.isFinite(effectiveExpiresAtMs) ? effectiveExpiresAtMs : newExpiresAtMs
     };
   }
 

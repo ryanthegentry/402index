@@ -496,13 +496,18 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     createBillingLedger(deps.routerDb, {
       trialDailyCogsCapMicros: deps.config.trialDailyCogsCapMicros
     });
-  const vendorRegistry: VendorRegistry = deps.vendorRegistry ?? createDefaultZeroCogsRegistry();
+  const vendorRegistry: VendorRegistry =
+    deps.vendorRegistry ??
+    createDefaultZeroCogsRegistry({
+      openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey
+    });
   const saasResellerRoute: Route =
     deps.saasResellerRoute ??
     deps.routes.find((r) => r.name === 'saas-reseller') ??
     createSaasResellerRoute({
       registry: vendorRegistry,
       vendorKeys: deps.config.vendorKeys,
+      openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey,
       fetchImpl: deps.fetchImpl,
       resolveDns: deps.resolveDns,
       nowMs: deps.nowMs

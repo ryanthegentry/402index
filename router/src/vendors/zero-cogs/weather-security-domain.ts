@@ -1,6 +1,6 @@
 import { isIPv4, isIPv6 } from 'node:net';
 import { z } from 'zod';
-import { type VendorRegistry } from '../registry.js';
+import { type BuiltUpstreamRequest, type VendorRegistry } from '../registry.js';
 import { isBlockedHostname, isPrivateIp } from '../safe-fetch.js';
 
 // Wave 1C: 11 $0-COGS public API wrappers covering weather/geo (Open-Meteo),
@@ -376,271 +376,300 @@ interface CompactKevCatalog {
   vulnerabilities: CompactKevEntry[];
 }
 
-export function registerWeatherSecurityDomainWrappers(registry: VendorRegistry): void {
-  // 1. open-meteo-forecast
-  const openMeteoForecastParams = z.object({
-    latitude: z.number().finite().min(-90).max(90),
-    longitude: z.number().finite().min(-180).max(180),
-    current: z.array(z.enum(OPEN_METEO_CURRENT_VARS)).min(1).max(20).optional(),
-    daily: z.array(z.enum(OPEN_METEO_DAILY_VARS)).min(1).max(20).optional(),
-    temperature_unit: z.enum(['celsius', 'fahrenheit']).optional(),
-    forecast_days: z.number().int().min(1).max(16).optional(),
-    timezone: z
-      .string()
-      .trim()
-      .min(1)
-      .max(64)
-      .regex(TIMEZONE_RE, 'timezone must be auto, UTC, GMT, or an IANA timezone name')
-      .optional()
-  });
+export interface WeatherSecurityDomainOptions {
+  openMeteoCommercialApiKey?: string;
+}
 
-  registry.register({
-    slug: 'open-meteo-forecast',
-    name: 'Open-Meteo Weather Forecast',
-    provider: 'Open-Meteo',
-    description: 'Current weather conditions and multi-day forecast by latitude and longitude.',
-    capability: 'weather-geo',
-    upstreamBaseUrl: 'https://api.open-meteo.com',
-    httpMethod: 'GET',
-    paramsSchema: openMeteoForecastParams,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        latitude: { type: 'number', minimum: -90, maximum: 90 },
-        longitude: { type: 'number', minimum: -180, maximum: 180 },
-        current: { type: 'array', items: { type: 'string', enum: [...OPEN_METEO_CURRENT_VARS] } },
-        daily: { type: 'array', items: { type: 'string', enum: [...OPEN_METEO_DAILY_VARS] } },
-        temperature_unit: { type: 'string', enum: ['celsius', 'fahrenheit'] },
-        forecast_days: { type: 'integer', minimum: 1, maximum: 16 },
-        timezone: { type: 'string' }
-      },
-      required: ['latitude', 'longitude'],
-      additionalProperties: false
-    },
-    priceUsd: 0.01,
-    cogsUsd: 0,
-    resaleTier: 'zero_cogs_public',
-    rateLimit: { requestsPerSecond: 5, burst: 5, bucketKey: 'open-meteo' },
-    cacheTtlMs: 15 * MIN_MS,
-    buildRequest(params) {
-      const currentVars = [...new Set(params.current ?? OPEN_METEO_DEFAULT_CURRENT)];
-      const dailyVars = [...new Set(params.daily ?? OPEN_METEO_DEFAULT_DAILY)];
-      const qs = new URLSearchParams({
-        latitude: String(params.latitude),
-        longitude: String(params.longitude),
-        current: currentVars.join(','),
-        daily: dailyVars.join(','),
-        temperature_unit: params.temperature_unit ?? 'celsius',
-        forecast_days: String(params.forecast_days ?? 7),
-        timezone: params.timezone ?? 'auto'
-      });
-      return {
-        url: `https://api.open-meteo.com/v1/forecast?${qs.toString()}`,
-        headers: { Accept: 'application/json' }
-      };
-    },
-    parseResponse(_res, bodyText) {
-      const data = parseJsonObject(bodyText, 'open-meteo-forecast');
-      if (data.error === true) {
-        throw new Error(typeof data.reason === 'string' ? data.reason : 'Open-Meteo returned error');
-      }
-      return {
-        latitude: typeof data.latitude === 'number' ? data.latitude : null,
-        longitude: typeof data.longitude === 'number' ? data.longitude : null,
-        elevation: typeof data.elevation === 'number' ? data.elevation : null,
-        timezone: typeof data.timezone === 'string' ? data.timezone : null,
-        timezone_abbreviation:
-          typeof data.timezone_abbreviation === 'string' ? data.timezone_abbreviation : null,
-        utc_offset_seconds:
-          typeof data.utc_offset_seconds === 'number' ? data.utc_offset_seconds : null,
-        current_units: isPlainObject(data.current_units) ? data.current_units : null,
-        current: isPlainObject(data.current) ? data.current : null,
-        daily_units: isPlainObject(data.daily_units) ? data.daily_units : null,
-        daily: isPlainObject(data.daily) ? data.daily : null
-      };
-    }
-  });
+export function registerWeatherSecurityDomainWrappers(
+  registry: VendorRegistry,
+  opts?: WeatherSecurityDomainOptions
+): void {
+  const openMeteoKey =
+    typeof opts?.openMeteoCommercialApiKey === 'string'
+      ? opts.openMeteoCommercialApiKey.trim()
+      : '';
 
-  // 2. open-meteo-geocode
-  const openMeteoGeocodeParams = z.object({
-    query: z
-      .string()
-      .trim()
-      .min(2)
-      .max(100)
-      .refine((s) => !CONTROL_CHARS_RE.test(s), 'query must not contain control characters'),
-    count: z.number().int().min(1).max(20).optional()
-  });
+  if (openMeteoKey.length > 0) {
+    const attachOpenMeteoApiKey = (req: BuiltUpstreamRequest): BuiltUpstreamRequest => {
+      const url = new URL(req.url);
+      url.searchParams.set('apikey', openMeteoKey);
+      return { ...req, url: url.toString() };
+    };
 
-  registry.register({
-    slug: 'open-meteo-geocode',
-    name: 'Open-Meteo Geocoding',
-    provider: 'Open-Meteo',
-    description: 'Forward geocode place names to coordinates, country, population, and timezone.',
-    capability: 'weather-geo',
-    upstreamBaseUrl: 'https://geocoding-api.open-meteo.com',
-    httpMethod: 'GET',
-    paramsSchema: openMeteoGeocodeParams,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', minLength: 2, maxLength: 100 },
-        count: { type: 'integer', minimum: 1, maximum: 20 }
-      },
-      required: ['query'],
-      additionalProperties: false
-    },
-    priceUsd: 0.01,
-    cogsUsd: 0,
-    resaleTier: 'zero_cogs_public',
-    rateLimit: { requestsPerSecond: 5, burst: 5, bucketKey: 'open-meteo' },
-    cacheTtlMs: DAY_MS,
-    buildRequest(params) {
-      const qs = new URLSearchParams({
-        name: params.query,
-        count: String(params.count ?? 5),
-        language: 'en',
-        format: 'json'
-      });
-      return {
-        url: `https://geocoding-api.open-meteo.com/v1/search?${qs.toString()}`,
-        headers: { Accept: 'application/json' }
-      };
-    },
-    parseResponse(_res, bodyText) {
-      const data = parseJsonObject(bodyText, 'open-meteo-geocode');
-      if (data.error === true) {
-        throw new Error(typeof data.reason === 'string' ? data.reason : 'Open-Meteo returned error');
-      }
-      const rawResults = Array.isArray(data.results) ? data.results : [];
-      const results = rawResults
-        .filter((r): r is Record<string, unknown> => isPlainObject(r))
-        .map((r) => ({
-          id: typeof r.id === 'number' ? r.id : null,
-          name: typeof r.name === 'string' ? r.name : null,
-          latitude: typeof r.latitude === 'number' ? r.latitude : null,
-          longitude: typeof r.longitude === 'number' ? r.longitude : null,
-          elevation: typeof r.elevation === 'number' ? r.elevation : null,
-          feature_code: typeof r.feature_code === 'string' ? r.feature_code : null,
-          country_code: typeof r.country_code === 'string' ? r.country_code : null,
-          country: typeof r.country === 'string' ? r.country : null,
-          admin1: typeof r.admin1 === 'string' ? r.admin1 : null,
-          admin2: typeof r.admin2 === 'string' ? r.admin2 : null,
-          timezone: typeof r.timezone === 'string' ? r.timezone : null,
-          population: typeof r.population === 'number' ? r.population : null
-        }));
-      return {
-        count: results.length,
-        results
-      };
-    }
-  });
-
-  // 3. open-meteo-archive
-  const openMeteoArchiveParams = z
-    .object({
+    // 1. open-meteo-forecast
+    const openMeteoForecastParams = z.object({
       latitude: z.number().finite().min(-90).max(90),
       longitude: z.number().finite().min(-180).max(180),
-      start_date: z.string().trim(),
-      end_date: z.string().trim(),
-      daily: z.array(z.enum(OPEN_METEO_ARCHIVE_DAILY_VARS)).min(1).max(20).optional(),
-      temperature_unit: z.enum(['celsius', 'fahrenheit']).optional()
-    })
-    .superRefine((val, ctx) => {
-      const startMs = parseStrictUtcDate(val.start_date);
-      if (startMs === null) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['start_date'],
-          message: 'start_date must be a valid YYYY-MM-DD calendar date in [1940, 2100]'
+      current: z.array(z.enum(OPEN_METEO_CURRENT_VARS)).min(1).max(20).optional(),
+      daily: z.array(z.enum(OPEN_METEO_DAILY_VARS)).min(1).max(20).optional(),
+      temperature_unit: z.enum(['celsius', 'fahrenheit']).optional(),
+      forecast_days: z.number().int().min(1).max(16).optional(),
+      timezone: z
+        .string()
+        .trim()
+        .min(1)
+        .max(64)
+        .regex(TIMEZONE_RE, 'timezone must be auto, UTC, GMT, or an IANA timezone name')
+        .optional()
+    });
+
+    registry.register({
+      slug: 'open-meteo-forecast',
+      name: 'Open-Meteo Weather Forecast',
+      provider: 'Open-Meteo',
+      description: 'Current weather conditions and multi-day forecast by latitude and longitude.',
+      capability: 'weather-geo',
+      upstreamBaseUrl: 'https://customer-api.open-meteo.com',
+      httpMethod: 'GET',
+      maxRedirects: 0,
+      allowCrossOriginRedirects: false,
+      paramsSchema: openMeteoForecastParams,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          latitude: { type: 'number', minimum: -90, maximum: 90 },
+          longitude: { type: 'number', minimum: -180, maximum: 180 },
+          current: { type: 'array', items: { type: 'string', enum: [...OPEN_METEO_CURRENT_VARS] } },
+          daily: { type: 'array', items: { type: 'string', enum: [...OPEN_METEO_DAILY_VARS] } },
+          temperature_unit: { type: 'string', enum: ['celsius', 'fahrenheit'] },
+          forecast_days: { type: 'integer', minimum: 1, maximum: 16 },
+          timezone: { type: 'string' }
+        },
+        required: ['latitude', 'longitude'],
+        additionalProperties: false
+      },
+      priceUsd: 0.01,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      rateLimit: { requestsPerSecond: 5, burst: 5, bucketKey: 'open-meteo' },
+      cacheTtlMs: 15 * MIN_MS,
+      buildRequest(params) {
+        const currentVars = [...new Set(params.current ?? OPEN_METEO_DEFAULT_CURRENT)];
+        const dailyVars = [...new Set(params.daily ?? OPEN_METEO_DEFAULT_DAILY)];
+        const qs = new URLSearchParams({
+          latitude: String(params.latitude),
+          longitude: String(params.longitude),
+          current: currentVars.join(','),
+          daily: dailyVars.join(','),
+          temperature_unit: params.temperature_unit ?? 'celsius',
+          forecast_days: String(params.forecast_days ?? 7),
+          timezone: params.timezone ?? 'auto'
         });
-      }
-      const endMs = parseStrictUtcDate(val.end_date);
-      if (endMs === null) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['end_date'],
-          message: 'end_date must be a valid YYYY-MM-DD calendar date in [1940, 2100]'
-        });
-      }
-      if (startMs !== null && endMs !== null) {
-        if (startMs > endMs) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['end_date'],
-            message: 'end_date must be on or after start_date'
-          });
-        } else if (Math.round((endMs - startMs) / DAY_MS) > 366) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['end_date'],
-            message: 'date range span must not exceed 366 days'
-          });
+        return {
+          url: `https://customer-api.open-meteo.com/v1/forecast?${qs.toString()}`,
+          headers: { Accept: 'application/json' }
+        };
+      },
+      prepareFetch: attachOpenMeteoApiKey,
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'open-meteo-forecast');
+        if (data.error === true) {
+          throw new Error(typeof data.reason === 'string' ? data.reason : 'Open-Meteo returned error');
         }
+        return {
+          latitude: typeof data.latitude === 'number' ? data.latitude : null,
+          longitude: typeof data.longitude === 'number' ? data.longitude : null,
+          elevation: typeof data.elevation === 'number' ? data.elevation : null,
+          timezone: typeof data.timezone === 'string' ? data.timezone : null,
+          timezone_abbreviation:
+            typeof data.timezone_abbreviation === 'string' ? data.timezone_abbreviation : null,
+          utc_offset_seconds:
+            typeof data.utc_offset_seconds === 'number' ? data.utc_offset_seconds : null,
+          current_units: isPlainObject(data.current_units) ? data.current_units : null,
+          current: isPlainObject(data.current) ? data.current : null,
+          daily_units: isPlainObject(data.daily_units) ? data.daily_units : null,
+          daily: isPlainObject(data.daily) ? data.daily : null
+        };
       }
     });
 
-  registry.register({
-    slug: 'open-meteo-archive',
-    name: 'Open-Meteo Historical Weather Archive',
-    provider: 'Open-Meteo',
-    description: 'Historical daily weather observations by coordinates and date range.',
-    capability: 'weather-geo',
-    upstreamBaseUrl: 'https://archive-api.open-meteo.com',
-    httpMethod: 'GET',
-    paramsSchema: openMeteoArchiveParams,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        latitude: { type: 'number', minimum: -90, maximum: 90 },
-        longitude: { type: 'number', minimum: -180, maximum: 180 },
-        start_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
-        end_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
-        daily: { type: 'array', items: { type: 'string', enum: [...OPEN_METEO_ARCHIVE_DAILY_VARS] } },
-        temperature_unit: { type: 'string', enum: ['celsius', 'fahrenheit'] }
+    // 2. open-meteo-geocode
+    const openMeteoGeocodeParams = z.object({
+      query: z
+        .string()
+        .trim()
+        .min(2)
+        .max(100)
+        .refine((s) => !CONTROL_CHARS_RE.test(s), 'query must not contain control characters'),
+      count: z.number().int().min(1).max(20).optional()
+    });
+
+    registry.register({
+      slug: 'open-meteo-geocode',
+      name: 'Open-Meteo Geocoding',
+      provider: 'Open-Meteo',
+      description: 'Forward geocode place names to coordinates, country, population, and timezone.',
+      capability: 'weather-geo',
+      upstreamBaseUrl: 'https://customer-geocoding-api.open-meteo.com',
+      httpMethod: 'GET',
+      maxRedirects: 0,
+      allowCrossOriginRedirects: false,
+      paramsSchema: openMeteoGeocodeParams,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', minLength: 2, maxLength: 100 },
+          count: { type: 'integer', minimum: 1, maximum: 20 }
+        },
+        required: ['query'],
+        additionalProperties: false
       },
-      required: ['latitude', 'longitude', 'start_date', 'end_date'],
-      additionalProperties: false
-    },
-    priceUsd: 0.01,
-    cogsUsd: 0,
-    resaleTier: 'zero_cogs_public',
-    rateLimit: { requestsPerSecond: 5, burst: 5, bucketKey: 'open-meteo' },
-    cacheTtlMs: DAY_MS,
-    buildRequest(params) {
-      const dailyVars = [...new Set(params.daily ?? OPEN_METEO_ARCHIVE_DEFAULT_DAILY)];
-      const qs = new URLSearchParams({
-        latitude: String(params.latitude),
-        longitude: String(params.longitude),
-        start_date: params.start_date,
-        end_date: params.end_date,
-        daily: dailyVars.join(','),
-        temperature_unit: params.temperature_unit ?? 'celsius'
-      });
-      return {
-        url: `https://archive-api.open-meteo.com/v1/archive?${qs.toString()}`,
-        headers: { Accept: 'application/json' }
-      };
-    },
-    parseResponse(_res, bodyText) {
-      const data = parseJsonObject(bodyText, 'open-meteo-archive');
-      if (data.error === true) {
-        throw new Error(typeof data.reason === 'string' ? data.reason : 'Open-Meteo returned error');
+      priceUsd: 0.01,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      rateLimit: { requestsPerSecond: 5, burst: 5, bucketKey: 'open-meteo' },
+      cacheTtlMs: DAY_MS,
+      buildRequest(params) {
+        const qs = new URLSearchParams({
+          name: params.query,
+          count: String(params.count ?? 5),
+          language: 'en',
+          format: 'json'
+        });
+        return {
+          url: `https://customer-geocoding-api.open-meteo.com/v1/search?${qs.toString()}`,
+          headers: { Accept: 'application/json' }
+        };
+      },
+      prepareFetch: attachOpenMeteoApiKey,
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'open-meteo-geocode');
+        if (data.error === true) {
+          throw new Error(typeof data.reason === 'string' ? data.reason : 'Open-Meteo returned error');
+        }
+        const rawResults = Array.isArray(data.results) ? data.results : [];
+        const results = rawResults
+          .filter((r): r is Record<string, unknown> => isPlainObject(r))
+          .map((r) => ({
+            id: typeof r.id === 'number' ? r.id : null,
+            name: typeof r.name === 'string' ? r.name : null,
+            latitude: typeof r.latitude === 'number' ? r.latitude : null,
+            longitude: typeof r.longitude === 'number' ? r.longitude : null,
+            elevation: typeof r.elevation === 'number' ? r.elevation : null,
+            feature_code: typeof r.feature_code === 'string' ? r.feature_code : null,
+            country_code: typeof r.country_code === 'string' ? r.country_code : null,
+            country: typeof r.country === 'string' ? r.country : null,
+            admin1: typeof r.admin1 === 'string' ? r.admin1 : null,
+            admin2: typeof r.admin2 === 'string' ? r.admin2 : null,
+            timezone: typeof r.timezone === 'string' ? r.timezone : null,
+            population: typeof r.population === 'number' ? r.population : null
+          }));
+        return {
+          count: results.length,
+          results
+        };
       }
-      return {
-        latitude: typeof data.latitude === 'number' ? data.latitude : null,
-        longitude: typeof data.longitude === 'number' ? data.longitude : null,
-        elevation: typeof data.elevation === 'number' ? data.elevation : null,
-        timezone: typeof data.timezone === 'string' ? data.timezone : null,
-        timezone_abbreviation:
-          typeof data.timezone_abbreviation === 'string' ? data.timezone_abbreviation : null,
-        utc_offset_seconds:
-          typeof data.utc_offset_seconds === 'number' ? data.utc_offset_seconds : null,
-        daily_units: isPlainObject(data.daily_units) ? data.daily_units : null,
-        daily: isPlainObject(data.daily) ? data.daily : null
-      };
-    }
-  });
+    });
+
+    // 3. open-meteo-archive
+    const openMeteoArchiveParams = z
+      .object({
+        latitude: z.number().finite().min(-90).max(90),
+        longitude: z.number().finite().min(-180).max(180),
+        start_date: z.string().trim(),
+        end_date: z.string().trim(),
+        daily: z.array(z.enum(OPEN_METEO_ARCHIVE_DAILY_VARS)).min(1).max(20).optional(),
+        temperature_unit: z.enum(['celsius', 'fahrenheit']).optional()
+      })
+      .superRefine((val, ctx) => {
+        const startMs = parseStrictUtcDate(val.start_date);
+        if (startMs === null) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['start_date'],
+            message: 'start_date must be a valid YYYY-MM-DD calendar date in [1940, 2100]'
+          });
+        }
+        const endMs = parseStrictUtcDate(val.end_date);
+        if (endMs === null) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['end_date'],
+            message: 'end_date must be a valid YYYY-MM-DD calendar date in [1940, 2100]'
+          });
+        }
+        if (startMs !== null && endMs !== null) {
+          if (startMs > endMs) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['end_date'],
+              message: 'end_date must be on or after start_date'
+            });
+          } else if (Math.round((endMs - startMs) / DAY_MS) > 366) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['end_date'],
+              message: 'date range span must not exceed 366 days'
+            });
+          }
+        }
+      });
+
+    registry.register({
+      slug: 'open-meteo-archive',
+      name: 'Open-Meteo Historical Weather Archive',
+      provider: 'Open-Meteo',
+      description: 'Historical daily weather observations by coordinates and date range.',
+      capability: 'weather-geo',
+      upstreamBaseUrl: 'https://customer-archive-api.open-meteo.com',
+      httpMethod: 'GET',
+      maxRedirects: 0,
+      allowCrossOriginRedirects: false,
+      paramsSchema: openMeteoArchiveParams,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          latitude: { type: 'number', minimum: -90, maximum: 90 },
+          longitude: { type: 'number', minimum: -180, maximum: 180 },
+          start_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+          end_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+          daily: { type: 'array', items: { type: 'string', enum: [...OPEN_METEO_ARCHIVE_DAILY_VARS] } },
+          temperature_unit: { type: 'string', enum: ['celsius', 'fahrenheit'] }
+        },
+        required: ['latitude', 'longitude', 'start_date', 'end_date'],
+        additionalProperties: false
+      },
+      priceUsd: 0.01,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      rateLimit: { requestsPerSecond: 5, burst: 5, bucketKey: 'open-meteo' },
+      cacheTtlMs: DAY_MS,
+      buildRequest(params) {
+        const dailyVars = [...new Set(params.daily ?? OPEN_METEO_ARCHIVE_DEFAULT_DAILY)];
+        const qs = new URLSearchParams({
+          latitude: String(params.latitude),
+          longitude: String(params.longitude),
+          start_date: params.start_date,
+          end_date: params.end_date,
+          daily: dailyVars.join(','),
+          temperature_unit: params.temperature_unit ?? 'celsius'
+        });
+        return {
+          url: `https://customer-archive-api.open-meteo.com/v1/archive?${qs.toString()}`,
+          headers: { Accept: 'application/json' }
+        };
+      },
+      prepareFetch: attachOpenMeteoApiKey,
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'open-meteo-archive');
+        if (data.error === true) {
+          throw new Error(typeof data.reason === 'string' ? data.reason : 'Open-Meteo returned error');
+        }
+        return {
+          latitude: typeof data.latitude === 'number' ? data.latitude : null,
+          longitude: typeof data.longitude === 'number' ? data.longitude : null,
+          elevation: typeof data.elevation === 'number' ? data.elevation : null,
+          timezone: typeof data.timezone === 'string' ? data.timezone : null,
+          timezone_abbreviation:
+            typeof data.timezone_abbreviation === 'string' ? data.timezone_abbreviation : null,
+          utc_offset_seconds:
+            typeof data.utc_offset_seconds === 'number' ? data.utc_offset_seconds : null,
+          daily_units: isPlainObject(data.daily_units) ? data.daily_units : null,
+          daily: isPlainObject(data.daily) ? data.daily : null
+        };
+      }
+    });
+  }
 
   // 4. rdap-domain
   const rdapDomainParams = z.object({

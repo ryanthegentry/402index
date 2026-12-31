@@ -89,10 +89,21 @@ async function quoteAndRedeem(route, registry, slug, params, fetchImpl) {
 // 1. Registration & Wrapper Metadata
 // =========================================================================
 
+const TEST_OPEN_METEO_COMMERCIAL_KEY = 'test-open-meteo-commercial-key';
+
 describe('1. Wave 1C registration, metadata, and safety defaults', () => {
-  test('registers all 11 wrappers with canonical capabilities, $0 COGS, strict redirect lockdown, and unchanged default routeOrder', () => {
+  test('registers 8 wrappers by default and all 11 with Open-Meteo commercial key, canonical capabilities, $0 COGS, strict redirect lockdown, and unchanged default routeOrder', () => {
+    const defaultRegistry = createVendorRegistry();
+    registerWeatherSecurityDomainWrappers(defaultRegistry);
+    assert.equal(defaultRegistry.list().length, 8);
+    assert.equal(defaultRegistry.get('open-meteo-forecast'), undefined);
+    assert.equal(defaultRegistry.get('open-meteo-geocode'), undefined);
+    assert.equal(defaultRegistry.get('open-meteo-archive'), undefined);
+
     const registry = createVendorRegistry();
-    registerWeatherSecurityDomainWrappers(registry);
+    registerWeatherSecurityDomainWrappers(registry, {
+      openMeteoCommercialApiKey: TEST_OPEN_METEO_COMMERCIAL_KEY
+    });
 
     const listed = registry.list();
     assert.equal(listed.length, 11);
@@ -191,7 +202,9 @@ describe('1. Wave 1C registration, metadata, and safety defaults', () => {
 
 describe('2. Strict Zod v4 validation across all 11 wrappers', () => {
   const registry = createVendorRegistry();
-  registerWeatherSecurityDomainWrappers(registry);
+  registerWeatherSecurityDomainWrappers(registry, {
+    openMeteoCommercialApiKey: TEST_OPEN_METEO_COMMERCIAL_KEY
+  });
   const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS });
   const neverFetch = async () => {
     throw new Error('fetch must not be called on validation failure');
@@ -699,7 +712,9 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
 describe('5. Empty, polymorphic, and partial payload fixtures', () => {
   test('handles Nager 204 empty body, OSV empty {} & large versions[], Open-Meteo error/empty, DoH NXDOMAIN, endoflife mixed types, and partial RDAP', async () => {
     const registry = createVendorRegistry();
-    registerWeatherSecurityDomainWrappers(registry);
+    registerWeatherSecurityDomainWrappers(registry, {
+      openMeteoCommercialApiKey: TEST_OPEN_METEO_COMMERCIAL_KEY
+    });
     const route = createSaasResellerRoute({
       registry,
       resolveDns: PUBLIC_DNS,

@@ -68,11 +68,11 @@ function rawHttpGet(port, path, headers = {}) {
 }
 
 // =========================================================================
-// 1. Unified 47-Wrapper Pack Integrity & Zero-Network Boot
+// 1. Unified Zero-COGS Pack Integrity & Zero-Network Boot
 // =========================================================================
 
-describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)', () => {
-  test('createDefaultZeroCogsRegistry registers all 47 wrappers (11+15+11+10) with zero network calls', (t) => {
+describe('1. Unified zero-cogs pack integrity (44 default / 47 with Open-Meteo commercial key across Waves 1A-1D)', () => {
+  test('createDefaultZeroCogsRegistry registers 44 default wrappers (11+15+8+10) and 47 with Open-Meteo key with zero network calls', (t) => {
     const origFetch = globalThis.fetch;
     globalThis.fetch = async () => {
       throw new Error('Zero network I/O permitted during createDefaultZeroCogsRegistry or serialization');
@@ -88,20 +88,23 @@ describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)',
 
     const registry = createDefaultZeroCogsRegistry();
     const list = registry.list();
-    assert.equal(list.length, 47);
+    assert.equal(list.length, 44);
 
-    // Verify per-wave counts add up cleanly (11 + 15 + 11 + 10 = 47)
+    // Verify per-wave counts add up cleanly (11 + 15 + 8 + 10 = 44 default; +3 Open-Meteo = 47 with commercial key)
     const w1a = createVendorRegistry();
     registerComplianceFinanceWrappers(w1a);
     const w1b = createVendorRegistry();
     registerCryptoMarketWrappers(w1b);
     const w1c = createVendorRegistry();
     registerWeatherSecurityDomainWrappers(w1c);
+    const w1cCommercial = createVendorRegistry();
+    registerWeatherSecurityDomainWrappers(w1cCommercial, { openMeteoCommercialApiKey: 'test-commercial-key' });
     const w1d = createVendorRegistry();
     registerAcademicHealthWrappers(w1d);
     assert.equal(w1a.list().length, 11);
     assert.equal(w1b.list().length, 15);
-    assert.equal(w1c.list().length, 11);
+    assert.equal(w1c.list().length, 8);
+    assert.equal(w1cCommercial.list().length, 11);
     assert.equal(w1d.list().length, 10);
 
     const slugs = new Set();
@@ -120,8 +123,8 @@ describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)',
 
     const catalog = serializeZeroCogsCatalog(registry);
     assert.equal(catalog.ok, true);
-    assert.equal(catalog.count, 47);
-    assert.equal(catalog.wrappers.length, 47);
+    assert.equal(catalog.count, 44);
+    assert.equal(catalog.wrappers.length, 44);
     assert.deepEqual(catalog.capabilities, [...catalog.capabilities].sort());
   });
 
@@ -216,8 +219,8 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     assert.equal(rAll.headers['x-content-type-options'], 'nosniff');
     assert.equal(rAll.headers['cache-control'], 'no-store');
     assert.equal(rAll.json.ok, true);
-    assert.equal(rAll.json.count, 47);
-    assert.equal(rAll.json.wrappers.length, 47);
+    assert.equal(rAll.json.count, 44);
+    assert.equal(rAll.json.wrappers.length, 44);
     assert.deepEqual(rAll.json.capabilities, [...rAll.json.capabilities].sort());
     for (const w of rAll.json.wrappers) {
       assert.deepEqual(Object.keys(w).sort(), ALLOWED_CATALOG_KEYS);
@@ -301,7 +304,7 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
     assert.equal(allowed.status, 200);
     assert.equal(allowed.headers['cache-control'], 'no-store');
-    assert.equal(allowed.json.count, 47);
+    assert.equal(allowed.json.count, 44);
   });
 
   test('createRouterApp() with ROUTER_ROUTE_ORDER=saas-reseller auto-wires default 47-wrapper registry end-to-end', async (t) => {

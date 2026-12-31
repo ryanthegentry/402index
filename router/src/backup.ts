@@ -61,7 +61,8 @@ const SECRET_ENV_KEYS = [
   'REDIS_URL',
   'ROUTER_RECEIPT_SIGNING_KEY',
   'PRIVY_APP_SECRET',
-  'PRIVY_AUTHORIZATION_KEY'
+  'PRIVY_AUTHORIZATION_KEY',
+  'OPEN_METEO_COMMERCIAL_API_KEY'
 ] as const;
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -475,6 +476,7 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     PRIVY_APP_ID: config.privy.appId,
     PRIVY_APP_SECRET: config.privy.appSecret,
     PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey,
+    OPEN_METEO_COMMERCIAL_API_KEY: config.openMeteoCommercialApiKey,
     ...vendorKeyEntries
   };
 }

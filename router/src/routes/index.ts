@@ -62,6 +62,7 @@ export interface RedeemJob {
 export interface BuildRoutesOptions {
   vendorRegistry?: VendorRegistry;
   vendorKeys?: Record<string, string>;
+  openMeteoCommercialApiKey?: string;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   cache?: VendorCache;
@@ -96,6 +97,7 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
     createSaasResellerRoute({
       registry: opts?.vendorRegistry ?? createVendorRegistry(),
       vendorKeys: opts?.vendorKeys,
+      openMeteoCommercialApiKey: opts?.openMeteoCommercialApiKey,
       fetchImpl: opts?.fetchImpl,
       resolveDns: opts?.resolveDns,
       cache: opts?.cache,

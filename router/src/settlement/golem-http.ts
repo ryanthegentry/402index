@@ -10,6 +10,19 @@ import { BOLTZ_MIN_SATS } from './golem.js';
 // against the invoice's payment hash before it is trusted as proof.
 
 const HTTP_TIMEOUT_MS = 120_000; // a Boltz swap runs ~8s; leave the same headroom the CLI gets
+const PRE_CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+
+function isPreConnectRefusal(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 6 && cur && typeof cur === 'object'; depth++) {
+    const code = (cur as { code?: unknown }).code;
+    if (typeof code === 'string' && PRE_CONNECT_ERROR_CODES.has(code)) {
+      return true;
+    }
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 export interface GolemHttpOptions {
   baseUrl: string;
@@ -42,7 +55,13 @@ export function createGolemHttpSettlement(opts: GolemHttpOptions): SettlementAda
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (err) {
-      throw new SettlementError('PAY_FAILED', `pay-invoice unreachable: ${(err as Error).message}`);
+      if (isPreConnectRefusal(err)) {
+        throw new SettlementError('PAY_FAILED', `pay-invoice unreachable: ${(err as Error).message}`);
+      }
+      throw new SettlementError(
+        'SETTLEMENT_UNCERTAIN',
+        `pay-invoice outcome uncertain: ${(err as Error).message}`
+      );
     }
 
     let body: {
@@ -64,10 +83,16 @@ export function createGolemHttpSettlement(opts: GolemHttpOptions): SettlementAda
       // paid:true on ANY refusal — mismatch, timeout, ambiguous — means sats
       // may have left the wallet with no usable proof: the error class the
       // ledger treats as an outflow, never as a clean refusal.
-      if (body.paid) {
+      if (body.paid === true) {
         throw new SettlementError(
           'PREIMAGE_UNAVAILABLE',
           `pay-invoice reports funds may have moved without proof (${body.code ?? 'no code'}): ${body.error ?? 'no detail'}`
+        );
+      }
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && body.paid !== false) {
+        throw new SettlementError(
+          'SETTLEMENT_UNCERTAIN',
+          `pay-invoice returned ambiguous ${res.status} (${body.code ?? 'no code'}): ${body.error ?? 'no detail'}`
         );
       }
       throw new SettlementError('PAY_FAILED', `pay-invoice returned ${res.status} (${body.code ?? 'no code'}): ${body.error ?? 'no detail'}`);

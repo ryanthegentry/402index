@@ -70,7 +70,7 @@ function makeX402V2Header(overrides = {}) {
     asset: overrides.asset ?? BASE_USDC_ADDRESS,
     amount: overrides.amount ?? '10000',
     payTo: overrides.payTo ?? VALID_PAY_TO,
-    maxTimeoutSeconds: overrides.maxTimeoutSeconds ?? 600,
+    maxTimeoutSeconds: overrides.maxTimeoutSeconds ?? 300,
     extra: overrides.extra ?? { name: 'USD Coin', version: '2' }
   };
   return b64Json(

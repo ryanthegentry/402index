@@ -1359,6 +1359,8 @@ describe('WS6-4.6 Metered overages through /mcp invoke & idempotent retry flush'
         STRIPE_SECRET_KEY: SYNTHETIC_SK_TEST,
         STRIPE_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET,
         STRIPE_TEST_BILLING_ENABLED: 'true',
+        STRIPE_PRICE_OVERAGE: 'price_overage_ws64',
+        STRIPE_OVERAGE_RETRY_INTERVAL_MS: '0',
         ROUTER_SPREAD_BPS: '500',
         STRIPE_OVERAGE_METER_EVENT_NAME: '402index_overage_micros'
       },

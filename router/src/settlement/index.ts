@@ -58,7 +58,13 @@ export interface SettlementAdapter {
 }
 
 export class SettlementError extends Error {
-  code: 'PAY_FAILED' | 'PREIMAGE_UNAVAILABLE' | 'BELOW_MIN' | 'OVER_MAX' | 'RAIL_UNAVAILABLE';
+  code:
+    | 'PAY_FAILED'
+    | 'PREIMAGE_UNAVAILABLE'
+    | 'SETTLEMENT_UNCERTAIN'
+    | 'BELOW_MIN'
+    | 'OVER_MAX'
+    | 'RAIL_UNAVAILABLE';
   constructor(code: SettlementError['code'], message: string) {
     super(message);
     this.name = 'SettlementError';
