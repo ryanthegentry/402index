@@ -415,6 +415,7 @@ async function main() {
   process.env.GRAPH_SEARCH_ENABLED = 'true'
   process.env.GRAPH_BUFFER_POOL_MB = String(opts.bufferPoolMb)
   process.env.GRAPH_SYNC_CHUNK_SIZE = String(opts.chunkSize)
+  process.env.DISCOVERY_CACHE_TTL_MS = '0'
 
   // Redirect app module console.log chatter to stderr when --json is requested so stdout is valid JSON.
   const origConsoleLog = console.log
@@ -465,6 +466,7 @@ async function main() {
       GRAPH_DB_PATH: graphPath,
       GRAPH_BUFFER_POOL_MB: String(opts.bufferPoolMb),
       GRAPH_SYNC_CHUNK_SIZE: String(opts.chunkSize),
+      DISCOVERY_CACHE_TTL_MS: '0',
     }
 
     const baselineRssBytes = process.memoryUsage().rss

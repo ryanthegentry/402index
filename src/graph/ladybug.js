@@ -99,6 +99,52 @@ export function clampQueryTimeoutMs(rawValue) {
   return Math.min(MAX_QUERY_TIMEOUT_MS, Math.max(MIN_QUERY_TIMEOUT_MS, truncated))
 }
 
+export function resolveGraphConcurrency({ bufferPoolMb, maxThreads, hostParallelism } = {}) {
+  const clampedMb = clampBufferPoolMb(bufferPoolMb)
+  const rawHost =
+    hostParallelism === undefined ||
+    hostParallelism === null ||
+    (typeof hostParallelism === 'string' && hostParallelism.trim() === '')
+      ? availableParallelism()
+      : Number(hostParallelism)
+  const hostDefault = Math.min(4, Math.max(1, Number.isFinite(rawHost) ? Math.trunc(rawHost) : 1))
+
+  const hasExplicitMaxThreads =
+    maxThreads !== undefined &&
+    maxThreads !== null &&
+    !(typeof maxThreads === 'string' && maxThreads.trim() === '') &&
+    Number.isFinite(Number(maxThreads))
+
+  let resolvedMaxThreads
+  if (hasExplicitMaxThreads) {
+    resolvedMaxThreads = clampMaxThreads(maxThreads)
+  } else if (clampedMb < 64) {
+    resolvedMaxThreads = 1
+  } else if (clampedMb < 128) {
+    resolvedMaxThreads = Math.min(hostDefault, 2)
+  } else {
+    resolvedMaxThreads = hostDefault
+  }
+
+  const syncReadThreads = clampedMb < 256 ? 1 : resolvedMaxThreads
+
+  let maxConcurrentReaders
+  if (clampedMb < 128) {
+    maxConcurrentReaders = 1
+  } else if (clampedMb < 256) {
+    maxConcurrentReaders = Math.max(1, Math.min(2, Math.floor(clampedMb / (resolvedMaxThreads * 16))))
+  } else {
+    maxConcurrentReaders = Math.max(1, Math.min(4, Math.floor(clampedMb / (resolvedMaxThreads * 16))))
+  }
+
+  return {
+    bufferPoolMb: clampedMb,
+    maxThreads: resolvedMaxThreads,
+    syncReadThreads,
+    maxConcurrentReaders,
+  }
+}
+
 // ─── Optional @ladybugdb/core dynamic load ───────────────────────────────────
 // Decoupled from isGraphEnabled(): importing @ladybugdb/core allocates zero DB,
 // disk, or buffer-pool resources until createGraphStore() is called.
@@ -194,8 +240,15 @@ export function createGraphStore({
   }
 
   const resolvedPath = resolveGraphDbPath(dbPath, sourceEnv)
-  const clampedMb = clampBufferPoolMb(bufferPoolMb ?? sourceEnv?.GRAPH_BUFFER_POOL_MB)
-  const clampedThreads = clampMaxThreads(maxThreads ?? sourceEnv?.GRAPH_MAX_THREADS)
+  const {
+    bufferPoolMb: clampedMb,
+    maxThreads: clampedThreads,
+    syncReadThreads,
+    maxConcurrentReaders,
+  } = resolveGraphConcurrency({
+    bufferPoolMb: bufferPoolMb ?? sourceEnv?.GRAPH_BUFFER_POOL_MB,
+    maxThreads: maxThreads ?? sourceEnv?.GRAPH_MAX_THREADS,
+  })
   const clampedQueryTimeoutMs = clampQueryTimeoutMs(queryTimeoutMs ?? sourceEnv?.GRAPH_QUERY_TIMEOUT_MS)
   const isReadOnly = Boolean(readOnly)
 
@@ -230,8 +283,9 @@ export function createGraphStore({
 
   const readConn = new lbug.Connection(db, clampedThreads)
   readConn.setQueryTimeout(clampedQueryTimeoutMs)
-  // Dedicated uncapped read connection for background graph.sync scans (no HTTP query timeout).
-  const syncReadConn = new lbug.Connection(db, clampedThreads)
+  // Dedicated uncapped read connection for background graph.sync scans (no HTTP query timeout),
+  // initialized lazily on first syncQuery() inside the acquireRead() critical section.
+  let syncReadConn = null
   const writeConn = isReadOnly ? null : new lbug.Connection(db, clampedThreads)
 
   // Bounded per-connection prepared-statement caches (invalidated on applySchema() and close()).
@@ -259,9 +313,6 @@ export function createGraphStore({
     cache.set(cypher, stmt)
     return stmt
   }
-
-  // Cap concurrent readers to prevent buffer-pool exhaustion under bursty HTTP read traffic.
-  const maxConcurrentReaders = clampedMb < 64 ? 1 : 4
 
   // Fair read-write foldLog barrier state
   let activeReaders = 0
@@ -421,6 +472,8 @@ export function createGraphStore({
     dbPath: resolvedPath,
     bufferPoolMb: clampedMb,
     maxThreads: clampedThreads,
+    syncReadThreads,
+    maxConcurrentReaders,
     queryTimeoutMs: clampedQueryTimeoutMs,
     readOnly: isReadOnly,
 
@@ -440,6 +493,9 @@ export function createGraphStore({
     async syncQuery(cypher, params) {
       await acquireRead()
       try {
+        if (!syncReadConn) {
+          syncReadConn = new lbug.Connection(db, syncReadThreads)
+        }
         return await executeRaw(syncReadConn, syncReadStmtCache, cypher, params, true)
       } finally {
         releaseRead()
@@ -514,7 +570,9 @@ export function createGraphStore({
           await readConn.close()
         } finally {
           try {
-            await syncReadConn.close()
+            if (syncReadConn) {
+              await syncReadConn.close()
+            }
           } finally {
             try {
               if (writeConn) {
