@@ -1,0 +1,32 @@
+slug: tako-search
+name: Tako Knowledge & Web Search
+description: Structured web and authoritative knowledge search with verified data cards via Tako MPP.
+url: https://tako.com/api/mpp/v1/search
+protocol: MPP
+http_method: POST
+provider: Tako
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.012
+payment_asset: USDC
+payment_network: Tempo
+category: web-search
+capabilities:
+  - web-search
+  - data-api
+probe_body: "{\"query\":\"bitcoin price\"}"
+input_schema:
+  type: object
+  properties:
+    query:
+      type: string
+  required:
+    - query
+fallback_for:
+  - target: serper-mpp-search
+    capability: web-search
+    priority: 10
+  - target: tavily-search
+    capability: web-search
+    priority: 30

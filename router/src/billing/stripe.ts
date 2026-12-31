@@ -28,7 +28,7 @@ export class BillingError extends Error {
 
 export interface Billing {
   authorize(quotedUsd: number, opts?: { paymentMethod?: string; customer?: string }): Promise<Authorization>;
-  capture(paymentIntentId: string): Promise<{ status: string }>;
+  capture(paymentIntentId: string, opts?: { amountToCaptureUsd?: number }): Promise<{ status: string }>;
   void(paymentIntentId: string): Promise<{ status: string }>;
   retrieve(paymentIntentId: string): Promise<{ status: string; amountCents: number }>;
 }
@@ -78,9 +78,23 @@ export function createBilling(secretKey: string = process.env.STRIPE_SECRET_KEY 
       }
     },
 
-    async capture(paymentIntentId) {
+    async capture(paymentIntentId, opts) {
       try {
-        const intent = await stripe.paymentIntents.capture(paymentIntentId);
+        let params: Stripe.PaymentIntentCaptureParams | undefined;
+        if (
+          opts?.amountToCaptureUsd !== undefined &&
+          Number.isFinite(opts.amountToCaptureUsd) &&
+          opts.amountToCaptureUsd > 0
+        ) {
+          const amountToCaptureCents = Math.max(
+            Math.round(opts.amountToCaptureUsd * 100),
+            MIN_CHARGE_CENTS
+          );
+          params = { amount_to_capture: amountToCaptureCents };
+        }
+        const intent = params
+          ? await stripe.paymentIntents.capture(paymentIntentId, params)
+          : await stripe.paymentIntents.capture(paymentIntentId);
         return { status: intent.status };
       } catch (err) {
         throw toBillingError(err);

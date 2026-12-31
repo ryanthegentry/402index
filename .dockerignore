@@ -1,0 +1,35 @@
+# Secrets and local databases
+.env
+.env.*
+*.db
+*.db-*
+*.lbug
+*.lbug.*
+data/
+
+# Dependencies and VCS / CI / editor metadata
+node_modules/
+.git/
+.github/
+.worktrees/
+.claude/
+.desloppify/
+CLAUDE.local.md
+.DS_Store
+*.log
+coverage/
+
+# Tests, dispatch logs, and local-only operational scripts
+dispatch-logs/
+test/
+test-results/
+playwright-report/
+scripts/cc-dispatch.sh
+scripts/setup-bot-credentials.sh
+
+# Subpackages and non-runtime docs/reports
+router/
+mcp-server/
+packages/
+docs/
+reports/

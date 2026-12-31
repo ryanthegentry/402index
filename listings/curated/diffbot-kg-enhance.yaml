@@ -1,0 +1,36 @@
+slug: diffbot-kg-enhance
+name: Diffbot Knowledge Graph Enhance (MPP)
+description: Enrich person and organization records from Diffbot Knowledge Graph by name, domain, or email over Locus MPP.
+url: https://diffbot-kg.mpp.paywithlocus.com/diffbot-kg/enhance
+protocol: MPP
+http_method: POST
+provider: Diffbot
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+probe_body: "{\"type\":\"Organization\",\"name\":\"Example Inc\",\"url\":\"https://example.com\"}"
+input_schema:
+  type: object
+  properties:
+    type:
+      type: string
+    name:
+      type: string
+    url:
+      type: string
+    email:
+      type: string
+  required:
+    - type
+fallback_for:
+  - target: rox-enrich-company
+    capability: enrichment
+    priority: 40
+  - target: apollo-org-enrichment
+    capability: enrichment
+    priority: 10

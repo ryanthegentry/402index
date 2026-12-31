@@ -3,6 +3,8 @@ import { fetchBtcUsdRate, getCachedBtcUsdRate } from '../services/btc-price.js'
 import { normalizeRawService } from './satring-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { writeChunk } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const SATRING_URL = 'https://satring.com/api/v1/services'
 
@@ -32,15 +34,15 @@ const upsert = () => stmt('upsert', `
   INSERT INTO services (id, name, description, url, protocol, price_sats, price_usd, payment_asset, payment_network, category, provider, source, source_id, hostname)
   VALUES (@id, @name, @description, @url, @protocol, @price_sats, @price_usd, @payment_asset, @payment_network, @category, @provider, 'satring', @source_id, @hostname)
   ON CONFLICT(url, protocol) DO UPDATE SET
-    name = CASE WHEN services.domain_verified = 1 THEN services.name ELSE excluded.name END,
-    description = CASE WHEN services.domain_verified = 1 THEN services.description ELSE excluded.description END,
-    price_sats = excluded.price_sats,
-    price_usd = excluded.price_usd,
-    payment_asset = excluded.payment_asset,
-    payment_network = excluded.payment_network,
-    category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE excluded.category END,
-    provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE excluded.provider END,
-    source_id = excluded.source_id,
+    name = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END,
+    description = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE excluded.description END,
+    price_sats = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_sats ELSE excluded.price_sats END,
+    price_usd = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE excluded.price_usd END,
+    payment_asset = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_asset ELSE excluded.payment_asset END,
+    payment_network = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE excluded.payment_network END,
+    category = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE excluded.category END,
+    provider = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE excluded.provider END,
+    source_id = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.source_id ELSE excluded.source_id END,
     hostname = COALESCE(excluded.hostname, services.hostname),
     updated_at = datetime('now')
     WHERE services.provider_deleted = 0 OR services.provider_deleted IS NULL
@@ -63,17 +65,17 @@ async function fetchPage(page) {
     const retry = await fetch(`${SATRING_URL}?page=${page}&page_size=${PAGE_SIZE}`, { headers: FETCH_HEADERS, signal: AbortSignal.timeout(30_000) })
     if (!retry.ok) {
       console.error(`[satring] Retry failed with ${retry.status} at page ${page}`)
-      return null
+      return { ok: false, httpStatus: retry.status, error: `HTTP ${retry.status}` }
     }
-    return retry.json()
+    return { ok: true, data: await retry.json() }
   }
 
   if (!res.ok) {
     console.error(`[satring] API returned ${res.status} at page ${page}`)
-    return null
+    return { ok: false, httpStatus: res.status, error: `HTTP ${res.status}` }
   }
 
-  return res.json()
+  return { ok: true, data: await res.json() }
 }
 
 export async function pollSatring() {
@@ -89,20 +91,34 @@ export async function pollSatring() {
 
   let page = 1
   let totalPages = null
+  let totalReported = null
   let newCount = 0
   let updatedCount = 0
   let errorCount = 0
+  let pagesFetched = 0
+  let lastHttpStatus = null
+  let lastFetchError = null
+  let stoppedOnFetchFailure = false
 
   while (totalPages === null || page <= totalPages) {
-    const data = await fetchPage(page).catch(err => {
+    const pageResult = await fetchPage(page).catch(err => {
       console.error(`[satring] Fetch error at page ${page}:`, err.message)
-      return null
+      return { ok: false, httpStatus: null, error: err }
     })
 
-    if (!data) break
+    if (!pageResult.ok) {
+      stoppedOnFetchFailure = true
+      lastHttpStatus = pageResult.httpStatus
+      lastFetchError = pageResult.error
+      break
+    }
+
+    pagesFetched++
+    const data = pageResult.data
 
     if (totalPages === null) {
       const total = data.total || 0
+      totalReported = total
       totalPages = Math.ceil(total / PAGE_SIZE)
       console.log(`[satring] Total services: ${total} (${totalPages} pages)`)
     }
@@ -110,7 +126,9 @@ export async function pollSatring() {
     const services = data.services || []
     if (services.length === 0) break
 
-    for (const svc of services) {
+    // One transaction per page (one commit instead of one per row). Per-service errors are
+    // still caught and skipped; see src/util/batch-writes.js.
+    writeChunk(db, services, (svc) => {
       try {
         const rows = normalizeRawService(svc, getCachedBtcUsdRate())
 
@@ -150,7 +168,7 @@ export async function pollSatring() {
           console.error(`[satring] Error normalizing service:`, err.message)
         }
       }
-    }
+    }, { label: 'satring' })
 
     page++
 
@@ -161,6 +179,12 @@ export async function pollSatring() {
   }
 
   const totalSynced = newCount + updatedCount
+  if (pagesFetched === 0 && stoppedOnFetchFailure) {
+    recordAggregatorFailure('satring', { httpStatus: lastHttpStatus, error: lastFetchError || 'Fetch failed' })
+  } else {
+    recordAggregatorSuccess('satring', { apiCount: totalReported, dbCount: totalSynced })
+  }
+
   console.log(`[satring] Synced ${totalSynced} services from Satring (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
   return { new: newCount, updated: updatedCount, errors: errorCount }
 }

@@ -1,0 +1,48 @@
+slug: financial-datasets-prices
+name: Financial Datasets Historical Prices
+description: Historical OHLCV equity price bars across configurable intervals over x402.
+url: https://api.financialdatasets.ai/prices
+protocol: x402
+http_method: GET
+provider: Financial Datasets
+supply_tier: tier1_curated
+resale_tier: commercial_self_serve
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Base
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    ticker:
+      type: string
+    interval:
+      type: string
+    interval_multiplier:
+      type: integer
+    start_date:
+      type: string
+    end_date:
+      type: string
+  required:
+    - ticker
+    - interval
+    - interval_multiplier
+    - start_date
+    - end_date
+  queryParams:
+    ticker: AAPL
+    interval: day
+    interval_multiplier: 1
+    start_date: "2025-01-01"
+    end_date: "2025-01-10"
+fallback_for:
+  - target: massive-aggs
+    capability: finance-pricing
+    priority: 10
+  - target: massive-rsi
+    capability: finance-pricing
+    priority: 10

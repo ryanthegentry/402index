@@ -60,6 +60,21 @@ jobs:
         run: npm test
         working-directory: mcp-server
 
+  cli-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [24, 20]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run CLI tests
+        run: npm test
+        working-directory: packages/cli
+
   router-test:
     runs-on: ubuntu-latest
     strategy:
@@ -151,3 +166,282 @@ jobs:
           name: npm-audit-results
           path: audit-results.json
           retention-days: 30
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and smoke-test root and router Docker images (offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CREATED_FILES=()
+          CREATED_DIRS=()
+          ROOT_CONTAINER="402index-smoke-run"
+          ROUTER_CONTAINER="402index-router-smoke-run"
+
+          cleanup() {
+            docker rm -f "$ROOT_CONTAINER" "$ROUTER_CONTAINER" >/dev/null 2>&1 || true
+            for f in "${CREATED_FILES[@]}"; do
+              rm -f "$f"
+            done
+            for d in "${CREATED_DIRS[@]}"; do
+              rmdir "$d" 2>/dev/null || true
+            done
+          }
+          trap cleanup EXIT
+
+          create_dummy_file() {
+            local path="$1"
+            local dir
+            dir="$(dirname "$path")"
+            if [ ! -d "$dir" ]; then
+              mkdir -p "$dir"
+              CREATED_DIRS+=("$dir")
+            fi
+            if [ ! -e "$path" ]; then
+              printf 'smoke-dummy\n' > "$path"
+              CREATED_FILES+=("$path")
+            fi
+          }
+
+          # Plant dummy secrets/DBs to prove .dockerignore excludes them from build contexts
+          create_dummy_file ".env"
+          create_dummy_file ".env.local"
+          create_dummy_file "data/smoke.db"
+          create_dummy_file "smoke.lbug"
+          create_dummy_file "smoke.lbug.wal"
+          create_dummy_file "scripts/setup-bot-credentials.sh"
+          create_dummy_file "scripts/cc-dispatch.sh"
+          create_dummy_file "router/.env"
+          create_dummy_file "router/data/smoke.db"
+
+          docker build -t 402index-smoke .
+          docker build -t 402index-router-smoke ./router
+
+          # 1. Verify root image binaries, certs, native addons, user/env/cwd, and exclusions
+          docker run --rm --network none -e DB_PATH=:memory: -e GRAPH_ENABLED=true 402index-smoke node -e "
+            const assert = require('node:assert/strict');
+            const fs = require('node:fs');
+            const { execFileSync } = require('node:child_process');
+
+            assert.equal(process.getuid(), 0, 'UID must be 0 (root)');
+            assert.equal(process.env.NODE_ENV, 'production', 'NODE_ENV must be production');
+            assert.equal(process.cwd(), '/app', 'cwd must be /app');
+
+            const resticOut = execFileSync('restic', ['version'], { encoding: 'utf8' }).trim();
+            const m = resticOut.match(/restic\s+(\d+)\.(\d+)\.(\d+)/);
+            assert.ok(m, 'Unexpected restic version output: ' + resticOut);
+            const major = Number(m[1]);
+            const minor = Number(m[2]);
+            assert.ok(major > 0 || minor >= 17, 'restic must be >= 0.17.0, got ' + resticOut);
+
+            const caStat = fs.statSync('/etc/ssl/certs/ca-certificates.crt');
+            assert.ok(caStat.size > 0, '/etc/ssl/certs/ca-certificates.crt must be non-empty');
+
+            assert.ok(fs.existsSync('/app/scripts/ops/snapshot.cjs'), 'snapshot.cjs must exist');
+
+            for (const tool of ['python3', 'make', 'g++']) {
+              let found = false;
+              try {
+                execFileSync('which', [tool], { stdio: 'ignore' });
+                found = true;
+              } catch {}
+              assert.equal(found, false, 'Build tool must not be in runtime image: ' + tool);
+            }
+
+            const forbidden = [
+              '.env', '.env.local', 'data', '.git', 'test', 'router',
+              'mcp-server', 'packages', 'docs',
+              'scripts/setup-bot-credentials.sh', 'scripts/cc-dispatch.sh'
+            ];
+            for (const rel of forbidden) {
+              assert.equal(fs.existsSync('/app/' + rel), false, 'Forbidden path present in root image: ' + rel);
+            }
+            const dbFiles = fs.readdirSync('/app').filter((f) => f.endsWith('.db'));
+            assert.deepEqual(dbFiles, [], 'No *.db files may exist in /app');
+            const lbugFiles = fs.readdirSync('/app').filter((f) => f.endsWith('.lbug') || f.includes('.lbug.'));
+            assert.deepEqual(lbugFiles, [], 'No *.lbug* files may exist in /app');
+
+            (async () => {
+              const mod = await import('./src/db.js');
+              assert.equal(mod.SQLITE_VEC_AVAILABLE, true, 'SQLITE_VEC_AVAILABLE must be true');
+              assert.equal(mod.ensureVecIndex(), true, 'ensureVecIndex() must return true');
+
+              const lbCoreMod = await import('@ladybugdb/core');
+              const lbCore = lbCoreMod?.Database ? lbCoreMod : lbCoreMod?.default;
+              assert.equal(lbCore.VERSION, '0.24.1', '@ladybugdb/core VERSION must be 0.24.1');
+              assert.equal(lbCore.STORAGE_VERSION, 55, '@ladybugdb/core STORAGE_VERSION must be 55');
+
+              const graphMod = await import('./src/graph/ladybug.js');
+              assert.equal(graphMod.LADYBUG_AVAILABLE, true, 'LADYBUG_AVAILABLE must be true');
+              const store = graphMod.createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 });
+              assert.ok(store, 'createGraphStore must return a store');
+              try {
+                await store.applySchema();
+                await store.withWriteBarrier(async (tx) => {
+                  await tx.exec('CREATE (:Rail {name: \$name})', { name: 'smoke-rail' });
+                });
+                await store.foldLog();
+                const rows = await store.query('MATCH (r:Rail) RETURN r.name AS name');
+                assert.deepEqual(rows, [{ name: 'smoke-rail' }]);
+              } finally {
+                await store.close();
+              }
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          "
+
+          # 1b. Verify reverse native load order (@ladybugdb/core + ladybug.js BEFORE src/db.js) for Linux RTLD_GLOBAL coexistence
+          docker run --rm --network none -e DB_PATH=:memory: -e GRAPH_ENABLED=true 402index-smoke node -e "
+            const assert = require('node:assert/strict');
+            (async () => {
+              const lbCoreMod = await import('@ladybugdb/core');
+              const lbCore = lbCoreMod?.Database ? lbCoreMod : lbCoreMod?.default;
+              assert.equal(lbCore.VERSION, '0.24.1', '@ladybugdb/core VERSION must be 0.24.1');
+              assert.equal(lbCore.STORAGE_VERSION, 55, '@ladybugdb/core STORAGE_VERSION must be 55');
+
+              const graphMod = await import('./src/graph/ladybug.js');
+              assert.equal(graphMod.LADYBUG_AVAILABLE, true, 'LADYBUG_AVAILABLE must be true');
+              const store = graphMod.createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 });
+              assert.ok(store, 'createGraphStore must return a store');
+              try {
+                await store.applySchema();
+                await store.withWriteBarrier(async (tx) => {
+                  await tx.exec('CREATE (:Rail {name: \$name})', { name: 'reverse-order-rail' });
+                });
+                await store.foldLog();
+                const rows = await store.query('MATCH (r:Rail) RETURN r.name AS name');
+                assert.deepEqual(rows, [{ name: 'reverse-order-rail' }]);
+              } finally {
+                await store.close();
+              }
+
+              const dbMod = await import('./src/db.js');
+              assert.equal(dbMod.SQLITE_VEC_AVAILABLE, true, 'SQLITE_VEC_AVAILABLE must be true');
+              assert.equal(dbMod.ensureVecIndex(), true, 'ensureVecIndex() must return true');
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          "
+
+          # 2. Boot root image via default CMD (--network none) and probe endpoints + SIGTERM
+          docker run -d --name "$ROOT_CONTAINER" --network none \
+            -e DB_PATH=:memory: \
+            -e HEALTH_CACHE_TTL_MS=0 \
+            -e PORT=3499 \
+            402index-smoke
+
+          docker exec "$ROOT_CONTAINER" node -e "
+            const assert = require('node:assert/strict');
+            (async () => {
+              let healthRes;
+              for (let i = 0; i < 30; i++) {
+                try {
+                  healthRes = await fetch('http://127.0.0.1:3499/api/v1/health');
+                  if (healthRes.ok) break;
+                } catch {}
+                await new Promise((r) => setTimeout(r, 500));
+              }
+              assert.ok(healthRes && healthRes.status === 200, 'GET /api/v1/health must return 200');
+              const health = await healthRes.json();
+              assert.equal(health.status, 'ok', 'health.status must be ok');
+              assert.equal(health.vec_available, true, 'health.vec_available must be true');
+              assert.ok(health.total_endpoints > 0, 'health.total_endpoints must be > 0');
+
+              const skillRes = await fetch('http://127.0.0.1:3499/SKILL.md');
+              assert.equal(skillRes.status, 200, 'GET /SKILL.md must return 200');
+              assert.ok((await skillRes.text()).length > 0, '/SKILL.md must be non-empty');
+
+              const ogRes = await fetch('http://127.0.0.1:3499/og-image.png');
+              assert.equal(ogRes.status, 200, 'GET /og-image.png must return 200');
+              assert.ok((await ogRes.arrayBuffer()).byteLength > 0, '/og-image.png must be non-empty');
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          "
+
+          docker stop -t 10 "$ROOT_CONTAINER"
+          ROOT_EXIT="$(docker inspect --format='{{.State.ExitCode}}' "$ROOT_CONTAINER")"
+          if [ "$ROOT_EXIT" != "0" ]; then
+            echo "Expected root container to exit 0 on SIGTERM, got $ROOT_EXIT"
+            docker logs "$ROOT_CONTAINER" || true
+            exit 1
+          fi
+          docker rm -f "$ROOT_CONTAINER" >/dev/null
+
+          # 3. Verify router image binaries, certs, user/env/cwd, and exclusions
+          docker run --rm --network none 402index-router-smoke node -e "
+            const assert = require('node:assert/strict');
+            const fs = require('node:fs');
+            const { execFileSync } = require('node:child_process');
+
+            assert.equal(process.getuid(), 0, 'UID must be 0 (root)');
+            assert.equal(process.env.NODE_ENV, 'production', 'NODE_ENV must be production');
+            assert.equal(process.cwd(), '/app', 'cwd must be /app');
+
+            const resticOut = execFileSync('restic', ['version'], { encoding: 'utf8' }).trim();
+            const m = resticOut.match(/restic\s+(\d+)\.(\d+)\.(\d+)/);
+            assert.ok(m, 'Unexpected restic version output: ' + resticOut);
+            const major = Number(m[1]);
+            const minor = Number(m[2]);
+            assert.ok(major > 0 || minor >= 17, 'restic must be >= 0.17.0, got ' + resticOut);
+
+            const caStat = fs.statSync('/etc/ssl/certs/ca-certificates.crt');
+            assert.ok(caStat.size > 0, '/etc/ssl/certs/ca-certificates.crt must be non-empty');
+
+            for (const tool of ['python3', 'make', 'g++']) {
+              let found = false;
+              try {
+                execFileSync('which', [tool], { stdio: 'ignore' });
+                found = true;
+              } catch {}
+              assert.equal(found, false, 'Build tool must not be in router runtime image: ' + tool);
+            }
+
+            const forbidden = ['.env', 'data', 'test', 'demo', 'src', 'tsconfig.json'];
+            for (const rel of forbidden) {
+              assert.equal(fs.existsSync('/app/' + rel), false, 'Forbidden path present in router image: ' + rel);
+            }
+            const dbFiles = fs.readdirSync('/app').filter((f) => f.endsWith('.db'));
+            assert.deepEqual(dbFiles, [], 'No *.db files may exist in router /app');
+          "
+
+          # 4. Boot router image via default CMD (--network none) and verify /health + router.db
+          docker run -d --name "$ROUTER_CONTAINER" --network none \
+            -e ROUTER_STATE_KEY=abababababababababababababababababababababababababababababababab \
+            -e ROUTER_DATA_DIR=/tmp/router-smoke \
+            -e ROUTER_BIND_HOST=127.0.0.1 \
+            -e SETTLEMENT_ADAPTER=mock \
+            -e PORT=4499 \
+            402index-router-smoke
+
+          docker exec "$ROUTER_CONTAINER" node -e "
+            const assert = require('node:assert/strict');
+            const fs = require('node:fs');
+            (async () => {
+              let healthRes;
+              for (let i = 0; i < 30; i++) {
+                try {
+                  healthRes = await fetch('http://127.0.0.1:4499/health');
+                  if (healthRes.ok) break;
+                } catch {}
+                await new Promise((r) => setTimeout(r, 500));
+              }
+              assert.ok(healthRes && healthRes.status === 200, 'GET /health must return 200');
+              const health = await healthRes.json();
+              assert.equal(health.status, 'ok', 'router health.status must be ok');
+              assert.ok(fs.statSync('/tmp/router-smoke/router.db').size > 0, 'router.db must be created and non-empty');
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          "
+
+          docker rm -f "$ROUTER_CONTAINER" >/dev/null

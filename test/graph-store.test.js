@@ -1,0 +1,727 @@
+import { describe, it, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import {
+  LADYBUG_AVAILABLE,
+  LADYBUG_VERSION,
+  LADYBUG_STORAGE_VERSION,
+  isGraphEnabled,
+  resolveGraphDbPath,
+  clampBufferPoolMb,
+  clampMaxThreads,
+  clampQueryTimeoutMs,
+  createGraphStore,
+  rebuildGraphStore,
+} from '../src/graph/ladybug.js'
+import {
+  GRAPH_NODE_TABLES,
+  GRAPH_REL_TABLES,
+  GRAPH_SCHEMA_STATEMENTS,
+  applyGraphSchema,
+} from '../src/graph/schema.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const ROOT = join(__dirname, '..')
+
+function parseIgnoreEntries(relPath) {
+  const content = readFileSync(join(ROOT, relPath), 'utf8')
+  return new Set(
+    content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith('#'))
+  )
+}
+
+function assertLadybugOrSkip(t) {
+  if (!LADYBUG_AVAILABLE) {
+    if (process.env.CI === 'true') {
+      assert.fail('LADYBUG_AVAILABLE must be true when CI=true')
+    }
+    t.skip('@ladybugdb/core native addon not available in this local environment')
+    return false
+  }
+  return true
+}
+
+function makeTempDir(prefix = '402index-graph-test-') {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+describe('graph store packaging and ignore rules (#455)', () => {
+  it('pins @ladybugdb/core@0.24.1 and preserves linux-x64 optional subpackage in package-lock.json', () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+    assert.equal(pkg.optionalDependencies?.['@ladybugdb/core'], '0.24.1')
+
+    const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8'))
+    const coreEntry = lock.packages?.['node_modules/@ladybugdb/core']
+    assert.ok(coreEntry, 'package-lock.json must contain node_modules/@ladybugdb/core')
+    assert.equal(coreEntry.version, '0.24.1')
+    assert.equal(coreEntry.optional, true)
+
+    const linuxX64 = lock.packages?.['node_modules/@ladybugdb/core-linux-x64']
+    assert.ok(linuxX64, 'package-lock.json must preserve node_modules/@ladybugdb/core-linux-x64')
+    assert.equal(linuxX64.version, '0.24.1')
+    assert.deepEqual(linuxX64.os, ['linux'])
+    assert.deepEqual(linuxX64.cpu, ['x64'])
+  })
+
+  it('.gitignore and .dockerignore both exclude *.lbug and *.lbug.*', () => {
+    for (const file of ['.gitignore', '.dockerignore']) {
+      const entries = parseIgnoreEntries(file)
+      assert.ok(entries.has('*.lbug'), `${file} must exclude *.lbug`)
+      assert.ok(entries.has('*.lbug.*'), `${file} must exclude *.lbug.*`)
+    }
+  })
+
+  it('src/graph/ladybug.js and src/graph/schema.js do not import src/db.js or install exit handlers', () => {
+    for (const rel of ['src/graph/ladybug.js', 'src/graph/schema.js']) {
+      const src = readFileSync(join(ROOT, rel), 'utf8')
+      assert.doesNotMatch(src, /from\s+['"][^'"]*db\.js['"]/, `${rel} must not import src/db.js`)
+      assert.doesNotMatch(src, /process\.on\(\s*['"]SIG(TERM|INT)['"]/, `${rel} must not register SIGTERM/SIGINT handlers`)
+    }
+  })
+})
+
+describe('graph store unit helpers', () => {
+  it('clampBufferPoolMb defaults invalid values to 512 and clamps finite numbers to [32, 1024]', () => {
+    assert.equal(clampBufferPoolMb(undefined), 512)
+    assert.equal(clampBufferPoolMb(null), 512)
+    assert.equal(clampBufferPoolMb(''), 512)
+    assert.equal(clampBufferPoolMb('   '), 512)
+    assert.equal(clampBufferPoolMb('abc'), 512)
+    assert.equal(clampBufferPoolMb(NaN), 512)
+    assert.equal(clampBufferPoolMb(Infinity), 512)
+    assert.equal(clampBufferPoolMb(-Infinity), 512)
+    assert.equal(clampBufferPoolMb(-5), 32)
+    assert.equal(clampBufferPoolMb(0), 32)
+    assert.equal(clampBufferPoolMb(16), 32)
+    assert.equal(clampBufferPoolMb(32.9), 32)
+    assert.equal(clampBufferPoolMb('64.7'), 64)
+    assert.equal(clampBufferPoolMb(512), 512)
+    assert.equal(clampBufferPoolMb(1024), 1024)
+    assert.equal(clampBufferPoolMb(2048), 1024)
+  })
+
+  it('isGraphEnabled requires explicit opt-in GRAPH_ENABLED=true (case-insensitive, trimmed)', () => {
+    assert.equal(isGraphEnabled({}), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: undefined }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '1' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'yes' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'false' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'FALSE' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '  False  ' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '0' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: ' 0 ' }), false)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'true' }), true)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: 'TRUE' }), true)
+    assert.equal(isGraphEnabled({ GRAPH_ENABLED: '  True  ' }), true)
+  })
+
+  it('clampMaxThreads clamps to [1, 8] and clampQueryTimeoutMs clamps to [500, 60000]', () => {
+    const defThreads = clampMaxThreads(undefined)
+    assert.ok(defThreads >= 1 && defThreads <= 4)
+    assert.equal(clampMaxThreads(''), defThreads)
+    assert.equal(clampMaxThreads('abc'), defThreads)
+    assert.equal(clampMaxThreads(0), 1)
+    assert.equal(clampMaxThreads(-3), 1)
+    assert.equal(clampMaxThreads(3.9), 3)
+    assert.equal(clampMaxThreads(64), 8)
+
+    assert.equal(clampQueryTimeoutMs(undefined), 10000)
+    assert.equal(clampQueryTimeoutMs(''), 10000)
+    assert.equal(clampQueryTimeoutMs('abc'), 10000)
+    assert.equal(clampQueryTimeoutMs(100), 500)
+    assert.equal(clampQueryTimeoutMs(2500.7), 2500)
+    assert.equal(clampQueryTimeoutMs(120000), 60000)
+  })
+
+  it('resolveGraphDbPath handles memory URIs, blank overrides, and DB_PATH siblings', () => {
+    assert.equal(resolveGraphDbPath(undefined, { DB_PATH: ':memory:' }), ':memory:')
+    assert.equal(resolveGraphDbPath(undefined, { DB_PATH: 'file::memory:?cache=shared' }), ':memory:')
+    assert.equal(resolveGraphDbPath(undefined, { DB_PATH: 'FILE::MEMORY:' }), ':memory:')
+    assert.equal(resolveGraphDbPath(undefined, { GRAPH_DB_PATH: '', DB_PATH: ':memory:' }), ':memory:')
+    assert.equal(resolveGraphDbPath('   ', { GRAPH_DB_PATH: '   ', DB_PATH: '/data/402index.db' }), '/data/graph.lbug')
+    assert.equal(resolveGraphDbPath(undefined, { DB_PATH: '/data/402index.db' }), '/data/graph.lbug')
+    assert.equal(resolveGraphDbPath(undefined, { GRAPH_DB_PATH: '/custom/my.lbug', DB_PATH: '/data/402index.db' }), '/custom/my.lbug')
+    assert.equal(resolveGraphDbPath('/explicit/path.lbug', { GRAPH_DB_PATH: '/custom/my.lbug' }), '/explicit/path.lbug')
+    assert.equal(resolveGraphDbPath('file::memory:?cache=shared', {}), ':memory:')
+    assert.equal(resolveGraphDbPath(undefined, {}), join(ROOT, 'data', 'graph.lbug'))
+  })
+
+  it('exports 12 individual DDL statements: 6 node tables followed by 6 rel tables', () => {
+    assert.equal(GRAPH_NODE_TABLES.length, 6)
+    assert.equal(GRAPH_REL_TABLES.length, 6)
+    assert.equal(GRAPH_SCHEMA_STATEMENTS.length, 12)
+    for (let i = 0; i < 6; i++) {
+      assert.match(GRAPH_SCHEMA_STATEMENTS[i], /^CREATE NODE TABLE IF NOT EXISTS\s+/i)
+    }
+    for (let i = 6; i < 12; i++) {
+      assert.match(GRAPH_SCHEMA_STATEMENTS[i], /^CREATE REL TABLE IF NOT EXISTS\s+/i)
+    }
+    for (const stmt of GRAPH_SCHEMA_STATEMENTS) {
+      assert.doesNotMatch(stmt, /FLOAT\s*\[\s*1536\s*\]/i, 'Schema must not include 1536-dim embedding columns')
+      assert.doesNotMatch(stmt, /\bembedding\b/i, 'Schema must not include embedding columns')
+    }
+  })
+})
+
+describe('LadybugDB :memory: schema, CRUD, traversal, and parameter binding', () => {
+  it('respects injected env in createGraphStore and rebuildGraphStore (#465)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    assert.equal(createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env: {} }), null)
+    assert.equal(createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env: { GRAPH_ENABLED: 'false' } }), null)
+    assert.equal(await rebuildGraphStore(':memory:', { bufferPoolMb: 32, env: {} }), null)
+
+    const store = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 32,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '2', GRAPH_QUERY_TIMEOUT_MS: '5000' },
+    })
+    assert.ok(store, 'Expected store when injected env has GRAPH_ENABLED=true')
+    assert.equal(store.maxThreads, 2)
+    assert.equal(store.queryTimeoutMs, 5000)
+    await store.close()
+
+    const rebuilt = await rebuildGraphStore(':memory:', {
+      bufferPoolMb: 32,
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    assert.ok(rebuilt, 'Expected rebuilt store when injected env has GRAPH_ENABLED=true')
+    await rebuilt.close()
+  })
+
+  it('readConn sees writeConn commits/checkpoints, caches prepared statements across writes, invalidates on DDL/close, and supports 16 concurrent reads (#465)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 32,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '2', GRAPH_QUERY_TIMEOUT_MS: '10000' },
+    })
+    assert.ok(store)
+    try {
+      await store.applySchema()
+
+      // Repeated parameterized writes exercise writeConn prepared-statement cache
+      await store.withWriteBarrier(async (tx) => {
+        for (let i = 0; i < 16; i++) {
+          await tx.exec('MERGE (r:Rail {name: $name})', { name: `rail-${i}` })
+        }
+      })
+
+      // readConn must see writeConn writes immediately after barrier
+      const allRows = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+      assert.equal(allRows.length, 16)
+
+      // 16 concurrent Promise.all reads using parameterized query on readConn
+      const concurrent = await Promise.all(
+        Array.from({ length: 16 }, (_, i) =>
+          store.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: `rail-${i}` })
+        )
+      )
+      for (let i = 0; i < 16; i++) {
+        assert.deepEqual(concurrent[i], [{ name: `rail-${i}` }])
+      }
+
+      // Invalidating prepared-statement caches on applySchema() must keep subsequent parameterized queries working
+      await store.applySchema()
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec('MERGE (r:Rail {name: $name})', { name: 'rail-post-ddl' })
+      })
+      const postDdl = await store.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'rail-post-ddl' })
+      assert.deepEqual(postDdl, [{ name: 'rail-post-ddl' }])
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('throws on corrupt .wal file replay (throwOnWalReplayFailure = true) (#465)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-corrupt-wal-')
+    try {
+      const dbPath = join(dir, 'graph.lbug')
+      const initial = createGraphStore({ dbPath, bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } })
+      await initial.applySchema()
+      await initial.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'before-wal-corrupt' })
+      })
+      await initial.close()
+
+      writeFileSync(`${dbPath}.wal`, Buffer.from('corrupt-wal-payload-that-fails-checksum-verification'))
+
+      const reopened = createGraphStore({ dbPath, bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } })
+      try {
+        await assert.rejects(
+          () => reopened.query('MATCH (r:Rail) RETURN r.name AS name'),
+          /wal|checksum|corrupt|storage exception/i
+        )
+      } finally {
+        await reopened.close().catch(() => {})
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes VERSION and STORAGE_VERSION when available', (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    assert.equal(LADYBUG_VERSION, '0.24.1')
+    assert.equal(typeof LADYBUG_STORAGE_VERSION, 'number')
+    assert.ok(LADYBUG_STORAGE_VERSION > 0)
+  })
+
+  it('rejects readOnly: true on :memory: stores', (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    assert.throws(
+      () => createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, readOnly: true }),
+      /readOnly/i
+    )
+  })
+
+  it('applies schema idempotently, has no embedding column, and supports full 6-node/6-edge CRUD + parameterized traversal', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 })
+    assert.ok(store, 'Expected store instance')
+    try {
+      // Idempotent double apply
+      await store.applySchema()
+      await store.applySchema()
+
+      // Verify Endpoint table columns have no embedding column
+      const cols = await store.query("CALL table_info('Endpoint') RETURN name, type")
+      const colNames = cols.map((r) => r.name)
+      assert.ok(colNames.includes('id'))
+      assert.ok(colNames.includes('supply_tier'))
+      assert.ok(colNames.includes('authority_score'))
+      assert.ok(!colNames.includes('embedding'), 'Endpoint must not contain an embedding column')
+
+      // Insert all 6 node types and 6 relationship types using native parameterized queries
+      const injectionName = "Evil'; MATCH (n) DETACH DELETE n; //"
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec(
+          'CREATE (:Provider {name: $name, domain: $domain, verified: $verified})',
+          { name: injectionName, domain: 'example.com', verified: true }
+        )
+        await tx.exec(
+          'CREATE (:Capability {slug: $slug, label: $label})',
+          { slug: 'btc-price', label: 'Bitcoin Price' }
+        )
+        await tx.exec(
+          `CREATE (:Endpoint {
+            id: $id, name: $name, description: $description, url: $url,
+            protocol: $protocol, hostname: $hostname, category: $category,
+            health_status: $health_status, price_usd: $price_usd, price_sats: $price_sats,
+            featured: $featured, domain_verified: $domain_verified,
+            is_template: $is_template, is_demo: $is_demo,
+            supply_tier: $supply_tier, authority_score: $authority_score,
+            host_fanout_score: $host_fanout_score, updated_at: $updated_at
+          })`,
+          {
+            id: 'ep-1',
+            name: 'Primary Price API',
+            description: 'Live BTC price',
+            url: 'https://api.example.com/v1/price',
+            protocol: 'L402',
+            hostname: 'api.example.com',
+            category: 'finance',
+            health_status: 'healthy',
+            price_usd: 0.01,
+            price_sats: 10,
+            featured: true,
+            domain_verified: true,
+            is_template: false,
+            is_demo: false,
+            supply_tier: 'verified',
+            authority_score: 0.95,
+            host_fanout_score: 1.0,
+            updated_at: '2026-01-01T00:00:00Z',
+          }
+        )
+        await tx.exec(
+          `CREATE (:Endpoint {
+            id: $id, name: $name, description: $description, url: $url,
+            protocol: $protocol, hostname: $hostname, category: $category,
+            health_status: $health_status, price_usd: $price_usd, price_sats: $price_sats,
+            featured: $featured, domain_verified: $domain_verified,
+            is_template: $is_template, is_demo: $is_demo,
+            supply_tier: $supply_tier, authority_score: $authority_score,
+            host_fanout_score: $host_fanout_score, updated_at: $updated_at
+          })`,
+          {
+            id: 'ep-2',
+            name: 'Fallback Price API',
+            description: 'Backup BTC price',
+            url: 'https://backup.example.com/v1/price',
+            protocol: 'x402',
+            hostname: 'backup.example.com',
+            category: 'finance',
+            health_status: 'healthy',
+            price_usd: 0.02,
+            price_sats: 20,
+            featured: false,
+            domain_verified: true,
+            is_template: false,
+            is_demo: false,
+            supply_tier: 'standard',
+            authority_score: 0.8,
+            host_fanout_score: 1.0,
+            updated_at: '2026-01-01T00:00:00Z',
+          }
+        )
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'lightning' })
+        await tx.exec(
+          'CREATE (:Host {hostname: $hostname, endpoint_count: $count, template_ratio: $ratio, fanout_score: $fanout, quarantined: $q})',
+          { hostname: 'api.example.com', count: 1, ratio: 0.0, fanout: 1.0, q: false }
+        )
+        await tx.exec(
+          `CREATE (:Outcome {
+            id: $id, service_id: $service_id, rail: $rail, network: $network,
+            route: $route, delivered: $delivered, latency_ms: $latency_ms,
+            settled_sats: $settled_sats, charged_usd: $charged_usd,
+            loss_sats: $loss_sats, failure_reason: $failure_reason, resolved_at: $resolved_at
+          })`,
+          {
+            id: 101,
+            service_id: 'ep-1',
+            rail: 'lightning',
+            network: 'mainnet',
+            route: 'direct',
+            delivered: true,
+            latency_ms: 120,
+            settled_sats: 10,
+            charged_usd: 0.01,
+            loss_sats: 0,
+            failure_reason: '',
+            resolved_at: '2026-01-01T00:01:00Z',
+          }
+        )
+
+        // All 6 relationship tables
+        await tx.exec(
+          'MATCH (p:Provider {name: $pname}), (e:Endpoint {id: $eid}) CREATE (p)-[:OPERATES]->(e)',
+          { pname: injectionName, eid: 'ep-1' }
+        )
+        await tx.exec(
+          'MATCH (e:Endpoint {id: $eid}), (c:Capability {slug: $slug}) CREATE (e)-[:IMPLEMENTS {confidence: $conf, source: $src}]->(c)',
+          { eid: 'ep-1', slug: 'btc-price', conf: 0.99, src: 'curated' }
+        )
+        await tx.exec(
+          'MATCH (e:Endpoint {id: $eid}), (r:Rail {name: $rname}) CREATE (e)-[:ACCEPTS {network: $net, asset: $asset, price_usd: $usd, price_sats: $sats}]->(r)',
+          { eid: 'ep-1', rname: 'lightning', net: 'mainnet', asset: 'BTC', usd: 0.01, sats: 10 }
+        )
+        await tx.exec(
+          'MATCH (e2:Endpoint {id: $fromId}), (e1:Endpoint {id: $toId}) CREATE (e2)-[:FALLBACK_FOR {capability: $cap, priority: $prio, source: $src}]->(e1)',
+          { fromId: 'ep-2', toId: 'ep-1', cap: 'btc-price', prio: 1, src: 'router' }
+        )
+        await tx.exec(
+          'MATCH (e:Endpoint {id: $eid}), (h:Host {hostname: $host}) CREATE (e)-[:HOSTED_ON]->(h)',
+          { eid: 'ep-1', host: 'api.example.com' }
+        )
+        await tx.exec(
+          'MATCH (e:Endpoint {id: $eid}), (o:Outcome {id: $oid}) CREATE (e)-[:PROVEN_BY]->(o)',
+          { eid: 'ep-1', oid: 101 }
+        )
+      })
+
+      // Traverse across all 6 relationships with parameterized lookup
+      const rows = await store.query(
+        `MATCH (p:Provider {name: $pname})-[:OPERATES]->(e:Endpoint)-[imp:IMPLEMENTS]->(c:Capability),
+               (e)-[acc:ACCEPTS]->(r:Rail),
+               (fb:Endpoint)-[frel:FALLBACK_FOR]->(e),
+               (e)-[:HOSTED_ON]->(h:Host),
+               (e)-[:PROVEN_BY]->(o:Outcome)
+         RETURN p.name AS provider, e.id AS endpoint, c.slug AS cap, imp.confidence AS conf,
+                r.name AS rail, acc.price_sats AS sats, fb.id AS fallback_id, frel.priority AS prio,
+                h.hostname AS host, o.delivered AS delivered`,
+        { pname: injectionName }
+      )
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].provider, injectionName)
+      assert.equal(rows[0].endpoint, 'ep-1')
+      assert.equal(rows[0].cap, 'btc-price')
+      assert.equal(rows[0].conf, 0.99)
+      assert.equal(rows[0].rail, 'lightning')
+      assert.equal(rows[0].sats, 10)
+      assert.equal(rows[0].fallback_id, 'ep-2')
+      assert.equal(rows[0].prio, 1)
+      assert.equal(rows[0].host, 'api.example.com')
+      assert.equal(rows[0].delivered, true)
+    } finally {
+      await store.close()
+    }
+  })
+})
+
+describe('foldLog full read-write barrier semantics', () => {
+  it('supports tx.query() inside withWriteBarrier without deadlock', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 })
+    try {
+      await store.applySchema()
+      const count = await store.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'lightning' })
+        const rows = await tx.query('MATCH (r:Rail) RETURN count(r) AS cnt')
+        return rows[0].cnt
+      })
+      assert.equal(count, 1)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('rolls back failed transactional DML batches, skips CHECKPOINT, and does not poison the barrier', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 })
+    try {
+      await store.applySchema()
+      await assert.rejects(
+        () => store.withWriteBarrier(async (tx) => {
+          await tx.exec('CREATE (:Rail {name: $name})', { name: 'should-rollback' })
+          throw new Error('synthetic batch failure')
+        }),
+        /synthetic batch failure/
+      )
+
+      // Rolled back row must not exist
+      const afterRollback = await store.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(afterRollback, [])
+
+      // Barrier must still be usable for subsequent writes and reads
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'after-recovery' })
+      })
+      const afterRecovery = await store.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(afterRecovery, [{ name: 'after-recovery' }])
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('drains active readers before writer starts and blocks new readers while writer is queued/active', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 })
+    try {
+      await store.applySchema()
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'initial' })
+      })
+
+      const events = []
+      // Fire a read, immediately enqueue a write, and immediately enqueue a second read
+      const r1 = store.query('MATCH (r:Rail) RETURN r.name AS name').then((rows) => {
+        events.push('r1-done')
+        return rows
+      })
+      const w1 = store.withWriteBarrier(async (tx) => {
+        events.push('w1-start')
+        await new Promise((r) => setTimeout(r, 25))
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'added' })
+        events.push('w1-end')
+      })
+      const r2 = store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name').then((rows) => {
+        events.push('r2-done')
+        return rows
+      })
+
+      const [rows1, , rows2] = await Promise.all([r1, w1, r2])
+      assert.deepEqual(rows1, [{ name: 'initial' }])
+      assert.deepEqual(rows2, [{ name: 'added' }, { name: 'initial' }])
+      assert.ok(events.indexOf('r1-done') < events.indexOf('w1-start'), `Expected r1 to drain before w1: ${events}`)
+      assert.ok(events.indexOf('w1-end') < events.indexOf('r2-done'), `Expected w1 to finish before r2: ${events}`)
+    } finally {
+      await store.close()
+    }
+  })
+
+  it('close() is idempotent and fails fast on subsequent writes, reads, and foldLog()', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32 })
+    await store.applySchema()
+    await store.foldLog()
+    await store.close()
+    await store.close() // idempotent
+
+    await assert.rejects(() => store.query('MATCH (r:Rail) RETURN r'), /closed/i)
+    await assert.rejects(() => store.withWriteBarrier(async () => {}), /closed/i)
+    await assert.rejects(() => store.foldLog(), /closed/i)
+  })
+})
+
+describe('on-disk persistence, readOnly reopen, and rebuildGraphStore safety', () => {
+  const tempDirs = []
+  after(() => {
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists writes across close() and readOnly: true reopen, and rejects writes/foldLog on readOnly store', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir()
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'nested', 'graph.lbug')
+
+    const rwStore = createGraphStore({ dbPath, bufferPoolMb: 32, readOnly: false })
+    try {
+      await rwStore.applySchema()
+      await rwStore.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'persisted-rail' })
+      })
+      await rwStore.foldLog()
+    } finally {
+      await rwStore.close()
+    }
+
+    const roStore = createGraphStore({ dbPath, bufferPoolMb: 32, readOnly: true })
+    try {
+      const rows = await roStore.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [{ name: 'persisted-rail' }])
+
+      await assert.rejects(() => roStore.withWriteBarrier(async () => {}), /read.?only/i)
+      await assert.rejects(() => roStore.foldLog(), /read.?only/i)
+    } finally {
+      await roStore.close()
+    }
+  })
+
+  it('rebuildGraphStore closes active handles, deletes primary + sidecars, and returns a clean schema-applied store', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir()
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'graph.lbug')
+
+    const initial = createGraphStore({ dbPath, bufferPoolMb: 32 })
+    await initial.applySchema()
+    await initial.withWriteBarrier(async (tx) => {
+      await tx.exec('CREATE (:Rail {name: $name})', { name: 'stale-rail' })
+    })
+
+    // Plant synthetic sidecar files to confirm rebuildGraphStore removes all of them
+    const sidecars = ['.wal', '.shadow', '.tmp', '.lock'].map((s) => `${dbPath}${s}`)
+    for (const sc of sidecars) {
+      if (!existsSync(sc)) writeFileSync(sc, 'stale-sidecar')
+    }
+
+    const rebuilt = await rebuildGraphStore(dbPath, { bufferPoolMb: 32 })
+    try {
+      assert.ok(rebuilt, 'rebuildGraphStore must return a fresh store')
+      // Active handle was closed
+      await assert.rejects(() => initial.query('MATCH (r:Rail) RETURN r'), /closed/i)
+      // Stale data is gone and schema is applied
+      const rows = await rebuilt.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [])
+      // Sidecars planted earlier (.shadow, .tmp) must be gone
+      assert.equal(existsSync(`${dbPath}.shadow`), false)
+      assert.equal(existsSync(`${dbPath}.tmp`), false)
+    } finally {
+      await rebuilt.close()
+    }
+  })
+
+  it('rebuildGraphStore works for :memory: without touching disk and rejects readOnly: true', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    await assert.rejects(
+      () => rebuildGraphStore(':memory:', { bufferPoolMb: 32, readOnly: true }),
+      /readOnly/i
+    )
+    const mem = await rebuildGraphStore(':memory:', { bufferPoolMb: 32 })
+    try {
+      assert.ok(mem)
+      const rows = await mem.query('MATCH (r:Rail) RETURN r')
+      assert.deepEqual(rows, [])
+    } finally {
+      await mem.close()
+    }
+  })
+
+  it('rebuildGraphStore refuses unsafe paths, *.db paths, and directories containing *.db files', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir()
+    tempDirs.push(dir)
+
+    await assert.rejects(() => rebuildGraphStore('/', { bufferPoolMb: 32 }), /unsafe|refus/i)
+    await assert.rejects(() => rebuildGraphStore('/data', { bufferPoolMb: 32 }), /unsafe|refus/i)
+    await assert.rejects(() => rebuildGraphStore(process.cwd(), { bufferPoolMb: 32 }), /unsafe|refus/i)
+
+    const sqliteFile = join(dir, '402index.db')
+    writeFileSync(sqliteFile, 'sqlite-sentinel')
+    await assert.rejects(() => rebuildGraphStore(sqliteFile, { bufferPoolMb: 32 }), /unsafe|refus|\.db/i)
+    assert.equal(readFileSync(sqliteFile, 'utf8'), 'sqlite-sentinel')
+
+    const mixedDir = join(dir, 'mixed-dir')
+    mkdirSync(mixedDir, { recursive: true })
+    const innerDb = join(mixedDir, 'keep.db')
+    writeFileSync(innerDb, 'do-not-delete')
+    await assert.rejects(() => rebuildGraphStore(mixedDir, { bufferPoolMb: 32 }), /unsafe|refus|non-ladybug|\.db/i)
+    assert.equal(readFileSync(innerDb, 'utf8'), 'do-not-delete')
+  })
+})
+
+describe('degraded fallback and zero src/db.js coupling (child-process isolation)', () => {
+  function runIsolated(extraEnv, script) {
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: ROOT,
+      env: { ...process.env, ...extraEnv },
+      encoding: 'utf8',
+    })
+    return JSON.parse(out.trim())
+  }
+
+  for (const [label, env, expectAvailableFalse] of [
+    ['GRAPH_ENABLED unset', { GRAPH_ENABLED: '' }, false],
+    ['GRAPH_ENABLED=false', { GRAPH_ENABLED: 'false' }, false],
+    ['GRAPH_ENABLED=0', { GRAPH_ENABLED: '0' }, false],
+    ['DISABLE_LADYBUG=1', { DISABLE_LADYBUG: '1', GRAPH_ENABLED: 'true' }, true],
+    ['FORCE_LADYBUG_FAIL=1', { FORCE_LADYBUG_FAIL: '1', GRAPH_ENABLED: 'true' }, true],
+  ]) {
+    it(`degrades cleanly under ${label} without touching filesystem`, () => {
+      const dir = makeTempDir('402index-degraded-')
+      const missingSubdir = join(dir, 'should-not-be-created', 'graph.lbug')
+      try {
+        const res = runIsolated(env, `
+          import * as lb from './src/graph/ladybug.js';
+          const store = lb.createGraphStore({ dbPath: ${JSON.stringify(missingSubdir)}, bufferPoolMb: 32 });
+          const rebuilt = await lb.rebuildGraphStore(${JSON.stringify(missingSubdir)}, { bufferPoolMb: 32 });
+          console.log(JSON.stringify({
+            available: lb.LADYBUG_AVAILABLE,
+            version: lb.LADYBUG_VERSION,
+            storageVersion: lb.LADYBUG_STORAGE_VERSION,
+            store,
+            rebuilt,
+          }));
+        `)
+        if (expectAvailableFalse) {
+          assert.equal(res.available, false)
+          assert.equal(res.version, null)
+          assert.equal(res.storageVersion, null)
+        }
+        assert.equal(res.store, null)
+        assert.equal(res.rebuilt, null)
+        assert.equal(existsSync(dirname(missingSubdir)), false, 'Must not create parent dir when disabled/unavailable')
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('importing src/graph/ladybug.js does not boot src/db.js or create SQLite files', () => {
+    const dir = makeTempDir('402index-nodb-')
+    const sentinelDb = join(dir, 'never-create', '402index.db')
+    try {
+      const res = runIsolated({ DB_PATH: sentinelDb, DISABLE_LADYBUG: '1' }, `
+        import * as lb from './src/graph/ladybug.js';
+        console.log(JSON.stringify({ available: lb.LADYBUG_AVAILABLE }));
+      `)
+      assert.equal(res.available, false)
+      assert.equal(existsSync(dirname(sentinelDb)), false, 'Importing ladybug.js must not boot src/db.js')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

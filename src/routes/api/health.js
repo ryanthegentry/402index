@@ -1,102 +1,174 @@
 import { Router } from 'express'
-import db, { getVecIndexStats } from '../../db.js'
+import db, { getVecIndexStats, SQLITE_VEC_AVAILABLE } from '../../db.js'
 import { extractHostname } from '../../services/url-normalize.js'
 import { getSnapshots } from '../../services/daily-snapshot.js'
 import { getQueueDepth, getCircuitState, getQueryEmbeddingCacheStats } from '../../services/embeddings.js'
-import { LISTED, countQuarantined } from '../../services/visibility.js'
-import { bazaarDrift } from '../../aggregators/bazaar-presence.js'
+import { LISTED, getExcludedHosts } from '../../services/visibility.js'
+import { bazaarPassMeta } from '../../aggregators/bazaar-presence.js'
+import { createStatsCache, runStepsSync, ttlFromEnv } from '../../services/stats-cache.js'
+import { getPublicBackupStatus } from '../../services/backup.js'
+import { getPublicGraphStatus } from '../../graph/sync.js'
+import { getVecCircuitState, getVecKnnCacheStats } from '../../queries/vec-cache.js'
 
 const router = Router()
 
 /**
  * The DB half of /api/v1/health is ~15 full scans of the services table (365k rows on
- * 2026-12-01), 4-5s of synchronous better-sqlite3 work per request on the production
- * volume. Uptime monitors poll this route, and every one of those seconds blocked all
- * other HTTP on the single Node thread. The counts move slowly, so serve them from a
- * short-lived cache; the embedding/circuit fields below stay live on every request.
- * HEALTH_CACHE_TTL_MS=0 disables the cache (the test suite does, so counts reflect inserts).
+ * 2026-12-01) plus a COUNT(*) over the vec index (5.1s alone); a cache miss took 13.6s of
+ * synchronous better-sqlite3 work, blocking all other HTTP on the single Node thread. The
+ * counts move slowly, so a background timer computes them (src/services/stats-cache.js) and
+ * requests only ever read the cached copy; the embedding/circuit fields below stay live.
+ * HEALTH_CACHE_TTL_MS sets the refresh interval (default 5 min). 0 disables the cache and
+ * computes per request (the test suite does, so counts reflect inserts).
+ * stats_computed_at says when the counts were taken (null until the first refresh lands).
  */
-const HEALTH_CACHE_TTL_MS = (() => {
-  const v = parseInt(process.env.HEALTH_CACHE_TTL_MS)
-  return Number.isFinite(v) && v >= 0 ? v : 60_000
-})()
-let healthStatsCache = null // { stats, expiresAt }
+const HEALTH_CACHE_TTL_MS = ttlFromEnv(process.env.HEALTH_CACHE_TTL_MS, 5 * 60_000)
 
-export function getHealthStats(database = db, { now = Date.now(), ttlMs = HEALTH_CACHE_TTL_MS } = {}) {
-  if (ttlMs > 0 && healthStatsCache && now < healthStatsCache.expiresAt) return healthStatsCache.stats
-  const stats = computeHealthStats(database)
-  if (ttlMs > 0) healthStatsCache = { stats, expiresAt: now + ttlMs }
-  return stats
+export const healthStatsCache = createStatsCache({
+  name: 'health',
+  compute: (database = db) => computeHealthStats(database),
+  ttlMs: HEALTH_CACHE_TTL_MS,
+  initialDelayMs: 10_000,
+})
+
+/** Same fields as computeHealthStats, all unknown: served until the first refresh lands. */
+function pendingHealthStats() {
+  return {
+    total_endpoints: null,
+    distinct_services: null,
+    distinct_providers_raw: null,
+    distinct_providers: null,
+    excluded_templates: null,
+    excluded_demos: null,
+    excluded_quarantined: null,
+    excluded_retired: null,
+    bazaar: { upstream_total: null, upstream_missing: null, last_complete_pass: null, last_complete_pass_at: null },
+    by_protocol: {},
+    by_health: {},
+    by_source: {},
+    last_bazaar_sync: null,
+    last_satring_sync: null,
+    last_l402apps_sync: null,
+    last_mpp_sync: null,
+    last_health_check_run: null,
+    vec_available: SQLITE_VEC_AVAILABLE,
+    vec_embeddings: null,
+    vec_indexed: null,
+    stats_computed_at: null,
+  }
+}
+
+/** The DB stats for /api/v1/health. Never computes in the request path unless ttlMs = 0. */
+export function getHealthStats(database = db, { ttlMs = HEALTH_CACHE_TTL_MS } = {}) {
+  if (ttlMs === 0) {
+    return { ...runStepsSync(computeHealthStats(database)), stats_computed_at: new Date().toISOString() }
+  }
+  const entry = healthStatsCache.peek()
+  if (!entry) return pendingHealthStats()
+  return { ...entry.value, stats_computed_at: new Date(entry.computedAt).toISOString() }
 }
 
 export function resetHealthStatsCache() {
-  healthStatsCache = null
+  healthStatsCache.reset()
 }
 
-function computeHealthStats(db) {
-  const ACTIVE_FILTER = `WHERE ${LISTED}`
+// Rowids per statement in the chunked hostname scan: bounds each statement's run time.
+const SCAN_CHUNK_ROWS = 20_000
 
-  const total = db.prepare(`SELECT COUNT(*) as c FROM services ${ACTIVE_FILTER}`).get().c
-
+/**
+ * A generator: computes all service-table aggregates in a single chunked rowid scan,
+ * yielding between chunks and secondary lookups so background refreshes give HTTP a turn.
+ * Drive it with runStepsSync / runStepsAsync (src/services/stats-cache.js).
+ */
+export function* computeHealthStats(database, { chunkRows = SCAN_CHUNK_ROWS } = {}) {
+  const excludedHosts = getExcludedHosts(database)
+  let total = 0
   const byProtocol = {}
-  db.prepare(`SELECT protocol, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY protocol`).all()
-    .forEach(r => { byProtocol[r.protocol] = r.c })
-
   const byHealth = {}
-  db.prepare(`SELECT health_status, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY health_status`).all()
-    .forEach(r => { byHealth[r.health_status] = r.c })
-
   const bySource = {}
-  db.prepare(`SELECT source, COUNT(*) as c FROM services ${ACTIVE_FILTER} GROUP BY source`).all()
-    .forEach(r => { bySource[r.source] = r.c })
+  let excludedTemplates = 0
+  let excludedDemos = 0
+  let excludedQuarantined = 0
+  let retired = 0
+  let upstreamMissing = 0
+  let lastBazaarSync = null
+  let lastSatringSync = null
+  let lastL402AppsSync = null
+  let lastMppSync = null
 
   // Distinct services (by hostname) and providers — computed in JS since SQLite
   // lacks a reliable URL hostname extractor. Hostname = provider key.
-  const allServices = db.prepare(`SELECT url, protocol, is_template, is_demo FROM services ${ACTIVE_FILTER}`).all()
+  // Scanned once in bounded rowid ranges rather than ~14 separate whole-table scans.
   const hostnameSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const rawProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const filteredProviders = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
 
-  for (const svc of allServices) {
-    const host = extractHostname(svc.url)
-    hostnameSets.total.add(host)
-    hostnameSets[svc.protocol]?.add(host)
+  const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
+  const chunk = database.prepare(`
+    SELECT url, protocol, source, status, health_status, is_template, is_demo,
+           provider_deleted, hostname, updated_at, upstream_missing_since
+    FROM services NOT INDEXED
+    WHERE rowid > ? AND rowid <= ?
+  `)
+  for (let from = (bounds?.lo ?? 1) - 1; bounds?.hi != null && from < bounds.hi; from += chunkRows) {
+    for (const svc of chunk.all(from, from + chunkRows)) {
+      const isActive = (svc.status === 'active' || svc.status === null) &&
+        (svc.provider_deleted === 0 || svc.provider_deleted === null)
+      const isQuarantined = svc.hostname !== null && excludedHosts.has(svc.hostname)
 
-    rawProviders.total.add(host)
-    rawProviders[svc.protocol]?.add(host)
+      if (svc.is_template === 1) excludedTemplates++
+      if (svc.is_demo === 1) excludedDemos++
+      if (isActive && isQuarantined) excludedQuarantined++
+      if (svc.status === 'retired') retired++
+      if (svc.source === 'bazaar' && isActive && svc.upstream_missing_since !== null) upstreamMissing++
 
-    if (!svc.is_template && !svc.is_demo) {
-      filteredProviders.total.add(host)
-      filteredProviders[svc.protocol]?.add(host)
+      if (svc.updated_at) {
+        if (svc.source === 'bazaar' && (lastBazaarSync === null || svc.updated_at > lastBazaarSync)) {
+          lastBazaarSync = svc.updated_at
+        }
+        if (svc.source === 'satring' && (lastSatringSync === null || svc.updated_at > lastSatringSync)) {
+          lastSatringSync = svc.updated_at
+        }
+        if (typeof svc.source === 'string' && svc.source.toLowerCase().includes('l402apps') &&
+            (lastL402AppsSync === null || svc.updated_at > lastL402AppsSync)) {
+          lastL402AppsSync = svc.updated_at
+        }
+        if (svc.source === 'mpp' && (lastMppSync === null || svc.updated_at > lastMppSync)) {
+          lastMppSync = svc.updated_at
+        }
+      }
+
+      if (!isActive || isQuarantined) continue
+
+      total++
+      byProtocol[svc.protocol] = (byProtocol[svc.protocol] || 0) + 1
+      byHealth[svc.health_status] = (byHealth[svc.health_status] || 0) + 1
+      bySource[svc.source] = (bySource[svc.source] || 0) + 1
+
+      const host = extractHostname(svc.url)
+      hostnameSets.total.add(host)
+      hostnameSets[svc.protocol]?.add(host)
+
+      rawProviders.total.add(host)
+      rawProviders[svc.protocol]?.add(host)
+
+      if (!svc.is_template && !svc.is_demo) {
+        filteredProviders.total.add(host)
+        filteredProviders[svc.protocol]?.add(host)
+      }
     }
+    yield
   }
 
-  const excludedTemplates = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_template = 1').get().c
-  const excludedDemos = db.prepare('SELECT COUNT(*) as c FROM services WHERE is_demo = 1').get().c
-  const excludedQuarantined = countQuarantined(db)
-  const drift = bazaarDrift(db)
+  const passMeta = bazaarPassMeta(database)
+  yield
 
-  const lastBazaarSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source = 'bazaar'"
-  ).get()?.t || null
-
-  const lastSatringSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source = 'satring'"
-  ).get()?.t || null
-
-  const lastL402AppsSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source LIKE '%l402apps%'"
-  ).get()?.t || null
-
-  const lastMppSync = db.prepare(
-    "SELECT MAX(updated_at) as t FROM services WHERE source = 'mpp'"
-  ).get()?.t || null
-
-  const lastHealthCheck = db.prepare(
+  const lastHealthCheck = database.prepare(
     'SELECT MAX(checked_at) as t FROM health_checks'
   ).get()?.t || null
+  yield
 
-  const vecStats = getVecIndexStats(db)
+  const vecStats = getVecIndexStats(database)
 
   return {
     total_endpoints: total,
@@ -106,8 +178,13 @@ function computeHealthStats(db) {
     excluded_templates: excludedTemplates,
     excluded_demos: excludedDemos,
     excluded_quarantined: excludedQuarantined,
-    excluded_retired: drift.retired,
-    bazaar: { upstream_total: drift.upstream_total, upstream_missing: drift.upstream_missing, last_complete_pass: drift.last_complete_pass, last_complete_pass_at: drift.last_complete_pass_at },
+    excluded_retired: retired,
+    bazaar: {
+      upstream_total: passMeta.upstream_total,
+      upstream_missing: upstreamMissing,
+      last_complete_pass: passMeta.last_complete_pass,
+      last_complete_pass_at: passMeta.last_complete_pass_at,
+    },
     by_protocol: Object.fromEntries(
       Object.entries(byProtocol).map(([proto, endpoints]) => [proto, {
         endpoints,
@@ -150,6 +227,10 @@ router.get('/health', (req, res) => {
         const qc = getQueryEmbeddingCacheStats()
         return { query_embedding_cache: { size: qc.size, hits: qc.hits, misses: qc.misses } }
       })(),
+      vec_circuit: getVecCircuitState(),
+      vec_knn_cache: getVecKnnCacheStats(),
+      backup: getPublicBackupStatus(),
+      graph: getPublicGraphStatus(),
     })
   } catch (err) {
     console.error('GET /api/v1/health error:', err)
@@ -170,37 +251,57 @@ router.get('/stats/snapshots', (req, res) => {
 })
 
 // GET /api/v1/categories
+//
+// The homepage fetches this on every view, and it is a full scan of the listed rows, so it is
+// background-refreshed on the homepage interval (HOMEPAGE_STATS_TTL_MS; 0 = per request).
+export function computeCategoryTree(database = db) {
+  const rows = database.prepare(
+    `SELECT category, protocol, COUNT(*) as count
+     FROM services
+     WHERE ${LISTED}
+       AND category IS NOT NULL
+       AND is_template = 0 AND is_demo = 0
+     GROUP BY category, protocol
+     ORDER BY count DESC`
+  ).all()
+
+  // Build tree: { "crypto": { L402: 5, x402: 200, MPP: 10, total: 215, subcategories: { "defi": {...} } } }
+  const tree = {}
+  for (const row of rows) {
+    const parts = row.category.split('/')
+    const top = parts[0]
+    const sub = parts.length > 1 ? parts.slice(1).join('/') : null
+
+    if (!tree[top]) tree[top] = { L402: 0, x402: 0, MPP: 0, total: 0, subcategories: {} }
+    tree[top][row.protocol] = (tree[top][row.protocol] || 0) + row.count
+    tree[top].total += row.count
+
+    if (sub) {
+      if (!tree[top].subcategories[sub]) tree[top].subcategories[sub] = { L402: 0, x402: 0, MPP: 0, total: 0 }
+      tree[top].subcategories[sub][row.protocol] = (tree[top].subcategories[sub][row.protocol] || 0) + row.count
+      tree[top].subcategories[sub].total += row.count
+    }
+  }
+  return tree
+}
+
+export const categoriesCache = createStatsCache({
+  name: 'categories',
+  compute: (database = db) => computeCategoryTree(database),
+  ttlMs: ttlFromEnv(process.env.HOMEPAGE_STATS_TTL_MS, 10 * 60_000),
+})
+
 router.get('/categories', (req, res) => {
   try {
-    const rows = db.prepare(
-      `SELECT category, protocol, COUNT(*) as count
-       FROM services
-       WHERE ${LISTED}
-         AND category IS NOT NULL
-         AND is_template = 0 AND is_demo = 0
-       GROUP BY category, protocol
-       ORDER BY count DESC`
-    ).all()
-
-    // Build tree: { "crypto": { L402: 5, x402: 200, MPP: 10, total: 215, subcategories: { "defi": {...} } } }
-    const tree = {}
-    for (const row of rows) {
-      const parts = row.category.split('/')
-      const top = parts[0]
-      const sub = parts.length > 1 ? parts.slice(1).join('/') : null
-
-      if (!tree[top]) tree[top] = { L402: 0, x402: 0, MPP: 0, total: 0, subcategories: {} }
-      tree[top][row.protocol] = (tree[top][row.protocol] || 0) + row.count
-      tree[top].total += row.count
-
-      if (sub) {
-        if (!tree[top].subcategories[sub]) tree[top].subcategories[sub] = { L402: 0, x402: 0, MPP: 0, total: 0 }
-        tree[top].subcategories[sub][row.protocol] = (tree[top].subcategories[sub][row.protocol] || 0) + row.count
-        tree[top].subcategories[sub].total += row.count
-      }
+    const entry = categoriesCache.get()
+    if (!entry) {
+      // 200, not 503: the homepage fetches this on every load, and a 503 is a browser
+      // console error ("Failed to load resource") for every visitor in the first seconds
+      // after boot. An empty tree just leaves the category filter unpopulated until then.
+      res.set('Retry-After', '30').set('Cache-Control', 'no-store')
+      return res.json({ categories: {}, computing: true })
     }
-
-    res.json({ categories: tree })
+    res.json({ categories: entry.value })
   } catch (err) {
     console.error('GET /api/v1/categories error:', err)
     res.status(500).json({ error: 'Internal Server Error' })

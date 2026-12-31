@@ -1,0 +1,25 @@
+slug: stabletravel-flights
+name: StableTravel Flight Search
+description: Search live commercial flight itineraries and fares via Google Flights on StableTravel MPP.
+url: https://stabletravel.dev/api/google-flights/search
+protocol: MPP
+http_method: GET
+provider: StableTravel
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Tempo
+category: data-api
+capabilities:
+  - data-api
+input_schema:
+  queryParams:
+    departure_id: JFK
+    arrival_id: LAX
+    outbound_date: "2026-06-01"
+fallback_for:
+  - target: goflightlabs-flights
+    capability: data-api
+    priority: 10

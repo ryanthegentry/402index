@@ -7,6 +7,7 @@ import { homePage } from '../src/views/home.js'
 import { detailPage } from '../src/views/detail.js'
 import { adminPage } from '../src/views/admin.js'
 import { opportunitiesPage } from '../src/views/opportunities.js'
+import { verifyPage } from '../src/views/verify.js'
 
 describe('layout', () => {
   it('renders valid HTML with title and content', () => {
@@ -120,6 +121,14 @@ describe('apiDocsPage', () => {
     assert.ok(html.includes('1,000 req/min'))
     assert.ok(html.includes('L402'))
   })
+
+  it('documents MPP in /api/v1/opportunities protocol parameter', () => {
+    const html = apiDocsPage()
+    const oppIdx = html.indexOf('/api/v1/opportunities</span>')
+    assert.ok(oppIdx !== -1)
+    const section = html.slice(oppIdx, oppIdx + 800)
+    assert.ok(section.includes('<code>MPP</code>'), '/api/v1/opportunities docs should list MPP')
+  })
 })
 
 describe('homePage (directory page)', () => {
@@ -223,6 +232,29 @@ describe('homePage (directory page)', () => {
     })
     assert.ok(!html.includes('<script>alert("xss")</script>'))
     assert.ok(html.includes('&lt;script&gt;'))
+  })
+
+  it('renders crawlable <a href="/service/..." class="svc-name"> and XSS-safe data-href onclick', () => {
+    const html = homePage({
+      services: [{
+        id: "svc'quote",
+        name: 'Crawlable API',
+        url: 'https://example.com/api',
+        protocol: 'MPP',
+        health_status: 'healthy',
+        source: 'mpp',
+      }],
+      total: 1,
+      limit: 50,
+      offset: 0,
+      filters: {},
+      stats: { verified: 1, totalIndexed: 1, healthy: 1, degraded: 0, down: 0, unknown: 0 },
+      categories: [],
+    })
+    assert.ok(html.includes('<a href="/service/svc\'quote" class="svc-name">Crawlable API'))
+    assert.ok(html.includes('data-href="/service/svc\'quote"'))
+    assert.ok(!html.includes("location.href='/service/svc'quote'"))
+    assert.ok(html.includes('this.dataset.href'))
   })
 })
 
@@ -365,5 +397,41 @@ describe('opportunitiesPage — XSS', () => {
     })
     assert.ok(!html.includes('<script>alert(1)</script>'), 'type fallback must be escaped')
     assert.ok(html.includes('&lt;script&gt;'), 'type should be entity-encoded')
+  })
+
+  it('renders MPP in coverage, protocol_gap description, dropdown, and coalesces missing counts to 0', () => {
+    const html = opportunitiesPage({
+      opportunities: [{
+        type: 'protocol_gap',
+        category: 'ai/inference',
+        healthy_endpoints: 2,
+        total_endpoints: 2,
+        protocol_coverage: { L402: 1, x402: 1 },
+        provider_count: 2,
+        suggestion: 'ai/inference has 1 L402, 1 x402 but no MPP endpoints. MPP provider needed.',
+      }],
+      protocol: 'MPP',
+    })
+    assert.ok(html.includes('L402: 1 | x402: 1 | MPP: 0'), 'missing MPP key should coalesce to 0')
+    assert.ok(html.includes('Categories missing L402, x402, or MPP coverage.'))
+    assert.ok(html.includes('<option value="MPP" selected>MPP</option>'))
+  })
+})
+
+describe('verifyPage', () => {
+  it('documents self-serve zero-downtime token rotation endpoints', () => {
+    const html = verifyPage()
+    assert.ok(html.includes('/api/v1/claim/rotate'), 'should document POST /api/v1/claim/rotate')
+    assert.ok(html.includes('/api/v1/claim/rotate/verify'), 'should document POST /api/v1/claim/rotate/verify')
+    assert.ok(html.includes('/.well-known/402index-verify.txt'), 'should mention .well-known file path')
+  })
+
+  it('documents http_method as an editable PATCH field on /verify and /api-docs', () => {
+    const verifyHtml = verifyPage()
+    assert.ok(verifyHtml.includes('<code>http_method</code>'), '/verify should list http_method in editable fields')
+
+    const docsHtml = apiDocsPage()
+    const patchSection = docsHtml.slice(docsHtml.indexOf('>PATCH<'))
+    assert.ok(patchSection.includes('<td>http_method</td>'), '/api-docs PATCH section should list http_method')
   })
 })

@@ -17,6 +17,7 @@ const CANDIDATE = {
   fallback: false
 };
 const UPSTREAM_REQ = { url: 'https://lightningfaucet.com/api/l402/llm-prompt?prompt=x', method: 'GET' };
+const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
 
 // Serves the DIRECT challenge on the bare upstream and the GATEWAY challenge
 // on the wrapped l402.space URL; follows the fixture's redirect semantics by
@@ -40,7 +41,7 @@ function routeFetch() {
 }
 
 test('M6a: the direct route quotes from the upstream challenge and redeems at the post-redirect URL', async () => {
-  const [directRoute] = buildRoutes(['direct-l402']);
+  const [directRoute] = buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS });
   const q = await directRoute.quote(CANDIDATE, UPSTREAM_REQ, { fetchImpl: routeFetch() });
   assert.equal(q.route, 'direct-l402');
   assert.equal(q.paymentRequest.amountSats, 500, 'the upstream price, not the gateway re-quote');
@@ -58,14 +59,14 @@ test('M6b: the gateway route quotes the wrapped URL with the larger re-quoted am
 });
 
 test('M6c: the same candidate through both routes yields two different prices', async () => {
-  const routes = buildRoutes(['direct-l402', 'l402space']);
+  const routes = buildRoutes(['direct-l402', 'l402space'], { resolveDns: PUBLIC_DNS });
   const quotes = [];
   for (const r of routes) quotes.push(await r.quote(CANDIDATE, UPSTREAM_REQ, { fetchImpl: routeFetch() }));
   assert.equal(quotes[1].paymentRequest.amountSats - quotes[0].paymentRequest.amountSats, 80, 'the 16% gateway margin, measurable');
 });
 
 test('M6d: redeem sends Authorization: L402 credential:proof to the stored redeem URL', async () => {
-  const [directRoute] = buildRoutes(['direct-l402']);
+  const [directRoute] = buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS });
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), auth: init.headers?.Authorization, method: init.method });
@@ -82,7 +83,7 @@ test('M6d: redeem sends Authorization: L402 credential:proof to the stored redee
 });
 
 test('M6e: a non-402 answer on the direct quote is a typed skip, not a crash', async () => {
-  const [directRoute] = buildRoutes(['direct-l402']);
+  const [directRoute] = buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS });
   const fetchImpl = async () => new Response('nope', { status: 403 });
   await assert.rejects(
     () => directRoute.quote(CANDIDATE, UPSTREAM_REQ, { fetchImpl }),

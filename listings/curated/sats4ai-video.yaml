@@ -1,0 +1,41 @@
+slug: sats4ai-video
+name: Sats4AI Video Generation (L402)
+description: Generate AI video clips from text prompts priced per second by resolution over Bitcoin Lightning (L402).
+url: https://sats4ai.com/api/l402/generate-video
+protocol: L402
+http_method: POST
+provider: Sats4AI
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: video
+capabilities:
+  - media-gen
+probe_body: "{\"prompt\":\"a sunrise over mountains\"}"
+input_schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+    modelId:
+      type: string
+    duration:
+      type: integer
+    resolution:
+      type: string
+    generate_audio:
+      type: boolean
+  required:
+    - prompt
+fallback_for:
+  - target: heygen-mpp-videos
+    capability: media-gen
+    priority: 30
+  - target: openrouter-mpp-videos
+    capability: media-gen
+    priority: 30
+  - target: blockrun-videos
+    capability: media-gen
+    priority: 30

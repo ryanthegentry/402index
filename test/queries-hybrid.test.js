@@ -994,6 +994,71 @@ describe('Group P12 — Non-ASCII normalization: NOCASE replication + NFC-normal
   })
 })
 
+describe('Group P13 — search & health_status aliases across hybrid search, /api/v1/services, query_log, and /api/v2/discover (#479)', () => {
+  it('queryServicesHybrid({ search }) runs LIKE + semantic-only union without leaking search into noQOpts', async () => {
+    cleanup()
+    insertService('norm-search-like', 'WeatherBot Alias', { description: 'Direct LIKE match for weather', health_status: 'healthy' })
+    insertService('norm-search-sem', 'Atmospheric Telemetry', { description: 'Barometric and wind readings', health_status: 'healthy' })
+    insertService('norm-search-down', 'WeatherBot Down', { description: 'Unhealthy weather service', health_status: 'down' })
+    insertEmbedding('norm-search-sem', WEATHER_SERVICE_VEC)
+    stubEmbedQuery(WEATHER_QUERY_VEC)
+
+    try {
+      const result = await queryServicesHybrid(db, { search: 'weather', health_status: 'healthy', rawLimit: 50 }, API_COLUMNS)
+      const ids = result.services.map(s => s.id)
+      assert.ok(ids.includes('norm-search-like'), `LIKE match must appear via search alias, got: ${ids.join(', ')}`)
+      if (SQLITE_VEC_AVAILABLE) {
+        assert.ok(ids.includes('norm-search-sem'), `Semantic-only match must NOT be filtered out by leaked search in noQOpts, got: ${ids.join(', ')}`)
+      }
+      assert.ok(!ids.includes('norm-search-down'), 'health_status=healthy alias must filter out down services')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('GET /api/v1/services?search=...&health_status=healthy logs canonical query_text/filters and survives repeated array params', async () => {
+    cleanup()
+    insertService('norm-http-ok', 'AliasHttpSearch', { description: 'Healthy API', health_status: 'healthy' })
+    insertService('norm-http-down', 'AliasHttpSearchDown', { description: 'Down API', health_status: 'down' })
+    stubOpenAIOnly(async () => ({ ok: false, status: 500, json: async () => ({}) }))
+
+    try {
+      const beforeId = db.prepare('SELECT COALESCE(MAX(id), 0) AS maxId FROM query_log').get().maxId
+      const res = await originalFetch(`${API}/api/v1/services?search=AliasHttpSearch&health_status=healthy`)
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.deepEqual(body.services.map(s => s.id), ['norm-http-ok'])
+
+      const logRow = db.prepare('SELECT query_text, filters FROM query_log WHERE id > ? ORDER BY id DESC LIMIT 1').get(beforeId)
+      assert.ok(logRow, 'query_log row should be written')
+      assert.equal(logRow.query_text, 'AliasHttpSearch')
+      const loggedFilters = JSON.parse(logRow.filters)
+      assert.equal(loggedFilters.health, 'healthy')
+      assert.equal(loggedFilters.search, undefined)
+      assert.equal(loggedFilters.health_status, undefined)
+
+      // Repeated Express 5 array params (?search=a&search=b&health_status=healthy&health_status=down) return 200 without 500
+      const arrRes = await originalFetch(`${API}/api/v1/services?search=AliasHttpSearch&search=other&health_status=healthy&health_status=down`)
+      assert.equal(arrRes.status, 200)
+      const arrBody = await arrRes.json()
+      assert.deepEqual(arrBody.services.map(s => s.id), ['norm-http-ok'])
+
+      // GET /api/v2/discover?search=... resolves q and honors canonical q precedence
+      const v2Search = await originalFetch(`${API}/api/v2/discover?search=AliasHttpSearch`)
+      assert.equal(v2Search.status, 200)
+      const v2Body = await v2Search.json()
+      assert.ok(v2Body.candidates.some(c => c.id === 'norm-http-ok'), 'GET /api/v2/discover must support ?search= alias')
+
+      const v2Precedence = await originalFetch(`${API}/api/v2/discover?q=AliasHttpSearchDown&search=AliasHttpSearch`)
+      assert.equal(v2Precedence.status, 200)
+      const v2PrecBody = await v2Precedence.json()
+      assert.ok(v2PrecBody.candidates.every(c => c.id !== 'norm-http-ok'), 'Canonical q must take precedence over search in /api/v2/discover')
+    } finally {
+      cleanup()
+    }
+  })
+})
+
 // ─── Pure JS helper (no module import needed) ────────────────────────────────
 function cosineSimilaritySync(a, b) {
   let dot = 0, magA = 0, magB = 0

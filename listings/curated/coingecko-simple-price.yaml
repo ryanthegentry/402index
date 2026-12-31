@@ -1,0 +1,48 @@
+slug: coingecko-simple-price
+name: CoinGecko Pro Simple Price
+description: Real-time cryptocurrency spot prices in USD and major quote currencies over x402.
+url: https://pro-api.coingecko.com/api/v3/x402/simple/price
+protocol: x402
+http_method: GET
+provider: CoinGecko
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.005
+payment_asset: USDC
+payment_network: Base
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    ids:
+      type: string
+    vs_currencies:
+      type: string
+  required:
+    - ids
+    - vs_currencies
+  queryParams:
+    ids: bitcoin
+    vs_currencies: usd
+fallback_for:
+  - target: blockrun-defillama-prices
+    capability: finance-pricing
+    priority: 10
+  - target: birdeye-price
+    capability: finance-pricing
+    priority: 20
+  - target: messari-assets-timeseries
+    capability: finance-pricing
+    priority: 10
+  - target: alchemy-prices
+    capability: finance-pricing
+    priority: 20
+  - target: coingecko-mpp-simple-price
+    capability: finance-pricing
+    priority: 10
+  - target: mycelia-btc-usd
+    capability: finance-pricing
+    priority: 10

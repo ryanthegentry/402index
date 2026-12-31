@@ -1,0 +1,31 @@
+slug: coingecko-onchain-token-info
+name: CoinGecko Onchain Token Data
+description: Onchain token metadata, liquidity, market cap, and top DEX pools via CoinGecko x402.
+url: https://pro-api.coingecko.com/api/v3/x402/onchain/networks/eth/tokens/0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2
+protocol: x402
+http_method: GET
+provider: CoinGecko
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.005
+payment_asset: USDC
+payment_network: Base
+category: onchain-data
+capabilities:
+  - onchain-data
+input_schema:
+  type: object
+  properties:
+    include:
+      type: string
+fallback_for:
+  - target: birdeye-token-overview
+    capability: onchain-data
+    priority: 30
+  - target: nansen-token-screener
+    capability: onchain-data
+    priority: 10
+  - target: messari-assets-details
+    capability: onchain-data
+    priority: 30

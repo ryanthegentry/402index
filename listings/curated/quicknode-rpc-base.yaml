@@ -1,0 +1,41 @@
+slug: quicknode-rpc-base
+name: QuickNode Base Mainnet RPC
+description: Low-latency Base mainnet blockchain JSON-RPC access paid per request over QuickNode x402.
+url: https://x402.quicknode.com/base-mainnet
+protocol: x402
+http_method: POST
+provider: QuickNode
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.001
+payment_asset: USDC
+payment_network: Base
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}"
+input_schema:
+  type: object
+  properties:
+    jsonrpc:
+      type: string
+    id:
+      type: integer
+    method:
+      type: string
+    params:
+      type: array
+  required:
+    - jsonrpc
+    - method
+fallback_for:
+  - target: alchemy-rpc-base
+    capability: onchain-data
+    priority: 10
+  - target: quicknode-mpp
+    capability: onchain-data
+    priority: 40
+  - target: alchemy-mpp-rpc
+    capability: onchain-data
+    priority: 50

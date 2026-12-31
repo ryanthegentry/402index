@@ -14,15 +14,17 @@ const EXCLUDED = new Set([
 const BRAND = ['g', 'o', 'l', 'e', 'm'].join('')
 const DENY_PATTERN = new RegExp(`\\b${BRAND}\\b`, 'i')
 
-function walkDir(dir, ext) {
+function walkDir(dir, exts) {
+  const extList = Array.isArray(exts) ? exts : [exts]
   const results = []
   let entries
   try { entries = readdirSync(join(ROOT, dir), { withFileTypes: true }) } catch { return results }
   for (const entry of entries) {
+    if (entry.name === 'node_modules') continue
     const rel = join(dir, entry.name)
     if (entry.isDirectory()) {
-      results.push(...walkDir(rel, ext))
-    } else if (entry.name.endsWith(ext)) {
+      results.push(...walkDir(rel, extList))
+    } else if (extList.some(ext => entry.name.endsWith(ext))) {
       results.push(rel)
     }
   }
@@ -32,8 +34,12 @@ function walkDir(dir, ext) {
 const filesToScan = [
   ...walkDir('src', '.js'),
   ...walkDir('test', '.js'),
+  ...walkDir('skills', ['.md', '.json']),
+  ...walkDir('.claude-plugin', ['.json', '.md']),
+  ...walkDir('packages/cli', ['.mjs', '.js', '.json', '.md', '.txt']),
   '.env.example',
   'SKILL.md',
+  'docs/SKILL.v2.md',
   'README.md',
   'CONTRIBUTING.md',
   'SECURITY.md',

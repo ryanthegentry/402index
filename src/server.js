@@ -7,10 +7,16 @@ import { verifyL402 } from './middleware/l402.js'
 import { freeLimiter, l402Limiter, digestLimiter, queryRateLimiterMin, queryRateLimiterHour } from './middleware/rate-limit.js'
 import { adminAuth, digestAuth } from './middleware/admin-auth.js'
 import apiRoutes from './routes/api.js'
+import { validateServicesQueryParams } from './routes/api/services.js'
+import v2Routes from './routes/api/v2.js'
 import pageRoutes from './routes/pages.js'
+import { consoleRouter, deviceAuthRouter } from './routes/console.js'
+import { createRouterProxy } from './routes/router-proxy.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
 import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
+import { diagConfig, diagHttpMiddleware, startDiagnostics } from './util/diag.js'
+import { startStatsCaches } from './services/stats-cache.js'
 
 const app = express()
 const PORT = process.env.PORT || 3402
@@ -18,6 +24,10 @@ const PORT = process.env.PORT || 3402
 if (process.env.NODE_ENV !== 'production') {
   console.warn('[server] WARNING: NODE_ENV is not "production" (current: %s)', process.env.NODE_ENV || 'undefined')
 }
+
+// Event-loop diagnostics (DIAG_ENABLED=1): request context for slow-SQL lines + slow-request timing.
+// First middleware so the timing covers the whole chain. Not registered at all when off.
+if (diagConfig.enabled) app.use(diagHttpMiddleware)
 
 app.use(helmet({
   contentSecurityPolicy: {
@@ -53,7 +63,8 @@ app.use(/^\/$/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=
 // Static-ish pages: 1 hour
 app.use(/^\/(about|api-docs|opportunities|stats)$/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=3600'); next() })
 // API reads: 1 min (not register, probe-live, webhooks, or admin)
-app.use(/^\/api\/v1\/(services|health|categories|opportunities)/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=60'); next() })
+app.use(/^\/api\/v1\/(services|health|categories|opportunities|capabilities)/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=60'); next() })
+app.use('/api/v2', (req, res, next) => { res.set('Cache-Control', 'public, max-age=60'); next() })
 
 // Registration endpoint: JSON body parsing + IP-based rate limit (50/hour)
 // Per-domain limits (20 unverified / 100 verified) are the real abuse brake;
@@ -79,9 +90,11 @@ app.use('/api/v1/claim', express.json({ limit: '10kb' }), claimLimiter)
 
 // Rate-limited API routes: services, services/:id, categories, export
 // express.json() included for PATCH /api/v1/services/:id (domain-verified edits)
-app.use('/api/v1/services', express.json({ limit: '10kb' }), verifyL402, queryRateLimiterMin, queryRateLimiterHour, freeLimiter, l402Limiter)
+app.use('/api/v1/services', express.json({ limit: '10kb' }), verifyL402, freeLimiter, l402Limiter, validateServicesQueryParams, queryRateLimiterMin, queryRateLimiterHour)
 app.use('/api/v1/categories', verifyL402, freeLimiter, l402Limiter)
+app.use('/api/v1/capabilities', verifyL402, freeLimiter, l402Limiter)
 app.use('/api/v1/export.csv', verifyL402, freeLimiter, l402Limiter)
+app.use('/api/v2/discover', verifyL402, queryRateLimiterMin, queryRateLimiterHour, freeLimiter, l402Limiter)
 // /api/v1/health is exempt from rate limiting (uptime monitors)
 
 // Webhook routes: JSON body parsing + rate limit (5/hour)
@@ -101,7 +114,7 @@ app.use('/api/v1/digest', digestAuth, digestLimiter)
 app.use('/api/v1/admin', express.json({ limit: '10kb' }), adminAuth)
 
 // ─── API Request Logging ────────────────────────────────────────────────────
-app.use('/api/v1', (req, res, next) => {
+const apiRequestLogger = (req, res, next) => {
   const start = Date.now()
   res.on('finish', () => {
     const ip = req.ip || req.socket.remoteAddress
@@ -109,9 +122,17 @@ app.use('/api/v1', (req, res, next) => {
     console.log(`[api] ${req.method} ${req.originalUrl} ${res.statusCode} ua=${ua} ip=${ip} ${Date.now() - start}ms`)
   })
   next()
-})
+}
+app.use('/api/v1', apiRequestLogger)
+app.use('/api/v2', apiRequestLogger)
 
 app.use('/api/v1', apiRoutes)
+app.use('/api/v2', v2Routes)
+app.use('/console', express.urlencoded({ extended: false, limit: '16kb' }), express.json({ limit: '16kb' }), consoleRouter)
+app.use('/v1/auth/device', express.json({ limit: '16kb' }), deviceAuthRouter)
+const routerProxy = createRouterProxy()
+app.use('/v1', routerProxy)
+app.use('/mcp', routerProxy)
 app.use('/', pageRoutes)
 
 // Must be after routes
@@ -125,12 +146,16 @@ export { app }
 const isDirectRun = process.argv[1] === fileURLToPath(import.meta.url)
 if (isDirectRun) {
   installProcessGuards()
+  startDiagnostics()
   const server = app.listen(PORT, () => {
     console.log(`[server] 402index listening on port ${PORT}`)
     if (!process.env.DIGEST_API_KEY) {
       console.log('[server] DIGEST_API_KEY not set — /api/v1/digest endpoint disabled')
     }
     startScheduler()
+    // Homepage, /stats, /opportunities, categories and /api/v1/health stats: computed in the
+    // background from a few seconds after listen, never in the request path.
+    startStatsCaches()
   })
 
   process.on('SIGTERM', () => shutdown(server, 'SIGTERM'))

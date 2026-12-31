@@ -1,7 +1,9 @@
-import db from '../db.js'
+import db, { deleteVecEmbedding } from '../db.js'
 import { normalizeMppEndpoint } from './mpp-utils.js'
-import { extractHostname } from '../services/url-normalize.js'
+import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { writeInBatches } from '../util/batch-writes.js'
+import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const MPP_API = 'https://mpp.dev/api/services'
 
@@ -17,15 +19,15 @@ const upsertEndpoint = () => stmt('mppUpsert', `
   INSERT INTO services (id, name, description, url, protocol, price_usd, payment_asset, payment_network, category, provider, source, source_id, http_method, probe_body, hostname)
   VALUES (@id, @name, @description, @url, 'MPP', @price_usd, @payment_asset, @payment_network, @category, @provider, 'mpp', @source_id, @http_method, @probe_body, @hostname)
   ON CONFLICT(url, protocol) DO UPDATE SET
-    name = CASE WHEN services.domain_verified = 1 THEN services.name ELSE excluded.name END,
-    description = CASE WHEN services.domain_verified = 1 THEN services.description ELSE COALESCE(excluded.description, services.description) END,
-    price_usd = COALESCE(excluded.price_usd, services.price_usd),
-    payment_asset = COALESCE(excluded.payment_asset, services.payment_asset),
-    payment_network = COALESCE(excluded.payment_network, services.payment_network),
-    category = CASE WHEN services.domain_verified = 1 THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END,
-    provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END,
-    http_method = COALESCE(excluded.http_method, services.http_method),
-    probe_body = COALESCE(excluded.probe_body, services.probe_body),
+    name = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END,
+    description = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE COALESCE(excluded.description, services.description) END,
+    price_usd = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE COALESCE(excluded.price_usd, services.price_usd) END,
+    payment_asset = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_asset ELSE COALESCE(excluded.payment_asset, services.payment_asset) END,
+    payment_network = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE COALESCE(excluded.payment_network, services.payment_network) END,
+    category = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END,
+    provider = CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END,
+    http_method = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.http_method ELSE COALESCE(excluded.http_method, services.http_method) END,
+    probe_body = CASE WHEN services.supply_tier = 'tier1_curated' THEN services.probe_body ELSE COALESCE(excluded.probe_body, services.probe_body) END,
     hostname = COALESCE(excluded.hostname, services.hostname),
     source = CASE
       WHEN services.source = 'mpp' THEN services.source
@@ -51,6 +53,7 @@ const sweepStale = () => stmt('mppSweep', `
    WHERE source = 'mpp'
      AND (provider_deleted = 0 OR provider_deleted IS NULL)
      AND url NOT IN (SELECT url FROM mpp_seen_urls)
+  RETURNING id
 `)
 const dropSeenTable = () => stmt('mppDropSeen', 'DROP TABLE IF EXISTS mpp_seen_urls')
 
@@ -62,11 +65,13 @@ export async function pollMPP() {
     const res = await fetch(MPP_API, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
       console.error(`[mpp] HTTP ${res.status} fetching API`)
+      recordAggregatorFailure('mpp', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
     }
     data = await res.json()
   } catch (err) {
     console.error(`[mpp] Fetch error: ${err.message}`)
+    recordAggregatorFailure('mpp', { error: err })
     return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
   }
 
@@ -76,6 +81,7 @@ export async function pollMPP() {
   // Empty-response guard: skip sweep to prevent mass-delete footgun
   if (services.length === 0) {
     console.warn('[mpp] Empty services array — skipping sweep')
+    recordAggregatorFailure('mpp', { error: 'Empty services array' })
     return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
   }
 
@@ -83,75 +89,114 @@ export async function pollMPP() {
   let updatedCount = 0
   let errorCount = 0
   const seenUrls = new Set()
+  const multiSourceUrls = new Set()
 
+  // Chunks of WRITE_BATCH_SIZE endpoints per transaction, yielding between chunks: the boot poll
+  // was 4,259 autocommits in one 169s event-loop block (2026-12-01). Per-endpoint errors are
+  // still caught and skipped; see src/util/batch-writes.js.
+  const pairs = []
+  const paidApiUrls = new Set()
+  let invalidPaidCount = 0
   for (const svc of services) {
-    const endpoints = svc.endpoints || []
-    for (const ep of endpoints) {
-      try {
-        const record = normalizeMppEndpoint(svc, ep)
-        if (!record) continue // free endpoint
-
-        record.hostname = extractHostname(record.url)
-        seenUrls.add(record.url)
-        const existing = findExisting().get(record.url)
-        const row = upsertEndpoint().get(record)
-        if (existing) updatedCount++
-        else {
-          newCount++
-          if (row && row.registered_at === row.updated_at) {
-            setImmediate(() => generateEmbedding(row.id).catch(() => {}))
-          }
+    for (const ep of svc.endpoints || []) {
+      pairs.push([svc, ep])
+      if (ep?.payment != null) {
+        if (!svc.url) {
+          invalidPaidCount++
+        } else {
+          const normalized = normalizeUrl(`${svc.serviceUrl || svc.url}${ep.path}`)
+          if (normalized) paidApiUrls.add(normalized)
+          else invalidPaidCount++
         }
-      } catch (err) {
-        errorCount++
-        if (errorCount <= 5) console.error(`[mpp] Error processing ${svc.name} ${ep.path}:`, err.message)
       }
     }
   }
+  const apiEndpointCount = paidApiUrls.size + invalidPaidCount
 
-  // Normalization-failure amplification guard: if most endpoints failed to normalize,
+  await writeInBatches(db, pairs, ([svc, ep]) => {
+    try {
+      const record = normalizeMppEndpoint(svc, ep)
+      if (!record) return // free endpoint
+
+      record.hostname = extractHostname(record.url)
+      seenUrls.add(record.url)
+      const existing = findExisting().get(record.url)
+      const row = upsertEndpoint().get(record)
+      if (row && row.source !== 'mpp') {
+        multiSourceUrls.add(record.url)
+      }
+      if (existing) updatedCount++
+      else {
+        newCount++
+        if (row && (row.registered_at === row.updated_at || row.approval_reason === 'mpp-relisted')) {
+          setImmediate(() => generateEmbedding(row.id).catch(() => {}))
+        }
+      }
+    } catch (err) {
+      errorCount++
+      if (errorCount <= 5) console.error(`[mpp] Error processing ${svc.name} ${ep.path}:`, err.message)
+    }
+  }, { label: 'mpp' })
+
+  // Normalization-failure amplification guard: if most paid endpoints failed to normalize,
   // seenUrls will be much smaller than the API response, causing an overly broad sweep.
-  // Skip sweep if <10% of services produced valid URLs.
+  // Skip sweep if <10% of paid endpoints produced valid URLs.
   let swept = 0
-  if (seenUrls.size < services.length * 0.1) {
-    console.warn(`[mpp] Normalization anomaly: only ${seenUrls.size} URLs from ${services.length} services — skipping sweep`)
+  if (apiEndpointCount > 0 && seenUrls.size < apiEndpointCount * 0.1) {
+    console.warn(`[mpp] Normalization anomaly: only ${seenUrls.size} URLs from ${apiEndpointCount} paid endpoints — skipping sweep`)
+    const dbCount = db.prepare("SELECT COUNT(*) as c FROM services WHERE source = 'mpp' AND (provider_deleted = 0 OR provider_deleted IS NULL)").get().c
+    const actualCount = dbCount + multiSourceUrls.size
+    const delta = Math.abs(actualCount - apiEndpointCount) / apiEndpointCount
+    const driftPct = Number((delta * 100).toFixed(1))
+    recordAggregatorSuccess('mpp', { apiCount: apiEndpointCount, dbCount: actualCount, driftPct })
     const totalSynced = newCount + updatedCount
     console.log(`[mpp] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''})`)
-    return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0, apiEndpointCount: services.length }
+    return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0, apiEndpointCount }
   }
 
-  // (b) Sweep stale rows via temp table
-  try {
-    createSeenTable().run()
-    clearSeenTable().run()
+  // (b) Sweep stale rows via temp table (only when paid endpoints were present)
+  if (apiEndpointCount > 0) {
+    try {
+      createSeenTable().run()
+      clearSeenTable().run()
 
-    const insertSeenStmt = insertSeen()
-    db.transaction(() => {
-      for (const url of seenUrls) {
-        insertSeenStmt.run(url)
+      const insertSeenStmt = insertSeen()
+      db.transaction(() => {
+        for (const url of seenUrls) {
+          insertSeenStmt.run(url)
+        }
+      })()
+
+      const sweptRows = sweepStale().all()
+      swept = sweptRows.length
+      if (swept > 0) {
+        for (const r of sweptRows) deleteVecEmbedding(r.id)
+        console.log(`[mpp] Swept ${swept} stale rows`)
       }
-    })()
 
-    const result = sweepStale().run()
-    swept = result.changes
-    if (swept > 0) {
-      console.log(`[mpp] Swept ${swept} stale rows`)
+      dropSeenTable().run()
+    } catch (err) {
+      console.error(`[mpp] Sweep error: ${err.message}`)
+      try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
     }
-
-    dropSeenTable().run()
-  } catch (err) {
-    console.error(`[mpp] Sweep error: ${err.message}`)
-    try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
   }
 
-  // Reconciliation: compare DB row count with API response count
+  // Reconciliation: compare active MPP DB endpoint rows (including merged multi-source rows)
+  // against distinct paid upstream endpoints (+ un-normalizable paid endpoints).
   const dbCount = db.prepare("SELECT COUNT(*) as c FROM services WHERE source = 'mpp' AND (provider_deleted = 0 OR provider_deleted IS NULL)").get().c
-  const delta = Math.abs(dbCount - services.length) / services.length
-  if (delta > 0.05) {
-    console.warn('[mpp] WARN: row/api drift detected: DB=' + dbCount + ', API=' + services.length + ', delta=' + (delta * 100).toFixed(1) + '%')
+  const actualCount = dbCount + multiSourceUrls.size
+  let driftPct = null
+  if (apiEndpointCount > 0) {
+    const delta = Math.abs(actualCount - apiEndpointCount) / apiEndpointCount
+    driftPct = Number((delta * 100).toFixed(1))
+    if (delta > 0.05) {
+      console.warn(`[mpp] WARN: row/api drift detected: DB=${actualCount}, API=${apiEndpointCount}, delta=${driftPct.toFixed(1)}%`)
+    }
   }
+
+  recordAggregatorSuccess('mpp', { apiCount: apiEndpointCount, dbCount: actualCount, driftPct })
 
   const totalSynced = newCount + updatedCount
   console.log(`[mpp] Synced ${totalSynced} endpoints (${newCount} new, ${updatedCount} updated${errorCount > 0 ? `, ${errorCount} errors` : ''}${swept > 0 ? `, ${swept} swept` : ''})`)
-  return { new: newCount, updated: updatedCount, errors: errorCount, swept, apiEndpointCount: services.length }
+  return { new: newCount, updated: updatedCount, errors: errorCount, swept, apiEndpointCount }
 }

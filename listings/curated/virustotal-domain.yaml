@@ -1,0 +1,28 @@
+slug: virustotal-domain
+name: VirusTotal Domain Threat Report (MPP)
+description: Retrieve multi-engine malware, phishing, and reputation verdicts for a domain name via VirusTotal over Locus MPP.
+url: https://virustotal.mpp.paywithlocus.com/virustotal/domain-report
+protocol: MPP
+http_method: POST
+provider: VirusTotal
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.055
+payment_asset: USDC
+payment_network: Tempo
+category: domain-intel
+capabilities:
+  - domain-intel
+probe_body: "{\"domain\":\"example.com\"}"
+input_schema:
+  type: object
+  properties:
+    domain:
+      type: string
+  required:
+    - domain
+fallback_for:
+  - target: builtwith-domain
+    capability: domain-intel
+    priority: 10

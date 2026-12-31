@@ -1,7 +1,7 @@
 import { describe, it, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import Database from 'better-sqlite3'
-import { findOpportunities } from '../src/services/opportunities.js'
+import { findOpportunities, OPPORTUNITY_PROTOCOLS, normalizeOpportunityProtocol } from '../src/services/opportunities.js'
 import { withQuarantineSchema } from './helpers/test-db.js'
 
 function createTestDb() {
@@ -191,5 +191,93 @@ describe('findOpportunities', () => {
       assert.equal(typeof opp.provider_count, 'number', 'Should have provider_count')
       assert.ok(opp.suggestion, 'Should have suggestion')
     }
+  })
+
+  it('normalizes protocol allowlist strictly and rejects arrays/unknown values', () => {
+    assert.deepEqual(OPPORTUNITY_PROTOCOLS, ['L402', 'x402', 'MPP'])
+    assert.equal(normalizeOpportunityProtocol('L402'), 'L402')
+    assert.equal(normalizeOpportunityProtocol('l402'), 'L402')
+    assert.equal(normalizeOpportunityProtocol('x402'), 'x402')
+    assert.equal(normalizeOpportunityProtocol('X402'), 'x402')
+    assert.equal(normalizeOpportunityProtocol('MPP'), 'MPP')
+    assert.equal(normalizeOpportunityProtocol('mpp'), 'MPP')
+    assert.equal(normalizeOpportunityProtocol('  mpp  '), 'MPP')
+    assert.equal(normalizeOpportunityProtocol('unknown'), null)
+    assert.equal(normalizeOpportunityProtocol("L402' OR '1'='1"), null)
+    assert.equal(normalizeOpportunityProtocol(['MPP']), null)
+    assert.equal(normalizeOpportunityProtocol(null), null)
+    assert.equal(normalizeOpportunityProtocol(undefined), null)
+  })
+
+  it('includes MPP in protocol_coverage and detects missing MPP in protocol_gap', () => {
+    insertService(db, { url: 'https://a.com/1', category: 'ai/chat', protocol: 'L402', health_status: 'healthy' })
+    insertService(db, { url: 'https://b.com/2', category: 'ai/chat', protocol: 'x402', health_status: 'healthy' })
+    insertService(db, { url: 'https://c.com/3', category: 'ai/chat', protocol: 'x402', health_status: 'healthy' })
+
+    const result = findOpportunities(db)
+    const gap = result.find(o => o.type === 'protocol_gap' && o.category === 'ai/chat')
+    assert.ok(gap, 'Should flag category missing MPP')
+    assert.deepEqual(gap.protocol_coverage, { L402: 1, x402: 2, MPP: 0 })
+    assert.ok(gap.suggestion.includes('MPP'), `Suggestion should mention MPP: ${gap.suggestion}`)
+    assert.ok(!gap.suggestion.includes('0 x402') && !gap.suggestion.includes('0 L402'), `Suggestion must not print 0 counts: ${gap.suggestion}`)
+  })
+
+  it('does NOT flag protocol_gap when L402, x402, and MPP are all present', () => {
+    insertService(db, { url: 'https://a.com/1', category: 'ai/all', protocol: 'L402', health_status: 'healthy' })
+    insertService(db, { url: 'https://b.com/2', category: 'ai/all', protocol: 'x402', health_status: 'healthy' })
+    insertService(db, { url: 'https://c.com/3', category: 'ai/all', protocol: 'MPP', health_status: 'healthy' })
+
+    const result = findOpportunities(db)
+    const gap = result.find(o => o.type === 'protocol_gap' && o.category === 'ai/all')
+    assert.equal(gap, undefined, 'Category with L402, x402, and MPP should not be a protocol_gap')
+  })
+
+  it('handles MPP-only and both-only categories cleanly without "has 0 x402"', () => {
+    insertService(db, { url: 'https://a.com/1', category: 'ai/mpp-only', protocol: 'MPP', health_status: 'healthy' })
+    insertService(db, { url: 'https://b.com/2', category: 'ai/mpp-only', protocol: 'MPP', health_status: 'healthy' })
+    insertService(db, { url: 'https://c.com/1', category: 'ai/both-only', protocol: 'both', health_status: 'healthy' })
+    insertService(db, { url: 'https://d.com/2', category: 'ai/both-only', protocol: 'both', health_status: 'healthy' })
+
+    const result = findOpportunities(db)
+    const mppOnly = result.find(o => o.type === 'protocol_gap' && o.category === 'ai/mpp-only')
+    assert.ok(mppOnly, 'Should flag MPP-only category as protocol_gap')
+    assert.deepEqual(mppOnly.protocol_coverage, { L402: 0, x402: 0, MPP: 2 })
+    assert.ok(mppOnly.suggestion.includes('2 MPP'), mppOnly.suggestion)
+    assert.ok(mppOnly.suggestion.includes('L402') && mppOnly.suggestion.includes('x402'), mppOnly.suggestion)
+    assert.ok(!mppOnly.suggestion.includes('has 0 '), mppOnly.suggestion)
+
+    const bothOnly = result.find(o => o.type === 'protocol_gap' && o.category === 'ai/both-only')
+    assert.ok(bothOnly, 'Should flag both-only category as protocol_gap')
+    assert.deepEqual(bothOnly.protocol_coverage, { L402: 0, x402: 0, MPP: 0 })
+    assert.ok(bothOnly.suggestion.includes('ai/both-only'), bothOnly.suggestion)
+    assert.ok(bothOnly.suggestion.includes('L402') && bothOnly.suggestion.includes('x402') && bothOnly.suggestion.includes('MPP'), bothOnly.suggestion)
+    assert.ok(!bothOnly.suggestion.includes('has 0 '), bothOnly.suggestion)
+  })
+
+  it('filters accurately for MPP, L402, x402 and falls back to unfiltered on unknown or array protocol', () => {
+    insertService(db, { url: 'https://mpp.test/1', category: 'cat/mpp', protocol: 'MPP', health_status: 'down' })
+    insertService(db, { url: 'https://mpp.test/2', category: 'cat/mpp', protocol: 'MPP', health_status: 'down' })
+    insertService(db, { url: 'https://x402.test/1', category: 'cat/x402', protocol: 'x402', health_status: 'down' })
+    insertService(db, { url: 'https://x402.test/2', category: 'cat/x402', protocol: 'x402', health_status: 'down' })
+    insertService(db, { url: 'https://l402.test/1', category: 'cat/l402', protocol: 'L402', health_status: 'down' })
+    insertService(db, { url: 'https://l402.test/2', category: 'cat/l402', protocol: 'L402', health_status: 'down' })
+
+    const mppRes = findOpportunities(db, { protocol: 'MPP' })
+    assert.ok(mppRes.some(o => o.category === 'cat/mpp' && o.protocol_coverage.MPP === 2))
+    assert.ok(!mppRes.some(o => o.category === 'cat/x402' || o.category === 'cat/l402'))
+
+    const x402Res = findOpportunities(db, { protocol: 'x402' })
+    assert.ok(x402Res.some(o => o.category === 'cat/x402' && o.protocol_coverage.x402 === 2))
+    assert.ok(!x402Res.some(o => o.category === 'cat/mpp' || o.category === 'cat/l402'))
+
+    const l402Res = findOpportunities(db, { protocol: 'L402' })
+    assert.ok(l402Res.some(o => o.category === 'cat/l402' && o.protocol_coverage.L402 === 2))
+    assert.ok(!l402Res.some(o => o.category === 'cat/mpp' || o.category === 'cat/x402'))
+
+    const allRes = findOpportunities(db)
+    const unknownRes = findOpportunities(db, { protocol: 'bogus' })
+    const arrayRes = findOpportunities(db, { protocol: ['MPP', 'L402'] })
+    assert.deepEqual(unknownRes, allRes, 'unknown protocol should fall back to unfiltered, not x402')
+    assert.deepEqual(arrayRes, allRes, 'array protocol should fall back to unfiltered, not x402')
   })
 })

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'crypto'
 import { constantTimeEqual } from '../util/constant-time.js'
-import db from '../db.js'
+import db, { suppressBazaarUrl, deleteVecEmbedding } from '../db.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
 
 const TOKEN_BYTES = 32
@@ -37,8 +37,9 @@ export function hashMatchesToken(receivedContent, storedHash) {
   return constantTimeEqual(received, expected)
 }
 
-const MAX_LENGTHS = { name: 200, description: 2000, category: 100, payment_asset: 50, payment_network: 50 }
-const EDITABLE_FIELDS = ['name', 'description', 'category', 'price_usd', 'price_sats', 'payment_asset', 'payment_network']
+const MAX_LENGTHS = { name: 200, description: 2000, category: 100, payment_asset: 50, payment_network: 50, http_method: 10 }
+const EDITABLE_FIELDS = ['name', 'description', 'category', 'price_usd', 'price_sats', 'payment_asset', 'payment_network', 'http_method']
+const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE'])
 
 /**
  * Validate domain format — hostname only, no protocol/path/port/IP.
@@ -235,26 +236,221 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
     return { error: 'Hash mismatch. The verification file must contain the SHA-256 hash of your verification token.', status: 422 }
   }
 
-  // Mark as verified (atomic — single UPDATE with status guard)
-  stmt('verifyClaim',
-    "UPDATE domain_claims SET status = 'verified', verified_at = datetime('now') WHERE id = ? AND status = 'pending'"
+  // Atomically mark claim verified, flag active services, retroactively approve pending services,
+  // and count non-deleted active services under this domain.
+  const commitVerify = db.transaction(() => {
+    const claimUpdate = stmt('verifyClaim',
+      "UPDATE domain_claims SET status = 'verified', verified_at = datetime('now') WHERE id = ? AND status = 'pending' AND verification_token = ?"
+    ).run(claim.id, claim.verification_token)
+
+    if (claimUpdate.changes === 0) {
+      const current = stmt('getClaimByDomain',
+        'SELECT * FROM domain_claims WHERE domain = ?'
+      ).get(normalizedDomain)
+
+      if (!current) {
+        return { error: 'No claim found for this domain', status: 404 }
+      }
+      if (current.status === 'verified') {
+        return { error: 'Domain already verified', status: 409 }
+      }
+      if (current.status === 'expired') {
+        return { error: 'Claim has expired. Please initiate a new claim.', status: 410 }
+      }
+      if (current.status === 'revoked') {
+        return { error: 'Domain claim has been revoked. Initiate a new claim.', status: 410 }
+      }
+      return {
+        error: 'Domain claim changed while verification was in progress. Please retry with the latest token.',
+        status: 409,
+      }
+    }
+
+    // Flag already-active, non-deleted, unflagged services without overwriting approval_reason
+    stmt('flagVerifiedActiveServices',
+      `UPDATE services
+       SET domain_verified = 1, updated_at = datetime('now')
+       WHERE hostname = ?
+         AND (status = 'active' OR status IS NULL)
+         AND (provider_deleted = 0 OR provider_deleted IS NULL)
+         AND (domain_verified = 0 OR domain_verified IS NULL)`
+    ).run(normalizedDomain)
+
+    // Retroactively approve pending, non-deleted services with domain_verified = 1 directly
+    const retroApproved = stmt('retroApprovePendingServices',
+      `UPDATE services
+       SET status = 'active',
+           approval_reason = 'domain-verified',
+           domain_verified = 1,
+           updated_at = datetime('now')
+       WHERE status = 'pending'
+         AND (provider_deleted = 0 OR provider_deleted IS NULL)
+         AND hostname = ?`
+    ).run(normalizedDomain)
+
+    // Count active, non-deleted services under this domain
+    const serviceCount = stmt('countVerifiedDomainServices',
+      `SELECT COUNT(*) as c FROM services
+       WHERE hostname = ?
+         AND (status = 'active' OR status IS NULL)
+         AND (provider_deleted = 0 OR provider_deleted IS NULL)`
+    ).get(normalizedDomain).c
+
+    return {
+      status: 200,
+      data: {
+        domain: normalizedDomain,
+        status: 'verified',
+        services_count: serviceCount,
+        retroactively_approved: retroApproved.changes,
+      },
+    }
+  })
+
+  const result = commitVerify()
+
+  if (result.status === 200 && result.data.retroactively_approved > 0) {
+    console.log(`[domain-verify] Retroactively approved ${result.data.retroactively_approved} pending services for ${normalizedDomain}`)
+  }
+
+  return result
+}
+
+/**
+ * Initiate a zero-downtime token rotation for an already-verified domain.
+ * Generates a new token/hash stored in rotation_token without touching the
+ * active verification_token or services.domain_verified until proven via .well-known.
+ */
+export function initiateRotation(domain) {
+  const error = validateDomain(domain)
+  if (error) return { error, status: 400 }
+
+  const normalizedDomain = domain.trim().toLowerCase()
+  const claim = stmt('getClaimByDomain',
+    'SELECT * FROM domain_claims WHERE domain = ?'
+  ).get(normalizedDomain)
+
+  if (!claim) {
+    return { error: 'No claim found for this domain', status: 404 }
+  }
+  if (claim.status !== 'verified') {
+    return { error: 'Domain is not verified. Use POST /api/v1/claim instead.', status: 409 }
+  }
+
+  const token = randomBytes(TOKEN_BYTES).toString('hex')
+  const hash = createHash('sha256').update(token).digest('hex')
+  const expiresAt = new Date(Date.now() + CLAIM_EXPIRY_HOURS * 60 * 60 * 1000)
+    .toISOString().replace('T', ' ').slice(0, 19)
+
+  stmt('setRotationToken',
+    "UPDATE domain_claims SET rotation_token = ?, rotation_expires_at = ? WHERE domain = ? AND status = 'verified'"
+  ).run(hash, expiresAt, normalizedDomain)
+
+  return {
+    status: 200,
+    data: {
+      domain: normalizedDomain,
+      verification_token: token,
+      verification_hash: hash,
+      verification_url: `https://${normalizedDomain}/.well-known/402index-verify.txt`,
+      expires_at: expiresAt,
+      instructions: `Replace the file at the URL above with only this hash: ${hash}, then call POST /api/v1/claim/rotate/verify. Your existing verification stays active until confirmed.`,
+    },
+  }
+}
+
+/**
+ * Complete a pending token rotation by verifying the new hash at /.well-known/402index-verify.txt.
+ */
+export async function verifyRotation(domain, { fetchFn = fetch } = {}) {
+  const error = validateDomain(domain)
+  if (error) return { error, status: 400 }
+
+  const normalizedDomain = domain.trim().toLowerCase()
+  const claim = stmt('getClaimByDomain',
+    'SELECT * FROM domain_claims WHERE domain = ?'
+  ).get(normalizedDomain)
+
+  if (!claim || claim.status !== 'verified') {
+    return { error: 'No verified claim found for this domain', status: 404 }
+  }
+  if (!claim.rotation_token) {
+    return { error: 'No pending token rotation for this domain. Call POST /api/v1/claim/rotate first.', status: 404 }
+  }
+  if (claim.rotation_expires_at && new Date(claim.rotation_expires_at + 'Z') < new Date()) {
+    stmt('clearRotationToken',
+      'UPDATE domain_claims SET rotation_token = NULL, rotation_expires_at = NULL WHERE id = ?'
+    ).run(claim.id)
+    return { error: 'Rotation request has expired. Call POST /api/v1/claim/rotate again.', status: 410 }
+  }
+
+  const verifyUrl = `https://${normalizedDomain}/.well-known/402index-verify.txt`
+
+  if (isBlockedScheme(verifyUrl)) {
+    return { error: 'Blocked URL scheme', status: 422 }
+  }
+  const blockReason = await resolveAndCheck(verifyUrl)
+  if (blockReason) {
+    return { error: `SSRF protection: ${blockReason}`, status: 422 }
+  }
+
+  let response
+  try {
+    response = await fetchFn(verifyUrl, {
+      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+      redirect: 'manual',
+      headers: { 'User-Agent': '402index-verifier/1.0' },
+    })
+  } catch (err) {
+    const msg = (err.name === 'TimeoutError' || err.code === 'ABORT_ERR')
+      ? 'Connection timed out'
+      : `Connection failed: ${err.message}`
+    return { error: msg, status: 422 }
+  }
+
+  if (response.status >= 300 && response.status < 400) {
+    return { error: 'Verification URL returned a redirect. The file must be served directly from the domain, not via redirect.', status: 422 }
+  }
+  if (response.status !== 200) {
+    return { error: `Verification URL returned HTTP ${response.status}`, status: 422 }
+  }
+
+  const contentLength = response.headers?.get?.('content-length')
+  if (contentLength && parseInt(contentLength, 10) > MAX_RESPONSE_BYTES) {
+    return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+  }
+
+  let body
+  try {
+    body = await response.text()
+  } catch (err) {
+    return { error: `Failed to read verification file: ${err.message}`, status: 422 }
+  }
+
+  if (body.length > MAX_RESPONSE_BYTES) {
+    return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+  }
+
+  const receivedContent = body.trim()
+  if (!hashMatchesToken(receivedContent, claim.rotation_token)) {
+    return { error: 'Hash mismatch. The verification file must contain the SHA-256 hash from your rotation request.', status: 422 }
+  }
+
+  stmt('commitRotation',
+    `UPDATE domain_claims
+     SET verification_token = rotation_token,
+         token_hashed = 1,
+         rotation_token = NULL,
+         rotation_expires_at = NULL,
+         verified_at = datetime('now'),
+         last_check_at = datetime('now')
+     WHERE id = ? AND status = 'verified' AND rotation_token IS NOT NULL`
   ).run(claim.id)
 
-  // Flag all services under this domain as domain-verified (protects from poller overwrites)
   db.prepare(
     "UPDATE services SET domain_verified = 1 WHERE hostname = ? AND (status = 'active' OR status IS NULL)"
   ).run(normalizedDomain)
 
-  // Retroactively approve all pending services from this newly verified domain
-  const retroApproved = db.prepare(
-    `UPDATE services SET status = 'active', approval_reason = 'domain-verified', updated_at = datetime('now')
-     WHERE status = 'pending' AND (provider_deleted = 0 OR provider_deleted IS NULL) AND hostname = ?`
-  ).run(normalizedDomain)
-  if (retroApproved.changes > 0) {
-    console.log(`[domain-verify] Retroactively approved ${retroApproved.changes} pending services for ${normalizedDomain}`)
-  }
-
-  // Count services under this domain
   const serviceCount = db.prepare(
     "SELECT COUNT(*) as c FROM services WHERE hostname = ? AND (status = 'active' OR status IS NULL)"
   ).get(normalizedDomain).c
@@ -264,8 +460,8 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
     data: {
       domain: normalizedDomain,
       status: 'verified',
+      rotated: true,
       services_count: serviceCount,
-      retroactively_approved: retroApproved.changes,
     },
   }
 }
@@ -347,6 +543,17 @@ export function editService(serviceId, { domain, verification_token, ...updates 
     if (!Number.isInteger(fieldsToUpdate.price_sats)) {
       return { error: 'price_sats must be an integer', status: 400 }
     }
+  }
+
+  if (fieldsToUpdate.http_method !== undefined) {
+    if (typeof fieldsToUpdate.http_method !== 'string') {
+      return { error: 'http_method must be a string (GET, POST, PUT, or DELETE)', status: 400 }
+    }
+    const upper = fieldsToUpdate.http_method.trim().toUpperCase()
+    if (!VALID_HTTP_METHODS.has(upper)) {
+      return { error: `Invalid http_method "${fieldsToUpdate.http_method}". Must be one of: GET, POST, PUT, DELETE`, status: 400 }
+    }
+    fieldsToUpdate.http_method = upper
   }
 
   if (Object.keys(fieldsToUpdate).length === 0) {
@@ -463,6 +670,10 @@ export function deleteService(serviceId, { domain, verification_token }) {
   db.prepare(
     "UPDATE services SET provider_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
   ).run(serviceId)
+  deleteVecEmbedding(serviceId)
+  if (service.protocol === 'x402') {
+    suppressBazaarUrl(service.url, 'provider-deleted')
+  }
 
   return { status: 200, data: { id: service.id, name: service.name, url: service.url, deleted: true } }
 }
@@ -484,6 +695,10 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
     return { error: 'Maximum 25 service IDs per bulk delete request', status: 400 }
   }
 
+  if (!serviceIds.every((id) => typeof id === 'string' && id.trim().length > 0)) {
+    return { error: 'service_ids must be a non-empty array of non-empty string IDs', status: 400 }
+  }
+
   const normalizedDomain = (typeof domain === 'string' ? domain : '').trim().toLowerCase()
 
   const claim = stmt('getVerifiedClaim',
@@ -500,7 +715,7 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
 
   const deleted = []
   const skipped = []
-  const reasons = {}
+  const reasons = Object.create(null)
 
   const bulkDelete = db.transaction(() => {
     for (const id of serviceIds) {
@@ -534,6 +749,10 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
       db.prepare(
         "UPDATE services SET provider_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
       ).run(id)
+      deleteVecEmbedding(id)
+      if (service.protocol === 'x402') {
+        suppressBazaarUrl(service.url, 'provider-deleted')
+      }
       deleted.push(id)
     }
   })

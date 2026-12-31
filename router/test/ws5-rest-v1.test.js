@@ -1,0 +1,1103 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRouterApp } from '../dist/index.js';
+import { loadConfig } from '../dist/config.js';
+import { issueToken, issueVerificationKey } from '../dist/auth.js';
+import { verifyReceiptProof } from '../dist/receipts.js';
+import { createAdapterRegistry } from '../dist/settlement/index.js';
+import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
+import { sanitizeRefererHeader, sanitizeTitleHeader } from '../dist/routes/rest-v1.js';
+import { openapiSpec } from '../../src/openapi.js';
+
+const STATE_KEY = 'ef'.repeat(32);
+const MESH_SECRET = 'test-ws5-mesh-secret-val';
+const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
+
+function sortedKeys(obj) {
+  return Object.keys(obj).sort();
+}
+
+function rawHttpRequest({ port, method = 'GET', path = '/', headers = {}, body = '' }) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+      const hdrLines = [`${method} ${path} HTTP/1.1`, 'Connection: close'];
+      const hasHost = Object.keys(headers).some((k) => k.toLowerCase() === 'host');
+      if (!hasHost) hdrLines.push(`Host: 127.0.0.1:${port}`);
+      for (const [k, v] of Object.entries(headers)) {
+        hdrLines.push(`${k}: ${v}`);
+      }
+      if (body && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+        hdrLines.push(`Content-Length: ${Buffer.byteLength(body, 'utf8')}`);
+      }
+      socket.write(`${hdrLines.join('\r\n')}\r\n\r\n${body}`);
+    });
+    const chunks = [];
+    socket.on('data', (c) => chunks.push(c));
+    socket.on('error', reject);
+    socket.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const idx = raw.indexOf('\r\n\r\n');
+      const head = idx === -1 ? raw : raw.slice(0, idx);
+      const bodyStr = idx === -1 ? '' : raw.slice(idx + 4);
+      const lines = head.split('\r\n');
+      const statusMatch = /^HTTP\/\d\.\d\s+(\d+)/.exec(lines[0] || '');
+      const status = statusMatch ? Number(statusMatch[1]) : 0;
+      const respHeaders = {};
+      for (const line of lines.slice(1)) {
+        const sep = line.indexOf(':');
+        if (sep === -1) continue;
+        respHeaders[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim();
+      }
+      resolve({ status, headers: respHeaders, body: bodyStr });
+    });
+  });
+}
+
+function makeX402ChallengeHeader(amountMicros = 10_000) {
+  const payload = {
+    x402Version: 2,
+    accepts: [
+      {
+        scheme: 'exact',
+        network: 'eip155:8453',
+        asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+        amount: String(amountMicros),
+        payTo: '0x1111111111111111111111111111111111111111',
+        maxTimeoutSeconds: 60
+      }
+    ]
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+}
+
+async function startTestRouter(t, { envOverrides = {}, overrides = {} } = {}) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ws5-rest-v1-'));
+  const cfg = loadConfig({
+    ROUTER_STATE_KEY: STATE_KEY,
+    ROUTER_DATA_DIR: dataDir,
+    ROUTER_AUTH_MODE: 'off',
+    ROUTER_INTERNAL_SECRET: MESH_SECRET,
+    ROUTER_RECEIPTS_ENABLED: 'true',
+    SETTLEMENT_ADAPTER: 'mock',
+    ...envOverrides
+  });
+  const router = createRouterApp(cfg, {
+    resolveDns: PUBLIC_DNS,
+    btcUsd: async () => 100_000,
+    ...overrides
+  });
+  const server = await new Promise((resolve) => {
+    const s = router.app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await new Promise((r) => server.close(r));
+    await router.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  return { ...router, cfg, port, baseUrl };
+}
+
+function seedAccountAndKey(router, {
+  accountId = 'acct_' + 'aa'.repeat(16),
+  email = 'dev@example.com',
+  paidMicros = 5_000_000,
+  frozenAtMs = null,
+  stripeCustomerId = `cus_secret_${accountId}`,
+  keyOpts = {}
+} = {}) {
+  const now = Date.now();
+  router.routerDb
+    .prepare(
+      `INSERT INTO accounts (account_id, email, stripe_customer_id, frozen_at_ms, created_at_ms, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(accountId, email, stripeCustomerId, frozenAtMs, now, now);
+  if (paidMicros > 0) {
+    router.billingLedger.creditAccount({
+      accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: paidMicros,
+      refId: `seed-${accountId}-${now}`,
+      nowMs: now
+    });
+  }
+  const { vkId, token } = issueVerificationKey(router.routerDb, accountId, {
+    encryptionKeyHex: router.cfg.stateKeyHex,
+    ...keyOpts
+  });
+  return { accountId, vkId, token };
+}
+
+describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempotency, attribution', () => {
+  test('enforces strict <vk>.<macaroon> auth even when ROUTER_AUTH_MODE=off, rejects 402r_*, cookies, frozen, killed, and rate-limits', async (t) => {
+    let now = 1_750_000_000_000;
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_AUTH_MODE: 'off' },
+      overrides: {
+        nowMs: () => now,
+        restV1RateLimit: { maxRequests: 3, windowMs: 60_000 }
+      }
+    });
+
+    const active = seedAccountAndKey(router, { accountId: 'acct_' + '01'.repeat(16), email: 'a@example.com' });
+    const frozen = seedAccountAndKey(router, {
+      accountId: 'acct_' + '02'.repeat(16),
+      email: 'f@example.com',
+      frozenAtMs: now - 1000
+    });
+    const killed = seedAccountAndKey(router, { accountId: 'acct_' + '03'.repeat(16), email: 'k@example.com' });
+    await router.spendCapStore.setKillSwitch({
+      scope: `principal:${killed.accountId}`,
+      active: true,
+      reason: 'test-kill',
+      actor: 'ops',
+      nowMs: now
+    });
+    const legacyToken = issueToken(router.routerDb, active.accountId);
+
+    // 1. Missing auth -> 401
+    const noAuth = await fetch(`${router.baseUrl}/v1/account/balance`);
+    assert.equal(noAuth.status, 401);
+    assert.equal(noAuth.headers.get('cache-control'), 'no-store');
+
+    // 2. Legacy 402r_* token -> 401
+    const legacyRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
+      headers: { Authorization: `Bearer ${legacyToken}` }
+    });
+    assert.equal(legacyRes.status, 401);
+
+    // 3. Cookie only -> 401
+    const cookieRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
+      headers: { Cookie: 'c402_session=some-session-cookie' }
+    });
+    assert.equal(cookieRes.status, 401);
+
+    // Rate limit triggered on 4th call from same IP
+    const rlRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
+      headers: { Authorization: `Bearer ${active.token}` }
+    });
+    assert.equal(rlRes.status, 429);
+    assert.equal(rlRes.headers.get('cache-control'), 'no-store');
+    assert.ok(Number(rlRes.headers.get('retry-after')) >= 1);
+
+    // Advance window so subsequent checks pass IP limiter
+    now += 61_000;
+
+    // 4. Frozen account -> 403 ACCOUNT_FROZEN
+    const frozenRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
+      headers: { Authorization: `Bearer ${frozen.token}` }
+    });
+    assert.equal(frozenRes.status, 403);
+    assert.equal((await frozenRes.json()).error, 'ACCOUNT_FROZEN');
+
+    // 5. Killed account -> 403 ACCOUNT_KILLED
+    const killedRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
+      headers: { Authorization: `Bearer ${killed.token}` }
+    });
+    assert.equal(killedRes.status, 403);
+    assert.equal((await killedRes.json()).error, 'ACCOUNT_KILLED');
+
+    // 6. Malformed JSON on /v1/invoke -> 400 JSON (not HTML)
+    const badJson = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${active.token}`,
+        'Content-Type': 'application/json'
+      },
+      body: '{"broken":'
+    });
+    assert.equal(badJson.status, 400);
+    assert.equal(badJson.headers.get('cache-control'), 'no-store');
+    assert.match(badJson.headers.get('content-type') || '', /application\/json/);
+    const badJsonBody = await badJson.json();
+    assert.equal(badJsonBody.ok, false);
+  });
+
+  test('authenticated mesh proxy host-validation bridge allows private-IP secret hop while keeping unauthenticated Host: router.railway.internal 403', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+        ROUTER_INTERNAL_SECRET: MESH_SECRET
+      }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '04'.repeat(16), email: 'host@example.com' });
+
+    // Direct unauthenticated /mcp with Host: router.railway.internal -> 403
+    const badMcp = await rawHttpRequest({
+      port: router.port,
+      method: 'POST',
+      path: '/mcp',
+      headers: { Host: `router.railway.internal:${router.port}`, 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(badMcp.status, 403);
+
+    // Direct /v1/account/balance with wrong proxy secret -> 403
+    const badSecret = await rawHttpRequest({
+      port: router.port,
+      method: 'GET',
+      path: '/v1/account/balance',
+      headers: {
+        Host: `router.railway.internal:${router.port}`,
+        'X-402-Internal-Proxy-Secret': 'wrong-secret',
+        Authorization: `Bearer ${acct.token}`
+      }
+    });
+    assert.equal(badSecret.status, 403);
+
+    // Authenticated mesh hop with valid secret -> 200
+    const goodMesh = await rawHttpRequest({
+      port: router.port,
+      method: 'GET',
+      path: '/v1/account/balance',
+      headers: {
+        Host: `router.railway.internal:${router.port}`,
+        'X-402-Internal-Proxy-Secret': MESH_SECRET,
+        Authorization: `Bearer ${acct.token}`
+      }
+    });
+    assert.equal(goodMesh.status, 200);
+    const bal = JSON.parse(goodMesh.body);
+    assert.equal(bal.ok, true);
+    assert.equal(bal.account_id, acct.accountId);
+    assert.equal(bal.stripe_customer_id, undefined);
+    assert.equal(goodMesh.body.includes('cus_secret'), false);
+    assert.equal(goodMesh.body.includes('root_secret'), false);
+  });
+
+  test('executes all 3 $0-COGS canonical routes under default ROUTER_ROUTE_ORDER with failover at $0 failed-hop cost and Ed25519 receipts', async (t) => {
+    let gleifLookupCalls = 0;
+    let hyperliquidMidsCalls = 0;
+    let ofacCalls = 0;
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      // 1. company-filings: LEI lookup returns 502 -> fails over to gleif-lei-search!
+      if (u.includes('api.gleif.org/api/v1/lei-records/5493006MHB84DD0ZWV18')) {
+        gleifLookupCalls += 1;
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      if (u.includes('api.gleif.org/api/v1/lei-records?')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: '5493006MHB84DD0ZWV18',
+                attributes: {
+                  lei: '5493006MHB84DD0ZWV18',
+                  entity: {
+                    legalName: { name: 'APPLE INC.' },
+                    status: 'ACTIVE',
+                    jurisdiction: 'US-CA',
+                    legalAddress: { country: 'US' }
+                  },
+                  registration: { status: 'ISSUED' }
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      // SEC submissions (CIK)
+      if (u.includes('data.sec.gov/submissions/CIK0000320193.json')) {
+        return new Response(
+          JSON.stringify({
+            cik: '320193',
+            name: 'Apple Inc.',
+            stateOfIncorporation: 'CA',
+            filings: {
+              recent: {
+                accessionNumber: ['0000320193-26-000010'],
+                form: ['10-K'],
+                filingDate: ['2026-11-01'],
+                primaryDocument: ['aapl-20260928.htm'],
+                primaryDocDescription: ['10-K Annual Report']
+              }
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      // 2. compliance-check: OFAC fails 502 in auto mode -> falls back to CISA KEV honestly reporting check_type='kev'
+      if (u.includes('sanctionslistservice.ofac.treas.gov')) {
+        ofacCalls += 1;
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      if (u.includes('cisa.gov')) {
+        return new Response(
+          JSON.stringify({
+            catalogVersion: '2026.12',
+            dateReleased: '2026-12-29',
+            count: 1,
+            vulnerabilities: [
+              {
+                cveID: 'CVE-2026-1234',
+                vendorProject: 'Acme',
+                product: 'Acme Gateway',
+                vulnerabilityName: 'Acme RCE',
+                dateAdded: '2026-12-01',
+                shortDescription: 'Remote code execution',
+                requiredAction: 'Patch',
+                dueDate: '2026-12-21',
+                knownRansomwareCampaignUse: 'Known',
+                cwes: ['CWE-78']
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      // EU VIES VAT check
+      if (u.includes('ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number')) {
+        return new Response(
+          JSON.stringify({
+            valid: true,
+            countryCode: 'DE',
+            vatNumber: '123456789',
+            name: 'ACME GMBH',
+            address: 'Berlin',
+            requestDate: '2026-12-30'
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      // 3. crypto-market: hyperliquid-mids fails 502 -> fails over to hyperliquid-perp-meta!
+      if (u.includes('api.hyperliquid.xyz/info')) {
+        const parsedBody = JSON.parse(String(init.body || '{}'));
+        if (parsedBody.type === 'allMids') {
+          hyperliquidMidsCalls += 1;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        if (parsedBody.type === 'metaAndAssetCtxs') {
+          return new Response(
+            JSON.stringify([
+              { universe: [{ name: 'BTC', szDecimals: 5, maxLeverage: 50 }] },
+              [{ funding: '0.00012', openInterest: '12345.6', markPx: '95123.45', midPx: '95120.00' }]
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+      // Mempool fees
+      if (u.includes('mempool.space/api/v1/fees/recommended')) {
+        return new Response(
+          JSON.stringify({ fastestFee: 15, halfHourFee: 12, hourFee: 9, economyFee: 6, minimumFee: 2 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    // Note: NO ROUTER_ROUTE_ORDER override — default 'direct-l402,l402space'!
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
+    const acct = seedAccountAndKey(router, {
+      accountId: 'acct_' + '10'.repeat(16),
+      email: 'zc@example.com',
+      paidMicros: 5_000_000
+    });
+    const headers = {
+      Authorization: `Bearer ${acct.token}`,
+      'Content-Type': 'application/json'
+    };
+
+    // A. company-filings with LEI: gleif-lei-lookup 502 -> gleif-lei-search 200
+    const beforeBal1 = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    const cfRes = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: '5493006MHB84DD0ZWV18' })
+    });
+    assert.equal(cfRes.status, 200);
+    const cfBody = await cfRes.json();
+    assert.equal(cfBody.ok, true);
+    assert.equal(cfBody.route, 'company-filings');
+    assert.equal(gleifLookupCalls, 1);
+    assert.equal(cfBody.data.provider_slug, 'gleif-lei-search');
+    assert.equal(cfBody.data.entity.name, 'APPLE INC.');
+    assert.equal(cfBody.data.entity.identifier_type, 'lei');
+    assert.ok(cfBody.receipt?.receipt_seq >= 1);
+    // Buyer charged ONLY for winning hop ($0.01 = 10_000 micros), $0 for failed hop!
+    const afterBal1 = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    assert.equal(beforeBal1 - afterBal1, 10_000);
+    // Verify Ed25519 receipt cryptographically
+    const proofRes = await fetch(`${router.baseUrl}/v1/receipts/${cfBody.receipt.receipt_seq}/proof`, {
+      headers: { Authorization: `Bearer ${acct.token}` }
+    });
+    assert.equal(proofRes.status, 200);
+    const proof = await proofRes.json();
+    assert.equal(verifyReceiptProof(proof).valid, true);
+
+    // B. company-filings with CIK -> sec-edgar-submissions
+    const cikRes = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: '320193', filing_type: '10-K' })
+    });
+    assert.equal(cikRes.status, 200);
+    const cikBody = await cikRes.json();
+    assert.equal(cikBody.data.provider_slug, 'sec-edgar-submissions');
+    assert.equal(cikBody.data.entity.identifier_type, 'cik');
+    assert.equal(cikBody.data.filings.length, 1);
+    assert.equal(cikBody.data.filings[0].form, '10-K');
+
+    // C. compliance-check: invalid VAT when check_type='vat' -> 400
+    const badVatRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entity_name_or_vat: 'not-a-vat', check_type: 'vat' })
+    });
+    assert.equal(badVatRes.status, 400);
+
+    // D. compliance-check: valid EU VAT -> eu-vies-vat-check
+    const vatRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entity_name_or_vat: 'DE123456789' })
+    });
+    assert.equal(vatRes.status, 200);
+    const vatBody = await vatRes.json();
+    assert.equal(vatBody.data.check_type, 'vat');
+    assert.equal(vatBody.data.provider_slug, 'eu-vies-vat-check');
+    assert.equal(vatBody.data.valid, true);
+
+    // E. compliance-check auto failover: ofac-sdn-screen 502 -> cisa-kev-search, honestly reporting check_type='kev'
+    const autoCompRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entity_name_or_vat: 'Acme', check_type: 'auto' })
+    });
+    assert.equal(autoCompRes.status, 200);
+    const autoCompBody = await autoCompRes.json();
+    assert.equal(ofacCalls, 1);
+    assert.equal(autoCompBody.data.check_type, 'kev');
+    assert.equal(autoCompBody.data.provider_slug, 'cisa-kev-search');
+    assert.equal(autoCompBody.data.matched, true);
+
+    // F. crypto-market price failover: hyperliquid-mids 502 -> hyperliquid-perp-meta
+    const cmRes = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: 'BTC', metric: 'price' })
+    });
+    assert.equal(cmRes.status, 200);
+    const cmBody = await cmRes.json();
+    assert.equal(hyperliquidMidsCalls, 1);
+    assert.equal(cmBody.data.provider_slug, 'hyperliquid-perp-meta');
+    assert.equal(cmBody.data.price_usd, 95123.45);
+    assert.equal(cmBody.data.funding_rate, 0.00012);
+
+    // G. crypto-market invalid address with metric='address' -> 400
+    const badAddrRes = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: 'not-an-address', metric: 'address' })
+    });
+    assert.equal(badAddrRes.status, 400);
+
+    // H. unknown canonical route -> 404
+    const unkRes = await fetch(`${router.baseUrl}/v1/route/does-not-exist`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({})
+    });
+    assert.equal(unkRes.status, 404);
+  });
+
+  test('executes paid canonical routes web-search and web-scrape with non-Locus ranking, 502 failover, $0 failed hop cost, and normalized payloads', async (t) => {
+    const seenUrls = [];
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      seenUrls.push({ url: u, method: init.method || 'GET', body: init.body });
+
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              // Locus proxy listed first in directory — must be ranked AFTER non-Locus primaries!
+              {
+                id: 'svc-locus-search',
+                name: 'Locus Search Proxy',
+                url: 'https://exa.mpp.paywithlocus.com/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallbacks: []
+              },
+              {
+                id: 'svc-exa',
+                name: 'Exa Search',
+                url: 'https://api.exa.ai/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallbacks: [
+                  {
+                    id: 'svc-parallel',
+                    name: 'Parallel Search',
+                    url: 'https://api.parallel.ai/search',
+                    protocol: 'x402',
+                    rails: ['x402'],
+                    capabilities: ['web-search'],
+                    supply_tier: 'tier1_curated',
+                    health_status: 'healthy',
+                    http_method: 'POST',
+                    price_usd: 0.01,
+                    hops: 1,
+                    priority: 1
+                  }
+                ]
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+
+      if (u.includes('/api/v1/capabilities/web-scraping/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-firecrawl',
+                name: 'Firecrawl Scrape',
+                url: 'https://api.firecrawl.dev/v1/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallbacks: [
+                  {
+                    id: 'svc-apify',
+                    name: 'Apify Crawler',
+                    url: 'https://api.apify.com/v2/acts/run',
+                    protocol: 'x402',
+                    rails: ['x402'],
+                    capabilities: ['web-scraping'],
+                    supply_tier: 'tier1_curated',
+                    health_status: 'healthy',
+                    http_method: 'POST',
+                    price_usd: 0.01,
+                    hops: 1,
+                    priority: 1
+                  }
+                ]
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+
+      const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+
+      // Exa: quotes 402, then fails 502 on paid redeem!
+      if (u === 'https://api.exa.ai/search') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response('Exa upstream 502', { status: 502 });
+      }
+      // Parallel: quotes 402, delivers 200!
+      if (u === 'https://api.parallel.ai/search') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        const sent = JSON.parse(String(init.body || '{}'));
+        assert.equal(sent.objective, 'bitcoin lightning');
+        assert.equal(sent.max_results, 5);
+        return new Response(
+          JSON.stringify({
+            results: [
+              { title: 'Lightning Spec', url: 'https://lightning.network', excerpts: ['BOLTs spec'], publish_date: '2026-01-01' }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+
+      // Firecrawl: quotes 402, fails 502 -> fails over to Apify!
+      if (u === 'https://api.firecrawl.dev/v1/scrape') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response('Firecrawl 502', { status: 502 });
+      }
+      if (u === 'https://api.apify.com/v2/acts/run') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        const sent = JSON.parse(String(init.body || '{}'));
+        assert.equal(sent.actorId, 'apify/website-content-crawler');
+        assert.equal(sent.input.startUrls[0].url, 'https://example.org/doc');
+        return new Response(
+          JSON.stringify([
+            {
+              url: 'https://example.org/doc',
+              markdown: '# Hello Doc',
+              metadata: { title: 'Example Doc', description: 'Desc' }
+            }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+
+      return new Response('not found', { status: 404 });
+    };
+
+    const x402TestRegistry = createAdapterRegistry();
+    x402TestRegistry.register(createZeroCogsSettlement());
+    x402TestRegistry.register({
+      name: 'test-x402',
+      rails: ['x402'],
+      networks: ['*'],
+      minSats: 0,
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      pay: async (req) => ({
+        proof: 'test-x402-sig-proof',
+        proofKind: 'txhash',
+        txHash: '0x' + 'aa'.repeat(32),
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1,
+        preimage: ''
+      }),
+      payInvoice: async () => {
+        throw new Error('unused');
+      }
+    });
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch, registry: x402TestRegistry }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '20'.repeat(16), email: 'paid@example.com' });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. web-search: Exa tried ahead of Locus, fails 502 -> Parallel succeeds
+    const balBeforeSearch = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    const wsRes = await fetch(`${router.baseUrl}/v1/route/web-search`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ query: 'bitcoin lightning', num_results: 5 })
+    });
+    assert.equal(wsRes.status, 200);
+    const wsBody = await wsRes.json();
+    assert.equal(wsBody.ok, true);
+    assert.equal(wsBody.provider.service_id, 'svc-parallel');
+    assert.equal(wsBody.data.query, 'bitcoin lightning');
+    assert.equal(wsBody.data.results.length, 1);
+    assert.equal(wsBody.data.results[0].title, 'Lightning Spec');
+    assert.equal(wsBody.data.results[0].snippet, 'BOLTs spec');
+    assert.ok(wsBody.receipt?.receipt_seq >= 1);
+    // Charged once (10_500 micros with 5% default spread), $0 for failed Exa hop!
+    const balAfterSearch = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    assert.equal(balBeforeSearch - balAfterSearch, wsBody.billing.charged_micros);
+    assert.equal(seenUrls.some((s) => s.url.includes('paywithlocus.com')), false, 'Locus must not be tried ahead of Exa');
+
+    // 2. web-scrape: Firecrawl 502 -> Apify succeeds
+    const scrapeRes = await fetch(`${router.baseUrl}/v1/route/web-scrape`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: 'https://example.org/doc', format: 'markdown' })
+    });
+    assert.equal(scrapeRes.status, 200);
+    const scrapeBody = await scrapeRes.json();
+    assert.equal(scrapeBody.ok, true);
+    assert.equal(scrapeBody.provider.service_id, 'svc-apify');
+    assert.equal(scrapeBody.data.markdown, '# Hello Doc');
+    assert.equal(scrapeBody.data.metadata.title, 'Example Doc');
+    assert.equal(scrapeBody.data.status, 200);
+  });
+
+  test('enforces macaroon allowed_capabilities and allowed_tiers caveats on primary AND fallback hops', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('sanctionslistservice.ofac.treas.gov')) {
+        return new Response('OFAC 502', { status: 502 });
+      }
+      if (u.includes('cisa.gov')) {
+        return new Response(JSON.stringify({ vulnerabilities: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
+
+    // Key 1: allowedCapabilities=['compliance-sanctions'] only -> OFAC fails 502, MUST NOT fall back to cisa-kev-search (ai-security)!
+    const scopedCap = seedAccountAndKey(router, {
+      accountId: 'acct_' + '30'.repeat(16),
+      email: 'cap@example.com',
+      keyOpts: { allowedCapabilities: ['compliance-sanctions'] }
+    });
+    const res1 = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${scopedCap.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entity_name_or_vat: 'Acme', check_type: 'auto' })
+    });
+    // Must fail (502) rather than silently calling ai-security fallback!
+    assert.equal(res1.status, 502);
+
+    // Key 2: allowedCapabilities=['web-search'] calling company-filings -> 403 CAPABILITY_DENIED
+    const wrongCap = seedAccountAndKey(router, {
+      accountId: 'acct_' + '31'.repeat(16),
+      email: 'wrongcap@example.com',
+      keyOpts: { allowedCapabilities: ['web-search'] }
+    });
+    const res2 = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${wrongCap.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticker_or_lei: '320193' })
+    });
+    assert.equal(res2.status, 403);
+
+    // Key 3: allowedTiers=['tier2_auto'] calling $0-COGS route (tier1_curated) -> 403 TIER_DENIED
+    const wrongTier = seedAccountAndKey(router, {
+      accountId: 'acct_' + '32'.repeat(16),
+      email: 'wrongtier@example.com',
+      keyOpts: { allowedTiers: ['tier2_auto'] }
+    });
+    const res3 = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${wrongTier.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BTC', metric: 'price' })
+    });
+    assert.equal(res3.status, 403);
+  });
+
+  test('POST /v1/invoke single-round-trip without mandate, Idempotency-Key replay, 409 conflict, and release on $0-charged failure', async (t) => {
+    let mempoolCalls = 0;
+    let shouldFailMempool = false;
+    const mockFetch = async (url) => {
+      if (String(url).includes('mempool.space/api/v1/fees/recommended')) {
+        mempoolCalls += 1;
+        if (shouldFailMempool) {
+          return new Response('Upstream down', { status: 502 });
+        }
+        return new Response(
+          JSON.stringify({ fastestFee: 20, halfHourFee: 15, hourFee: 10, economyFee: 5, minimumFee: 1 }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '40'.repeat(16), email: 'idem@example.com' });
+    const headers = {
+      Authorization: `Bearer ${acct.token}`,
+      'Content-Type': 'application/json'
+    };
+
+    // 1. Failure with Idempotency-Key releases key so retry succeeds
+    shouldFailMempool = true;
+    const failRes = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { ...headers, 'Idempotency-Key': 'key-retry-after-fail' },
+      body: JSON.stringify({ capability: 'mempool-fees', params: {} })
+    });
+    assert.equal(failRes.status, 502);
+    const inFlightRows = router.routerDb
+      .prepare('SELECT * FROM rest_idempotency_keys WHERE idempotency_key = ?')
+      .all('key-retry-after-fail');
+    assert.equal(inFlightRows.length, 0, 'Failed $0-charged call must release idempotency key');
+
+    // 2. Retry with same Idempotency-Key now succeeds in single round-trip (no inputRequired, no mandate!)
+    shouldFailMempool = false;
+    const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    const ok1 = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { ...headers, 'Idempotency-Key': 'key-retry-after-fail' },
+      body: JSON.stringify({ capability: 'mempool-fees', params: {} })
+    });
+    assert.equal(ok1.status, 200);
+    const body1 = await ok1.json();
+    assert.equal(body1.ok, true);
+    assert.equal(body1.data.fastestFee, 20);
+    const balAfter1 = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    assert.equal(balBefore - balAfter1, 5_000);
+
+    // 3. Replay with identical key + body -> Idempotency-Replayed: true, charged once, upstream NOT called again
+    const callsBeforeReplay = mempoolCalls;
+    const ok2 = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { ...headers, 'Idempotency-Key': 'key-retry-after-fail' },
+      body: JSON.stringify({ capability: 'mempool-fees', params: {} })
+    });
+    assert.equal(ok2.status, 200);
+    assert.equal(ok2.headers.get('idempotency-replayed'), 'true');
+    const body2 = await ok2.json();
+    assert.deepEqual(body2, body1);
+    assert.equal(mempoolCalls, callsBeforeReplay);
+    assert.equal(router.billingLedger.getBalance(acct.accountId).paidMicros, balAfter1);
+
+    // Verify stored directly in SQLite rest_idempotency_keys
+    const stored = router.routerDb
+      .prepare('SELECT status, status_code FROM rest_idempotency_keys WHERE account_id = ? AND idempotency_key = ?')
+      .get(acct.accountId, 'key-retry-after-fail');
+    assert.equal(stored.status, 'completed');
+    assert.equal(stored.status_code, 200);
+
+    // 4. Same Idempotency-Key with DIFFERENT payload -> 409 IDEMPOTENCY_CONFLICT
+    const conflict = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { ...headers, 'Idempotency-Key': 'key-retry-after-fail' },
+      body: JSON.stringify({ capability: 'mempool-fees', params: {}, max_price_usd: 0.99 })
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).error, 'IDEMPOTENCY_CONFLICT');
+  });
+
+  test('GET /v1/discover merges canonical + zero-cogs + upstream with caveat filtering and graceful degradation; POST /v1/quote creates zero reservations', async (t) => {
+    let upstreamFail = false;
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v2/discover')) {
+        if (upstreamFail) return new Response('upstream error', { status: 503 });
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-up-1',
+                name: 'Upstream Web Search',
+                url: 'https://search.example.com/v1',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.01
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
+    const fullAcct = seedAccountAndKey(router, { accountId: 'acct_' + '50'.repeat(16), email: 'disc@example.com' });
+    const scopedAcct = seedAccountAndKey(router, {
+      accountId: 'acct_' + '51'.repeat(16),
+      email: 'disc2@example.com',
+      keyOpts: { allowedCapabilities: ['onchain-data'] }
+    });
+
+    // Reject unknown query param -> 400
+    const badQ = await fetch(`${router.baseUrl}/v1/discover?bogus=1`, {
+      headers: { Authorization: `Bearer ${fullAcct.token}` }
+    });
+    assert.equal(badQ.status, 400);
+
+    // Merged discovery (canonical + zero-cogs + upstream)
+    const d1 = await fetch(`${router.baseUrl}/v1/discover?limit=100`, {
+      headers: { Authorization: `Bearer ${fullAcct.token}` }
+    });
+    assert.equal(d1.status, 200);
+    const d1Body = await d1.json();
+    assert.equal(d1Body.ok, true);
+    assert.equal(d1Body.degraded, false);
+    assert.equal(d1Body.canonical_routes.length, 5);
+    assert.ok(d1Body.services.some((s) => s.id === 'svc-up-1'));
+    assert.ok(d1Body.services.some((s) => s.id === 'mempool-fees'));
+
+    // Caveat filtering on /v1/discover
+    const dScoped = await fetch(`${router.baseUrl}/v1/discover?limit=100`, {
+      headers: { Authorization: `Bearer ${scopedAcct.token}` }
+    });
+    assert.equal(dScoped.status, 200);
+    const dScopedBody = await dScoped.json();
+    assert.equal(dScopedBody.services.some((s) => s.id === 'svc-up-1'), false);
+    assert.ok(dScopedBody.services.every((s) => s.capabilities.includes('onchain-data')));
+
+    // Graceful fallback when upstream index API fails
+    upstreamFail = true;
+    const dFallback = await fetch(`${router.baseUrl}/v1/discover?capability=onchain-data`, {
+      headers: { Authorization: `Bearer ${fullAcct.token}` }
+    });
+    assert.equal(dFallback.status, 200);
+    const dFallbackBody = await dFallback.json();
+    assert.equal(dFallbackBody.degraded, true);
+    assert.ok(dFallbackBody.services.some((s) => s.id === 'mempool-fees'));
+
+    // POST /v1/quote: firm quote with ZERO billing_reservations, ZERO spend_reservations, ZERO spend_ledger
+    const qRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fullAcct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capability: 'crypto-market', params: { symbol: 'BTC', metric: 'price' } })
+    });
+    assert.equal(qRes.status, 200);
+    const qBody = await qRes.json();
+    assert.equal(qBody.ok, true);
+    assert.equal(qBody.service_id, 'hyperliquid-mids');
+    assert.equal(qBody.quoted_micros, 5_000);
+
+    assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM billing_reservations').get().c, 0);
+    assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_reservations').get().c, 0);
+    assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_ledger').get().c, 0);
+  });
+
+  test('enforces strict tenant isolation on GET /v1/receipts/:seq/proof (no cross-tenant IDOR)', async (t) => {
+    const mockFetch = async (url) => {
+      if (String(url).includes('mempool.space/api/v1/fees/recommended')) {
+        return new Response(JSON.stringify({ fastestFee: 10, halfHourFee: 8, hourFee: 6, economyFee: 4, minimumFee: 2 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
+    const tenantA = seedAccountAndKey(router, { accountId: 'acct_' + '60'.repeat(16), email: 'ta@example.com' });
+    const tenantB = seedAccountAndKey(router, { accountId: 'acct_' + '61'.repeat(16), email: 'tb@example.com' });
+
+    const inv = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tenantA.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capability: 'mempool-fees', params: {} })
+    });
+    assert.equal(inv.status, 200);
+    const seq = (await inv.json()).receipt.receipt_seq;
+    assert.ok(seq >= 1);
+
+    // Tenant A can read its own receipt
+    const ownProof = await fetch(`${router.baseUrl}/v1/receipts/${seq}/proof`, {
+      headers: { Authorization: `Bearer ${tenantA.token}` }
+    });
+    assert.equal(ownProof.status, 200);
+    assert.equal((await ownProof.json()).seq, seq);
+
+    // Tenant B MUST receive 404 (no IDOR!)
+    const otherProof = await fetch(`${router.baseUrl}/v1/receipts/${seq}/proof`, {
+      headers: { Authorization: `Bearer ${tenantB.token}` }
+    });
+    assert.equal(otherProof.status, 404);
+
+    // Invalid seq -> 400
+    const badSeq = await fetch(`${router.baseUrl}/v1/receipts/abc/proof`, {
+      headers: { Authorization: `Bearer ${tenantA.token}` }
+    });
+    assert.equal(badSeq.status, 400);
+  });
+
+  test('captures sanitized attribution post-auth only in app_attribution + spend_ledger, emits on /internal/outcomes, and excludes from Ed25519 receipt payload', async (t) => {
+    const mockFetch = async (url) => {
+      if (String(url).includes('mempool.space/api/v1/fees/recommended')) {
+        return new Response(JSON.stringify({ fastestFee: 11, halfHourFee: 9, hourFee: 7, economyFee: 5, minimumFee: 1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '70'.repeat(16), email: 'attr@example.com' });
+
+    // 1. Unauthenticated 401 call with attribution headers MUST write zero rows
+    const unauth = await fetch(`${router.baseUrl}/v1/account/balance`, {
+      headers: {
+        'X-402-Referer': 'https://unauth.example/app',
+        'X-402-Title': 'Unauth App'
+      }
+    });
+    assert.equal(unauth.status, 401);
+    assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM app_attribution').get().c, 0);
+
+    // Verify helper strips control chars, CR/LF, <, >, userinfo, query/fragment, and enforces <= 256 cap
+    assert.equal(sanitizeTitleHeader('  <script>My App</script>\r\n\t\x07  '), 'scriptMy App/script');
+    assert.equal(sanitizeRefererHeader('https://user:pass@evil.example/path'), null);
+    assert.equal(sanitizeRefererHeader('javascript:alert(1)'), null);
+    assert.equal(sanitizeRefererHeader(`https://a.example/${'p'.repeat(300)}?k=v#h`).length, 256);
+
+    // 2. Authenticated call with query/fragment on referer and unsafe chars on title
+    const inv1 = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${acct.token}`,
+        'Content-Type': 'application/json',
+        'X-402-Referer': 'https://App.Example.com/agents/run?token=secret#frag',
+        'X-402-Title': '  <script>My App</script>\t  '
+      },
+      body: JSON.stringify({ capability: 'mempool-fees', params: {} })
+    });
+    assert.equal(inv1.status, 200);
+    const inv1Body = await inv1.json();
+
+    const attrRow = router.routerDb.prepare('SELECT * FROM app_attribution').get();
+    assert.equal(attrRow.account_id, acct.accountId);
+    assert.equal(attrRow.vk_id, acct.vkId);
+    assert.equal(attrRow.surface, 'rest');
+    assert.equal(attrRow.referer_origin_path, 'https://app.example.com/agents/run');
+    assert.equal(attrRow.app_title, 'scriptMy App/script');
+    assert.equal(attrRow.request_count, 1);
+    assert.equal(attrRow.delivered_count, 1);
+    assert.equal(attrRow.charged_micros, 5_000);
+
+    // Verify spend_ledger row carries sanitized app_referer & app_title
+    const ledgerRow = router.routerDb.prepare('SELECT app_referer, app_title FROM spend_ledger ORDER BY id DESC LIMIT 1').get();
+    assert.equal(ledgerRow.app_referer, 'https://app.example.com/agents/run');
+    assert.equal(ledgerRow.app_title, 'scriptMy App/script');
+
+    // Verify /internal/outcomes emits app_referer & app_title
+    const outRes = await fetch(`${router.baseUrl}/internal/outcomes?since_seq=0`, {
+      headers: { Authorization: `Bearer ${MESH_SECRET}` }
+    });
+    assert.equal(outRes.status, 200);
+    const outBody = await outRes.json();
+    assert.equal(outBody.outcomes[0].app_referer, 'https://app.example.com/agents/run');
+    assert.equal(outBody.outcomes[0].app_title, 'scriptMy App/script');
+
+    // Verify BilateralReceiptPayload does NOT include attribution fields
+    const proof = router.receiptStore.getProof(inv1Body.receipt.receipt_seq);
+    assert.equal('app_referer' in proof.payload, false);
+    assert.equal('app_title' in proof.payload, false);
+    assert.equal(verifyReceiptProof(proof).valid, true);
+
+    // 3. Malformed referer (javascript:, userinfo) silently ignored without failing request
+    const inv2 = await fetch(`${router.baseUrl}/v1/account/balance`, {
+      headers: {
+        Authorization: `Bearer ${acct.token}`,
+        'X-402-Referer': 'https://user:pass@evil.example/path',
+        'X-402-Title': 'A'.repeat(300)
+      }
+    });
+    assert.equal(inv2.status, 200);
+    const attrRow2 = router.routerDb
+      .prepare("SELECT * FROM app_attribution WHERE route = '/v1/account/balance'")
+      .get();
+    assert.equal(attrRow2.referer_origin_path, '');
+    assert.equal(attrRow2.app_title.length, 256);
+
+    // Verify OpenAPI 3.1 schema parity directly from router test suite too
+    const balSchema = openapiSpec.paths['/v1/account/balance']?.get?.responses?.['200']?.content?.['application/json']?.schema;
+    assert.ok(balSchema, 'OpenAPI spec must declare GET /v1/account/balance');
+    const balBody = await inv2.json();
+    assert.deepEqual(sortedKeys(balBody), sortedKeys(balSchema.properties));
+  });
+});

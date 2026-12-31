@@ -1,0 +1,29 @@
+slug: diffbot-nl-analyze
+name: Diffbot Natural Language Analysis (MPP)
+description: Extract named entities, sentiment, facts, and topic classifications from unstructured text over Locus MPP.
+url: https://diffbot-nl.mpp.paywithlocus.com/diffbot-nl/analyze
+protocol: MPP
+http_method: POST
+provider: Diffbot
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: text-nlp
+capabilities:
+  - text-nlp
+probe_body: "{\"content\":\"Bitcoin is a decentralized digital currency.\"}"
+input_schema:
+  type: object
+  properties:
+    content:
+      type: string
+    fields:
+      type: string
+  required:
+    - content
+fallback_for:
+  - target: deepgram-analyze
+    capability: text-nlp
+    priority: 10

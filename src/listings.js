@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto'
 import db from './db.js'
 import { normalizeUrl, extractHostname } from './services/url-normalize.js'
 import { generateEmbedding } from './services/embeddings.js'
+import { syncCuratedManifests } from './aggregators/curated-top10.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const LISTINGS_DIR = join(__dirname, '..', 'listings')
@@ -88,6 +89,37 @@ export function loadListings() {
 
   console.log(`[listings] Loaded ${loaded} exclusive listing(s) from YAML`)
   return loaded
+}
+
+/**
+ * Load curated Tier 1 Group A YAML manifests from listings/curated/ into SQLite.
+ * Offline transactional sync only (zero network I/O, zero embedding calls).
+ * @param {import('better-sqlite3').Database} [database]
+ * @param {{ manifestsDir?: string }} [options]
+ */
+export function loadCuratedListings(database = db, { manifestsDir } = {}) {
+  try {
+    const result = syncCuratedManifests({ database, manifestsDir })
+    console.log(
+      `[listings] Synced ${result.synced} curated listing(s) ` +
+      `(${result.created} new, ${result.updated} updated` +
+      `${result.skippedTombstones > 0 ? `, ${result.skippedTombstones} tombstoned` : ''})`
+    )
+    return result
+  } catch (err) {
+    console.error('[listings] Error loading curated listings:', err.message)
+    return {
+      synced: 0,
+      created: 0,
+      updated: 0,
+      skippedTombstones: 0,
+      capabilitiesUpserted: 0,
+      capabilitiesPruned: 0,
+      fallbacksUpserted: 0,
+      fallbacksPruned: 0,
+      error: err.message,
+    }
+  }
 }
 
 /**

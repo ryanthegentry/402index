@@ -1,0 +1,27 @@
+slug: stablephone-call
+name: StablePhone AI Voice Call
+description: Place outbound AI-driven voice phone calls paid per call via StablePhone MPP.
+url: https://stablephone.dev/api/call
+protocol: MPP
+http_method: POST
+provider: StablePhone
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.54
+payment_asset: USDC
+payment_network: Tempo
+category: sms-phone
+capabilities:
+  - sms-phone
+probe_body: "{\"to\":\"+15550000000\",\"message\":\"hello\"}"
+input_schema:
+  type: object
+  properties:
+    to:
+      type: string
+    message:
+      type: string
+  required:
+    - to
+    - message

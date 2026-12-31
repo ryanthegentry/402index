@@ -1,0 +1,30 @@
+slug: messari-news-feed
+name: Messari Crypto News Feed
+description: Curated real-time crypto market news articles and asset tags via Messari x402.
+url: https://api.messari.io/news/v1/news/feed
+protocol: x402
+http_method: GET
+provider: Messari
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.55
+payment_asset: USDC
+payment_network: Base
+category: social-news
+capabilities:
+  - social-news
+input_schema:
+  type: object
+  properties:
+    limit:
+      type: integer
+    assetIds:
+      type: string
+fallback_for:
+  - target: heurist-elfa
+    capability: social-news
+    priority: 10
+  - target: neynar-cast-search
+    capability: social-news
+    priority: 20

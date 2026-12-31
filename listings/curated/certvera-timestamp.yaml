@@ -1,0 +1,26 @@
+slug: certvera-timestamp
+name: CertVera Bitcoin Blockchain Timestamping (L402)
+description: Anchor SHA-256 document hashes immutably on the Bitcoin blockchain via OP_RETURN proofs paid over Bitcoin Lightning (L402).
+url: https://certvera.com/api/l402
+protocol: L402
+http_method: POST
+provider: CertVera
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: utilities
+capabilities:
+  - utilities
+probe_body: "{\"action\":\"l402_timestamp\",\"hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}"
+input_schema:
+  type: object
+  properties:
+    action:
+      type: string
+    hash:
+      type: string
+  required:
+    - action
+    - hash

@@ -1,0 +1,31 @@
+slug: alchemy-portfolio
+name: Alchemy Portfolio Tokens
+description: Multi-chain wallet token holdings and metadata lookup via Alchemy Data x402.
+url: https://x402.alchemy.com/data/v1/assets/tokens/by-address
+protocol: x402
+http_method: POST
+provider: Alchemy
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.001
+payment_asset: USDC
+payment_network: Base
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"addresses\":[{\"address\":\"0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045\",\"networks\":[\"eth-mainnet\"]}]}"
+input_schema:
+  type: object
+  properties:
+    addresses:
+      type: array
+  required:
+    - addresses
+fallback_for:
+  - target: zerion-portfolio
+    capability: onchain-data
+    priority: 10
+  - target: nansen-profiler-balance
+    capability: onchain-data
+    priority: 20
