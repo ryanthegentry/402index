@@ -63,11 +63,12 @@ export const TRIAGE_REASON_CODES = Object.freeze([
   'legit_specialized_tool',
 ])
 
-export const DEFAULT_GEMINI_DECIDE_MODEL = 'gemini-2.5-flash-lite'
+export const DEFAULT_GEMINI_DECIDE_MODEL = 'gemini-3.5-flash-lite'
 export const DEFAULT_DAILY_BUDGET_USD = 2.00
 export const MAX_DAILY_BUDGET_USD = 100.00
 
 export const MODEL_PRICING_USD_PER_1M = Object.freeze({
+  'gemini-3.5-flash-lite': Object.freeze({ input: 0.30, output: 2.50 }),
   'gemini-2.5-flash-lite': Object.freeze({ input: 0.10, output: 0.40 }),
   'gemini-2.5-flash': Object.freeze({ input: 0.30, output: 2.50 }),
   'gemini-2.0-flash-lite': Object.freeze({ input: 0.075, output: 0.30 }),
@@ -101,6 +102,7 @@ const MIN_ESTIMATED_USD = 1e-6
 const MODEL_NAME_PATTERN = /^[a-zA-Z0-9._-]{1,128}$/
 const BUDGET_NUMBER_PATTERN = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/
 const KEY_FORBIDDEN_CHARS_PATTERN = /[\s\x00-\x1f\x7f]/
+const THINKING_LEVEL_MODEL_PATTERN = /^gemini-3(?:\.\d+)?-flash(?:[-.]|$)/i
 const THINKING_BUDGET_MODEL_PATTERN = /^gemini-2\.5-flash(?:[-.]|$)/i
 
 const SAFETY_FINISH_REASONS = new Set([
@@ -1107,7 +1109,9 @@ async function runDecision({
       responseMimeType: 'application/json',
       responseSchema,
     }
-    if (THINKING_BUDGET_MODEL_PATTERN.test(config.model)) {
+    if (THINKING_LEVEL_MODEL_PATTERN.test(config.model)) {
+      generationConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' }
+    } else if (THINKING_BUDGET_MODEL_PATTERN.test(config.model)) {
       generationConfig.thinkingConfig = { thinkingBudget: 0 }
     }
 

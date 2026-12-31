@@ -14,6 +14,7 @@ import {
   CANONICAL_CAPABILITIES,
   MAX_CAPABILITIES_PER_ENDPOINT,
   createSpendBudgetSession,
+  redactSecrets,
   classifyCapabilities as defaultClassifyCapabilities,
   classifyTriage as defaultClassifyTriage,
   classifyFallbackEquivalence as defaultClassifyFallbackEquivalence,
@@ -660,6 +661,13 @@ function generateBatchId(prefix = 'janitor') {
   return `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}`
 }
 
+function formatJanitorErrorSnippet(rawError, apiKey, maxLen = 240) {
+  const redacted = redactSecrets(rawError, [apiKey])
+  if (!redacted) return 'none'
+  if (redacted.length <= maxLen) return redacted
+  return `${redacted.slice(0, Math.max(0, maxLen - 3))}...`
+}
+
 export async function runJanitorTick({
   database,
   env = process.env,
@@ -779,6 +787,16 @@ export async function runJanitorTick({
   let budgetExhausted = false
   let consecutiveTransientFailures = 0
 
+  const logHaltWarning = (reason, res) => {
+    const statusLabel = typeof res?.status === 'number' && Number.isFinite(res.status) && res.status > 0
+      ? res.status
+      : 'none'
+    const errorSnippet = formatJanitorErrorSnippet(res?.error, env?.GEMINI_API_KEY)
+    console.warn(
+      `[janitor] Halting Gemini calls for tick (reason=${reason}, status=${statusLabel}, error=${errorSnippet})`
+    )
+  }
+
   const classifyDecideOutcome = (res, row) => {
     heartbeat?.()
     if (shutdownRequested || controller.signal.aborted || res?.reason === 'aborted') {
@@ -791,19 +809,24 @@ export async function runJanitorTick({
     if (!res) {
       consecutiveTransientFailures += 1
       if (consecutiveTransientFailures >= effectiveMaxConsecutiveFailures) {
+        const isFirstHalt = !decideHalted
         decideHalted = true
         if (!summary.decideHaltReason) summary.decideHaltReason = 'api_error'
+        if (isFirstHalt) logHaltWarning('api_error', null)
         return 'halted'
       }
       return 'failed'
     }
-    if (
-      HALT_DECIDE_REASON_SET.has(res.reason) ||
-      (res.reason === 'api_error' && (res.status === 401 || res.status === 403))
-    ) {
+    const isFatalApiError =
+      res.reason === 'api_error' && (res.status === 401 || res.status === 403 || res.status === 404)
+    if (HALT_DECIDE_REASON_SET.has(res.reason) || isFatalApiError) {
+      const isFirstHalt = !decideHalted
       decideHalted = true
       if (!summary.decideHaltReason) {
         summary.decideHaltReason = res.reason
+      }
+      if (isFirstHalt && isFatalApiError) {
+        logHaltWarning(res.reason, res)
       }
       return 'halted'
     }
@@ -816,10 +839,12 @@ export async function runJanitorTick({
     if (res.reason === 'timeout' || res.reason === 'api_error') {
       consecutiveTransientFailures += 1
       if (consecutiveTransientFailures >= effectiveMaxConsecutiveFailures) {
+        const isFirstHalt = !decideHalted
         decideHalted = true
         if (!summary.decideHaltReason) {
           summary.decideHaltReason = res.reason
         }
+        if (isFirstHalt) logHaltWarning(res.reason, res)
         return 'halted'
       }
       return 'failed'

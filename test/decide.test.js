@@ -29,7 +29,6 @@ import {
 const TEST_API_KEY = 'test-gemini-key-placeholder'
 const TEST_ENV = Object.freeze({
   GEMINI_API_KEY: TEST_API_KEY,
-  GEMINI_DECIDE_MODEL: 'gemini-2.5-flash-lite',
   JANITOR_DAILY_BUDGET_USD: '2.00',
 })
 
@@ -125,7 +124,7 @@ describe('src/ops/decide.js — module isolation & taxonomy constants', () => {
       )
       const parsed = JSON.parse(out.trim())
       assert.equal(parsed.caps, 30)
-      assert.equal(parsed.model, 'gemini-2.5-flash-lite')
+      assert.equal(parsed.model, 'gemini-3.5-flash-lite')
       assert.equal(existsSync(sentinelDbPath), false, 'importing decide.js must not open/create DB_PATH')
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -183,10 +182,16 @@ describe('src/ops/decide.js — module isolation & taxonomy constants', () => {
     assert.deepEqual([...TRIAGE_VERDICTS], ['spam', 'template', 'borderline', 'legit'])
     assert.equal(Object.isFrozen(TRIAGE_REASON_CODES), true)
     assert.equal(TRIAGE_REASON_CODES.length, 10)
-    assert.equal(DEFAULT_GEMINI_DECIDE_MODEL, 'gemini-2.5-flash-lite')
+    assert.equal(DEFAULT_GEMINI_DECIDE_MODEL, 'gemini-3.5-flash-lite')
     assert.equal(DEFAULT_DAILY_BUDGET_USD, 2.0)
     assert.equal(MAX_DAILY_BUDGET_USD, 100.0)
     assert.equal(Object.isFrozen(MODEL_PRICING_USD_PER_1M), true)
+    assert.equal(Object.isFrozen(MODEL_PRICING_USD_PER_1M['gemini-3.5-flash-lite']), true)
+    assert.deepEqual(MODEL_PRICING_USD_PER_1M['gemini-3.5-flash-lite'], { input: 0.30, output: 2.50 })
+    assert.deepEqual(MODEL_PRICING_USD_PER_1M['gemini-2.5-flash-lite'], { input: 0.10, output: 0.40 })
+    assert.deepEqual(MODEL_PRICING_USD_PER_1M['gemini-2.5-flash'], { input: 0.30, output: 2.50 })
+    assert.deepEqual(MODEL_PRICING_USD_PER_1M['gemini-2.0-flash-lite'], { input: 0.075, output: 0.30 })
+    assert.deepEqual(MODEL_PRICING_USD_PER_1M['gemini-2.0-flash'], { input: 0.10, output: 0.40 })
     assert.equal(Object.isFrozen(FALLBACK_MODEL_PRICING_USD_PER_1M), true)
     assert.deepEqual(FALLBACK_MODEL_PRICING_USD_PER_1M, { input: 5.0, output: 20.0 })
   })
@@ -286,7 +291,7 @@ describe('readDecideConfig', () => {
 })
 
 describe('classifyCapabilities', () => {
-  it('returns sorted 1..3 allowlisted slugs, separates systemInstruction, sets thinkingConfig on 2.5-flash*, and ignores thought parts', async () => {
+  it('returns sorted 1..3 allowlisted slugs, separates systemInstruction, sets thinkingLevel on default 3.5-flash-lite, and ignores thought parts', async () => {
     const db = createTestDb()
     try {
       let capturedUrl = null
@@ -328,13 +333,13 @@ describe('classifyCapabilities', () => {
         { slug: 'web-search', confidence: 0.72 },
       ])
       assert.equal(result.confidence, 0.95)
-      assert.equal(result.model, 'gemini-2.5-flash-lite')
+      assert.equal(result.model, 'gemini-3.5-flash-lite')
       assert.equal(result.usage.prompt_tokens, 400)
       assert.equal(result.usage.output_tokens, 60)
       assert.equal(result.usage.thoughts_tokens, 20)
 
       // Verify transport contract
-      assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent')
+      assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent')
       assert.equal(capturedUrl.includes(TEST_API_KEY), false)
       assert.equal(capturedInit.headers['x-goog-api-key'], TEST_API_KEY)
 
@@ -347,7 +352,36 @@ describe('classifyCapabilities', () => {
       assert.equal(body.generationConfig.temperature, 0)
       assert.equal(body.generationConfig.maxOutputTokens, 512)
       assert.equal(body.generationConfig.responseMimeType, 'application/json')
-      assert.deepEqual(body.generationConfig.thinkingConfig, { thinkingBudget: 0 })
+      assert.deepEqual(body.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' })
+      assert.equal('thinkingBudget' in body.generationConfig.thinkingConfig, false)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('sends thinkingBudget: 0 when explicitly overridden to gemini-2.5-flash-lite', async () => {
+    const db = createTestDb()
+    try {
+      let capturedUrl = null
+      let capturedBody = null
+      const fetchFn = async (url, init) => {
+        capturedUrl = url
+        capturedBody = JSON.parse(init.body)
+        return makeGeminiOkResponse({ capabilities: [{ slug: 'web-scraping', confidence: 0.88 }] })
+      }
+
+      const result = await classifyCapabilities(SAMPLE_ENDPOINT, {
+        db,
+        env: { ...TEST_ENV, GEMINI_DECIDE_MODEL: 'gemini-2.5-flash-lite' },
+        fetchFn,
+        now: fixedClock('2026-06-15T12:00:00Z'),
+      })
+
+      assert.equal(result.ok, true)
+      assert.equal(result.model, 'gemini-2.5-flash-lite')
+      assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent')
+      assert.deepEqual(capturedBody.generationConfig.thinkingConfig, { thinkingBudget: 0 })
+      assert.equal('thinkingLevel' in capturedBody.generationConfig.thinkingConfig, false)
     } finally {
       db.close()
     }
@@ -443,11 +477,11 @@ describe('classifyCapabilities', () => {
         return makeGeminiOkResponse({ capabilities: [{ slug: 'utilities', confidence: 0.5 }] })
       }
 
-      // With a tiny budget ($0.001), 100KB * 3 = 300KB (~100k tokens = $0.01) would have failed budget_exhausted
-      // if truncation hadn't occurred before cost estimation.
+      // With a tiny budget ($0.005), 100KB * 3 = 300KB (~100k tokens = $0.03 at $0.30/1M) would have failed
+      // budget_exhausted if truncation hadn't occurred before cost estimation (~$0.0011 truncated).
       const res = await classifyCapabilities(hugeEndpoint, {
         db,
-        env: { ...TEST_ENV, JANITOR_DAILY_BUDGET_USD: '0.001' },
+        env: { ...TEST_ENV, JANITOR_DAILY_BUDGET_USD: '0.005' },
         fetchFn,
         now: fixedClock('2026-06-15T12:00:00Z'),
       })
@@ -485,7 +519,7 @@ describe('classifyTriage', () => {
       assert.equal(res.verdict, 'legit')
       assert.equal(res.confidence, 0.93)
       assert.equal(res.reason_code, 'legit_clear_paid_api')
-      assert.equal(res.model, 'gemini-2.5-flash-lite')
+      assert.equal(res.model, 'gemini-3.5-flash-lite')
       assert.equal(typeof res.cost_usd, 'number')
     } finally {
       db.close()
@@ -741,6 +775,26 @@ describe('Atomic SQLite budget ledger (sync_state)', () => {
     const db = createTestDb()
     try {
       const clock = fixedClock('2026-06-15T12:00:00Z')
+      // Prefix match: gemini-3.5-flash-lite-preview-06-17 -> gemini-3.5-flash-lite ($0.30 / $2.50) + thinkingLevel: MINIMAL
+      let preview35Body = null
+      const preview35Res = await classifyCapabilities(SAMPLE_ENDPOINT, {
+        db,
+        env: { ...TEST_ENV, GEMINI_DECIDE_MODEL: 'gemini-3.5-flash-lite-preview-06-17' },
+        fetchFn: async (_url, init) => {
+          preview35Body = JSON.parse(init.body)
+          return makeGeminiOkResponse(
+            { capabilities: [{ slug: 'web-scraping', confidence: 0.9 }] },
+            { promptTokenCount: 1000, candidatesTokenCount: 1000, thoughtsTokenCount: 0 }
+          )
+        },
+        now: clock,
+      })
+      assert.equal(preview35Res.ok, true)
+      // (1000 * 0.30 + 1000 * 2.50) / 1_000_000 = 0.0028
+      assert.equal(preview35Res.cost_usd, 0.0028)
+      assert.deepEqual(preview35Body.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' })
+      assert.equal('thinkingBudget' in preview35Body.generationConfig.thinkingConfig, false)
+
       // Prefix match: gemini-2.5-flash-lite-preview-06-17 -> gemini-2.5-flash-lite ($0.10 / $0.40), NOT gemini-2.5-flash
       const prefixRes = await classifyCapabilities(SAMPLE_ENDPOINT, {
         db,
