@@ -32,6 +32,7 @@ export interface CanonicalRouteCatalogEntry {
   supply_tier: 'tier1_curated';
   protocols: string[];
   min_price_usd: number;
+  input_schema: Record<string, unknown>;
 }
 
 export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Object.freeze([
@@ -43,7 +44,18 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     capabilities: ['web-search'],
     supply_tier: 'tier1_curated',
     protocols: ['x402', 'MPP', 'L402'],
-    min_price_usd: 0.005
+    min_price_usd: 0.005,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['query'],
+      properties: {
+        query: { type: 'string', minLength: 1, maxLength: 500, description: 'Search query string' },
+        num_results: { type: 'integer', minimum: 1, maximum: 20, default: 10 },
+        freshness: { type: 'string', enum: ['day', 'week', 'month', 'year'] },
+        max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
+      }
+    }
   },
   {
     slug: 'web-scrape',
@@ -53,7 +65,17 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     capabilities: ['web-scraping'],
     supply_tier: 'tier1_curated',
     protocols: ['x402', 'MPP', 'L402'],
-    min_price_usd: 0.01
+    min_price_usd: 0.01,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['url'],
+      properties: {
+        url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048, description: 'HTTP/HTTPS URL to scrape' },
+        format: { type: 'string', enum: ['markdown', 'text', 'html'], default: 'markdown' },
+        max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
+      }
+    }
   },
   {
     slug: 'company-filings',
@@ -63,7 +85,23 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     capabilities: ['financial-filings', 'compliance-kyb'],
     supply_tier: 'tier1_curated',
     protocols: ['reseller'],
-    min_price_usd: 0.005
+    min_price_usd: 0.005,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['ticker_or_lei'],
+      properties: {
+        ticker_or_lei: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 200,
+          description: 'Ticker symbol, SEC CIK, 20-char LEI, or company name'
+        },
+        filing_type: { type: 'string', minLength: 1, maxLength: 20 },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 10 },
+        max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
+      }
+    }
   },
   {
     slug: 'compliance-check',
@@ -73,7 +111,23 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     capabilities: ['compliance-sanctions', 'compliance-payments', 'ai-security'],
     supply_tier: 'tier1_curated',
     protocols: ['reseller'],
-    min_price_usd: 0.01
+    min_price_usd: 0.01,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['entity_name_or_vat'],
+      properties: {
+        entity_name_or_vat: {
+          type: 'string',
+          minLength: 2,
+          maxLength: 200,
+          description: 'Entity name, EU/XI VAT number, or CVE identifier'
+        },
+        jurisdiction: { type: 'string', minLength: 2, maxLength: 16 },
+        check_type: { type: 'string', enum: ['auto', 'sanctions', 'vat', 'kev'], default: 'auto' },
+        max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
+      }
+    }
   },
   {
     slug: 'crypto-market',
@@ -83,7 +137,26 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     capabilities: ['finance-pricing', 'onchain-data'],
     supply_tier: 'tier1_curated',
     protocols: ['reseller'],
-    min_price_usd: 0.005
+    min_price_usd: 0.005,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['symbol'],
+      properties: {
+        symbol: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Market coin symbol (e.g. BTC), 0x EVM address, or Bitcoin address'
+        },
+        metric: { type: 'string', enum: ['price', 'perp', 'candles', 'fees', 'address'] },
+        chain: { type: 'string', enum: ['ethereum', 'base', 'optimism', 'arbitrum', 'polygon'] },
+        interval: { type: 'string', enum: ['1m', '5m', '15m', '1h', '4h', '1d'] },
+        start_time_ms: { type: 'integer', minimum: 1 },
+        end_time_ms: { type: 'integer', minimum: 1 },
+        max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
+      }
+    }
   }
 ]);
 
