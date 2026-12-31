@@ -286,6 +286,10 @@ export function createRouterProxy(options = {}) {
       proxyReq.end()
       return
     }
+    if (req.readableEnded) {
+      proxyReq.end()
+      return
+    }
 
     req.on('data', (chunk) => {
       if (bodyTooLarge || clientClosed) return

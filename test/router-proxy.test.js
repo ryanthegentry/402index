@@ -432,4 +432,34 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
       rmSync(dataDir, { recursive: true, force: true })
     }
   })
+
+  it('returns immediate JSON 404/405 on unmatched /v1/auth/device/* requests without hanging in routerProxy', async () => {
+    const unknownPost = await fetch(`${API}/v1/auth/device/unknown`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hello: 'world' }),
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(unknownPost.status, 404)
+    assert.equal(unknownPost.headers.get('cache-control'), 'no-store')
+    const unknownBody = await unknownPost.json()
+    assert.equal(unknownBody.error, 'not_found')
+
+    const rootPost = await fetch(`${API}/v1/auth/device`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(rootPost.status, 404)
+
+    const wrongMethod = await fetch(`${API}/v1/auth/device/start`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(wrongMethod.status, 405)
+    assert.equal(wrongMethod.headers.get('allow'), 'POST')
+    const wrongMethodBody = await wrongMethod.json()
+    assert.equal(wrongMethodBody.error, 'method_not_allowed')
+  })
 })
