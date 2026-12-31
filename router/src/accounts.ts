@@ -21,6 +21,7 @@ export type AccountsErrorCode =
   | 'NOT_FOUND'
   | 'CONFLICT'
   | 'LIVE_BILLING_ENABLED'
+  | 'ACCOUNT_FROZEN'
   | 'RATE_LIMITED'
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
@@ -66,6 +67,9 @@ export interface DeveloperAccount {
   github_has_public_events: boolean | null;
   github_account_type: string | null;
   github_eligibility_checked_at_ms: number | null;
+  stripe_customer_id: string | null;
+  frozen_at_ms: number | null;
+  frozen_reason: string | null;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -85,6 +89,9 @@ interface RawDeveloperAccountRow {
   github_has_public_events: number | null;
   github_account_type: string | null;
   github_eligibility_checked_at_ms: number | null;
+  stripe_customer_id: string | null;
+  frozen_at_ms: number | null;
+  frozen_reason: string | null;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -108,9 +115,22 @@ function toDeveloperAccount(row: RawDeveloperAccountRow): DeveloperAccount {
         : row.github_has_public_events === 1,
     github_account_type: row.github_account_type ?? null,
     github_eligibility_checked_at_ms: row.github_eligibility_checked_at_ms ?? null,
+    stripe_customer_id: row.stripe_customer_id ?? null,
+    frozen_at_ms: row.frozen_at_ms ?? null,
+    frozen_reason: row.frozen_reason ?? null,
     created_at_ms: row.created_at_ms,
     updated_at_ms: row.updated_at_ms
   };
+}
+
+function assertAccountNotFrozen(account: { frozen_at_ms: number | null; frozen_reason: string | null }): void {
+  if (account.frozen_at_ms !== null && account.frozen_at_ms !== undefined) {
+    throw new AccountsError(
+      'ACCOUNT_FROZEN',
+      403,
+      `Account is frozen${account.frozen_reason ? ` (${account.frozen_reason})` : ''}`
+    );
+  }
 }
 
 export interface SerializedAccountBalance {
@@ -416,7 +436,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
     `account_id, email, github_id, github_login, trial_granted_at_ms, trial_grant_method,
      waitlist_status, waitlisted_at_ms, github_created_at_ms, github_public_repos,
      github_public_gists, github_has_public_events, github_account_type,
-     github_eligibility_checked_at_ms, created_at_ms, updated_at_ms`;
+     github_eligibility_checked_at_ms, stripe_customer_id, frozen_at_ms, frozen_reason,
+     created_at_ms, updated_at_ms`;
   const stmtFindAccountById = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE account_id = ?`);
   const stmtFindAccountByEmail = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE email = ?`);
   const stmtFindAccountByGithubId = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE github_id = ?`);
@@ -472,7 +493,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
             a.email, a.github_id, a.github_login, a.trial_granted_at_ms, a.trial_grant_method,
             a.waitlist_status, a.waitlisted_at_ms, a.github_created_at_ms, a.github_public_repos,
             a.github_public_gists, a.github_has_public_events, a.github_account_type,
-            a.github_eligibility_checked_at_ms, a.created_at_ms, a.updated_at_ms
+            a.github_eligibility_checked_at_ms, a.stripe_customer_id, a.frozen_at_ms, a.frozen_reason,
+            a.created_at_ms, a.updated_at_ms
      FROM account_sessions s
      INNER JOIN accounts a ON a.account_id = s.account_id
      WHERE s.session_hash = ? AND s.revoked_at_ms IS NULL AND s.expires_at_ms > ?`
@@ -666,6 +688,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       }
 
       const freshAccount = toDeveloperAccount(stmtFindAccountById.get(accountId) as RawDeveloperAccountRow);
+      assertAccountNotFrozen(freshAccount);
       const session = createSessionInTx(accountId, nowMs);
       return { account: freshAccount, session };
     }
@@ -676,6 +699,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
     if (!raw) {
       throw new AccountsError('NOT_FOUND', 404, 'Account not found');
     }
+    assertAccountNotFrozen(raw);
     const session = createSessionInTx(accountId, nowMs);
     return { account: toDeveloperAccount(raw), session };
   });
@@ -729,6 +753,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       throw new AccountsError('UNAUTHORIZED', 401, 'Magic link is invalid');
     }
     const account = upsertAccountByEmailInTx(row.email, nowMs);
+    assertAccountNotFrozen(account);
     const session = createSessionInTx(account.account_id, nowMs);
     return { account, session };
   });
@@ -825,6 +850,15 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
           ok: false,
           error: 'invalid_grant',
           error_description: 'Approved device code missing account'
+        };
+      }
+      const acctRow = stmtFindAccountById.get(row.account_id) as RawDeveloperAccountRow | undefined;
+      if (!acctRow || acctRow.frozen_at_ms !== null) {
+        stmtMarkDeviceExpired.run(hash);
+        return {
+          ok: false,
+          error: 'access_denied',
+          error_description: 'Account is frozen'
         };
       }
       const consumed = stmtConsumeApprovedDevice.run(nowMs, nowMs, hash, nowMs);
@@ -1004,6 +1038,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       if (!row) {
         throw new AccountsError('UNAUTHORIZED', 401, 'Session is invalid or expired');
       }
+      assertAccountNotFrozen(row);
       const account = toDeveloperAccount(row);
       return {
         account,
@@ -1044,10 +1079,11 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
 
     mintKey(accountId: string, boundsInput: KeyBoundsInput = {}) {
       const validId = assertValidAccountId(accountId);
-      const account = stmtFindAccountById.get(validId) as DeveloperAccount | undefined;
+      const account = stmtFindAccountById.get(validId) as RawDeveloperAccountRow | undefined;
       if (!account) {
         throw new AccountsError('NOT_FOUND', 404, 'Account not found');
       }
+      assertAccountNotFrozen(account);
       const bounds = parseKeyBounds(boundsInput);
       try {
         const issued = issueVerificationKey(db, validId, {
@@ -1079,10 +1115,11 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
 
     attenuateKey(accountId: string, input: KeyBoundsInput & { token?: unknown }) {
       const validId = assertValidAccountId(accountId);
-      const account = stmtFindAccountById.get(validId) as DeveloperAccount | undefined;
+      const account = stmtFindAccountById.get(validId) as RawDeveloperAccountRow | undefined;
       if (!account) {
         throw new AccountsError('NOT_FOUND', 404, 'Account not found');
       }
+      assertAccountNotFrozen(account);
       if (typeof input.token !== 'string' || input.token.trim().length === 0) {
         throw new AccountsError('INVALID_INPUT', 400, 'token is required');
       }
@@ -1196,10 +1233,11 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
 
     approveDeviceAuth(input: KeyBoundsInput & { user_code: unknown; account_id: unknown }) {
       const accountId = assertValidAccountId(input.account_id);
-      const account = stmtFindAccountById.get(accountId) as DeveloperAccount | undefined;
+      const account = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow | undefined;
       if (!account) {
         throw new AccountsError('NOT_FOUND', 404, 'Account not found');
       }
+      assertAccountNotFrozen(account);
       const userCode = normalizeDeviceUserCode(input.user_code);
       const bounds = parseKeyBounds(input);
       const nowMs = currentNowMs();

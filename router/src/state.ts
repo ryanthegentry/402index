@@ -23,6 +23,7 @@ export interface StatePayload {
   toolSchemaHash?: string | null;
   billingMode?: 'legacy' | 'ledger';
   reservedMicros?: number;
+  overageAuthorizedMicros?: number;
   usedZeroCogsTrial?: boolean;
   usedPaidTrial?: boolean;
 }
@@ -107,8 +108,19 @@ function isStatePayload(value: unknown): value is StatePayload {
     return false;
   }
   if (
+    p.overageAuthorizedMicros !== undefined &&
+    (typeof p.overageAuthorizedMicros !== 'number' ||
+      !Number.isSafeInteger(p.overageAuthorizedMicros) ||
+      p.overageAuthorizedMicros < 0)
+  ) {
+    return false;
+  }
+  if (
     p.reservedMicros !== undefined &&
-    (typeof p.reservedMicros !== 'number' || !Number.isSafeInteger(p.reservedMicros) || p.reservedMicros <= 0)
+    (typeof p.reservedMicros !== 'number' ||
+      !Number.isSafeInteger(p.reservedMicros) ||
+      p.reservedMicros < 0 ||
+      (p.reservedMicros === 0 && !(typeof p.overageAuthorizedMicros === 'number' && p.overageAuthorizedMicros > 0)))
   ) {
     return false;
   }

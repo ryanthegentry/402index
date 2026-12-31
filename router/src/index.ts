@@ -17,6 +17,15 @@ import {
   type TrialSetupIntentStripeLike
 } from './billing/trial-faucet.js';
 import {
+  assertStripeBootSafety,
+  createStripePlansService,
+  isLiveStripeKey,
+  StripeBillingError,
+  type StripeBillingLike,
+  type StripePlansService
+} from './billing/stripe-plans.js';
+import { createStripeWebhooksRouter } from './routes/stripe-webhooks.js';
+import {
   buildRegistry,
   createAdapterRegistry,
   type SettlementAdapter,
@@ -77,6 +86,7 @@ export interface RouterOverrides {
   checkoutUrlFactory?: (principal: string) => Promise<string>; // legacy test seam
   setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
   trialStripeImpl?: TrialSetupIntentStripeLike;
+  stripeBillingImpl?: StripeBillingLike;
   backup?: BackupControllerOverrides;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
@@ -176,8 +186,11 @@ export function createRouterApp(
   routerDb: Database;
   spendCapStore: SpendCapStore;
   billingLedger: BillingLedger;
+  stripePlans: StripePlansService;
   receiptStore: ReceiptStore | null;
 } {
+  assertStripeBootSafety(config);
+  const liveStripeKey = isLiveStripeKey(config.stripeSecretKey);
   const routerDb = openRouterDb(config.dataDir);
   const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
   const billingLedger =
@@ -209,11 +222,24 @@ export function createRouterApp(
 
   const vendorRegistry = overrides.vendorRegistry ?? createDefaultZeroCogsRegistry();
 
+  const stripePlans = createStripePlansService(routerDb, {
+    config,
+    billingLedger,
+    spendCapStore,
+    stripeImpl: overrides.stripeBillingImpl,
+    nowMs: overrides.nowMs
+  });
+  const overageRetryScheduler =
+    config.stripeOverageRetryIntervalMs > 0
+      ? stripePlans.startOverageRetryScheduler(config.stripeOverageRetryIntervalMs)
+      : null;
+
   const deps: InvokeDeps = {
     config,
     routerDb,
     spendCapStore,
     billingLedger,
+    stripePlans,
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
     ledger: createLedger(routerDb, { receiptStore }),
     credentials: createCredentials(routerDb),
@@ -242,19 +268,20 @@ export function createRouterApp(
     failoverBudgetMs: overrides.failoverBudgetMs,
     nowMs: overrides.nowMs,
     resolveDns: overrides.resolveDns,
-    registration:
-      overrides.registration ??
-      (overrides.checkoutUrlFactory
-        ? {
-            checkoutUrlFor: overrides.checkoutUrlFactory,
-            completeIfRegistered: async () => false,
-            abandon: async () => {}
-          }
-        : overrides.registrationStripeImpl
-          ? createRegistration(routerDb, { stripeImpl: overrides.registrationStripeImpl })
-          : config.stripeSecretKey
-            ? createRegistration(routerDb, { stripeSecretKey: config.stripeSecretKey })
-            : undefined)
+    registration: liveStripeKey
+      ? undefined
+      : (overrides.registration ??
+          (overrides.checkoutUrlFactory
+            ? {
+                checkoutUrlFor: overrides.checkoutUrlFactory,
+                completeIfRegistered: async () => false,
+                abandon: async () => {}
+              }
+            : overrides.registrationStripeImpl
+              ? createRegistration(routerDb, { stripeImpl: overrides.registrationStripeImpl })
+              : config.stripeSecretKey
+                ? createRegistration(routerDb, { stripeSecretKey: config.stripeSecretKey })
+                : undefined))
   };
   const recovery =
     config.retryIntervalMinutes > 0
@@ -270,11 +297,20 @@ export function createRouterApp(
       : null;
   const handler = createMcpHandler(() => buildServer(deps), { legacy: config.legacyMode });
 
-  // Outer Express app mounts /internal/outcomes ahead of createMcpExpressApp's
-  // hostHeaderValidation middleware so Railway private-network pulls
-  // (Host: router.railway.internal:<port>) succeed when ROUTER_ALLOWED_HOSTS
-  // lists only the public hostname.
+  // Outer Express app mounts /webhooks/stripe (raw body) and /internal/* ahead of
+  // createMcpExpressApp's express.json() and hostHeaderValidation middleware.
   const app = express();
+
+  app.use(
+    createStripeWebhooksRouter({
+      db: routerDb,
+      config,
+      billingLedger,
+      spendCapStore,
+      stripePlans,
+      nowMs: overrides.nowMs
+    })
+  );
 
   app.get('/internal/outcomes', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -733,7 +769,56 @@ export function createRouterApp(
     }
   });
 
-  app.get('/internal/accounts/:accountId', requireInternalControlAuth, (req: Request, res: Response) => {
+  const handleStripeBillingError = (res: Response, err: unknown): void => {
+    if (res.headersSent || res.writableEnded) return;
+    if (err instanceof StripeBillingError) {
+      res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      return;
+    }
+    handleAccountsError(res, err);
+  };
+
+  app.post(
+    '/internal/accounts/:accountId/billing/checkout',
+    requireInternalControlAuth,
+    internalJsonParser,
+    internalJsonErrorHandler,
+    async (req: Request, res: Response) => {
+      try {
+        const accountId = assertValidAccountId(String(req.params.accountId));
+        const body =
+          req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+            ? (req.body as Record<string, unknown>)
+            : {};
+        const result = await stripePlans.createCheckoutSession({
+          accountId,
+          kind: body.kind,
+          itemId: body.item_id
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        handleStripeBillingError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/internal/accounts/:accountId/billing/portal',
+    requireInternalControlAuth,
+    internalJsonParser,
+    internalJsonErrorHandler,
+    async (req: Request, res: Response) => {
+      try {
+        const accountId = assertValidAccountId(String(req.params.accountId));
+        const result = await stripePlans.createPortalSession({ accountId });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        handleStripeBillingError(res, err);
+      }
+    }
+  );
+
+  app.get('/internal/accounts/:accountId', requireInternalControlAuth, async (req: Request, res: Response) => {
     try {
       if (hasInvalidQueryParams(req)) {
         res.status(400).json({ ok: false, error: 'Invalid query parameter' });
@@ -748,8 +833,10 @@ export function createRouterApp(
         }
         historyLimit = Math.min(200, Math.max(1, Number(raw)));
       }
-      const data = accountsService.getAccountDashboard(String(req.params.accountId), historyLimit);
-      res.json({ ok: true, ...data });
+      const accountId = String(req.params.accountId);
+      const data = accountsService.getAccountDashboard(accountId, historyLimit);
+      const billing = await stripePlans.getAccountBillingSummary(accountId);
+      res.json({ ok: true, ...data, billing });
     } catch (err) {
       handleAccountsError(res, err);
     }
@@ -1336,39 +1423,41 @@ export function createRouterApp(
     }
   });
 
-  // The setup surface is the only human-interactive page (D2/D9) and it is
-  // deliberately unauthenticated — it is where tokens come from.
-  const setup: SetupSurface | null = overrides.setupStripeImpl
-    ? createSetup(routerDb, { stripeImpl: overrides.setupStripeImpl, publicUrl: config.publicUrl })
-    : config.stripeSecretKey
-      ? createSetup(routerDb, { stripeSecretKey: config.stripeSecretKey, publicUrl: config.publicUrl })
-      : null;
-  const reqBase = (req: Request) => `${req.protocol}://${req.get('host')}`;
-  const UNAVAILABLE = 'setup unavailable: STRIPE_SECRET_KEY is not configured';
-  mcpApp.get('/setup', (req, res) => {
-    if (!setup) return void res.status(503).send(UNAVAILABLE);
-    res.type('html').send(setup.page(reqBase(req)));
-  });
-  mcpApp.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
-    if (!checkSetupSessionRateLimit(req, res)) return;
-    if (!setup) return void res.status(503).send(UNAVAILABLE);
-    try {
-      const { url } = await setup.createSession((req.body ?? {}) as Record<string, unknown>, reqBase(req));
-      res.redirect(303, url);
-    } catch (err) {
-      res.status(502).send(`setup failed: ${(err as Error).message}`);
-    }
-  });
-  mcpApp.get('/setup/complete', async (req, res) => {
-    if (!setup) return void res.status(503).send(UNAVAILABLE);
-    const sessionId = String(req.query.session_id ?? '');
-    if (!sessionId) return res.status(400).send('missing session_id');
-    try {
-      res.type('html').send(await setup.complete(sessionId, reqBase(req)));
-    } catch (err) {
-      res.status(502).send(`setup failed: ${(err as Error).message}`);
-    }
-  });
+  // The legacy unauthenticated /setup surface MUST NOT be bound when a live
+  // Stripe key is configured.
+  if (!liveStripeKey) {
+    const setup: SetupSurface | null = overrides.setupStripeImpl
+      ? createSetup(routerDb, { stripeImpl: overrides.setupStripeImpl, publicUrl: config.publicUrl })
+      : config.stripeSecretKey
+        ? createSetup(routerDb, { stripeSecretKey: config.stripeSecretKey, publicUrl: config.publicUrl })
+        : null;
+    const reqBase = (req: Request) => `${req.protocol}://${req.get('host')}`;
+    const UNAVAILABLE = 'setup unavailable: STRIPE_SECRET_KEY is not configured';
+    mcpApp.get('/setup', (req, res) => {
+      if (!setup) return void res.status(503).send(UNAVAILABLE);
+      res.type('html').send(setup.page(reqBase(req)));
+    });
+    mcpApp.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
+      if (!checkSetupSessionRateLimit(req, res)) return;
+      if (!setup) return void res.status(503).send(UNAVAILABLE);
+      try {
+        const { url } = await setup.createSession((req.body ?? {}) as Record<string, unknown>, reqBase(req));
+        res.redirect(303, url);
+      } catch (err) {
+        res.status(502).send(`setup failed: ${(err as Error).message}`);
+      }
+    });
+    mcpApp.get('/setup/complete', async (req, res) => {
+      if (!setup) return void res.status(503).send(UNAVAILABLE);
+      const sessionId = String(req.query.session_id ?? '');
+      if (!sessionId) return res.status(400).send('missing session_id');
+      try {
+        res.type('html').send(await setup.complete(sessionId, reqBase(req)));
+      } catch (err) {
+        res.status(502).send(`setup failed: ${(err as Error).message}`);
+      }
+    });
+  }
 
   app.use(mcpApp);
   return {
@@ -1376,10 +1465,12 @@ export function createRouterApp(
     routerDb,
     spendCapStore,
     billingLedger,
+    stripePlans,
     receiptStore,
     shutdown: async () => {
       backup.stop();
       recovery?.stop();
+      await overageRetryScheduler?.stop();
       await handler.close();
       await spendCapStore.close();
       if (routerDb.open) routerDb.close();

@@ -81,6 +81,44 @@ const deviceStartIpLimiter = createBoundedRateLimiter({ maxRequests: 20, windowM
 const devicePollIpLimiter = createBoundedRateLimiter({ maxRequests: 120, windowMs: 15 * 60_000 })
 const trialClaimLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
 const waitlistJoinLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
+const billingActionLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
+
+const ALLOWED_CHECKOUT_ITEMS = {
+  plan: new Set(['starter', 'builder', 'scale']),
+  credit_pack: new Set(['pack_10', 'pack_25', 'pack_100']),
+}
+
+function isValidStripeCheckoutUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return false
+  try {
+    const parsed = new URL(raw)
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'checkout.stripe.com' &&
+      parsed.port === '' &&
+      parsed.username === '' &&
+      parsed.password === ''
+    )
+  } catch {
+    return false
+  }
+}
+
+function isValidStripePortalUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return false
+  try {
+    const parsed = new URL(raw)
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'billing.stripe.com' &&
+      parsed.port === '' &&
+      parsed.username === '' &&
+      parsed.password === ''
+    )
+  } catch {
+    return false
+  }
+}
 
 export function resetConsoleRateLimits() {
   if (process.env.NODE_ENV === 'production') {
@@ -92,6 +130,7 @@ export function resetConsoleRateLimits() {
   devicePollIpLimiter.reset()
   trialClaimLimiter.reset()
   waitlistJoinLimiter.reset()
+  billingActionLimiter.reset()
 }
 
 function normalizeConsolePublicUrl(raw) {
@@ -484,6 +523,7 @@ function buildDashboardProps(dashData, cfg, auth, extra = {}) {
     account: dashData.account,
     balance: dashData.balance,
     trial: dashData.trial || null,
+    billing: dashData.billing || null,
     liveBillingEnabled:
       dashData.stripe_live_billing_enabled === true && cfg.stripeLiveBillingEnabled === true,
     keys: dashData.keys || [],
@@ -543,7 +583,11 @@ consoleRouter.get('/', async (req, res) => {
         ? 'Free $1.00 trial credit claimed.'
         : req.query.notice === 'waitlist_joined'
           ? 'Live USD Beta Waitlist Confirmed.'
-          : null
+          : req.query.notice === 'billing_success'
+            ? 'Payment completed! Your USD balance and subscription status will update shortly.'
+            : req.query.notice === 'billing_canceled'
+              ? 'Checkout canceled. No charge was made.'
+              : null
   return res.status(200).type('html').send(
     consoleDashboardPage(buildDashboardProps(dash.data, cfg, auth, { notice }))
   )
@@ -1233,6 +1277,179 @@ consoleRouter.post('/waitlist/join', async (req, res) => {
       })
     )
   )
+})
+
+// POST /console/billing/checkout — starts a Stripe Checkout session for a monthly plan or closed-loop USD credit pack
+consoleRouter.post('/billing/checkout', async (req, res) => {
+  const cfg = req.consoleConfig
+  const auth = await resolveAuthenticatedSession(req, cfg)
+  if (!auth) return res.redirect(303, '/console')
+  if (!verifyCsrf(req, auth)) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Forbidden', message: 'Invalid CSRF token.' })
+    )
+  }
+  if (cfg.stripeLiveBillingEnabled !== true) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Billing Not Enabled', message: 'Live USD billing is not enabled on this server.' })
+    )
+  }
+
+  const rl = billingActionLimiter.check(`${getClientIp(req)}:${auth.account.account_id}`)
+  if (!rl.allowed) {
+    res.set('Retry-After', String(rl.retryAfterSec))
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(429).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Too many billing checkout requests. Please wait a few minutes and try again.',
+          })
+        )
+      )
+    }
+    return res.status(429).type('html').send(
+      consoleUnavailablePage({ title: 'Too Many Requests', message: 'Please wait and try again.' })
+    )
+  }
+
+  const kind = typeof req.body?.kind === 'string' ? req.body.kind.trim() : ''
+  const itemId = typeof req.body?.item_id === 'string' ? req.body.item_id.trim() : ''
+  const allowedItems = ALLOWED_CHECKOUT_ITEMS[kind]
+  if (!allowedItems || !allowedItems.has(itemId)) {
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(400).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Invalid billing plan or credit pack selected.',
+          })
+        )
+      )
+    }
+    return res.status(400).type('html').send(
+      consoleUnavailablePage({ title: 'Bad Request', message: 'Invalid billing selection.' })
+    )
+  }
+
+  const checkoutRes = await callRouterInternal({
+    method: 'POST',
+    path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/billing/checkout`,
+    body: { kind, item_id: itemId },
+  })
+
+  if (!checkoutRes.ok) {
+    const status = [400, 403, 404, 409].includes(checkoutRes.status) ? checkoutRes.status : 502
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(status).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: checkoutRes.error || 'Could not start Stripe Checkout session.',
+          })
+        )
+      )
+    }
+    return res.status(status).type('html').send(
+      consoleUnavailablePage({ title: 'Billing Error', message: checkoutRes.error || 'Could not start checkout.' })
+    )
+  }
+
+  const redirectUrl = checkoutRes.data?.url
+  if (!isValidStripeCheckoutUrl(redirectUrl)) {
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(502).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Billing service returned an untrusted checkout URL.',
+          })
+        )
+      )
+    }
+    return res.status(502).type('html').send(
+      consoleUnavailablePage({ title: 'Billing Error', message: 'Untrusted checkout redirect URL.' })
+    )
+  }
+
+  return res.redirect(303, redirectUrl)
+})
+
+// POST /console/billing/portal — redirects to Stripe Customer Portal for managing subscriptions & payment methods
+consoleRouter.post('/billing/portal', async (req, res) => {
+  const cfg = req.consoleConfig
+  const auth = await resolveAuthenticatedSession(req, cfg)
+  if (!auth) return res.redirect(303, '/console')
+  if (!verifyCsrf(req, auth)) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Forbidden', message: 'Invalid CSRF token.' })
+    )
+  }
+  if (cfg.stripeLiveBillingEnabled !== true) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Billing Not Enabled', message: 'Live USD billing is not enabled on this server.' })
+    )
+  }
+
+  const rl = billingActionLimiter.check(`${getClientIp(req)}:${auth.account.account_id}`)
+  if (!rl.allowed) {
+    res.set('Retry-After', String(rl.retryAfterSec))
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(429).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Too many billing portal requests. Please wait a few minutes and try again.',
+          })
+        )
+      )
+    }
+    return res.status(429).type('html').send(
+      consoleUnavailablePage({ title: 'Too Many Requests', message: 'Please wait and try again.' })
+    )
+  }
+
+  const portalRes = await callRouterInternal({
+    method: 'POST',
+    path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/billing/portal`,
+    body: {},
+  })
+
+  if (!portalRes.ok) {
+    const status = [400, 403, 404, 409].includes(portalRes.status) ? portalRes.status : 502
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(status).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: portalRes.error || 'Could not open Stripe Customer Portal.',
+          })
+        )
+      )
+    }
+    return res.status(status).type('html').send(
+      consoleUnavailablePage({ title: 'Billing Error', message: portalRes.error || 'Could not open billing portal.' })
+    )
+  }
+
+  const redirectUrl = portalRes.data?.url
+  if (!isValidStripePortalUrl(redirectUrl)) {
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(502).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Billing service returned an untrusted billing portal URL.',
+          })
+        )
+      )
+    }
+    return res.status(502).type('html').send(
+      consoleUnavailablePage({ title: 'Billing Error', message: 'Untrusted portal redirect URL.' })
+    )
+  }
+
+  return res.redirect(303, redirectUrl)
 })
 
 // GET /console/device — pure read, NEVER mutates state

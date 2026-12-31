@@ -3,6 +3,7 @@ import type { Database } from 'better-sqlite3';
 import type { PaymentRequest } from '../settlement/index.js';
 import { toCapabilitySlug } from '../quote.js';
 import type { BillingLedger } from './ledger.js';
+import { isLiveStripeKey } from './stripe-plans.js';
 
 export const TRIAL_PAID_GRANT_MICROS = 250_000; // $0.25
 export const TRIAL_ZERO_COGS_GRANT_MICROS = 750_000; // $0.75
@@ -403,7 +404,7 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
   function getLiveStripeClient(): TrialSetupIntentStripeLike | null {
     if (opts.stripeLiveBillingEnabled !== true) return null;
     const key = typeof opts.stripeSecretKey === 'string' ? opts.stripeSecretKey.trim() : '';
-    if (!key.startsWith('sk_live_')) return null;
+    if (!isLiveStripeKey(key)) return null;
     if (cachedStripe) return cachedStripe;
     cachedStripe = new Stripe(key) as unknown as TrialSetupIntentStripeLike;
     return cachedStripe;
@@ -445,8 +446,8 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
     'SELECT account_id, paid_micros, trial_paid_micros, trial_zero_cogs_micros FROM account_balances WHERE account_id = ?'
   );
   const stmtInsertLedgerEntry = db.prepare(
-    `INSERT INTO billing_ledger_entries (account_id, kind, bucket, amount_micros, ref_id)
-     VALUES (?, 'trial_grant', ?, ?, ?)`
+    `INSERT INTO billing_ledger_entries (account_id, kind, bucket, amount_micros, ref_id, created_at_ms)
+     VALUES (?, 'trial_grant', ?, ?, ?, ?)`
   );
 
   function serializeBalRow(accountId: string) {
@@ -546,8 +547,8 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
       );
       stmtMarkAccountTrial.run(nowMs, method, nowMs, accountId);
       stmtEnsureBalance.run(accountId);
-      stmtInsertLedgerEntry.run(accountId, 'paid_trial', TRIAL_PAID_GRANT_MICROS, refId);
-      stmtInsertLedgerEntry.run(accountId, 'zero_cogs_trial', TRIAL_ZERO_COGS_GRANT_MICROS, refId);
+      stmtInsertLedgerEntry.run(accountId, 'paid_trial', TRIAL_PAID_GRANT_MICROS, refId, nowMs);
+      stmtInsertLedgerEntry.run(accountId, 'zero_cogs_trial', TRIAL_ZERO_COGS_GRANT_MICROS, refId, nowMs);
       stmtCreditTrialBuckets.run(TRIAL_PAID_GRANT_MICROS, TRIAL_ZERO_COGS_GRANT_MICROS, accountId);
 
       const grant = stmtFindGrantByAccount.get(accountId) as TrialGrantRecord;
