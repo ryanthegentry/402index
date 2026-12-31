@@ -967,7 +967,10 @@ describe('3. Track 2 commercial_wholesale key slot, isolation, redaction & redir
     // Missing VENDOR_KEY_* boots cleanly and fails closed
     const ctxMissing = await startApp(
       t,
-      { ROUTER_ROUTE_ORDER: 'saas-reseller' },
+      {
+        ROUTER_ROUTE_ORDER: 'saas-reseller',
+        ROUTER_INTERNAL_SECRET: 'test-ws4-catalog-secret'
+      },
       {
         vendorRegistry: reg,
         fetchImpl: async (url) => {
@@ -1005,8 +1008,10 @@ describe('3. Track 2 commercial_wholesale key slot, isolation, redaction & redir
     });
     assert.equal(missingRes.result.isError, true);
 
-    // GET /zero-cogs/catalog excludes commercial_wholesale
-    const catHttp = await fetch(`${ctxMissing.baseUrl}/zero-cogs/catalog`).then((r) => r.json());
+    // GET /zero-cogs/catalog excludes commercial_wholesale (requires internal/admin auth)
+    const catHttp = await fetch(`${ctxMissing.baseUrl}/zero-cogs/catalog`, {
+      headers: { Authorization: 'Bearer test-ws4-catalog-secret' }
+    }).then((r) => r.json());
     assert.deepEqual(catHttp.wrappers.map((w) => w.slug), ['public-fallback']);
 
     // Configured key: executes on 200, redacts on error, rejects 302 redirect (maxRedirects: 0)

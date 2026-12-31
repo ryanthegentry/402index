@@ -898,6 +898,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
     const rawToken = bearerMatch ? bearerMatch[1].trim() : '';
     if (!rawToken || rawToken.startsWith('402r_')) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
       res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
       return;
     }
@@ -916,11 +917,13 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         resolved = null;
       }
       if (!resolved || resolved.authKind !== 'vk_macaroon' || !ACCOUNT_ID_RE.test(resolved.principal)) {
+        res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return;
       }
       const account = stmtGetAccount.get(resolved.principal) as AccountRow | undefined;
       if (!account) {
+        res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return;
       }
@@ -939,6 +942,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
           res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
           return;
         }
+        res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return;
       }
@@ -1001,6 +1005,9 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
           nowMs
         });
         if (!precheck.ok) {
+          if (precheck.status === 401) {
+            res.setHeader('WWW-Authenticate', 'Bearer');
+          }
           res.status(precheck.status).json({ ok: false, error: precheck.error });
           return;
         }
@@ -1079,6 +1086,9 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         nowMs
       });
       if (!reserved.ok) {
+        if (reserved.status === 401) {
+          res.setHeader('WWW-Authenticate', 'Bearer');
+        }
         res.status(reserved.status).json({ ok: false, error: reserved.error });
         return;
       }

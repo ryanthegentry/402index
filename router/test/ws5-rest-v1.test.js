@@ -162,27 +162,28 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     });
     const legacyToken = issueToken(router.routerDb, active.accountId);
 
-    // 1. Missing auth -> 401
+    // 1. Missing auth -> 401 + WWW-Authenticate: Bearer
     const noAuth = await fetch(`${router.baseUrl}/v1/account/balance`);
     assert.equal(noAuth.status, 401);
     assert.equal(noAuth.headers.get('cache-control'), 'no-store');
+    assert.equal(noAuth.headers.get('www-authenticate'), 'Bearer');
 
-    // 2. Legacy 402r_* token -> 401
+    // 2. Legacy 402r_* token -> 401 + WWW-Authenticate: Bearer
     const legacyRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
       headers: { Authorization: `Bearer ${legacyToken}` }
     });
     assert.equal(legacyRes.status, 401);
+    assert.equal(legacyRes.headers.get('www-authenticate'), 'Bearer');
 
-    // 3. Cookie only -> 401
+    // 3. Cookie only -> 401 + WWW-Authenticate: Bearer
     const cookieRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
       headers: { Cookie: 'c402_session=some-session-cookie' }
     });
     assert.equal(cookieRes.status, 401);
+    assert.equal(cookieRes.headers.get('www-authenticate'), 'Bearer');
 
-    // Rate limit triggered on 4th call from same IP
-    const rlRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
-      headers: { Authorization: `Bearer ${active.token}` }
-    });
+    // Unauth rate limit triggered on 4th unauthenticated call from same IP (valid Bearer stays unblocked)
+    const rlRes = await fetch(`${router.baseUrl}/v1/account/balance`);
     assert.equal(rlRes.status, 429);
     assert.equal(rlRes.headers.get('cache-control'), 'no-store');
     assert.ok(Number(rlRes.headers.get('retry-after')) >= 1);

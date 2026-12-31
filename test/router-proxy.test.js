@@ -459,7 +459,7 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
       signal: AbortSignal.timeout(2000),
     })
     assert.equal(wrongMethod.status, 405)
-    assert.equal(wrongMethod.headers.get('allow'), 'POST')
+    assert.equal(wrongMethod.headers.get('allow'), 'POST, OPTIONS')
     const wrongMethodBody = await wrongMethod.json()
     assert.equal(wrongMethodBody.error, 'method_not_allowed')
   })

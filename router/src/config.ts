@@ -95,6 +95,10 @@ export interface RouterConfig {
   consolePublicUrl: string;
   // Host-header allow-list for /mcp; empty allows any host
   allowedHosts: string[];
+  // Optional CORS allow-list for /v1/* and /mcp (empty => '*')
+  corsAllowedOrigins: string[];
+  // Authenticated Bearer per-IP rate limit ceiling per minute (default 1200, range 1..100000)
+  authIpRateLimitMax: number;
   // Operator bearer secret for /admin/* endpoints; empty or whitespace-only fails closed (503)
   adminSecret: string;
   // Shared bearer secret for /internal/outcomes; empty or whitespace-only fails closed (503)
@@ -170,6 +174,37 @@ export const DEFAULT_PRIVY_SIGNER_TIMEOUT_MS = 20_000;
 export const MAX_PRIVY_SIGNER_TIMEOUT_MS = 120_000;
 export const DEFAULT_TRIAL_DAILY_COGS_CAP_USD = 25;
 export const MAX_TRIAL_DAILY_COGS_CAP_USD = 50;
+export const DEFAULT_AUTH_IP_RATE_LIMIT_MAX = 1200;
+export const MAX_AUTH_IP_RATE_LIMIT_MAX = 100_000;
+
+function parseCorsAllowedOrigins(raw: string | undefined): string[] {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of trimmed.split(',')) {
+    const entry = part.trim();
+    if (!entry) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new Error(`ROUTER_CORS_ALLOWED_ORIGINS contains invalid origin "${entry}"`);
+    }
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname ||
+      parsed.origin === 'null'
+    ) {
+      throw new Error(`ROUTER_CORS_ALLOWED_ORIGINS must contain valid http(s) origins (got "${entry}")`);
+    }
+    if (!seen.has(parsed.origin)) {
+      seen.add(parsed.origin);
+      out.push(parsed.origin);
+    }
+  }
+  return out;
+}
 
 function parseStrictBooleanFlag(
   raw: string | undefined,
@@ -455,6 +490,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     publicUrl: env.ROUTER_PUBLIC_URL || '',
     consolePublicUrl: parseConsolePublicUrl(env.CONSOLE_PUBLIC_URL),
     allowedHosts: (env.ROUTER_ALLOWED_HOSTS || '').split(',').map((s) => s.trim()).filter(Boolean),
+    corsAllowedOrigins: parseCorsAllowedOrigins(env.ROUTER_CORS_ALLOWED_ORIGINS),
+    authIpRateLimitMax: parseStrictIntRange(
+      env.ROUTER_AUTH_IP_RATE_LIMIT_MAX,
+      'ROUTER_AUTH_IP_RATE_LIMIT_MAX',
+      DEFAULT_AUTH_IP_RATE_LIMIT_MAX,
+      1,
+      MAX_AUTH_IP_RATE_LIMIT_MAX
+    ),
     adminSecret: env.ROUTER_ADMIN_SECRET || '',
     internalSecret: env.ROUTER_INTERNAL_SECRET || '',
     indexApiBase: parseIndexApiBase(env.ROUTER_INDEX_API_BASE),

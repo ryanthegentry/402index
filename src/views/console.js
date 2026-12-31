@@ -122,7 +122,7 @@ export function consoleUnavailablePage({ title = 'Console Unavailable', message 
   )
 }
 
-export function consoleLoginPage({ githubEnabled = false, magicEnabled = false, error = null, notice = null, next = null } = {}) {
+export function consoleLoginPage({ githubEnabled = false, magicEnabled = false, error = null, notice = null, next = null, csrfToken = '' } = {}) {
   const nextQuery = next && next !== '/console' ? `?next=${encodeURIComponent(next)}` : ''
   const githubHref = `/console/auth/github${nextQuery}`
   const errorBlock = error
@@ -138,6 +138,7 @@ export function consoleLoginPage({ githubEnabled = false, magicEnabled = false, 
 
   const magicBlock = magicEnabled
     ? `<form method="POST" action="/console/auth/magic" class="console-form">
+        <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
         ${next && next !== '/console' ? `<input type="hidden" name="next" value="${escConsoleHtml(next)}">` : ''}
         <div class="console-field">
           <label for="magic-email">Email address</label>
@@ -163,7 +164,7 @@ export function consoleLoginPage({ githubEnabled = false, magicEnabled = false, 
   )
 }
 
-export function consoleMagicConfirmPage({ token, next = null, error = null } = {}) {
+export function consoleMagicConfirmPage({ token, next = null, error = null, csrfToken = '' } = {}) {
   const errorBlock = error
     ? `<div class="console-alert console-alert-error">${escConsoleHtml(error)}</div>`
     : ''
@@ -177,6 +178,7 @@ export function consoleMagicConfirmPage({ token, next = null, error = null } = {
         ${errorBlock}
         <form method="POST" action="/console/auth/magic/verify" class="console-form">
           <input type="hidden" name="token" value="${escConsoleHtml(token)}">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
           ${next && next !== '/console' ? `<input type="hidden" name="next" value="${escConsoleHtml(next)}">` : ''}
           <button type="submit" class="console-btn">Complete Sign In</button>
         </form>

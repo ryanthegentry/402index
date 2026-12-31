@@ -23,10 +23,15 @@ export function resetMagicLinkEmailTransport() {
   customMagicLinkTransport = null
 }
 
+function resolveMagicLinkResendApiKey(env = process.env) {
+  const authKey = typeof env?.AUTH_RESEND_API_KEY === 'string' ? env.AUTH_RESEND_API_KEY.trim() : ''
+  if (authKey.length > 0) return authKey
+  return typeof env?.RESEND_API_KEY === 'string' ? env.RESEND_API_KEY.trim() : ''
+}
+
 export function isMagicLinkEmailConfigured(env = process.env) {
   if (customMagicLinkTransport) return true
-  const apiKey = typeof env?.RESEND_API_KEY === 'string' ? env.RESEND_API_KEY.trim() : ''
-  return apiKey.length > 0
+  return resolveMagicLinkResendApiKey(env).length > 0
 }
 
 function escapeEmailHtml(str) {
@@ -109,7 +114,7 @@ export async function sendMagicLinkEmail({ to, magicUrl, expiresMinutes = 15, en
     }
   }
 
-  const apiKey = typeof env?.RESEND_API_KEY === 'string' ? env.RESEND_API_KEY.trim() : ''
+  const apiKey = resolveMagicLinkResendApiKey(env)
   if (!apiKey) {
     return { ok: false, configured: false, status: 503, error: 'Email sign-in is not configured' }
   }

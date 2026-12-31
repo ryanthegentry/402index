@@ -34,6 +34,51 @@ router.get('/openapi.json', (req, res) => {
   res.redirect(301, '/api/v1/openapi.json')
 })
 
+function resolveWellKnownOrigin(env = process.env) {
+  const raw = typeof env?.CONSOLE_PUBLIC_URL === 'string' ? env.CONSOLE_PUBLIC_URL.trim() : ''
+  if (raw) {
+    try {
+      const parsed = new URL(raw)
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+        return parsed.origin
+      }
+    } catch {}
+  }
+  return 'https://402index.io'
+}
+
+// Express 5-safe RFC 9728 /.well-known metadata + compact JSON 404 sub-router
+const wellKnownRouter = Router()
+wellKnownRouter.use((_req, res, next) => {
+  res.set('Access-Control-Allow-Origin', '*')
+  res.set('Cross-Origin-Resource-Policy', 'cross-origin')
+  next()
+})
+for (const metaPath of ['/oauth-protected-resource', '/oauth-protected-resource/mcp']) {
+  wellKnownRouter.options(metaPath, (_req, res) => {
+    res.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+    res.set('Access-Control-Max-Age', '86400')
+    res.set('Cache-Control', 'no-store')
+    return res.status(204).end()
+  })
+  wellKnownRouter.get(metaPath, (_req, res) => {
+    const origin = resolveWellKnownOrigin()
+    res.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
+    res.set('Cache-Control', 'public, max-age=3600')
+    return res.status(200).json({
+      resource: `${origin}/mcp`,
+      bearer_methods_supported: ['header'],
+      resource_documentation: `${origin}/api-docs`,
+      scopes_supported: ['discover', 'invoke', 'account:read', 'receipts:read'],
+    })
+  })
+}
+wellKnownRouter.use((_req, res) => {
+  res.set('Cache-Control', 'no-store')
+  return res.status(404).json({ error: 'Not found' })
+})
+router.use('/.well-known', wellKnownRouter)
+
 // robots.txt
 router.get('/robots.txt', (req, res) => {
   res.set('Content-Type', 'text/plain')

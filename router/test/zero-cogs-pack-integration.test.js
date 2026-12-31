@@ -185,9 +185,12 @@ describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)',
 describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting & host-header enforcement', () => {
   test('serves 47 allowlisted wrappers, supports ?capability filter, rejects bad queries, and enforces bounded per-IP rate limiting', async (t) => {
     let fakeNow = 1_700_000_000_000;
+    const internalSecret = 'test-catalog-internal-secret';
+    const authHeader = { Authorization: `Bearer ${internalSecret}` };
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'router-catalog-http-')),
-      ROUTER_STATE_KEY: STATE_KEY
+      ROUTER_STATE_KEY: STATE_KEY,
+      ROUTER_INTERNAL_SECRET: internalSecret
     });
 
     const { app, shutdown } = createRouterApp(cfg, {
@@ -204,11 +207,14 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
     const { port } = server.address();
 
-    // 1. Unfiltered 200 catalog
-    const rAll = await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '198.51.100.1' });
+    // 1. Unfiltered 200 catalog (authenticated)
+    const rAll = await rawHttpGet(port, '/zero-cogs/catalog', {
+      'x-forwarded-for': '198.51.100.1',
+      ...authHeader
+    });
     assert.equal(rAll.status, 200);
     assert.equal(rAll.headers['x-content-type-options'], 'nosniff');
-    assert.equal(rAll.headers['cache-control'], 'public, max-age=300');
+    assert.equal(rAll.headers['cache-control'], 'no-store');
     assert.equal(rAll.json.ok, true);
     assert.equal(rAll.json.count, 47);
     assert.equal(rAll.json.wrappers.length, 47);
@@ -219,7 +225,8 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
 
     // 2. Filtered by canonical capability (?capability=fact-verification)
     const rFact = await rawHttpGet(port, '/zero-cogs/catalog?capability=fact-verification', {
-      'x-forwarded-for': '198.51.100.1'
+      'x-forwarded-for': '198.51.100.1',
+      ...authHeader
     });
     assert.equal(rFact.status, 200);
     assert.equal(rFact.headers['x-content-type-options'], 'nosniff');
@@ -236,7 +243,10 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
       '/zero-cogs/catalog?capability[0]=fact-verification',
       '/zero-cogs/catalog?capability=fact-verification&capability=data-api'
     ]) {
-      const rBad = await rawHttpGet(port, badPath, { 'x-forwarded-for': '198.51.100.2' });
+      const rBad = await rawHttpGet(port, badPath, {
+        'x-forwarded-for': '198.51.100.2',
+        ...authHeader
+      });
       assert.equal(rBad.status, 400, `Expected 400 for ${badPath}, got ${rBad.status}`);
       assert.equal(rBad.headers['x-content-type-options'], 'nosniff');
       assert.equal(rBad.headers['cache-control'], 'no-store');
@@ -246,25 +256,27 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
 
     // 4. Per-IP rate limit -> 429 + Retry-After + Cache-Control: no-store
     const ip = '203.0.113.10';
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip })).status, 200);
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip })).status, 200);
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip })).status, 200);
-    const r429 = await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip });
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader })).status, 200);
+    const r429 = await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader });
     assert.equal(r429.status, 429);
     assert.equal(r429.headers['x-content-type-options'], 'nosniff');
     assert.equal(r429.headers['cache-control'], 'no-store');
     assert.ok(Number(r429.headers['retry-after']) >= 1);
 
     // 5. maxBuckets=2 eviction does not fail and allows new IPs cleanly
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.11' })).status, 200);
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.12' })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.11', ...authHeader })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.12', ...authHeader })).status, 200);
   });
 
   test('enforces ROUTER_ALLOWED_HOSTS on GET /zero-cogs/catalog (mounted on mcpApp)', async (t) => {
+    const internalSecret = 'test-catalog-hosts-secret';
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'router-catalog-hosts-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      ROUTER_ALLOWED_HOSTS: 'router.example.com'
+      ROUTER_ALLOWED_HOSTS: 'router.example.com',
+      ROUTER_INTERNAL_SECRET: internalSecret
     });
 
     const { app, shutdown } = createRouterApp(cfg);
@@ -280,8 +292,15 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     const blocked = await rawHttpGet(port, '/zero-cogs/catalog', { Host: 'evil.example.net' });
     assert.equal(blocked.status, 403);
 
-    const allowed = await rawHttpGet(port, '/zero-cogs/catalog', { Host: 'router.example.com' });
+    const unauthAllowedHost = await rawHttpGet(port, '/zero-cogs/catalog', { Host: 'router.example.com' });
+    assert.equal(unauthAllowedHost.status, 401);
+
+    const allowed = await rawHttpGet(port, '/zero-cogs/catalog', {
+      Host: 'router.example.com',
+      Authorization: `Bearer ${internalSecret}`
+    });
     assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers['cache-control'], 'no-store');
     assert.equal(allowed.json.count, 47);
   });
 

@@ -1181,7 +1181,7 @@ test('MCP e2e: empty allowedCapabilities / allowedTiers arrays act as deny-all i
     credentials: createCredentials(db),
     billing: fakeBilling(),
     registry,
-    routes: buildRoutes(['l402space']),
+    routes: buildRoutes(['l402space'], { resolveDns: async () => [{ address: '93.184.216.34', family: 4 }] }),
     fetchImpl: makeV2Fetch(),
     resolveDns: async () => [{ address: '93.184.216.34', family: 4 }],
     btcUsd: async () => 50000

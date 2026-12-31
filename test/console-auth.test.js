@@ -796,13 +796,25 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
       return { ok: true, id: 'email_test_1' }
     })
 
+    async function getLoginPreauthCsrf() {
+      const r = await fetch(`${baseUrl}/console`)
+      assert.equal(r.status, 200)
+      const html = await r.text()
+      const csrfToken = extractCsrfToken(html)
+      const cookie = extractCookies(r).map.c402_preauth_csrf
+      assert.ok(csrfToken && cookie, 'expected preauth CSRF cookie and token on GET /console')
+      return { csrfToken, cookie }
+    }
+
+    const preauth = await getLoginPreauthCsrf()
     const reqRes = await fetch(`${baseUrl}/console/auth/magic`, {
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
         'X-Forwarded-Host': 'evil.attacker.example',
+        Cookie: `c402_preauth_csrf=${preauth.cookie}`,
       },
-      body: 'email=magic-dev@example.com',
+      body: `email=magic-dev@example.com&csrf_token=${encodeURIComponent(preauth.csrfToken)}`,
     })
     assert.equal(reqRes.status, 200)
     assert.equal(sent.length, 1)
@@ -825,12 +837,18 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.equal(getRes.status, 200)
     const confirmHtml = await getRes.text()
     assert.match(confirmHtml, /<form\b[^>]*method="POST"[^>]*action="\/console\/auth\/magic\/verify"/i)
+    const verifyCsrf = extractCsrfToken(confirmHtml)
+    const verifyCsrfCookie = extractCookies(getRes).map.c402_magic_csrf
+    assert.ok(verifyCsrf && verifyCsrfCookie)
 
     // POST verify consumes token once and sets session cookie
     const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(token)}`,
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_magic_csrf=${verifyCsrfCookie}`,
+      },
+      body: `token=${encodeURIComponent(token)}&csrf_token=${encodeURIComponent(verifyCsrf)}`,
       redirect: 'manual',
     })
     assert.equal(verifyRes.status, 303)
@@ -841,8 +859,11 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     // Replay fails with 401
     const replayRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(token)}`,
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_magic_csrf=${verifyCsrfCookie}`,
+      },
+      body: `token=${encodeURIComponent(token)}&csrf_token=${encodeURIComponent(verifyCsrf)}`,
       redirect: 'manual',
     })
     assert.equal(replayRes.status, 401)
@@ -851,15 +872,21 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     for (let i = 0; i < 4; i++) {
       const r = await fetch(`${baseUrl}/console/auth/magic`, {
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `email=rate-ip-${i}@example.com`,
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          Cookie: `c402_preauth_csrf=${preauth.cookie}`,
+        },
+        body: `email=rate-ip-${i}@example.com&csrf_token=${encodeURIComponent(preauth.csrfToken)}`,
       })
       assert.equal(r.status, 200)
     }
     const blocked = await fetch(`${baseUrl}/console/auth/magic`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=rate-ip-5@example.com',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_preauth_csrf=${preauth.cookie}`,
+      },
+      body: `email=rate-ip-5@example.com&csrf_token=${encodeURIComponent(preauth.csrfToken)}`,
     })
     assert.equal(blocked.status, 429)
     assert.ok(Number(blocked.headers.get('retry-after')) >= 1)
@@ -875,18 +902,30 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     })
 
     async function signIn(email) {
+      const loginRes = await fetch(`${baseUrl}/console`)
+      const loginCsrf = extractCsrfToken(await loginRes.text())
+      const preauthCookie = extractCookies(loginRes).map.c402_preauth_csrf
       const beforeLen = sent.length
       const r = await fetch(`${baseUrl}/console/auth/magic`, {
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `email=${encodeURIComponent(email)}`,
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          Cookie: `c402_preauth_csrf=${preauthCookie}`,
+        },
+        body: `email=${encodeURIComponent(email)}&csrf_token=${encodeURIComponent(loginCsrf)}`,
       })
       assert.equal(r.status, 200)
       const token = new URL(sent[beforeLen].magicUrl).searchParams.get('token')
+      const confirmRes = await fetch(`${baseUrl}/console/auth/magic?token=${encodeURIComponent(token)}`)
+      const verifyCsrf = extractCsrfToken(await confirmRes.text())
+      const verifyCookie = extractCookies(confirmRes).map.c402_magic_csrf
       const v = await fetch(`${baseUrl}/console/auth/magic/verify`, {
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `token=${encodeURIComponent(token)}`,
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          Cookie: `c402_magic_csrf=${verifyCookie}`,
+        },
+        body: `token=${encodeURIComponent(token)}&csrf_token=${encodeURIComponent(verifyCsrf)}`,
         redirect: 'manual',
       })
       assert.equal(v.status, 303)
@@ -1037,16 +1076,28 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     })
 
     // Request magic link with hostile next param -> falls back to /console
+    const pre1 = await fetch(`${baseUrl}/console`)
+    const pre1Csrf = extractCsrfToken(await pre1.text())
+    const pre1Cookie = extractCookies(pre1).map.c402_preauth_csrf
     await fetch(`${baseUrl}/console/auth/magic`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=rotate-user@example.com&next=https://evil.example/phish',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_preauth_csrf=${pre1Cookie}`,
+      },
+      body: `email=rotate-user@example.com&next=https://evil.example/phish&csrf_token=${encodeURIComponent(pre1Csrf)}`,
     })
     const tok1 = new URL(sent[0].magicUrl).searchParams.get('token')
+    const c1 = await fetch(`${baseUrl}/console/auth/magic?token=${encodeURIComponent(tok1)}`)
+    const c1Csrf = extractCsrfToken(await c1.text())
+    const c1Cookie = extractCookies(c1).map.c402_magic_csrf
     const v1 = await fetch(`${baseUrl}/console/auth/magic/verify`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(tok1)}&next=https://evil.example/phish`,
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_magic_csrf=${c1Cookie}`,
+      },
+      body: `token=${encodeURIComponent(tok1)}&next=https://evil.example/phish&csrf_token=${encodeURIComponent(c1Csrf)}`,
       redirect: 'manual',
     })
     assert.equal(v1.status, 303)
@@ -1056,17 +1107,23 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     // Sign in again while holding sess1 -> sess1 is rotated (revoked)
     await fetch(`${baseUrl}/console/auth/magic`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=rotate-user@example.com',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_preauth_csrf=${pre1Cookie}`,
+      },
+      body: `email=rotate-user@example.com&csrf_token=${encodeURIComponent(pre1Csrf)}`,
     })
     const tok2 = new URL(sent[1].magicUrl).searchParams.get('token')
+    const c2 = await fetch(`${baseUrl}/console/auth/magic?token=${encodeURIComponent(tok2)}`)
+    const c2Csrf = extractCsrfToken(await c2.text())
+    const c2Cookie = extractCookies(c2).map.c402_magic_csrf
     const v2 = await fetch(`${baseUrl}/console/auth/magic/verify`, {
       method: 'POST',
       headers: {
-        Cookie: `c402_session=${sess1}`,
+        Cookie: `c402_session=${sess1}; c402_magic_csrf=${c2Cookie}`,
         'content-type': 'application/x-www-form-urlencoded',
       },
-      body: `token=${encodeURIComponent(tok2)}`,
+      body: `token=${encodeURIComponent(tok2)}&csrf_token=${encodeURIComponent(c2Csrf)}`,
       redirect: 'manual',
     })
     assert.equal(v2.status, 303)
@@ -1252,16 +1309,28 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     })
 
     // Sign in via magic link
+    const loginRes = await fetch(`${baseUrl}/console`)
+    const loginCsrf = extractCsrfToken(await loginRes.text())
+    const preauthCookie = extractCookies(loginRes).map.c402_preauth_csrf
     await fetch(`${baseUrl}/console/auth/magic`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=ws63-console@example.com',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_preauth_csrf=${preauthCookie}`,
+      },
+      body: `email=ws63-console@example.com&csrf_token=${encodeURIComponent(loginCsrf)}`,
     })
     const tok = new URL(sent[0].magicUrl).searchParams.get('token')
+    const confirmRes = await fetch(`${baseUrl}/console/auth/magic?token=${encodeURIComponent(tok)}`)
+    const confirmCsrf = extractCsrfToken(await confirmRes.text())
+    const confirmCookie = extractCookies(confirmRes).map.c402_magic_csrf
     const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(tok)}`,
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_magic_csrf=${confirmCookie}`,
+      },
+      body: `token=${encodeURIComponent(tok)}&csrf_token=${encodeURIComponent(confirmCsrf)}`,
       redirect: 'manual',
     })
     const sessionCookie = `c402_session=${extractCookies(verifyRes).map.c402_session}`
@@ -1372,16 +1441,28 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.equal(unauthPortal.headers.get('location'), '/console')
 
     // Sign in via magic link
+    const loginRes = await fetch(`${baseUrl}/console`)
+    const loginCsrf = extractCsrfToken(await loginRes.text())
+    const preauthCookie = extractCookies(loginRes).map.c402_preauth_csrf
     await fetch(`${baseUrl}/console/auth/magic`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=ws64-billing@example.com',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_preauth_csrf=${preauthCookie}`,
+      },
+      body: `email=ws64-billing@example.com&csrf_token=${encodeURIComponent(loginCsrf)}`,
     })
     const tok = new URL(sent[0].magicUrl).searchParams.get('token')
+    const confirmRes = await fetch(`${baseUrl}/console/auth/magic?token=${encodeURIComponent(tok)}`)
+    const confirmCsrf = extractCsrfToken(await confirmRes.text())
+    const confirmCookie = extractCookies(confirmRes).map.c402_magic_csrf
     const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(tok)}`,
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_magic_csrf=${confirmCookie}`,
+      },
+      body: `token=${encodeURIComponent(tok)}&csrf_token=${encodeURIComponent(confirmCsrf)}`,
       redirect: 'manual',
     })
     const sessionCookie = `c402_session=${extractCookies(verifyRes).map.c402_session}`
