@@ -280,4 +280,116 @@ describe('findOpportunities', () => {
     assert.deepEqual(unknownRes, allRes, 'unknown protocol should fall back to unfiltered, not x402')
     assert.deepEqual(arrayRes, allRes, 'array protocol should fall back to unfiltered, not x402')
   })
+
+  it('preserves parity across all 4 opportunity types, sort order, gap suppression, and invalid URLs', () => {
+    // gap (total=5, healthy=1) + failing (down=3) — should suppress protocol_gap for this category
+    insertService(db, { url: 'https://g1.example/1', category: 'cat/gap-big', protocol: 'x402', health_status: 'healthy' })
+    insertService(db, { url: 'https://g2.example/2', category: 'cat/gap-big', protocol: 'x402', health_status: 'down' })
+    insertService(db, { url: 'https://g2.example/3', category: 'cat/gap-big', protocol: 'L402', health_status: 'down' })
+    insertService(db, { url: 'https://g1.example/4', category: 'cat/gap-big', protocol: 'x402', health_status: 'down' })
+    insertService(db, { url: 'https://g1.example/5', category: 'cat/gap-big', protocol: 'x402', health_status: 'degraded' })
+
+    // smaller gap (total=3, healthy=0) + failing (down=2) + single_provider
+    insertService(db, { url: 'https://solo.example/1', category: 'cat/gap-small', protocol: 'MPP', health_status: 'down' })
+    insertService(db, { url: 'https://solo.example/2', category: 'cat/gap-small', protocol: 'MPP', health_status: 'down' })
+    insertService(db, { url: 'https://solo.example/3', category: 'cat/gap-small', protocol: 'MPP', health_status: 'unknown' })
+
+    // protocol_gap (not a gap because 3 healthy) — larger total (4)
+    for (let i = 1; i <= 4; i++) {
+      insertService(db, { url: `https://p${i}.example/api`, category: 'cat/pgap-big', protocol: 'L402', health_status: 'healthy' })
+    }
+
+    // invalid URL edge cases:
+    // 1 valid URL + 1 invalid URL -> total=2, hosts.size=1 -> single_provider + protocol_gap
+    insertService(db, { url: 'https://valid.example/1', category: 'cat/mixed-url', protocol: 'x402', health_status: 'healthy' })
+    insertService(db, { url: 'not-a-valid-url', category: 'cat/mixed-url', protocol: 'x402', health_status: 'healthy' })
+
+    // 2 invalid URLs -> total=2, hosts.size=0 -> NOT single_provider, but IS protocol_gap and failing
+    insertService(db, { url: 'bad-url-1', category: 'cat/all-bad-url', protocol: 'L402', health_status: 'down' })
+    insertService(db, { url: 'bad-url-2', category: 'cat/all-bad-url', protocol: 'L402', health_status: 'down' })
+
+    const all = findOpportunities(db)
+
+    // Gaps sorted by total DESC
+    const gaps = all.filter(o => o.type === 'gap')
+    assert.deepEqual(gaps.map(o => o.category), ['cat/gap-big', 'cat/gap-small'])
+    assert.equal(gaps[0].provider_count, 2)
+    assert.deepEqual(gaps[0].providers, ['g1.example', 'g2.example'])
+    assert.deepEqual(gaps[0].protocol_coverage, { L402: 1, x402: 4, MPP: 0 })
+
+    // protocol_gap suppresses categories already flagged as gap, sorted by total DESC
+    const pgaps = all.filter(o => o.type === 'protocol_gap')
+    assert.ok(!pgaps.some(o => o.category === 'cat/gap-big' || o.category === 'cat/gap-small'))
+    assert.equal(pgaps[0].category, 'cat/pgap-big')
+    const badUrlPgap = pgaps.find(o => o.category === 'cat/all-bad-url')
+    assert.ok(badUrlPgap)
+    assert.equal(badUrlPgap.provider_count, 0)
+    assert.deepEqual(badUrlPgap.providers, [])
+
+    // single_provider: mixed-url counts invalid URL in total_endpoints, all-bad-url excluded
+    const singles = all.filter(o => o.type === 'single_provider')
+    const mixed = singles.find(o => o.category === 'cat/mixed-url')
+    assert.ok(mixed)
+    assert.equal(mixed.total_endpoints, 2)
+    assert.equal(mixed.provider_count, 1)
+    assert.deepEqual(mixed.providers, ['valid.example'])
+    assert.equal(singles.find(o => o.category === 'cat/all-bad-url'), undefined)
+
+    // failing sorted by down_count DESC (gap-big has 3 down, others have 2)
+    const failing = all.filter(o => o.type === 'failing')
+    assert.equal(failing[0].category, 'cat/gap-big')
+    assert.ok(failing.some(o => o.category === 'cat/gap-small'))
+    assert.ok(failing.some(o => o.category === 'cat/all-bad-url' && o.provider_count === 0))
+
+    // Protocol-filtered calls omit protocol_gap and only reflect matching protocol
+    for (const proto of OPPORTUNITY_PROTOCOLS) {
+      const filtered = findOpportunities(db, { protocol: proto })
+      assert.equal(filtered.filter(o => o.type === 'protocol_gap').length, 0)
+    }
+    const mppOnly = findOpportunities(db, { protocol: 'MPP' })
+    assert.deepEqual(mppOnly.map(o => `${o.type}:${o.category}`), [
+      'gap:cat/gap-small',
+      'single_provider:cat/gap-small',
+      'failing:cat/gap-small',
+    ])
+  })
+
+  it('executes at most 1 SQL query regardless of category count (no N+1 with idx_services_active_protocol_id)', () => {
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_services_category ON services(category);
+      CREATE INDEX IF NOT EXISTS idx_services_active_protocol_id
+        ON services(protocol, id)
+        WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL);
+    `)
+
+    for (let i = 0; i < 25; i++) {
+      const category = `x402/cat-${i}`
+      const host = `https://provider-${i}.example`
+      insertService(db, { url: `${host}/1`, category, protocol: 'x402', health_status: 'down' })
+      insertService(db, { url: `${host}/2`, category, protocol: 'x402', health_status: 'down' })
+      insertService(db, { url: `${host}/3`, category, protocol: 'x402', health_status: 'healthy' })
+    }
+
+    const origPrepare = db.prepare.bind(db)
+    let prepareCount = 0
+    db.prepare = (...args) => {
+      prepareCount++
+      return origPrepare(...args)
+    }
+
+    try {
+      const x402Opps = findOpportunities(db, { protocol: 'x402' })
+      assert.ok(prepareCount <= 1, `Expected <= 1 SQL statement for x402 opportunities, got ${prepareCount}`)
+      assert.equal(x402Opps.filter(o => o.type === 'single_provider').length, 25)
+      assert.equal(x402Opps.filter(o => o.type === 'gap').length, 25)
+      assert.equal(x402Opps.filter(o => o.type === 'failing').length, 25)
+
+      prepareCount = 0
+      const allOpps = findOpportunities(db)
+      assert.ok(prepareCount <= 1, `Expected <= 1 SQL statement for unfiltered opportunities, got ${prepareCount}`)
+      assert.equal(allOpps.filter(o => o.type === 'single_provider').length, 25)
+    } finally {
+      db.prepare = origPrepare
+    }
+  })
 })
