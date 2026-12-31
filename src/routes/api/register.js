@@ -15,33 +15,172 @@ import { registerUpsert } from '../../services/service-registration.js'
 
 const router = Router()
 
-// ─── Per-domain probe serialization ─────────────────────────────────────────
+// ─── Per-domain probe serialization & request budget ────────────────────────
 // Prevents rapid-fire registration probes from DDoS'ing target servers.
-// Each registration for the same hostname waits for the previous one's probe
-// to complete, plus a short inter-probe delay.
+// Caps concurrent in-flight + queued probes per hostname, skips inter-probe
+// sleep on idle hosts, bounds hostLastProbe memory, and supports cooperative
+// abort while keeping downstream waiters strictly serialized behind `prev`.
 const PROBE_INTER_DELAY_MS = parseInt(process.env.PROBE_INTER_DELAY_MS) || 500
+export const DEFAULT_REGISTER_PROBE_BUDGET_MS = 12_000
+export const MAX_PROBE_QUEUE_DEPTH_PER_HOST = 5
+const MAX_HOST_LAST_PROBE_ENTRIES = 2000
+
 const domainProbeQueue = new Map() // hostname → Promise<void>
+const domainProbeDepth = new Map() // hostname → number (in-flight + queued)
+const hostLastProbe = new Map()    // hostname → timestamp ms (bounded)
+
+class ProbeQueueFullError extends Error {
+  constructor(hostname) {
+    super(`Too many concurrent probes queued for ${hostname}`)
+    this.name = 'ProbeQueueFullError'
+    this.code = 'PROBE_QUEUE_FULL'
+    this.statusCode = 429
+  }
+}
+
+class ProbeAbortedError extends Error {
+  constructor(message = 'Probe aborted') {
+    super(message)
+    this.name = 'ProbeAbortedError'
+    this.code = 'PROBE_ABORTED'
+  }
+}
+
+function resolveRegisterProbeBudgetMs() {
+  const raw = process.env.REGISTER_PROBE_BUDGET_MS
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const parsed = Number(String(raw).trim())
+    if (Number.isFinite(parsed) && parsed > 0) return Math.trunc(parsed)
+  }
+  return DEFAULT_REGISTER_PROBE_BUDGET_MS
+}
+
+function recordHostLastProbe(hostname, nowMs = Date.now()) {
+  hostLastProbe.delete(hostname)
+  hostLastProbe.set(hostname, nowMs)
+  if (hostLastProbe.size > MAX_HOST_LAST_PROBE_ENTRIES) {
+    for (const [k, ts] of hostLastProbe.entries()) {
+      if (nowMs - ts >= PROBE_INTER_DELAY_MS) {
+        hostLastProbe.delete(k)
+      }
+      if (hostLastProbe.size <= MAX_HOST_LAST_PROBE_ENTRIES) break
+    }
+    while (hostLastProbe.size > MAX_HOST_LAST_PROBE_ENTRIES) {
+      const oldestKey = hostLastProbe.keys().next().value
+      if (oldestKey === undefined) break
+      hostLastProbe.delete(oldestKey)
+    }
+  }
+}
 
 /**
  * Execute fn() after waiting for any in-flight probe to the same hostname.
- * Properly chains even under concurrent burst (N requests).
+ * Caps queue depth per host, skips sleep on idle hosts, and preserves downstream
+ * serialization behind `prev` if a mid-queue waiter aborts.
  */
-async function withProbeQueue(hostname, fn) {
-  const prev = domainProbeQueue.get(hostname) || Promise.resolve()
+async function withProbeQueue(hostname, fn, { signal = null } = {}) {
+  if (signal?.aborted) {
+    throw new ProbeAbortedError('Probe aborted before queueing')
+  }
 
-  let resolve
-  const gate = new Promise(r => { resolve = r })
+  const currentDepth = domainProbeDepth.get(hostname) || 0
+  if (currentDepth >= MAX_PROBE_QUEUE_DEPTH_PER_HOST) {
+    throw new ProbeQueueFullError(hostname)
+  }
+  domainProbeDepth.set(hostname, currentDepth + 1)
+
+  let depthReleased = false
+  const releaseDepth = () => {
+    if (depthReleased) return
+    depthReleased = true
+    const next = (domainProbeDepth.get(hostname) || 1) - 1
+    if (next <= 0) domainProbeDepth.delete(hostname)
+    else domainProbeDepth.set(hostname, next)
+  }
+
+  const prev = domainProbeQueue.get(hostname) || Promise.resolve()
+  let resolveGate
+  const gate = new Promise((r) => { resolveGate = r })
   domainProbeQueue.set(hostname, gate)
 
-  try {
-    await prev.catch(() => {})
-    await new Promise(r => setTimeout(r, PROBE_INTER_DELAY_MS))
-    return await fn()
-  } finally {
-    resolve()
+  let gateReleased = false
+  const releaseGate = () => {
+    if (gateReleased) return
+    gateReleased = true
+    resolveGate()
     if (domainProbeQueue.get(hostname) === gate) {
       domainProbeQueue.delete(hostname)
     }
+  }
+
+  // Wait for `prev` to finish, waking immediately on abort while chaining `prev`
+  // to `releaseGate` so downstream waiters never overlap with `prev`.
+  try {
+    await new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new ProbeAbortedError('Probe aborted while queued'))
+        return
+      }
+      let settled = false
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        reject(new ProbeAbortedError('Probe aborted while queued'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      prev.catch(() => {}).then(() => {
+        signal?.removeEventListener('abort', onAbort)
+        if (settled) return
+        settled = true
+        resolve()
+      })
+    })
+  } catch (err) {
+    releaseDepth()
+    prev.catch(() => {}).finally(() => releaseGate())
+    throw err
+  }
+
+  try {
+    // Skip sleep on idle hosts; on busy hosts sleep only the remaining inter-probe delta
+    const lastAt = hostLastProbe.get(hostname)
+    const remainingDelay = lastAt != null ? Math.max(0, (lastAt + PROBE_INTER_DELAY_MS) - Date.now()) : 0
+    if (remainingDelay > 0) {
+      await new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new ProbeAbortedError('Probe aborted during inter-probe delay'))
+          return
+        }
+        let timer = null
+        const onAbort = () => {
+          if (timer) {
+            clearTimeout(timer)
+            timer = null
+          }
+          reject(new ProbeAbortedError('Probe aborted during inter-probe delay'))
+        }
+        timer = setTimeout(() => {
+          timer = null
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }, remainingDelay)
+        // Keep sleep timer ref'd while awaited; aborting `signal` clears it immediately in onAbort.
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+
+    if (signal?.aborted) {
+      throw new ProbeAbortedError('Probe aborted before execution')
+    }
+
+    try {
+      return await fn()
+    } finally {
+      recordHostLastProbe(hostname, Date.now())
+    }
+  } finally {
+    releaseDepth()
+    releaseGate()
   }
 }
 
@@ -123,13 +262,14 @@ function extractBonusPricing(detection) {
  * All protocols use the shared probeEndpoint() with redirect following,
  * POST fallback, and unified 8s timeout.
  */
-async function verifyEndpoint(url, protocol, httpMethod = 'GET', probeBody = '{}') {
+async function verifyEndpoint(url, protocol, httpMethod = 'GET', probeBody = '{}', { signal = null } = {}) {
   const result = await probeEndpoint(url, {
     protocol,
     method: httpMethod,
     body: probeBody,
     followRedirects: true,
     postFallback: true,
+    signal,
   })
 
   if (result.errorMessage) {
@@ -315,23 +455,90 @@ router.post('/register', async (req, res) => {
     // normalizeUrl forces http→https which breaks HTTP-only tunnels (e.g. ngrok --scheme http).
     const probeUrl = body.url.trim()
 
-    // Run verification probe, serialized per-domain to avoid DDoS'ing target servers
+    // Run verification probe, serialized per-domain with a bounded request probe budget
+    // and client-disconnect cancellation via res.on('close') when !res.writableEnded.
     const probeHostname = parsedUrl.hostname.toLowerCase()
-    let discoveredConfig = null
-    let probe = await withProbeQueue(probeHostname, async () => {
-      let result = await verifyEndpoint(probeUrl, protocol, httpMethod, probeBody)
+    const probeBudgetMs = resolveRegisterProbeBudgetMs()
+    const probeController = new AbortController()
+    let clientDisconnected = false
+    let budgetExpired = false
 
-      // If L402 probe failed with 400 or 406, try .well-known auto-discovery
-      if (protocol === 'L402' && !result.valid && [400, 406].includes(result.httpStatus)) {
-        discoveredConfig = await discoverProbeConfig(probeUrl)
-        if (discoveredConfig) {
-          console.log(`[register] .well-known discovery found config for ${probeUrl}: method=${discoveredConfig.method}, body=${discoveredConfig.probeBody.substring(0, 100)}`)
-          result = await verifyEndpoint(probeUrl, protocol, discoveredConfig.method, discoveredConfig.probeBody)
-        }
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true
+        probeController.abort('client_disconnected')
       }
+    }
+    res.on('close', onResClose)
 
-      return result
-    })
+    const budgetTimer = setTimeout(() => {
+      budgetExpired = true
+      probeController.abort('probe_budget_exceeded')
+    }, probeBudgetMs)
+    budgetTimer.unref?.()
+
+    let discoveredConfig = null
+    let probe
+    try {
+      probe = await withProbeQueue(probeHostname, async () => {
+        let result = await verifyEndpoint(probeUrl, protocol, httpMethod, probeBody, {
+          signal: probeController.signal,
+        })
+
+        // If L402 probe failed with 400 or 406, try .well-known auto-discovery
+        if (!probeController.signal.aborted && protocol === 'L402' && !result.valid && [400, 406].includes(result.httpStatus)) {
+          discoveredConfig = await discoverProbeConfig(probeUrl, { signal: probeController.signal })
+          if (discoveredConfig && !probeController.signal.aborted) {
+            console.log(`[register] .well-known discovery found config for ${probeUrl}: method=${discoveredConfig.method}, body=${discoveredConfig.probeBody.substring(0, 100)}`)
+            result = await verifyEndpoint(probeUrl, protocol, discoveredConfig.method, discoveredConfig.probeBody, {
+              signal: probeController.signal,
+            })
+          }
+        }
+
+        return result
+      }, { signal: probeController.signal })
+    } catch (probeErr) {
+      if (probeErr instanceof ProbeQueueFullError) {
+        if (clientDisconnected || res.writableEnded) return
+        return res.status(429).json({
+          error: `Too many concurrent registration probes for ${probeHostname}. Please retry shortly.`,
+        })
+      }
+      if (clientDisconnected || res.writableEnded) {
+        return
+      }
+      if (probeErr instanceof ProbeAbortedError || budgetExpired || probeController.signal.aborted) {
+        const budgetSec = Math.max(1, Math.round(probeBudgetMs / 1000))
+        probe = {
+          valid: false,
+          protocol,
+          httpStatus: null,
+          error: `Endpoint verification timed out after ${budgetSec}s`,
+          details: {},
+          detections: [],
+          rawHeaders: { wwwAuthenticate: null, paymentRequired: null },
+          bodySnippet: null,
+        }
+      } else {
+        throw probeErr
+      }
+    } finally {
+      clearTimeout(budgetTimer)
+      res.removeListener('close', onResClose)
+    }
+
+    if (clientDisconnected || res.writableEnded) {
+      return
+    }
+
+    if (!probe.valid && (budgetExpired || probe.error === 'aborted')) {
+      const budgetSec = Math.max(1, Math.round(probeBudgetMs / 1000))
+      probe = {
+        ...probe,
+        error: `Endpoint verification timed out after ${budgetSec}s`,
+      }
+    }
 
     // Normalize URL for storage: lowercase hostname, strip trailing slashes,
     // but preserve the original scheme so health checks probe the correct protocol.
@@ -423,46 +630,7 @@ router.post('/register', async (req, res) => {
       hostname: extractHostname(url),
     }
 
-    // Block re-registration of soft-deleted URLs
-    const softDeleted = db.prepare(
-      "SELECT id FROM services WHERE url = @url AND protocol = @protocol AND provider_deleted = 1"
-    ).get({ url, protocol })
-    if (softDeleted) {
-      return res.status(409).json({
-        error: 'This endpoint was recently removed by its domain owner. Contact admin to restore.',
-      })
-    }
-
-    // Per-domain rate limit: tiered by domain verification status
     const regHostname = parsedUrl.hostname.toLowerCase()
-    const domainRegCount = db.prepare(
-      `SELECT COUNT(*) as c FROM services
-       WHERE source = 'self-registered'
-         AND registered_at > datetime('now', '-1 hour')
-         AND (hostname = @host
-           OR (hostname IS NULL AND (
-             url LIKE 'https://' || @host || '/%' OR url LIKE 'https://' || @host
-             OR url LIKE 'http://' || @host || '/%' OR url LIKE 'http://' || @host)))`
-      // NOTE: The hostname IS NULL fallback handles rows not yet backfilled.
-      // TODO: Remove the NULL fallback after confirming backfill is complete on production.
-    ).get({ host: regHostname }).c
-
-    const isVerifiedDomain = !!db.prepare(
-      "SELECT 1 FROM domain_claims WHERE domain = ? AND status = 'verified'"
-    ).get(regHostname)
-
-    const domainLimit = isVerifiedDomain ? 100 : 20
-    if (domainRegCount >= domainLimit) {
-      return res.status(429).json({
-        error: `Rate limit: maximum ${domainLimit} registrations per domain per hour.${
-          !isVerifiedDomain ? ' Verify your domain for a higher limit (100/hr).' : ''
-        }`,
-      })
-    }
-
-    let service = registerUpsert().get(params)
-    // Explicit self-registration clears any prior Bazaar suppression for this URL
-    unsuppressBazaarUrl(url)
 
     // Auto-approve trusted providers — probe already validated compliance above
     // Requires PARTNER_GATEWAY_SECRET env var + matching X-Partner-Gateway-Secret header
@@ -472,116 +640,182 @@ router.post('/register', async (req, res) => {
     if (gatewaySecret && gatewayHeader) {
       gatewaySecretValid = constantTimeEqual(gatewaySecret, gatewayHeader)
     }
-    let primaryPromoted = false
-    if (service.status === 'pending' && (body.provider === 'partner-gateway' || body.provider === DEPRECATED_PROVIDER) && gatewaySecretValid) {
-      const promo = db.prepare(
-        "UPDATE services SET status = 'active', approval_reason = 'partner-gateway', updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
-      ).run(service.id)
-      if (promo.changes > 0) primaryPromoted = true
-      service = { ...service, status: 'active', approval_reason: 'partner-gateway' }
-      console.log(`[register] Auto-approved partner-gateway registration: ${url}`)
-    }
 
-    // Auto-approve and flag domain_verified=1 if registering domain is verified
-    if (isVerifiedDomain) {
-      if (service.status === 'pending') {
-        const promo = db.prepare(
-          "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
-        ).run(service.id)
-        if (promo.changes > 0) primaryPromoted = true
-        service = { ...service, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
-        console.log(`[register] Auto-approved domain-verified registration: ${url}`)
-      } else if (service.domain_verified !== 1) {
-        db.prepare(
-          "UPDATE services SET domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
-        ).run(service.id)
-        service = { ...service, domain_verified: 1 }
-      }
-    }
-
-    // Fire-and-forget event distribution (webhooks, Nostr, email — only on genuinely new registrations)
-    if (service.registered_at === service.updated_at) {
-      emit('service.new', service, db)
-    }
-    if (service.status === 'active' && (service.registered_at === service.updated_at || primaryPromoted)) {
-      setImmediate(() => generateEmbedding(service.id).catch(() => {}))
-    }
-
-    // ── Bonus row creation for additional detected protocols ──────────────
-    const alsoRegistered = []
     const bonusDetections = (probe.detections || []).filter(
       d => d.valid && d.protocol !== protocol
     )
 
-    // Check if rate limit can accommodate bonus rows
-    const currentRegCount = domainRegCount + 1 // primary already counted
-    const bonusBudget = domainLimit - currentRegCount
-
-    for (const bonusDet of bonusDetections) {
-      if (alsoRegistered.length >= bonusBudget) break
-
-      // Skip if (url, bonusProtocol) is soft-deleted
-      const bonusSoftDeleted = db.prepare(
-        "SELECT id FROM services WHERE url = @url AND protocol = @protocol AND provider_deleted = 1"
-      ).get({ url, protocol: bonusDet.protocol })
-      if (bonusSoftDeleted) continue
-
-      const pricing = extractBonusPricing(bonusDet)
-      const bonusParams = {
-        id: randomUUID(),
-        name: `${body.name} (${bonusDet.protocol})`,
-        description: body.description || null,
-        url,
-        protocol: bonusDet.protocol,
-        price_sats: pricing.price_sats,
-        price_usd: pricing.price_usd,
-        payment_asset: pricing.payment_asset,
-        payment_network: pricing.payment_network,
-        category: body.category || 'uncategorized',
-        provider: body.provider || null,
-        contact_email: body.contact_email || null,
-        http_method: httpMethod,
-        probe_body: probeBody !== '{}' ? probeBody : null,
-        hostname: extractHostname(url),
+    // Execute all registration reads and writes atomically in a single BEGIN IMMEDIATE transaction.
+    // Side effects (emit, generateEmbedding) are collected and invoked strictly after commit.
+    const commitRegistrationTx = db.transaction(() => {
+      // Block re-registration of soft-deleted URLs
+      const softDeleted = db.prepare(
+        'SELECT id FROM services WHERE url = @url AND protocol = @protocol AND provider_deleted = 1'
+      ).get({ url, protocol })
+      if (softDeleted) {
+        return { outcome: 'conflict' }
       }
 
-      let bonusService = registerUpsert().get(bonusParams)
+      // Per-domain rate limit: uses partial composite index idx_services_selfreg_host_registered_at
+      const domainRegCount = db.prepare(
+        `SELECT COUNT(*) as c FROM services
+         WHERE source = 'self-registered'
+           AND hostname = @host
+           AND registered_at > datetime('now', '-1 hour')`
+      ).get({ host: regHostname }).c
 
-      // Apply same auto-approval logic to bonus row
-      let bonusPromoted = false
-      if (bonusService.status === 'pending' && (body.provider === 'partner-gateway' || body.provider === DEPRECATED_PROVIDER) && gatewaySecretValid) {
+      const isVerifiedDomain = !!db.prepare(
+        "SELECT 1 FROM domain_claims WHERE domain = ? AND status = 'verified'"
+      ).get(regHostname)
+
+      const domainLimit = isVerifiedDomain ? 100 : 20
+      if (domainRegCount >= domainLimit) {
+        return { outcome: 'rate_limited', domainLimit, isVerifiedDomain }
+      }
+
+      const pendingEvents = []
+      const pendingEmbeddings = []
+      const pendingLogs = []
+
+      let service = registerUpsert().get(params)
+      // Explicit self-registration clears any prior Bazaar suppression for this URL
+      unsuppressBazaarUrl(url)
+
+      let primaryPromoted = false
+      if (service.status === 'pending' && (body.provider === 'partner-gateway' || body.provider === DEPRECATED_PROVIDER) && gatewaySecretValid) {
         const promo = db.prepare(
           "UPDATE services SET status = 'active', approval_reason = 'partner-gateway', updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
-        ).run(bonusService.id)
-        if (promo.changes > 0) bonusPromoted = true
-        bonusService = { ...bonusService, status: 'active', approval_reason: 'partner-gateway' }
+        ).run(service.id)
+        if (promo.changes > 0) primaryPromoted = true
+        service = { ...service, status: 'active', approval_reason: 'partner-gateway' }
+        pendingLogs.push(`[register] Auto-approved partner-gateway registration: ${url}`)
       }
 
+      // Auto-approve and flag domain_verified=1 if registering domain is verified
       if (isVerifiedDomain) {
-        if (bonusService.status === 'pending') {
+        if (service.status === 'pending') {
           const promo = db.prepare(
             "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
-          ).run(bonusService.id)
-          if (promo.changes > 0) bonusPromoted = true
-          bonusService = { ...bonusService, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
-        } else if (bonusService.domain_verified !== 1) {
+          ).run(service.id)
+          if (promo.changes > 0) primaryPromoted = true
+          service = { ...service, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
+          pendingLogs.push(`[register] Auto-approved domain-verified registration: ${url}`)
+        } else if (service.domain_verified !== 1) {
           db.prepare(
             "UPDATE services SET domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
-          ).run(bonusService.id)
-          bonusService = { ...bonusService, domain_verified: 1 }
+          ).run(service.id)
+          service = { ...service, domain_verified: 1 }
         }
       }
 
-      // Fire event for genuinely new bonus registrations
-      if (bonusService.registered_at === bonusService.updated_at) {
-        emit('service.new', bonusService, db)
+      if (service.registered_at === service.updated_at) {
+        pendingEvents.push(service)
       }
-      if (bonusService.status === 'active' && (bonusService.registered_at === bonusService.updated_at || bonusPromoted)) {
-        setImmediate(() => generateEmbedding(bonusService.id).catch(() => {}))
+      if (service.status === 'active' && (service.registered_at === service.updated_at || primaryPromoted)) {
+        pendingEmbeddings.push(service.id)
       }
 
-      alsoRegistered.push(bonusService)
-      console.log(`[register] Bonus ${bonusDet.protocol} row created for ${url}`)
+      // ── Bonus row creation for additional detected protocols ──────────────
+      const alsoRegistered = []
+      const currentRegCount = domainRegCount + 1 // primary already counted
+      const bonusBudget = domainLimit - currentRegCount
+
+      for (const bonusDet of bonusDetections) {
+        if (alsoRegistered.length >= bonusBudget) break
+
+        // Skip if (url, bonusProtocol) is soft-deleted
+        const bonusSoftDeleted = db.prepare(
+          'SELECT id FROM services WHERE url = @url AND protocol = @protocol AND provider_deleted = 1'
+        ).get({ url, protocol: bonusDet.protocol })
+        if (bonusSoftDeleted) continue
+
+        const pricing = extractBonusPricing(bonusDet)
+        const bonusParams = {
+          id: randomUUID(),
+          name: `${body.name} (${bonusDet.protocol})`,
+          description: body.description || null,
+          url,
+          protocol: bonusDet.protocol,
+          price_sats: pricing.price_sats,
+          price_usd: pricing.price_usd,
+          payment_asset: pricing.payment_asset,
+          payment_network: pricing.payment_network,
+          category: body.category || 'uncategorized',
+          provider: body.provider || null,
+          contact_email: body.contact_email || null,
+          http_method: httpMethod,
+          probe_body: probeBody !== '{}' ? probeBody : null,
+          hostname: extractHostname(url),
+        }
+
+        let bonusService = registerUpsert().get(bonusParams)
+
+        let bonusPromoted = false
+        if (bonusService.status === 'pending' && (body.provider === 'partner-gateway' || body.provider === DEPRECATED_PROVIDER) && gatewaySecretValid) {
+          const promo = db.prepare(
+            "UPDATE services SET status = 'active', approval_reason = 'partner-gateway', updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
+          ).run(bonusService.id)
+          if (promo.changes > 0) bonusPromoted = true
+          bonusService = { ...bonusService, status: 'active', approval_reason: 'partner-gateway' }
+        }
+
+        if (isVerifiedDomain) {
+          if (bonusService.status === 'pending') {
+            const promo = db.prepare(
+              "UPDATE services SET status = 'active', approval_reason = 'domain-verified', domain_verified = 1, updated_at = datetime('now') WHERE id = ? AND status = 'pending'"
+            ).run(bonusService.id)
+            if (promo.changes > 0) bonusPromoted = true
+            bonusService = { ...bonusService, status: 'active', approval_reason: 'domain-verified', domain_verified: 1 }
+          } else if (bonusService.domain_verified !== 1) {
+            db.prepare(
+              "UPDATE services SET domain_verified = 1, updated_at = datetime('now') WHERE id = ?"
+            ).run(bonusService.id)
+            bonusService = { ...bonusService, domain_verified: 1 }
+          }
+        }
+
+        if (bonusService.registered_at === bonusService.updated_at) {
+          pendingEvents.push(bonusService)
+        }
+        if (bonusService.status === 'active' && (bonusService.registered_at === bonusService.updated_at || bonusPromoted)) {
+          pendingEmbeddings.push(bonusService.id)
+        }
+
+        alsoRegistered.push(bonusService)
+        pendingLogs.push(`[register] Bonus ${bonusDet.protocol} row created for ${url}`)
+      }
+
+      return { outcome: 'ok', service, alsoRegistered, pendingEvents, pendingEmbeddings, pendingLogs }
+    })
+
+    const txResult = commitRegistrationTx.immediate()
+
+    if (txResult.outcome === 'conflict') {
+      return res.status(409).json({
+        error: 'This endpoint was recently removed by its domain owner. Contact admin to restore.',
+      })
+    }
+
+    if (txResult.outcome === 'rate_limited') {
+      return res.status(429).json({
+        error: `Rate limit: maximum ${txResult.domainLimit} registrations per domain per hour.${
+          !txResult.isVerifiedDomain ? ' Verify your domain for a higher limit (100/hr).' : ''
+        }`,
+      })
+    }
+
+    const { service, alsoRegistered, pendingEvents, pendingEmbeddings, pendingLogs } = txResult
+
+    for (const line of pendingLogs) {
+      console.log(line)
+    }
+
+    // Fire-and-forget event distribution & embedding generation strictly AFTER transaction commit
+    for (const svc of pendingEvents) {
+      emit('service.new', svc, db)
+    }
+    for (const svcId of pendingEmbeddings) {
+      setImmediate(() => generateEmbedding(svcId).catch(() => {}))
     }
 
     const message = service.status === 'active'
@@ -619,5 +853,5 @@ router.post('/register', async (req, res) => {
   }
 })
 
-export { domainProbeQueue, PROBE_INTER_DELAY_MS, extractBonusPricing }
+export { domainProbeQueue, domainProbeDepth, hostLastProbe, withProbeQueue, PROBE_INTER_DELAY_MS, extractBonusPricing }
 export default router

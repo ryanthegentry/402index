@@ -540,4 +540,86 @@ describe('conditional services.updated_at across all 7 aggregators and health ch
       if (store && !store.closed) await store.close()
     }
   })
+
+  it('persistHealthResult: transient error preserves all 6 verified flags and keeps updated_at unchanged (& graph noop), while explicit 0 overwrites and bumps updated_at (#558)', async (t) => {
+    const id = 'upd556-flags-1'
+    const url = 'https://upd556-flags.example.com/v1/api'
+    db.prepare(`
+      INSERT INTO services (
+        id, name, url, protocol, source, health_status, updated_at, registered_at, hostname,
+        x402_payment_valid, x402_facilitator_reachable, x402_asset_known,
+        l402_compliant, l402_format, lnget_compatible
+      ) VALUES (?, 'Verified Flags Svc', ?, 'x402', 'bazaar', 'unknown', ?, ?, 'upd556-flags.example.com', 1, 1, 1, 1, 'v2_tlv', 1)
+    `).run(id, url, SENTINEL_TS, SENTINEL_TS)
+
+    let store = null
+    if (assertLadybugOrSkip(t)) {
+      store = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } })
+      await store.applySchema()
+      await syncGraphOnce({ database: db, graphStore: store, forceFull: true, env: { GRAPH_ENABLED: 'true' } })
+    }
+
+    try {
+      // Transient timeout passing null for all 6 flags (health_status stays 'unknown')
+      persistHealthResult(id, {
+        checkStatus: 'timeout',
+        healthStatus: 'unknown',
+        httpStatus: null,
+        responseTimeMs: null,
+        errorMessage: 'timeout',
+        consecutiveFailures: 1,
+        consecutiveLatencySpikes: 0,
+        historicalP50: 100,
+        registeredAt: SENTINEL_TS,
+        x402PaymentValid: null,
+        x402FacilitatorReachable: null,
+        x402AssetKnown: null,
+        l402Compliant: null,
+        l402DegradeReason: null,
+        l402Format: null,
+        lngetCompatible: null,
+      })
+
+      const afterTimeout = getSvc(url, 'x402')
+      assert.equal(afterTimeout.x402_payment_valid, 1, 'x402_payment_valid must be preserved on transient timeout')
+      assert.equal(afterTimeout.x402_facilitator_reachable, 1, 'x402_facilitator_reachable must be preserved on transient timeout')
+      assert.equal(afterTimeout.x402_asset_known, 1, 'x402_asset_known must be preserved on transient timeout')
+      assert.equal(afterTimeout.l402_compliant, 1, 'l402_compliant must be preserved on transient timeout')
+      assert.equal(afterTimeout.l402_format, 'v2_tlv', 'l402_format must be preserved on transient timeout')
+      assert.equal(afterTimeout.lnget_compatible, 1, 'lnget_compatible must be preserved on transient timeout')
+      assert.equal(afterTimeout.updated_at, SENTINEL_TS, 'transient timeout preserving flags must not bump updated_at')
+
+      if (store) {
+        const noop = await syncGraphOnce({ database: db, graphStore: store, env: { GRAPH_ENABLED: 'true' } })
+        assert.equal(noop.ok, true)
+        assert.equal(noop.noop, true, 'transient timeout preserving flags must yield syncGraphOnce().noop === true')
+      }
+
+      // Explicit 0 (e.g. hosting-disabled 402 or non-402 x402) MUST overwrite and bump updated_at
+      persistHealthResult(id, {
+        checkStatus: 'error',
+        healthStatus: 'unknown',
+        httpStatus: 402,
+        responseTimeMs: 50,
+        errorMessage: 'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)',
+        consecutiveFailures: 2,
+        consecutiveLatencySpikes: 0,
+        historicalP50: 100,
+        registeredAt: SENTINEL_TS,
+        x402PaymentValid: 0,
+        x402FacilitatorReachable: null,
+        x402AssetKnown: null,
+        l402Compliant: null,
+        l402DegradeReason: null,
+        l402Format: null,
+        lngetCompatible: null,
+      })
+
+      const afterExplicitZero = getSvc(url, 'x402')
+      assert.equal(afterExplicitZero.x402_payment_valid, 0, 'explicit 0 must overwrite x402_payment_valid')
+      assert.notEqual(afterExplicitZero.updated_at, SENTINEL_TS, 'explicit 0 overwrite must bump updated_at')
+    } finally {
+      if (store && !store.closed) await store.close()
+    }
+  })
 })

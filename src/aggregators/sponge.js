@@ -54,7 +54,10 @@ const upsertEndpoint = () => stmt('spongeUpsert', `
   RETURNING *
 `)
 
-const findExisting = () => stmt('spongeFindExisting', "SELECT id FROM services WHERE url = ? AND protocol = 'x402'")
+const findExisting = () => stmt(
+  'spongeFindExisting',
+  "SELECT id FROM services WHERE url = ? AND protocol = 'x402' AND (provider_deleted = 0 OR provider_deleted IS NULL)"
+)
 
 const NETWORK_MAP = { base: 'Base', solana: 'Solana', polygon: 'Polygon', tempo: 'Tempo' }
 
@@ -69,6 +72,7 @@ export async function pollSponge() {
   try {
     const res = await fetch(SPONGE_API, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
+      res.body?.cancel?.().catch?.(() => {})
       console.error(`[sponge] HTTP ${res.status} fetching listing`)
       recordAggregatorFailure('sponge', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0 }
@@ -92,6 +96,7 @@ export async function pollSponge() {
       // Fetch service detail for individual endpoints
       const detailRes = await fetch(`${SPONGE_API}/${svc.id}`, { signal: AbortSignal.timeout(10000) })
       if (!detailRes.ok) {
+        detailRes.body?.cancel?.().catch?.(() => {})
         errorCount++
         if (errorCount <= 5) console.error(`[sponge] HTTP ${detailRes.status} fetching detail for ${svc.name}`)
         continue
@@ -104,6 +109,7 @@ export async function pollSponge() {
       if (!x402Config) continue
 
       const baseUrl = x402Config.baseUrl
+      if (!baseUrl || typeof baseUrl !== 'string' || !baseUrl.trim()) continue
       const networks = (x402Config.networks || []).map(mapNetwork)
       const paymentNetwork = networks.join(', ') || 'Base'
 
@@ -115,8 +121,10 @@ export async function pollSponge() {
       writeChunk(db, [endpoints], () => {
         try {
           for (const ep of endpoints) {
-            const path = ep.path || ''
+            const path = typeof ep?.path === 'string' ? ep.path : ''
             const fullUrl = normalizeUrl(`${baseUrl}${path}`)
+            const hostname = fullUrl ? extractHostname(fullUrl) : null
+            if (!fullUrl || !hostname) continue
             const priceUsd = ep.price != null ? ep.price / 1_000_000 : null
 
             const record = {
@@ -130,15 +138,16 @@ export async function pollSponge() {
               provider: svc.name,
               source_id: ep.id || svc.id,
               http_method: (ep.httpMethod || 'GET').toUpperCase(),
+              hostname,
             }
 
-            record.hostname = extractHostname(fullUrl)
             const existing = findExisting().get(fullUrl)
             const row = upsertEndpoint().get(record)
+            if (!row) continue
             if (existing) updatedCount++
             else {
               newCount++
-              if (row && row.registered_at === row.updated_at) {
+              if (row.registered_at === row.updated_at) {
                 setImmediate(() => generateEmbedding(row.id).catch(() => {}))
               }
             }

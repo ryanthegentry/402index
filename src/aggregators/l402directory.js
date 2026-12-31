@@ -79,7 +79,10 @@ const upsert = () => stmt('l402dirUpsert', `
   RETURNING *
 `)
 
-const findExisting = () => stmt('l402dirFind', "SELECT id FROM services WHERE url = ? AND protocol = 'L402'")
+const findExisting = () => stmt(
+  'l402dirFind',
+  "SELECT id FROM services WHERE url = ? AND protocol = 'L402' AND (provider_deleted = 0 OR provider_deleted IS NULL)"
+)
 
 export async function pollL402Directory() {
   if (isEnvDisabled(process.env.L402DIRECTORY_ENABLED)) {
@@ -96,6 +99,7 @@ export async function pollL402Directory() {
   try {
     const res = await fetch(L402DIR_URL, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
+      res.body?.cancel?.().catch?.(() => {})
       console.error(`[l402directory] HTTP ${res.status} fetching ${L402DIR_URL}`)
       recordAggregatorFailure('l402directory', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0 }
@@ -141,11 +145,12 @@ export async function pollL402Directory() {
         ep.id = existing.id
       }
       const row = upsert().get(ep)
+      if (!row) return
 
       if (existing) updatedCount++
       else {
         newCount++
-        if (row && row.registered_at === row.updated_at) {
+        if (row.registered_at === row.updated_at) {
           setImmediate(() => generateEmbedding(row.id).catch(() => {}))
         }
       }

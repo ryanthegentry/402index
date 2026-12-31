@@ -37,7 +37,7 @@ const HOST_CONCURRENCY = 16
 const MIN_ROWS = 5
 
 async function defaultProbe(url, method, body, { signal = null } = {}) {
-  const r = await probeEndpoint(url, { method: method || 'GET', body: body || '{}', followRedirects: true, signal })
+  const r = await probeEndpoint(url, { method: method || 'GET', body: body || '{}', timeoutMs: 5000, followRedirects: true, signal })
   return r.errorMessage ? null : r.httpStatus
 }
 

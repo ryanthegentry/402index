@@ -20,6 +20,7 @@ import {
   readDecideConfig,
   redactSecrets,
   getDailySpendLedger,
+  createSpendBudgetSession,
   classifyCapabilities,
   classifyTriage,
   classifyFallbackEquivalence,
@@ -1225,6 +1226,110 @@ describe('Secret redaction', () => {
       assert.equal(rUpstream.error.includes(specialKey), false)
       assert.equal(rUpstream.error.includes(encodedKey), false)
       assert.equal(rUpstream.error.includes('secret-bearer'), false)
+    } finally {
+      db.close()
+    }
+  })
+})
+
+describe('createSpendBudgetSession — batched spend session', () => {
+  it('enforces budget synchronously across concurrent workers, batches sync_state writes into one flush, and preserves additive concurrent spend', async () => {
+    const db = createTestDb()
+    try {
+      const clock = fixedClock('2026-06-15T12:00:00Z')
+      const env = {
+        GEMINI_API_KEY: TEST_API_KEY,
+        GEMINI_DECIDE_MODEL: 'gemini-9-ultra', // fallback $5/$20 per 1M -> ~$0.008 per call
+        JANITOR_DAILY_BUDGET_USD: '0.02',
+      }
+      const session = createSpendBudgetSession(db, { env, now: clock })
+
+      let inFlight = 0
+      const resolvers = []
+      const fetchFn = async () => {
+        inFlight += 1
+        return new Promise((resolve) => {
+          resolvers.push(() => resolve(makeGeminiOkResponse(
+            { capabilities: [{ slug: 'web-scraping', confidence: 0.9 }] },
+            { promptTokenCount: 200, candidatesTokenCount: 50 }
+          )))
+        })
+      }
+
+      const promises = Array.from({ length: 5 }, () => classifyCapabilities(SAMPLE_ENDPOINT, {
+        db,
+        env,
+        fetchFn,
+        now: clock,
+        budgetSession: session,
+      }))
+
+      await new Promise((r) => setTimeout(r, 10))
+      assert.ok(inFlight >= 1 && inFlight <= 2, `expected 1-2 in-flight calls within $0.02 cap, got ${inFlight}`)
+
+      // No sync_state writes yet prior to flush()
+      const beforeFlush = db.prepare('SELECT * FROM sync_state WHERE key = ?').get('gemini_spend_2026-06-15')
+      assert.equal(beforeFlush, undefined, 'batched session must not write sync_state per call before flush()')
+
+      for (const r of resolvers) r()
+      const results = await Promise.all(promises)
+      const okResults = results.filter((r) => r.ok)
+      const exhaustedResults = results.filter((r) => !r.ok && r.reason === 'budget_exhausted')
+      assert.equal(okResults.length, inFlight)
+      assert.equal(exhaustedResults.length, 5 - inFlight)
+
+      // Simulate an external standalone call writing to sync_state before session.flush()
+      const standaloneRes = await classifyCapabilities(SAMPLE_ENDPOINT, {
+        db,
+        env: { ...TEST_ENV, GEMINI_DECIDE_MODEL: 'gemini-2.5-flash-lite' },
+        fetchFn: async () => makeGeminiOkResponse(
+          { capabilities: [{ slug: 'web-scraping', confidence: 0.9 }] },
+          { promptTokenCount: 1000, candidatesTokenCount: 500 }
+        ),
+        now: clock,
+      })
+      assert.equal(standaloneRes.ok, true)
+
+      // Flush session additively: must preserve standalone spend + add session spend
+      const flushRes = session.flush()
+      assert.equal(flushRes.ok, true)
+      assert.equal(flushRes.flushedDays, 1)
+
+      const finalLedger = getDailySpendLedger(db, { now: clock }).ledger
+      const expectedTotal = Math.round(
+        (standaloneRes.cost_usd + okResults.reduce((s, r) => s + r.cost_usd, 0)) * 1e9
+      ) / 1e9
+      assert.equal(finalLedger.calls, inFlight + 1)
+      assert.equal(finalLedger.reserved_usd, 0)
+      assert.equal(finalLedger.spent_usd, expectedTotal)
+
+      // Second flush with no new deltas is a no-op
+      const noopFlush = session.flush()
+      assert.equal(noopFlush.ok, true)
+      assert.equal(noopFlush.flushedDays, 0)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('fails closed on corrupt sync_state ledger on first reservation without overwriting it', async () => {
+    const db = createTestDb()
+    try {
+      const clock = fixedClock('2026-06-15T12:00:00Z')
+      db.prepare('INSERT INTO sync_state (key, value) VALUES (?, ?)').run('gemini_spend_2026-06-15', '{corrupt')
+      const session = createSpendBudgetSession(db, { env: TEST_ENV, now: clock })
+      let fetched = 0
+      const res = await classifyCapabilities(SAMPLE_ENDPOINT, {
+        db,
+        env: TEST_ENV,
+        fetchFn: async () => { fetched++; return makeGeminiOkResponse({ capabilities: [{ slug: 'utilities', confidence: 0.9 }] }) },
+        now: clock,
+        budgetSession: session,
+      })
+      assert.equal(res.ok, false)
+      assert.equal(res.reason, 'ledger_corrupt')
+      assert.equal(fetched, 0)
+      assert.equal(db.prepare('SELECT value FROM sync_state WHERE key = ?').get('gemini_spend_2026-06-15').value, '{corrupt')
     } finally {
       db.close()
     }

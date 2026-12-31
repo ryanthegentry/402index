@@ -78,7 +78,7 @@ export async function probeEndpoint(url, {
   }
 
   // SSRF: resolve hostname and check against private IP ranges
-  const blockReason = await resolveAndCheck(url)
+  const blockReason = await resolveAndCheck(url, { timeoutMs, signal })
   if (signal?.aborted) {
     return { ...empty, errorMessage: 'aborted' }
   }
@@ -192,7 +192,7 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
       if (isBlockedScheme(currentUrl)) {
         return { errorMessage: 'blocked: redirect to non-http(s) scheme' }
       }
-      const blockReason = await resolveAndCheck(currentUrl)
+      const blockReason = await resolveAndCheck(currentUrl, { timeoutMs, signal })
       if (signal?.aborted) {
         return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
       }
@@ -215,11 +215,13 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
     }
 
     if (signal?.aborted) {
+      result.cancel?.()
       return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
     }
 
     // Handle redirects
     if (followRedirects && [301, 302, 307, 308].includes(result.httpStatus)) {
+      result.cancel?.()
       const location = result.headers.get('location')
       if (!location) {
         return { errorMessage: `Redirect ${result.httpStatus} with no Location header`, httpStatus: result.httpStatus, responseTimeMs: result.responseTimeMs, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
@@ -240,6 +242,7 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
     // Hosting-platform 402 error (e.g. Vercel DEPLOYMENT_DISABLED) is not an active paywall
     const hostingError = hostingErrorFor({ status: result.httpStatus, headers: result.headers })
     if (hostingError) {
+      result.cancel?.()
       return {
         httpStatus: result.httpStatus,
         responseTimeMs: result.responseTimeMs,
@@ -263,11 +266,14 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
         responseBody = await result.text()
         if (responseBody.length > MAX_BODY_SIZE) responseBody = null
       } catch {
+        result.cancel?.()
         responseBody = null
       }
       if (signal?.aborted) {
         return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
       }
+    } else {
+      result.cancel?.()
     }
 
     return {
@@ -320,6 +326,7 @@ async function doFetch(url, method, body, timeoutMs, signal = null) {
       responseTimeMs: Date.now() - start,
       headers: res.headers,
       text: () => res.text(),
+      cancel: () => res.body?.cancel?.().catch?.(() => {}),
       hasBody: true,
     }
   }
@@ -337,6 +344,7 @@ async function doFetch(url, method, body, timeoutMs, signal = null) {
       responseTimeMs: Date.now() - start,
       headers: res.headers,
       text: () => res.text(),
+      cancel: () => res.body?.cancel?.().catch?.(() => {}),
       hasBody: true,
     }
   }
@@ -357,9 +365,13 @@ async function doFetch(url, method, body, timeoutMs, signal = null) {
       responseTimeMs: Date.now() - startHead,
       headers: headRes.headers,
       text: () => headRes.text(),
+      cancel: () => headRes.body?.cancel?.().catch?.(() => {}),
       hasBody: false, // HEAD responses have no body
     }
   }
+
+  // Discard unread HEAD response body before GET fallback or abort
+  headRes.body?.cancel?.().catch?.(() => {})
 
   if (signal?.aborted) {
     throw Object.assign(new Error('aborted'), { name: 'AbortError' })
@@ -379,6 +391,7 @@ async function doFetch(url, method, body, timeoutMs, signal = null) {
     responseTimeMs: Date.now() - startGet,
     headers: getRes.headers,
     text: () => getRes.text(),
+    cancel: () => getRes.body?.cancel?.().catch?.(() => {}),
     hasBody: true,
   }
 }
