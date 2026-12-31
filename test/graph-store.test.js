@@ -2,7 +2,7 @@ import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -15,6 +15,7 @@ import {
   clampBufferPoolMb,
   clampMaxThreads,
   clampQueryTimeoutMs,
+  resolveGraphConcurrency,
   createGraphStore,
   rebuildGraphStore,
 } from '../src/graph/ladybug.js'
@@ -142,6 +143,100 @@ describe('graph store unit helpers', () => {
     assert.equal(clampQueryTimeoutMs(120000), 60000)
   })
 
+  it('resolveGraphConcurrency scales threads and concurrent readers by buffer pool and explicit maxThreads (#575)', () => {
+    // 32 / 48 MiB (< 64 MiB): 1 default thread, 1 syncReadThread, 1 concurrent reader
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 32, hostParallelism: 4 }),
+      { bufferPoolMb: 32, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 48, hostParallelism: 4 }),
+      { bufferPoolMb: 48, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 32, maxThreads: 2, hostParallelism: 4 }),
+      { bufferPoolMb: 32, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+
+    // 64 MiB ([64, 127]): capped to min(hostDefault, 2) default threads, 1 syncReadThread, 1 reader
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, hostParallelism: 4 }),
+      { bufferPoolMb: 64, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, hostParallelism: 1 }),
+      { bufferPoolMb: 64, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    // Blank or non-finite maxThreads fall back to buffer-pool default sizing
+    for (const unsetVal of [undefined, null, '', '   ', 'abc', NaN, Infinity]) {
+      assert.deepEqual(
+        resolveGraphConcurrency({ bufferPoolMb: 64, maxThreads: unsetVal, hostParallelism: 4 }),
+        { bufferPoolMb: 64, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 1 }
+      )
+    }
+    // Explicit maxThreads on 64 MiB honors override while keeping readers/syncReadThreads bounded to 1
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, maxThreads: 4, hostParallelism: 4 }),
+      { bufferPoolMb: 64, maxThreads: 4, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, maxThreads: '8', hostParallelism: 4 }),
+      { bufferPoolMb: 64, maxThreads: 8, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+
+    // 128 MiB ([128, 255]): hostDefault threads, 1 syncReadThread, up to 2 readers scaled by maxThreads
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 4, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, hostParallelism: 1 }),
+      { bufferPoolMb: 128, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, maxThreads: 2, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, maxThreads: 4, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 4, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, maxThreads: 8, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 8, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+
+    // 256 MiB & 512 MiB (>= 256 MiB): production concurrency preserved
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 256, hostParallelism: 4 }),
+      { bufferPoolMb: 256, maxThreads: 4, syncReadThreads: 4, maxConcurrentReaders: 4 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 256, maxThreads: 8, hostParallelism: 4 }),
+      { bufferPoolMb: 256, maxThreads: 8, syncReadThreads: 8, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 512, hostParallelism: 4 }),
+      { bufferPoolMb: 512, maxThreads: 4, syncReadThreads: 4, maxConcurrentReaders: 4 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 512, hostParallelism: 1 }),
+      { bufferPoolMb: 512, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 4 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 512, maxThreads: 8, hostParallelism: 4 }),
+      { bufferPoolMb: 512, maxThreads: 8, syncReadThreads: 8, maxConcurrentReaders: 4 }
+    )
+    // Default (no args) uses 512 MiB and host parallelism
+    const expectedHostDefault = Math.min(4, Math.max(1, availableParallelism()))
+    assert.deepEqual(resolveGraphConcurrency(), {
+      bufferPoolMb: 512,
+      maxThreads: expectedHostDefault,
+      syncReadThreads: expectedHostDefault,
+      maxConcurrentReaders: 4,
+    })
+  })
+
   it('resolveGraphDbPath handles memory URIs, blank overrides, and DB_PATH siblings', () => {
     assert.equal(resolveGraphDbPath(undefined, { DB_PATH: ':memory:' }), ':memory:')
     assert.equal(resolveGraphDbPath(undefined, { DB_PATH: 'file::memory:?cache=shared' }), ':memory:')
@@ -195,6 +290,90 @@ describe('LadybugDB :memory: schema, CRUD, traversal, and parameter binding', ()
     })
     assert.ok(rebuilt, 'Expected rebuilt store when injected env has GRAPH_ENABLED=true')
     await rebuilt.close()
+  })
+
+  it('exposes buffer-pool-aware concurrency sizing and handles 16-way concurrent reads across 512/64/128 MiB stores (#575)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const hostDefault = Math.min(4, Math.max(1, availableParallelism()))
+
+    async function assertConcurrentReadsWork(store) {
+      await store.applySchema()
+      await store.withWriteBarrier(async (tx) => {
+        for (let i = 0; i < 16; i++) {
+          await tx.exec('MERGE (r:Rail {name: $name})', { name: `rail-${i}` })
+        }
+      })
+      const results = await Promise.all(
+        Array.from({ length: 16 }, (_, i) =>
+          store.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: `rail-${i}` })
+        )
+      )
+      for (let i = 0; i < 16; i++) {
+        assert.deepEqual(results[i], [{ name: `rail-${i}` }])
+      }
+    }
+
+    // Default 512 MiB (unset GRAPH_BUFFER_POOL_MB): preserves production concurrency
+    const prodStore = createGraphStore({
+      dbPath: ':memory:',
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    try {
+      assert.equal(prodStore.bufferPoolMb, 512)
+      assert.equal(prodStore.maxThreads, hostDefault)
+      assert.equal(prodStore.syncReadThreads, hostDefault)
+      assert.equal(prodStore.maxConcurrentReaders, 4)
+      await assertConcurrentReadsWork(prodStore)
+    } finally {
+      await prodStore.close()
+    }
+
+    // 64 MiB default: maxConcurrentReaders=1, maxThreads<=2, syncReadThreads=1
+    const lowMemStore = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 64,
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    try {
+      assert.equal(lowMemStore.bufferPoolMb, 64)
+      assert.ok(lowMemStore.maxThreads >= 1 && lowMemStore.maxThreads <= 2)
+      assert.equal(lowMemStore.maxThreads, Math.min(hostDefault, 2))
+      assert.equal(lowMemStore.syncReadThreads, 1)
+      assert.equal(lowMemStore.maxConcurrentReaders, 1)
+      await assertConcurrentReadsWork(lowMemStore)
+    } finally {
+      await lowMemStore.close()
+    }
+
+    // 64 MiB with explicit GRAPH_MAX_THREADS=4: honors maxThreads=4, keeps readers & syncReadThreads at 1
+    const lowMemExplicit = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 64,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '4' },
+    })
+    try {
+      assert.equal(lowMemExplicit.maxThreads, 4)
+      assert.equal(lowMemExplicit.syncReadThreads, 1)
+      assert.equal(lowMemExplicit.maxConcurrentReaders, 1)
+      await assertConcurrentReadsWork(lowMemExplicit)
+    } finally {
+      await lowMemExplicit.close()
+    }
+
+    // 128 MiB with explicit GRAPH_MAX_THREADS=8: honors maxThreads=8, scales readers to 1, syncReadThreads=1
+    const midMemExplicit = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 128,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '8' },
+    })
+    try {
+      assert.equal(midMemExplicit.maxThreads, 8)
+      assert.equal(midMemExplicit.syncReadThreads, 1)
+      assert.equal(midMemExplicit.maxConcurrentReaders, 1)
+      await assertConcurrentReadsWork(midMemExplicit)
+    } finally {
+      await midMemExplicit.close()
+    }
   })
 
   it('readConn sees writeConn commits/checkpoints, caches prepared statements across writes, invalidates on DDL/close, and supports 16 concurrent reads (#465)', async (t) => {
@@ -699,6 +878,50 @@ describe('on-disk persistence, readOnly reopen, and rebuildGraphStore safety', (
     } finally {
       await roStore.close()
     }
+  })
+
+  it('readOnly store closes cleanly without syncQuery() and also supports lazy syncQuery() (#575)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-ro-lazy-sync-')
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'graph.lbug')
+
+    const rwStore = createGraphStore({ dbPath, bufferPoolMb: 64, readOnly: false, env: { GRAPH_ENABLED: 'true' } })
+    try {
+      await rwStore.applySchema()
+      await rwStore.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'lazy-sync-rail' })
+      })
+    } finally {
+      await rwStore.close()
+    }
+
+    // 1. Open readOnly, query via readConn only (never calling syncQuery), close cleanly
+    const roNoSync = createGraphStore({ dbPath, bufferPoolMb: 64, readOnly: true, env: { GRAPH_ENABLED: 'true' } })
+    try {
+      assert.equal(roNoSync.maxConcurrentReaders, 1)
+      assert.equal(roNoSync.syncReadThreads, 1)
+      const rows = await roNoSync.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'lazy-sync-rail' })
+      assert.deepEqual(rows, [{ name: 'lazy-sync-rail' }])
+    } finally {
+      await roNoSync.close()
+    }
+    assert.equal(roNoSync.closed, true)
+
+    // 2. Open readOnly, invoke syncQuery() lazily (concurrently and parameterized), and close cleanly
+    const roWithSync = createGraphStore({ dbPath, bufferPoolMb: 64, readOnly: true, env: { GRAPH_ENABLED: 'true' } })
+    try {
+      const results = await Promise.all([
+        roWithSync.syncQuery('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'lazy-sync-rail' }),
+        roWithSync.syncQuery('MATCH (r:Rail) RETURN r.name AS name'),
+      ])
+      assert.deepEqual(results[0], [{ name: 'lazy-sync-rail' }])
+      assert.deepEqual(results[1], [{ name: 'lazy-sync-rail' }])
+    } finally {
+      await roWithSync.close()
+    }
+    assert.equal(roWithSync.closed, true)
+    await assert.rejects(() => roWithSync.syncQuery('MATCH (r:Rail) RETURN r'), /closed/i)
   })
 
   it('rebuildGraphStore closes active handles, deletes primary + sidecars, and returns a clean schema-applied store', async (t) => {
