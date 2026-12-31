@@ -266,7 +266,20 @@ const updateService = () => stmt('updateService', `
     lnget_compatible = @lnget_compatible,
     payment_asset = COALESCE(payment_asset, @mpp_payment_asset),
     payment_network = COALESCE(payment_network, @mpp_payment_network),
-    updated_at = datetime('now')
+    updated_at = CASE
+      WHEN health_status IS NOT @health_status
+        OR x402_payment_valid IS NOT @x402_payment_valid
+        OR x402_facilitator_reachable IS NOT @x402_facilitator_reachable
+        OR x402_asset_known IS NOT @x402_asset_known
+        OR l402_compliant IS NOT @l402_compliant
+        OR l402_degrade_reason IS NOT @l402_degrade_reason
+        OR l402_format IS NOT @l402_format
+        OR lnget_compatible IS NOT @lnget_compatible
+        OR payment_asset IS NOT COALESCE(payment_asset, @mpp_payment_asset)
+        OR payment_network IS NOT COALESCE(payment_network, @mpp_payment_network)
+      THEN datetime('now')
+      ELSE updated_at
+    END
   WHERE id = @id
 `)
 

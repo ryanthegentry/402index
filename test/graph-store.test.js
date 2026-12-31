@@ -551,6 +551,117 @@ describe('foldLog full read-write barrier semantics', () => {
     await assert.rejects(() => store.withWriteBarrier(async () => {}), /closed/i)
     await assert.rejects(() => store.foldLog(), /closed/i)
   })
+
+  it('supports withWriteBarrier({ checkpoint: false }) across batches, rolls back cleanly, and persists after foldLog() + readOnly reopen (#556)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-deferred-ckpt-')
+    try {
+      const dbPath = join(dir, 'graph.lbug')
+      const store = createGraphStore({ dbPath, bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } })
+      try {
+        await store.applySchema()
+
+        // Batch 1 without CHECKPOINT -> commits and is immediately readable by store.query()
+        await store.withWriteBarrier(async (tx) => {
+          await tx.exec('CREATE (:Rail {name: $name})', { name: 'batch-1' })
+        }, { checkpoint: false })
+        const afterB1 = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(afterB1, [{ name: 'batch-1' }])
+
+        // Failing batch without CHECKPOINT -> rolls back cleanly and does not poison barrier
+        await assert.rejects(
+          () => store.withWriteBarrier(async (tx) => {
+            await tx.exec('CREATE (:Rail {name: $name})', { name: 'batch-rollback' })
+            throw new Error('deferred checkpoint rollback')
+          }, { checkpoint: false }),
+          /deferred checkpoint rollback/
+        )
+        const afterRollback = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(afterRollback, [{ name: 'batch-1' }])
+
+        // Batch 2 without CHECKPOINT -> commits cleanly after rollback recovery
+        await store.withWriteBarrier(async (tx) => {
+          await tx.exec('CREATE (:Rail {name: $name})', { name: 'batch-2' })
+        }, { checkpoint: false })
+        const afterB2 = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(afterB2, [{ name: 'batch-1' }, { name: 'batch-2' }])
+
+        // Deferred checkpoint leaves pending WAL on disk until foldLog() folds it
+        assert.equal(existsSync(`${dbPath}.wal`), true, 'Expected non-checkpointed WAL before foldLog()')
+
+        // Single final foldLog() checkpoints all deferred writes durably
+        await store.foldLog()
+      } finally {
+        await store.close()
+      }
+
+      // Reopen readOnly: true with bufferPoolMb: 32 and verify durability
+      const roStore = createGraphStore({ dbPath, bufferPoolMb: 32, readOnly: true, env: { GRAPH_ENABLED: 'true' } })
+      try {
+        const persisted = await roStore.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(persisted, [{ name: 'batch-1' }, { name: 'batch-2' }])
+      } finally {
+        await roStore.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes dedicated uncapped syncQuery() participating in read/write draining without altering readConn timeout (#556)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 32,
+      queryTimeoutMs: 2500,
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    assert.equal(typeof store.syncQuery, 'function', 'store.syncQuery must be a function')
+    try {
+      await store.applySchema()
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'sync-init' })
+      })
+
+      // Parameterized and non-parameterized syncQuery work and leave readConn queryTimeoutMs unchanged
+      const rows = await store.syncQuery('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'sync-init' })
+      assert.deepEqual(rows, [{ name: 'sync-init' }])
+      assert.equal(store.queryTimeoutMs, 2500)
+
+      // Participates in read/write draining just like store.query()
+      const events = []
+      const s1 = store.syncQuery('MATCH (r:Rail) RETURN r.name AS name').then((r) => {
+        events.push('s1-done')
+        return r
+      })
+      const w1 = store.withWriteBarrier(async (tx) => {
+        events.push('w1-start')
+        await new Promise((r) => setTimeout(r, 20))
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'sync-added' })
+        events.push('w1-end')
+      }, { checkpoint: false })
+      const s2 = store.syncQuery('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name').then((r) => {
+        events.push('s2-done')
+        return r
+      })
+
+      const [r1, , r2] = await Promise.all([s1, w1, s2])
+      assert.deepEqual(r1, [{ name: 'sync-init' }])
+      assert.deepEqual(r2, [{ name: 'sync-added' }, { name: 'sync-init' }])
+      assert.ok(events.indexOf('s1-done') < events.indexOf('w1-start'), `Expected s1 to drain before w1: ${events}`)
+      assert.ok(events.indexOf('w1-end') < events.indexOf('s2-done'), `Expected w1 to finish before s2: ${events}`)
+
+      // Prepared cache invalidation on applySchema() keeps syncQuery working
+      await store.applySchema()
+      const postDdl = await store.syncQuery('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'sync-added' })
+      assert.deepEqual(postDdl, [{ name: 'sync-added' }])
+    } finally {
+      await store.close()
+    }
+
+    // Fails fast after close()
+    await assert.rejects(() => store.syncQuery('MATCH (r:Rail) RETURN r'), /closed/i)
+  })
 })
 
 describe('on-disk persistence, readOnly reopen, and rebuildGraphStore safety', () => {

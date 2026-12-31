@@ -1996,3 +1996,311 @@ describe('resale_tier hydration on discovery and capability routes (#527)', () =
     }
   })
 })
+
+describe('graph-rebuilding short-TTL cache, protocol index plan, and per-DB distinct cache (#556)', () => {
+  after(async () => {
+    clearDiscoveryCache()
+    await closeManagedGraphStore()
+  })
+
+  it('caches graph-rebuilding responses with <= 30s TTL cap in discoverServicesV2 and getCapabilityRoutes, respects TTL=0, isolates from graph keys, and keeps graph-error uncached', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    clearDiscoveryCache()
+    const dir = mkdtempSync(join(tmpdir(), '402index-rebuilding-cache-'))
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createFullTestSqliteDb()
+    insertSvc(testDb, {
+      id: 'rb-cache-1',
+      name: 'Rebuild Cache Search API',
+      url: 'https://rb-cache-1.example.com/v1/search',
+      protocol: 'L402',
+      category: 'web-search',
+      provider: 'RbCacheCo',
+    })
+
+    const baseEnv = { GRAPH_ENABLED: 'true', GRAPH_SEARCH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '32' }
+    const origDateNow = Date.now
+
+    try {
+      // Seed live managed store so we can pause a second full reconcile mid-flight
+      const init = await syncGraphOnce({ database: testDb, forceFull: true, env: baseEnv })
+      assert.equal(init.ok, true)
+      const { store: managed } = getReadableGraphStore(baseEnv)
+      assert.ok(managed)
+
+      // Instrument SQLite prepare calls to count fallback executions
+      let sqlExecCount = 0
+      const origPrepare = testDb.prepare.bind(testDb)
+      testDb.prepare = (sql) => {
+        if (sql.includes('FROM services') && sql.includes('LIMIT @_fetchLimit')) {
+          sqlExecCount += 1
+        }
+        return origPrepare(sql)
+      }
+
+      // Pause full reconcile inside its first write barrier -> getReadableGraphStore() returns graph-rebuilding
+      let releaseReconcile
+      let resolvePaused
+      const reconcilePaused = new Promise((resolve) => {
+        resolvePaused = resolve
+      })
+      const origBarrier = managed.withWriteBarrier.bind(managed)
+      let pausedOnce = false
+      managed.withWriteBarrier = async (fn, opts) => {
+        if (!pausedOnce) {
+          pausedOnce = true
+          resolvePaused()
+          await new Promise((resolve) => {
+            releaseReconcile = resolve
+          })
+        }
+        return origBarrier(fn, opts)
+      }
+
+      const fullSyncPromise = syncGraphOnce({ database: testDb, forceFull: true, env: baseEnv })
+      await reconcilePaused
+      assert.deepEqual(getReadableGraphStore(baseEnv), { store: null, reason: 'graph-rebuilding' })
+
+      let fakeNow = 2_000_000
+      Date.now = () => fakeNow
+      clearDiscoveryCache()
+
+      // 1. discoverServicesV2 caches graph-rebuilding with TTL capped at 30_000 even when DISCOVERY_CACHE_TTL_MS=120000
+      const longTtlEnv = { ...baseEnv, DISCOVERY_CACHE_TTL_MS: '120000' }
+      sqlExecCount = 0
+      const d1 = await discoverServicesV2({ db: testDb, capability: 'web-search', env: longTtlEnv })
+      assert.equal(d1.source, 'sqlite-fallback')
+      assert.equal(d1.degraded_reason, 'graph-rebuilding')
+      assert.equal(sqlExecCount, 1)
+
+      fakeNow += 25_000 // +25s -> still cached
+      const d2 = await discoverServicesV2({ db: testDb, capability: 'web-search', env: longTtlEnv })
+      assert.equal(d2.degraded_reason, 'graph-rebuilding')
+      assert.equal(sqlExecCount, 1, 'graph-rebuilding discoverServicesV2 should hit cache within 30s')
+
+      fakeNow += 6_000 // +31s (> 30s cap, < 120s configured) -> expired!
+      const d3 = await discoverServicesV2({ db: testDb, capability: 'web-search', env: longTtlEnv })
+      assert.equal(d3.degraded_reason, 'graph-rebuilding')
+      assert.equal(sqlExecCount, 2, 'graph-rebuilding discoverServicesV2 TTL must be capped at <= 30_000ms')
+
+      // 2. getCapabilityRoutes also caches graph-rebuilding with TTL capped at 30_000
+      sqlExecCount = 0
+      const r1 = await getCapabilityRoutes({ db: testDb, slug: 'web-search', env: longTtlEnv })
+      assert.equal(r1.source, 'sqlite-fallback')
+      assert.equal(r1.degraded_reason, 'graph-rebuilding')
+      assert.equal(sqlExecCount, 1)
+
+      fakeNow += 25_000
+      const r2 = await getCapabilityRoutes({ db: testDb, slug: 'web-search', env: longTtlEnv })
+      assert.equal(r2.degraded_reason, 'graph-rebuilding')
+      assert.equal(sqlExecCount, 1, 'graph-rebuilding getCapabilityRoutes should hit cache within 30s')
+
+      fakeNow += 6_000
+      const r3 = await getCapabilityRoutes({ db: testDb, slug: 'web-search', env: longTtlEnv })
+      assert.equal(r3.degraded_reason, 'graph-rebuilding')
+      assert.equal(sqlExecCount, 2, 'graph-rebuilding getCapabilityRoutes TTL must be capped at <= 30_000ms')
+
+      // 3. DISCOVERY_CACHE_TTL_MS=0 disables graph-rebuilding caching completely
+      const zeroTtlEnv = { ...baseEnv, DISCOVERY_CACHE_TTL_MS: '0' }
+      sqlExecCount = 0
+      await discoverServicesV2({ db: testDb, capability: 'web-search', env: zeroTtlEnv })
+      await discoverServicesV2({ db: testDb, capability: 'web-search', env: zeroTtlEnv })
+      assert.equal(sqlExecCount, 2, 'DISCOVERY_CACHE_TTL_MS=0 must disable graph-rebuilding caching for discoverServicesV2')
+
+      sqlExecCount = 0
+      await getCapabilityRoutes({ db: testDb, slug: 'web-search', env: zeroTtlEnv })
+      await getCapabilityRoutes({ db: testDb, slug: 'web-search', env: zeroTtlEnv })
+      assert.equal(sqlExecCount, 2, 'DISCOVERY_CACHE_TTL_MS=0 must disable graph-rebuilding caching for getCapabilityRoutes')
+
+      // 4. graph-error remains uncached in both discoverServicesV2 and getCapabilityRoutes
+      const errStore = { closed: false, async query() { throw new Error('boom') } }
+      sqlExecCount = 0
+      const e1 = await discoverServicesV2({ graphStore: errStore, db: testDb, capability: 'web-search', env: longTtlEnv })
+      const e2 = await discoverServicesV2({ graphStore: errStore, db: testDb, capability: 'web-search', env: longTtlEnv })
+      assert.equal(e1.degraded_reason, 'graph-error')
+      assert.equal(e2.degraded_reason, 'graph-error')
+      assert.equal(sqlExecCount, 2, 'graph-error must never be cached in discoverServicesV2')
+
+      sqlExecCount = 0
+      const re1 = await getCapabilityRoutes({ graphStore: errStore, db: testDb, slug: 'web-search', env: longTtlEnv })
+      const re2 = await getCapabilityRoutes({ graphStore: errStore, db: testDb, slug: 'web-search', env: longTtlEnv })
+      assert.equal(re1.degraded_reason, 'graph-error')
+      assert.equal(re2.degraded_reason, 'graph-error')
+      assert.equal(sqlExecCount, 2, 'graph-error must never be cached in getCapabilityRoutes')
+
+      // 5. Isolation: a live graph store passed explicitly never collides with cached graph-rebuilding key
+      const liveFakeStore = {
+        closed: false,
+        async query(cypher) {
+          if (cypher.includes('[:PROVEN_BY]')) return []
+          if (cypher.includes('[:IMPLEMENTS]->(c:Capability)') && cypher.includes('e.id IN $ids')) {
+            return [{ id: 'rb-cache-1', slug: 'web-search' }]
+          }
+          if (cypher.includes('[:ACCEPTS]->(:Rail')) return [{ id: 'rb-cache-1' }]
+          return [{ id: 'rb-cache-1', authority_score: 0.9, supply_tier: 'verified' }]
+        },
+      }
+      const liveRes = await discoverServicesV2({ graphStore: liveFakeStore, db: testDb, capability: 'web-search', env: longTtlEnv })
+      assert.equal(liveRes.source, 'graph')
+      assert.equal(liveRes.degraded_reason, null)
+
+      // Resume and finish full reconcile
+      Date.now = origDateNow
+      releaseReconcile()
+      const fullDone = await fullSyncPromise
+      assert.equal(fullDone.ok, true)
+    } finally {
+      Date.now = origDateNow
+      clearDiscoveryCache()
+      await closeManagedGraphStore()
+      testDb.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('uses idx_services_active_protocol_id or idx_services_protocol (no COLLATE NOCASE, no SCAN services) in discoverViaSqlite EXPLAIN QUERY PLAN', async () => {
+    const testDb = createFullTestSqliteDb()
+    try {
+      // Production indexes from src/db.js
+      testDb.exec(`
+        CREATE INDEX IF NOT EXISTS idx_services_protocol ON services(protocol);
+        CREATE INDEX IF NOT EXISTS idx_services_active_protocol_id
+          ON services(protocol, id)
+          WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL);
+      `)
+
+      // Seed selective dataset: 500 x402 rows + 5 L402 + 5 MPP + 5 both + 500 retired rows
+      const seed = testDb.transaction(() => {
+        for (let i = 0; i < 500; i++) {
+          insertSvc(testDb, { id: `p-x402-${i}`, protocol: 'x402', url: `https://px${i}.example/api`, category: 'data' })
+          insertSvc(testDb, { id: `p-ret-${i}`, protocol: 'x402', status: 'retired', url: `https://pr${i}.example/api`, category: 'data' })
+        }
+        for (let i = 0; i < 5; i++) {
+          insertSvc(testDb, { id: `p-l402-${i}`, protocol: 'L402', url: `https://pl${i}.example/api`, category: 'data' })
+          insertSvc(testDb, { id: `p-mpp-${i}`, protocol: 'MPP', url: `https://pm${i}.example/api`, category: 'data' })
+          insertSvc(testDb, { id: `p-both-${i}`, protocol: 'both', url: `https://pb${i}.example/api`, category: 'data' })
+        }
+      })
+      seed()
+      testDb.exec('ANALYZE')
+
+      // Intercept the exact SQL executed by discoverViaSqlite and run EXPLAIN QUERY PLAN on it
+      const captured = []
+      const origPrepare = testDb.prepare.bind(testDb)
+      testDb.prepare = (sql) => {
+        const stmt = origPrepare(sql)
+        if (sql.includes('FROM services') && sql.includes('LIMIT @_fetchLimit')) {
+          const origAll = stmt.all.bind(stmt)
+          stmt.all = (params) => {
+            captured.push({ sql, params })
+            return origAll(params)
+          }
+        }
+        return stmt
+      }
+
+      for (const proto of ['L402', 'l402', 'MPP', 'x402', 'both']) {
+        captured.length = 0
+        const res = await discoverServicesV2({
+          graphStore: null,
+          db: testDb,
+          protocol: proto,
+          env: { GRAPH_SEARCH_ENABLED: 'false', DISCOVERY_CACHE_TTL_MS: '0' },
+        })
+        assert.equal(res.source, 'sqlite-fallback')
+        assert.ok(res.candidates.length > 0, `expected results for protocol=${proto}`)
+        assert.equal(captured.length, 1, `expected 1 discoverViaSqlite query for protocol=${proto}`)
+
+        const { sql, params } = captured[0]
+        assert.doesNotMatch(sql, /COLLATE\s+NOCASE/i, `protocol=${proto} query must not use COLLATE NOCASE: ${sql}`)
+
+        const plan = origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(params).map((r) => r.detail).join(' | ')
+        assert.match(
+          plan,
+          /USING (?:COVERING )?INDEX idx_services_(?:active_protocol_id|protocol)/,
+          `protocol=${proto} must use protocol index, got plan: ${plan}`
+        )
+        assert.doesNotMatch(plan, /\bSCAN services\b/, `protocol=${proto} must not full-table SCAN services: ${plan}`)
+      }
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('caches distinct category and capability_slug scans per-DB across all three sites, isolates DBs, honors includeTemplates, clearDiscoveryCache, and TTL=0', async () => {
+    clearDiscoveryCache()
+    const dbA = createFullTestSqliteDb()
+    const dbB = createFullTestSqliteDb()
+
+    try {
+      insertSvc(dbA, { id: 'da-1', name: 'Alpha Search', url: 'https://da1.example/api', category: 'web-search', protocol: 'L402' })
+      insertSvc(dbA, { id: 'da-2', name: 'Alpha Backup', url: 'https://da2.example/api', category: 'web-search', protocol: 'x402' })
+      insertSvc(dbA, { id: 'da-tpl', name: 'Template Cat API', url: 'https://datpl.example/api', category: 'template-only-cat', is_template: 1, protocol: 'L402' })
+      dbA.prepare("INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source) VALUES ('da-1', 'neural-search', 1.0, 'explicit')").run()
+
+      insertSvc(dbB, { id: 'db-1', name: 'Beta Weather', url: 'https://db1.example/api', category: 'weather-only', protocol: 'L402' })
+      dbB.prepare("INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source) VALUES ('db-1', 'rain-radar', 1.0, 'explicit')").run()
+
+      const countDistinct = (targetDb) => {
+        const counts = { categories: 0, capabilities: 0 }
+        const origPrepare = targetDb.prepare.bind(targetDb)
+        targetDb.prepare = (sql) => {
+          if (sql.includes('SELECT DISTINCT category FROM services')) counts.categories += 1
+          if (sql.includes('SELECT DISTINCT capability_slug FROM endpoint_capabilities')) counts.capabilities += 1
+          return origPrepare(sql)
+        }
+        return counts
+      }
+
+      const countsA = countDistinct(dbA)
+      const countsB = countDistinct(dbB)
+      const cacheOnEnv = { GRAPH_SEARCH_ENABLED: 'false', DISCOVERY_CACHE_TTL_MS: '30000' }
+      const cacheOffEnv = { GRAPH_SEARCH_ENABLED: 'false', DISCOVERY_CACHE_TTL_MS: '0' }
+
+      // 1. Repeated calls across all 3 sites on dbA (q=, capability=, capability routes, service fallbacks) hit DISTINCT only ONCE
+      await discoverServicesV2({ graphStore: null, db: dbA, q: 'search', env: cacheOnEnv })
+      await discoverServicesV2({ graphStore: null, db: dbA, q: 'neural', env: cacheOnEnv })
+      await discoverServicesV2({ graphStore: null, db: dbA, capability: 'web-search', env: cacheOnEnv })
+      await getCapabilityRoutes({ graphStore: null, db: dbA, slug: 'web-search', env: cacheOnEnv })
+      await getServiceFallbacks({ graphStore: null, db: dbA, serviceId: 'da-1', env: cacheOnEnv })
+      await getServiceFallbacks({ graphStore: null, db: dbA, serviceId: 'da-1', env: cacheOnEnv })
+
+      assert.equal(countsA.categories, 1, `Expected 1 distinct category scan on dbA, got ${countsA.categories}`)
+      assert.equal(countsA.capabilities, 1, `Expected 1 distinct capability_slug scan on dbA, got ${countsA.capabilities}`)
+
+      // 2. includeTemplates: true sees template-only-cat without extra scan
+      const tplRes = await discoverServicesV2({
+        graphStore: null,
+        db: dbA,
+        capability: 'template-only-cat',
+        includeTemplates: true,
+        env: cacheOnEnv,
+      })
+      assert.deepEqual(tplRes.candidates.map((c) => c.id), ['da-tpl'])
+      assert.equal(countsA.categories, 1, 'includeTemplates query should reuse cached distinct categories')
+
+      // 3. Separate DB (dbB) is completely isolated in WeakMap
+      const resB = await discoverServicesV2({ graphStore: null, db: dbB, q: 'radar', env: cacheOnEnv })
+      assert.deepEqual(resB.candidates.map((c) => c.id), ['db-1'])
+      assert.equal(countsB.categories, 1)
+      assert.equal(countsB.capabilities, 1)
+
+      // 4. clearDiscoveryCache() invalidates distinct caches
+      clearDiscoveryCache()
+      await discoverServicesV2({ graphStore: null, db: dbA, q: 'search', env: cacheOnEnv })
+      assert.equal(countsA.categories, 2, 'clearDiscoveryCache() must invalidate distinct category cache')
+      assert.equal(countsA.capabilities, 2, 'clearDiscoveryCache() must invalidate distinct capability_slug cache')
+
+      // 5. DISCOVERY_CACHE_TTL_MS=0 bypasses distinct caches on every call (including fallbacks)
+      await discoverServicesV2({ graphStore: null, db: dbA, q: 'search', env: cacheOffEnv })
+      await discoverServicesV2({ graphStore: null, db: dbA, q: 'search', env: cacheOffEnv })
+      await getServiceFallbacks({ graphStore: null, db: dbA, serviceId: 'da-1', env: cacheOffEnv })
+      assert.ok(countsA.categories >= 5, `TTL=0 must bypass category cache on every call, got ${countsA.categories}`)
+      assert.equal(countsA.capabilities, 4, `TTL=0 must bypass capability cache on every call, got ${countsA.capabilities}`)
+    } finally {
+      clearDiscoveryCache()
+      dbA.close()
+      dbB.close()
+    }
+  })
+})
