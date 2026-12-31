@@ -35,11 +35,38 @@ function getServiceColumnSet(database) {
   return cols
 }
 
+const MAX_INPUT_SCHEMA_BYTES = 32 * 1024
+
+function parseBoundedInputSchema(raw) {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > MAX_INPUT_SCHEMA_BYTES) return null
+    try {
+      const parsed = JSON.parse(trimmed)
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+    } catch {
+      return null
+    }
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    try {
+      return Buffer.byteLength(JSON.stringify(raw), 'utf8') <= MAX_INPUT_SCHEMA_BYTES ? raw : null
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
 function getHydrationColumns(database) {
   const cols = getServiceColumnSet(database)
   const extra = []
   if (cols.has('supply_tier')) extra.push('supply_tier')
+  if (cols.has('resale_tier')) extra.push('resale_tier')
+  if (cols.has('wrapper_slug')) extra.push('wrapper_slug')
   if (cols.has('status')) extra.push('status')
+  if (cols.has('input_schema')) extra.push('input_schema')
   return extra.length > 0 ? `${HYDRATION_COLUMNS}, ${extra.join(', ')}` : HYDRATION_COLUMNS
 }
 
@@ -513,10 +540,13 @@ function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities,
     category: row.category ?? null,
     capabilities: capabilities || [],
     supply_tier: supplyTier || computeSupplyTier(row, false, false),
+    resale_tier: row.resale_tier ?? null,
+    ...(row.wrapper_slug ? { wrapper_slug: row.wrapper_slug } : {}),
     provider: row.provider ?? null,
     source: row.source ?? null,
     health_status: row.health_status ?? 'unknown',
     http_method: row.http_method ?? null,
+    input_schema: parseBoundedInputSchema(row.input_schema),
     price_usd: row.price_usd ?? null,
     price_sats: row.price_sats ?? null,
     payment_asset: row.payment_asset ?? null,
@@ -547,9 +577,12 @@ function formatFallbackCandidate(row, { authorityScore, outcomes, capabilities, 
     category: row.category ?? null,
     capabilities: capabilities || [],
     supply_tier: supplyTier || computeSupplyTier(row, false, false),
+    resale_tier: row.resale_tier ?? null,
+    ...(row.wrapper_slug ? { wrapper_slug: row.wrapper_slug } : {}),
     provider: row.provider ?? null,
     health_status: row.health_status ?? 'unknown',
     http_method: row.http_method ?? null,
+    input_schema: parseBoundedInputSchema(row.input_schema),
     price_usd: row.price_usd ?? null,
     price_sats: row.price_sats ?? null,
     payment_asset: row.payment_asset ?? null,

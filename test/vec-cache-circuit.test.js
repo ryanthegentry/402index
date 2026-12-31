@@ -12,7 +12,9 @@ const originalEnv = { ...process.env }
 
 let db, SQLITE_VEC_AVAILABLE, ensureVecIndex, syncVecEmbedding, deleteVecEmbedding
 let queryServicesHybrid, API_COLUMNS, setVecClock, resetVecKnnCache, resetVecCircuitState
-let getVecCircuitState, getVecKnnCacheStats
+let getVecCircuitState, getVecKnnCacheStats, isVecCircuitOpen, recordVecScanTiming
+let DEFAULT_VEC_SCAN_BUDGET_MS, DEFAULT_VEC_CIRCUIT_CONSECUTIVE_SLOW
+let resolveVecScanBudgetMs, resolveVecCircuitConsecutiveSlow
 let resetQueryEmbeddingCache
 let startServer, stopServer, API
 
@@ -102,6 +104,12 @@ before(async () => {
   const vecCache = await import('../src/queries/vec-cache.js')
   getVecCircuitState = vecCache.getVecCircuitState
   getVecKnnCacheStats = vecCache.getVecKnnCacheStats
+  isVecCircuitOpen = vecCache.isVecCircuitOpen
+  recordVecScanTiming = vecCache.recordVecScanTiming
+  DEFAULT_VEC_SCAN_BUDGET_MS = vecCache.DEFAULT_VEC_SCAN_BUDGET_MS
+  DEFAULT_VEC_CIRCUIT_CONSECUTIVE_SLOW = vecCache.DEFAULT_VEC_CIRCUIT_CONSECUTIVE_SLOW
+  resolveVecScanBudgetMs = vecCache.resolveVecScanBudgetMs
+  resolveVecCircuitConsecutiveSlow = vecCache.resolveVecCircuitConsecutiveSlow
 
   const srv = await import('./helpers/server.js')
   startServer = srv.startServer
@@ -115,6 +123,8 @@ beforeEach(() => {
   process.env.VEC_KNN_CACHE_TTL_MS = '60000'
   process.env.VEC_CIRCUIT_TRIP_MS = '2000'
   process.env.VEC_CIRCUIT_COOLDOWN_MS = '60000'
+  delete process.env.VEC_CIRCUIT_CONSECUTIVE_SLOW
+  delete process.env.VEC_CIRCUIT_SLOW_MS
   setVecClock(null)
   resetVecKnnCache()
   resetVecCircuitState()
@@ -123,6 +133,8 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch
+  delete process.env.VEC_CIRCUIT_CONSECUTIVE_SLOW
+  delete process.env.VEC_CIRCUIT_SLOW_MS
   setVecClock(null)
   resetVecKnnCache()
   resetVecCircuitState()
@@ -526,6 +538,362 @@ describe('slow-vec circuit breaker and live /api/v1/health telemetry (#517)', ()
     } finally {
       deleteVecEmbedding(id, db)
       db.prepare('DELETE FROM services WHERE id = ?').run(id)
+    }
+  })
+})
+
+describe('consecutive slow-scan breaker and post-await concurrency (#551)', () => {
+  it('trips on 5 consecutive scans >500ms, resets streak on <=500ms and on every trip (single or consecutive)', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const mem = createIsolatedVecDb()
+    const warnings = []
+    const origWarn = console.warn
+    console.warn = (...a) => warnings.push(a.join(' '))
+    try {
+      insertService(mem, 'cs-1', 'Consecutive Slow Target')
+      syncVecEmbedding('cs-1', Buffer.from(makeUnitVectorWithCosine(0.95).buffer), mem)
+      stubOpenAI(makeUnitQueryVector())
+
+      let now = 1_000_000
+      let scanDurationMs = 600
+      setVecClock(() => now)
+
+      // Advance `now` by `scanDurationMs` right inside the synchronous KNN scan
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        const stmt = origPrepare(sql)
+        if (String(sql).includes('vec_service_embeddings WHERE embedding MATCH')) {
+          const origAll = stmt.all.bind(stmt)
+          stmt.all = (...args) => {
+            const rows = origAll(...args)
+            now += scanDurationMs
+            return rows
+          }
+        }
+        return stmt
+      }
+
+      const runTimedQuery = async (q, durationMs) => {
+        scanDurationMs = durationMs
+        return queryServicesHybrid(mem, { q, rawLimit: 50 }, API_COLUMNS)
+      }
+
+      // 4 consecutive scans at 600ms -> stays closed
+      for (let i = 1; i <= 4; i++) {
+        const res = await runTimedQuery(`slow-streak-a-${i}`, 600)
+        assert.equal(res.degradedReason, null)
+        assert.equal(getVecCircuitState().state, 'closed', `scan ${i} at 600ms must not trip yet`)
+        assert.equal(getVecCircuitState().trips, 0)
+      }
+
+      // 1 scan at 500ms (<= budgetMs) -> resets streak
+      const boundaryRes = await runTimedQuery('boundary-500ms', 500)
+      assert.equal(boundaryRes.degradedReason, null)
+      assert.equal(getVecCircuitState().state, 'closed')
+      assert.equal(getVecCircuitState().trips, 0)
+
+      // 4 more scans at 600ms -> still closed because streak reset
+      for (let i = 1; i <= 4; i++) {
+        const res = await runTimedQuery(`slow-streak-b-${i}`, 600)
+        assert.equal(res.degradedReason, null)
+        assert.equal(getVecCircuitState().state, 'closed', `post-reset scan ${i} at 600ms must not trip`)
+        assert.equal(getVecCircuitState().trips, 0)
+      }
+
+      // 5th consecutive scan at 600ms -> trips breaker
+      const tripRes = await runTimedQuery('slow-streak-b-5', 600)
+      assert.equal(tripRes.degradedReason, null)
+      const stateAfterTrip = getVecCircuitState()
+      assert.equal(stateAfterTrip.state, 'open')
+      assert.equal(stateAfterTrip.trips, 1)
+      assert.equal(stateAfterTrip.last_slow_ms, 600)
+      assert.deepEqual(
+        Object.keys(stateAfterTrip).sort(),
+        ['cooldown_ms', 'cooldown_until', 'last_slow_ms', 'opened_at', 'state', 'trip_ms', 'trips'],
+        'getVecCircuitState must preserve exact 7-key OpenAPI contract',
+      )
+      assert.ok(
+        warnings.some(w => w.includes('5 consecutive scans > 500ms')),
+        `expected consecutive-slow warning log, got: ${JSON.stringify(warnings)}`,
+      )
+
+      // Advance past cooldown -> 1st 600ms scan after recovery MUST NOT immediately re-trip
+      now += 60_000
+      assert.equal(getVecCircuitState().state, 'closed')
+      const recoveryRes = await runTimedQuery('post-cooldown-1', 600)
+      assert.equal(recoveryRes.degradedReason, null)
+      assert.equal(getVecCircuitState().state, 'closed', '1st slow scan after recovery must not re-trip')
+      assert.equal(getVecCircuitState().trips, 1)
+
+      // 3 more slow scans (total 4 in streak) + 1 single-scan trip (>2000ms) -> resets consecutiveSlow
+      for (let i = 2; i <= 4; i++) {
+        await runTimedQuery(`pre-single-${i}`, 600)
+      }
+      assert.equal(getVecCircuitState().state, 'closed')
+
+      await runTimedQuery('single-trip-2500ms', 2500)
+      assert.equal(getVecCircuitState().state, 'open')
+      assert.equal(getVecCircuitState().trips, 2)
+      assert.equal(getVecCircuitState().last_slow_ms, 2500)
+
+      // Advance past cooldown -> 1st 600ms scan MUST NOT re-trip (proves single-scan trip reset consecutiveSlow)
+      now += 60_000
+      assert.equal(getVecCircuitState().state, 'closed')
+      await runTimedQuery('post-single-recovery-1', 600)
+      assert.equal(getVecCircuitState().state, 'closed', 'single-scan trip must reset consecutiveSlow streak')
+      assert.equal(getVecCircuitState().trips, 2)
+    } finally {
+      console.warn = origWarn
+      mem.close()
+    }
+  })
+
+  it('enforces disable and split-brain semantics across VEC_CIRCUIT_CONSECUTIVE_SLOW, VEC_CIRCUIT_SLOW_MS, VEC_CIRCUIT_TRIP_MS, and VEC_CIRCUIT_COOLDOWN_MS', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    assert.equal(DEFAULT_VEC_SCAN_BUDGET_MS, 500)
+    assert.equal(DEFAULT_VEC_CIRCUIT_CONSECUTIVE_SLOW, 5)
+    assert.equal(resolveVecScanBudgetMs({}), 500)
+    assert.equal(resolveVecCircuitConsecutiveSlow({}), 5)
+    assert.equal(resolveVecScanBudgetMs({ VEC_CIRCUIT_SLOW_MS: '0' }), 0)
+    assert.equal(resolveVecCircuitConsecutiveSlow({ VEC_CIRCUIT_CONSECUTIVE_SLOW: '0' }), 0)
+
+    let now = 2_000_000
+    setVecClock(() => now)
+
+    // 1. VEC_CIRCUIT_CONSECUTIVE_SLOW=0 disables consecutive tripping while single-scan >2000ms still trips
+    process.env.VEC_CIRCUIT_CONSECUTIVE_SLOW = '0'
+    for (let i = 0; i < 6; i++) {
+      const r = recordVecScanTiming(now, now + 600)
+      assert.equal(r.tripped, false)
+      assert.equal(r.consecutiveCount, 0)
+    }
+    assert.equal(isVecCircuitOpen(), false)
+    assert.equal(getVecCircuitState().state, 'closed')
+
+    const singleTrip = recordVecScanTiming(now, now + 2500)
+    assert.equal(singleTrip.tripped, true)
+    assert.equal(singleTrip.tripReason, 'single-scan')
+    assert.equal(isVecCircuitOpen(), true)
+    assert.equal(getVecCircuitState().state, 'open')
+    resetVecCircuitState()
+
+    // 2. VEC_CIRCUIT_SLOW_MS=0 disables consecutive tripping without treating 0 as a 0ms threshold
+    delete process.env.VEC_CIRCUIT_CONSECUTIVE_SLOW
+    process.env.VEC_CIRCUIT_SLOW_MS = '0'
+    for (let i = 0; i < 6; i++) {
+      const r = recordVecScanTiming(now, now + 600)
+      assert.equal(r.tripped, false)
+      assert.equal(r.consecutiveCount, 0)
+    }
+    assert.equal(isVecCircuitOpen(), false)
+    assert.equal(getVecCircuitState().trips, 0)
+    resetVecCircuitState()
+
+    // 3. VEC_CIRCUIT_TRIP_MS=0 with VEC_CIRCUIT_CONSECUTIVE_SLOW=5:
+    //    1 scan of 5000ms does NOT trip, but 5 consecutive >500ms scans DO open isVecCircuitOpen() & getVecCircuitState()
+    delete process.env.VEC_CIRCUIT_SLOW_MS
+    process.env.VEC_CIRCUIT_TRIP_MS = '0'
+    process.env.VEC_CIRCUIT_CONSECUTIVE_SLOW = '5'
+
+    const firstBig = recordVecScanTiming(now, now + 5000)
+    assert.equal(firstBig.tripped, false)
+    assert.equal(firstBig.consecutiveCount, 1)
+    assert.equal(isVecCircuitOpen(), false)
+    assert.equal(getVecCircuitState().state, 'closed')
+
+    for (let i = 2; i <= 4; i++) {
+      const r = recordVecScanTiming(now, now + 600)
+      assert.equal(r.tripped, false)
+      assert.equal(r.consecutiveCount, i)
+    }
+    const fifthSlow = recordVecScanTiming(now, now + 600)
+    assert.equal(fifthSlow.tripped, true)
+    assert.equal(fifthSlow.tripReason, 'consecutive-slow')
+    assert.equal(fifthSlow.consecutiveCount, 5)
+    assert.equal(isVecCircuitOpen(), true, 'isVecCircuitOpen must reflect open breaker when VEC_CIRCUIT_TRIP_MS=0')
+    assert.equal(getVecCircuitState().state, 'open', 'getVecCircuitState must reflect open breaker when VEC_CIRCUIT_TRIP_MS=0')
+    resetVecCircuitState()
+
+    // 4. VEC_CIRCUIT_COOLDOWN_MS=0 disables both single-scan and consecutive-slow without mutating state
+    process.env.VEC_CIRCUIT_TRIP_MS = '2000'
+    process.env.VEC_CIRCUIT_CONSECUTIVE_SLOW = '2'
+    process.env.VEC_CIRCUIT_COOLDOWN_MS = '0'
+    for (let i = 0; i < 5; i++) {
+      const r = recordVecScanTiming(now, now + 5000)
+      assert.equal(r.tripped, false)
+      assert.equal(r.consecutiveCount, 0)
+    }
+    const disabledState = getVecCircuitState()
+    assert.equal(disabledState.state, 'closed')
+    assert.equal(disabledState.trips, 0)
+    assert.equal(disabledState.opened_at, null)
+    assert.equal(disabledState.cooldown_until, null)
+    assert.equal(disabledState.last_slow_ms, null)
+    assert.equal(isVecCircuitOpen(), false)
+  })
+
+  it('post-await cache re-check coalesces concurrent identical queries into 1 embed + 1 KNN scan, preserves filters & semantic_cap even when scan #1 trips breaker, and counts 1 miss sequentially', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const mem = createIsolatedVecDb()
+    try {
+      const vec = makeUnitVectorWithCosine(0.9)
+      insertService(mem, 'conc-l402', 'Lightning Endpoint', { protocol: 'L402', description: 'Paid L402 API' })
+      syncVecEmbedding('conc-l402', Buffer.from(vec.buffer), mem)
+      for (let i = 0; i < 49; i++) {
+        insertService(mem, `conc-x402-${i}`, `x402 Endpoint ${i}`, { protocol: 'x402', description: 'Paid x402 API' })
+        syncVecEmbedding(`conc-x402-${i}`, Buffer.from(vec.buffer), mem)
+      }
+
+      // Deferred OpenAI fetch so both concurrent requests pass pre-await checks before embed settles
+      let openAiCalls = 0
+      let resolveOpenAi
+      const openAiGate = new Promise(resolve => { resolveOpenAi = resolve })
+      const realFetch = originalFetch
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('openai.com')) {
+          openAiCalls++
+          await openAiGate
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              data: [{ embedding: Array.from(makeUnitQueryVector()) }],
+              model: 'text-embedding-3-small',
+              usage: { prompt_tokens: 5, total_tokens: 5 },
+            }),
+          }
+        }
+        return realFetch(url, opts)
+      }
+
+      let now = 3_000_000
+      setVecClock(() => now)
+
+      let knnQueries = 0
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        const stmt = origPrepare(sql)
+        if (String(sql).includes('vec_service_embeddings WHERE embedding MATCH')) {
+          const origAll = stmt.all.bind(stmt)
+          stmt.all = (...args) => {
+            knnQueries++
+            const rows = origAll(...args)
+            // First scan takes 3000ms (> 2000ms tripMs) to trip the slow-vec breaker
+            now += 3000
+            return rows
+          }
+        }
+        return stmt
+      }
+
+      const p1 = queryServicesHybrid(mem, { q: 'concurrent same', rawLimit: 50 }, API_COLUMNS)
+      const p2 = queryServicesHybrid(mem, { q: 'concurrent same', protocol: 'L402', rawLimit: 50 }, API_COLUMNS)
+
+      // Release the single coalesced OpenAI embed call
+      resolveOpenAi()
+      const [r1, r2] = await Promise.all([p1, p2])
+
+      assert.equal(openAiCalls, 1, 'concurrent identical queries must coalesce to 1 OpenAI embed call')
+      assert.equal(knnQueries, 1, 'post-await KNN cache re-check must prevent 2nd synchronous KNN scan')
+      assert.equal(getVecCircuitState().state, 'open', '1st slow scan should have tripped the slow-vec breaker')
+      assert.equal(r1.degradedReason, null)
+      assert.equal(r2.degradedReason, null, '2nd waiter must get post-await cache hit before circuit check')
+      assert.equal(r1.semantic_cap, true)
+      assert.equal(r2.semantic_cap, true, 'post-await cache hit must preserve semantic_cap')
+      assert.equal(r1.services.length, 50)
+      assert.deepEqual(r2.services.map(s => s.id), ['conc-l402'], 'filtered query must return only matching L402 rows')
+
+      // Verify sequential cold miss still records vec_knn_cache.misses === 1 (no double-counting)
+      resetVecKnnCache()
+      resetVecCircuitState()
+      resetQueryEmbeddingCache()
+      stubOpenAI(makeUnitQueryVector())
+      now = 4_000_000
+      const seq = await queryServicesHybrid(mem, { q: 'sequential cold check', rawLimit: 50 }, API_COLUMNS)
+      assert.equal(seq.degradedReason, null)
+      assert.equal(getVecKnnCacheStats().misses, 1, 'sequential cold query must count exactly 1 KNN cache miss')
+    } finally {
+      mem.close()
+    }
+  })
+
+  it('post-await circuit re-check degrades concurrent distinct waiter with vec-slow-circuit when 1st scan trips breaker', async (t) => {
+    if (!SQLITE_VEC_AVAILABLE) return t.skip('sqlite-vec unavailable')
+
+    const mem = createIsolatedVecDb()
+    try {
+      insertService(mem, 'dist-1', 'Distinct Target')
+      syncVecEmbedding('dist-1', Buffer.from(makeUnitVectorWithCosine(0.95).buffer), mem)
+
+      const gates = new Map()
+      const makeGate = (input) => {
+        let resolve
+        const promise = new Promise(r => { resolve = r })
+        gates.set(input, { promise, resolve })
+      }
+      makeGate('distinct first')
+      makeGate('distinct second')
+
+      const realFetch = originalFetch
+      globalThis.fetch = async (url, opts) => {
+        if (typeof url === 'string' && url.includes('openai.com')) {
+          const parsed = JSON.parse(opts.body)
+          const gate = gates.get(parsed.input)
+          if (gate) await gate.promise
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              data: [{ embedding: Array.from(makeUnitQueryVector()) }],
+              model: 'text-embedding-3-small',
+              usage: { prompt_tokens: 5, total_tokens: 5 },
+            }),
+          }
+        }
+        return realFetch(url, opts)
+      }
+
+      let now = 5_000_000
+      setVecClock(() => now)
+
+      let knnQueries = 0
+      const origPrepare = mem.prepare.bind(mem)
+      mem.prepare = (sql) => {
+        const stmt = origPrepare(sql)
+        if (String(sql).includes('vec_service_embeddings WHERE embedding MATCH')) {
+          const origAll = stmt.all.bind(stmt)
+          stmt.all = (...args) => {
+            knnQueries++
+            const rows = origAll(...args)
+            now += 3000 // trip the slow-vec breaker (> 2000ms)
+            return rows
+          }
+        }
+        return stmt
+      }
+
+      const p1 = queryServicesHybrid(mem, { q: 'distinct first', rawLimit: 50 }, API_COLUMNS)
+      const p2 = queryServicesHybrid(mem, { q: 'distinct second', rawLimit: 50 }, API_COLUMNS)
+
+      // Let 1st query finish its embed + slow KNN scan (tripping the breaker) before 2nd embed resolves
+      gates.get('distinct first').resolve()
+      const r1 = await p1
+      assert.equal(r1.degradedReason, null)
+      assert.equal(getVecCircuitState().state, 'open')
+
+      // Now release 2nd query's embed
+      gates.get('distinct second').resolve()
+      const r2 = await p2
+
+      assert.equal(knnQueries, 1, '2nd distinct waiter must not execute a KNN scan after breaker opens')
+      assert.equal(r2.degradedReason, 'vec-slow-circuit')
+      assert.equal(r2.semantic_cap, false)
+      assert.equal(getVecKnnCacheStats().misses, 2, 'each distinct cold query must count exactly 1 miss')
+    } finally {
+      mem.close()
     }
   })
 })

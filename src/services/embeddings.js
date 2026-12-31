@@ -229,6 +229,7 @@ export function resetCircuit(opts = {}) {
 const QUERY_CACHE_MAX = 500
 const QUERY_CACHE_TTL_MS = 6 * 60 * 60 * 1000
 const queryCache = new Map() // text → { embedding, expiresAt }
+const inFlight = new Map() // key → Promise<{ embedding, degradedReason }>
 let queryCacheHits = 0
 let queryCacheMisses = 0
 
@@ -262,6 +263,7 @@ export function getQueryEmbeddingCacheStats() {
 /** Clear the cache. Used by tests and after a model change. */
 export function resetQueryEmbeddingCache() {
   queryCache.clear()
+  inFlight.clear()
   queryCacheHits = 0
   queryCacheMisses = 0
 }
@@ -271,67 +273,90 @@ export function resetQueryEmbeddingCache() {
  * degradedReason is null on success, or one of the reason codes on failure.
  * Never throws, never returns 5xx.
  */
-export async function embedQueryForRead(text, timeoutMs = 1500) {
+export function embedQueryForRead(text, timeoutMs = 1500) {
   if (!process.env.OPENAI_API_KEY) {
-    return { embedding: null, degradedReason: 'no-api-key' }
+    return Promise.resolve({ embedding: null, degradedReason: 'no-api-key' })
   }
 
-  const cached = cacheGet(text)
+  const key = typeof text === 'string' ? text.normalize('NFC') : text
+
+  const cached = cacheGet(key)
   if (cached) {
     queryCacheHits++
-    return { embedding: cached, degradedReason: null }
+    return Promise.resolve({ embedding: cached, degradedReason: null })
   }
+
+  const existing = inFlight.get(key)
+  if (existing) {
+    return existing
+  }
+
   queryCacheMisses++
 
   // Circuit breaker check
   const state = getCircuitState()
   if (state.circuit === 'open') {
-    return { embedding: null, degradedReason: 'circuit-open' }
+    return Promise.resolve({ embedding: null, degradedReason: 'circuit-open' })
   }
 
   // Half-open: admit exactly one trial call; others fast-fail
-  if (state.circuit === 'half-open') {
+  const isHalfOpenTrial = state.circuit === 'half-open'
+  if (isHalfOpenTrial) {
     if (halfOpenTrialInFlight) {
-      return { embedding: null, degradedReason: 'circuit-open' }
+      return Promise.resolve({ embedding: null, degradedReason: 'circuit-open' })
     }
     halfOpenTrialInFlight = true
   }
 
-  let timer
-  const readController = new AbortController()
-  try {
-    const result = await Promise.race([
-      callOpenAI(text, { signal: readController.signal }),
-      new Promise(resolve => {
-        timer = setTimeout(() => {
-          readController.abort()
-          resolve('__timeout__')
-        }, timeoutMs)
-      }),
-    ])
-    clearTimeout(timer)
+  let settled = false
+  let promise
+  promise = (async () => {
+    let timer
+    const readController = new AbortController()
+    try {
+      const result = await Promise.race([
+        callOpenAI(key, { signal: readController.signal }),
+        new Promise(resolve => {
+          timer = setTimeout(() => {
+            readController.abort()
+            resolve('__timeout__')
+          }, timeoutMs)
+        }),
+      ])
+      clearTimeout(timer)
 
-    if (result === '__timeout__') {
-      recordFailure()
-      return { embedding: null, degradedReason: 'embed-timeout' }
-    }
+      if (result === '__timeout__') {
+        recordFailure()
+        return { embedding: null, degradedReason: 'embed-timeout' }
+      }
 
-    if (result === null || (result instanceof Float32Array && result.length !== DIMENSIONS)) {
+      if (result === null || (result instanceof Float32Array && result.length !== DIMENSIONS)) {
+        recordFailure()
+        return { embedding: null, degradedReason: 'embed-error' }
+      }
+
+      recordSuccess()
+      cacheSet(key, result)
+      return { embedding: result, degradedReason: null }
+    } catch (err) {
+      clearTimeout(timer)
+      console.warn(`[embeddings] embedQueryForRead error: ${err.message}`)
       recordFailure()
       return { embedding: null, degradedReason: 'embed-error' }
+    } finally {
+      settled = true
+      if (isHalfOpenTrial) halfOpenTrialInFlight = false
+      if (inFlight.get(key) === promise) {
+        inFlight.delete(key)
+      }
     }
+  })()
 
-    recordSuccess()
-    cacheSet(text, result)
-    return { embedding: result, degradedReason: null }
-  } catch (err) {
-    clearTimeout(timer)
-    console.warn(`[embeddings] embedQueryForRead error: ${err.message}`)
-    recordFailure()
-    return { embedding: null, degradedReason: 'embed-error' }
-  } finally {
-    if (state.circuit === 'half-open') halfOpenTrialInFlight = false
+  if (!settled) {
+    inFlight.set(key, promise)
   }
+
+  return promise
 }
 
 /**

@@ -129,9 +129,11 @@ async function startMacaroonRouter(t, overrides = {}) {
   });
   const billing = overrides.billing ?? fakeBilling();
   const fetchImpl = overrides.fetchImpl ?? makeV2Fetch();
+  const resolveDns = overrides.resolveDns ?? (async () => [{ address: '93.184.216.34', family: 4 }]);
   const { app, shutdown, routerDb } = createRouterApp(config, {
     billing,
     fetchImpl,
+    resolveDns,
     adapter: overrides.adapter ?? realFundsMockAdapter,
     btcUsd: overrides.btcUsd ?? (async () => 50000),
     checkoutUrlFactory: overrides.checkoutUrlFactory,
@@ -1181,6 +1183,7 @@ test('MCP e2e: empty allowedCapabilities / allowedTiers arrays act as deny-all i
     registry,
     routes: buildRoutes(['l402space']),
     fetchImpl: makeV2Fetch(),
+    resolveDns: async () => [{ address: '93.184.216.34', family: 4 }],
     btcUsd: async () => 50000
   };
   const handler = createMcpHandler(() => buildServer(deps), { legacy: 'reject' });

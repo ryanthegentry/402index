@@ -49,6 +49,38 @@ export type CanonicalCapability = (typeof CANONICAL_CAPABILITIES)[number];
 const CANONICAL_CAPABILITY_SET = new Set<string>(CANONICAL_CAPABILITIES);
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE']);
+export const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
+const RFC7230_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
+const FORBIDDEN_WHOLESALE_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+  'content-length',
+  'cookie'
+]);
+
+export type ResaleTier = 'zero_cogs_public' | 'commercial_wholesale';
+
+export interface WholesaleAuthConfig {
+  envVar: string;
+  headerName: string;
+  scheme?: string;
+}
+
+export function vendorKeyEnvName(slug: string): string {
+  if (typeof slug !== 'string' || !SLUG_RE.test(slug.trim())) {
+    throw new VendorError('VALIDATION_ERROR', 'Wrapper slug must be lowercase kebab-case');
+  }
+  return `VENDOR_KEY_${slug.trim().toUpperCase().replace(/-/g, '_')}`;
+}
 
 export const DEFAULT_CACHE_MAX_ENTRIES = 1_000;
 export const DEFAULT_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -83,7 +115,7 @@ export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown>
   queryDataset: (dataset: unknown, params: TParams) => TResult;
 }
 
-export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> {
+export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> {
   slug: string;
   name: string;
   provider?: string;
@@ -95,8 +127,9 @@ export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCach
   paramsSchema: z.ZodType<TParams>;
   inputSchema: Record<string, unknown>;
   priceUsd: number;
-  cogsUsd: 0;
-  resaleTier: 'zero_cogs_public';
+  cogsUsd: number;
+  resaleTier: ResaleTier;
+  wholesaleAuth?: WholesaleAuthConfig;
   rateLimit: WrapperRateLimitConfig;
   cacheTtlMs?: number;
   maxBytes?: number;
@@ -111,20 +144,26 @@ export interface ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCach
   datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
 }
 
+export type ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> =
+  VendorWrapperSpec<TParams, TResult, TCached> & {
+    cogsUsd: 0;
+    resaleTier: 'zero_cogs_public';
+  };
+
 export interface VendorRegistry {
   register<TParams, TResult, TCached = TResult>(
-    spec: ZeroCogsWrapperSpec<TParams, TResult, TCached>
+    spec: VendorWrapperSpec<TParams, TResult, TCached>
   ): void;
-  get(slug: string): ZeroCogsWrapperSpec | undefined;
-  list(): ZeroCogsWrapperSpec[];
-  findByCapability(capability: string): ZeroCogsWrapperSpec[];
+  get(slug: string): VendorWrapperSpec | undefined;
+  list(): VendorWrapperSpec[];
+  findByCapability(capability: string): VendorWrapperSpec[];
 }
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
-function validateWrapperSpec(spec: unknown): asserts spec is ZeroCogsWrapperSpec {
+function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
   if (!isPlainObject(spec)) {
     throw new VendorError('VALIDATION_ERROR', 'Wrapper spec must be a plain object');
   }
@@ -168,14 +207,78 @@ function validateWrapperSpec(spec: unknown): asserts spec is ZeroCogsWrapperSpec
       `Wrapper "${s.slug}": priceUsd must be a positive finite number`
     );
   }
-  if (s.cogsUsd !== 0) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": cogsUsd must be 0`);
-  }
-  if (s.resaleTier !== 'zero_cogs_public') {
+  if (s.resaleTier !== 'zero_cogs_public' && s.resaleTier !== 'commercial_wholesale') {
     throw new VendorError(
       'VALIDATION_ERROR',
-      `Wrapper "${s.slug}": resaleTier must be "zero_cogs_public"`
+      `Wrapper "${s.slug}": resaleTier must be "zero_cogs_public" or "commercial_wholesale"`
     );
+  }
+  if (s.resaleTier === 'zero_cogs_public') {
+    if (s.cogsUsd !== 0) {
+      throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": cogsUsd must be 0`);
+    }
+    if (s.wholesaleAuth !== undefined) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": wholesaleAuth is only permitted for commercial_wholesale wrappers`
+      );
+    }
+  } else {
+    if (
+      typeof s.cogsUsd !== 'number' ||
+      !Number.isFinite(s.cogsUsd) ||
+      s.cogsUsd <= 0 ||
+      s.cogsUsd > (s.priceUsd as number)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": commercial_wholesale cogsUsd must be > 0 and <= priceUsd`
+      );
+    }
+    if (s.maxRedirects !== undefined && s.maxRedirects !== 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": commercial_wholesale maxRedirects must be 0`
+      );
+    }
+    if (s.allowCrossOriginRedirects === true) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": commercial_wholesale allowCrossOriginRedirects must be false`
+      );
+    }
+    if (!isPlainObject(s.wholesaleAuth)) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": commercial_wholesale requires wholesaleAuth config`
+      );
+    }
+    const wa = s.wholesaleAuth as Record<string, unknown>;
+    if (typeof wa.envVar !== 'string' || !VENDOR_KEY_ENV_RE.test(wa.envVar)) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": wholesaleAuth.envVar must match /^VENDOR_KEY_[A-Z0-9_]+$/`
+      );
+    }
+    if (
+      typeof wa.headerName !== 'string' ||
+      !RFC7230_HEADER_TOKEN_RE.test(wa.headerName) ||
+      FORBIDDEN_WHOLESALE_HEADERS.has(wa.headerName.toLowerCase())
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": wholesaleAuth.headerName must be a valid non-hop-by-hop HTTP header token`
+      );
+    }
+    if (
+      wa.scheme !== undefined &&
+      (typeof wa.scheme !== 'string' || wa.scheme.trim().length === 0 || CONTROL_CHAR_RE.test(wa.scheme))
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": wholesaleAuth.scheme must be a non-empty string without control chars`
+      );
+    }
   }
 
   // Validates https:, no userinfo, non-empty non-local/internal host, no private/reserved IP literals
@@ -342,29 +445,29 @@ function validateWrapperSpec(spec: unknown): asserts spec is ZeroCogsWrapperSpec
 }
 
 export function createVendorRegistry(): VendorRegistry {
-  const specs = new Map<string, ZeroCogsWrapperSpec>();
+  const specs = new Map<string, VendorWrapperSpec>();
 
   return {
     register<TParams, TResult, TCached = TResult>(
-      spec: ZeroCogsWrapperSpec<TParams, TResult, TCached>
+      spec: VendorWrapperSpec<TParams, TResult, TCached>
     ): void {
       validateWrapperSpec(spec);
       if (specs.has(spec.slug)) {
         throw new VendorError('VALIDATION_ERROR', `Duplicate wrapper slug "${spec.slug}"`);
       }
-      specs.set(spec.slug, spec as ZeroCogsWrapperSpec);
+      specs.set(spec.slug, spec as VendorWrapperSpec);
     },
 
-    get(slug: string): ZeroCogsWrapperSpec | undefined {
+    get(slug: string): VendorWrapperSpec | undefined {
       if (typeof slug !== 'string') return undefined;
       return specs.get(slug);
     },
 
-    list(): ZeroCogsWrapperSpec[] {
+    list(): VendorWrapperSpec[] {
       return [...specs.values()];
     },
 
-    findByCapability(capability: string): ZeroCogsWrapperSpec[] {
+    findByCapability(capability: string): VendorWrapperSpec[] {
       if (typeof capability !== 'string') return [];
       const target = capability.trim().toLowerCase();
       return [...specs.values()].filter((s) => s.capability === target);

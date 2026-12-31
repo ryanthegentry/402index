@@ -45,6 +45,12 @@ Names only; values live in Railway. Nothing here may appear in a transcript.
 | `ROUTER_RESERVATION_TTL_MS` | positive integer ms `<= 86400000` (default `300000`) | Spend reservation TTL before stale holds are reaped |
 | `ROUTER_RECEIPTS_ENABLED` | optional `"true"` or `"false"` (defaults to `true` when `ROUTER_RECEIPT_SIGNING_KEY` is set, `false` when both are unset) | Enables append-only Ed25519-signed bilateral Merkle delivery receipts and `GET /receipts/:seq/proof` |
 | `ROUTER_RECEIPT_SIGNING_KEY` | Ed25519 PKCS8 private key (real-newline PEM, `\n`-escaped PEM, or base64 DER) | Signs Merkle Signed Tree Heads (STHs); required in `NODE_ENV=production` whenever `ROUTER_RECEIPTS_ENABLED=true` |
+| `PRIVY_APP_ID` | optional Privy App ID (default unset) | Identifies the Privy application for server-wallet signing (Base + Tempo); inert and fail-closed when unset |
+| `PRIVY_APP_SECRET` | optional Privy App Secret (default unset) | Authenticates server-side Privy API calls; redacted in logs/errors |
+| `PRIVY_AUTHORIZATION_KEY` | optional Privy authorization private key (`wallet-auth:...`, base64 PKCS8 DER, or PEM / `\n`-escaped PEM) | Signs Privy wallet authorization requests when wallets are policy/key-quorum protected; omitted from `authorizationContext` when blank and redacted in logs/errors |
+| `PRIVY_BASE_WALLET_ID` | optional Privy EVM wallet ID for Base (default unset) | Identifies the Privy server wallet used for Base (`eip155:8453`) signing; no fallback to Tempo |
+| `PRIVY_TEMPO_WALLET_ID` | optional Privy EVM wallet ID for Tempo (default unset) | Identifies the Privy server wallet used for Tempo signing; no fallback to Base |
+| `PRIVY_SIGNER_TIMEOUT_MS` | optional positive integer ms `<= 120000` (default `20000`) | Bounded timeout applied to every outbound Privy wallet lookup and signing call |
 
 `PORT` is injected by Railway; the router honors it when `ROUTER_PORT` is
 unset.

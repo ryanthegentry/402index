@@ -21,18 +21,23 @@ export interface SettlementRecord {
   settledSats: number;
   feeSats: number;
   chargedUsd: number | null;
+  cogsUsd?: number | null;
   btcUsd: number | null;
   paymentIntent: string | null;
   jobNonce: string | null;
   upstreamPaymentProof?: string | null;
   toolSchemaHash?: string | null;
+  appReferer?: string | null;
+  appTitle?: string | null;
 }
 
 export interface DeliveryOutcome {
   delivered: boolean;
+  chargedUsd?: number | null;
   latencyMs?: number;
   failureReason?: string;
   stageTimings?: Record<string, number>;
+  upstreamPaymentProof?: string | null;
 }
 
 export interface LedgerSummary {
@@ -57,6 +62,8 @@ export interface ResolvedOutcome {
   loss_sats: number;
   failure_reason: string | null;
   resolved_at: string | null;
+  app_referer: string | null;
+  app_title: string | null;
 }
 
 export interface ListResolvedSinceResult {
@@ -70,23 +77,26 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
   const insert = db.prepare(`
     INSERT INTO spend_ledger
       (sats, upstream, principal, vk_id, service_id, rail, network, route, adapter,
-       quoted_sats, settled_sats, fee_sats, charged_usd, btc_usd,
+       quoted_sats, settled_sats, fee_sats, charged_usd, cogs_usd, btc_usd,
        payment_intent, job_nonce, upstream_payment_proof, tool_schema_hash,
-       delivered, loss_sats, settled_at)
+       app_referer, app_title, delivered, loss_sats, loss_usd, settled_at)
     VALUES
       (@sats, @upstream, @principal, @vkId, @serviceId, @rail, @network, @route, @adapter,
-       @quotedSats, @settledSats, @feeSats, @chargedUsd, @btcUsd,
+       @quotedSats, @settledSats, @feeSats, @chargedUsd, @cogsUsd, @btcUsd,
        @paymentIntent, @jobNonce, @upstreamPaymentProof, @toolSchemaHash,
-       NULL, 0, datetime('now'))
+       @appReferer, @appTitle, NULL, 0, 0, datetime('now'))
   `);
   const nowStmt = db.prepare("SELECT datetime('now') AS ts");
   const resolve = db.prepare(`
     UPDATE spend_ledger
     SET delivered = @delivered,
+        charged_usd = CASE WHEN @delivered = 1 THEN COALESCE(@chargedUsd, charged_usd) ELSE 0 END,
         loss_sats = CASE WHEN @delivered = 1 THEN 0 ELSE sats END,
+        loss_usd = CASE WHEN @delivered = 1 THEN 0 ELSE cogs_usd END,
         failure_reason = @failureReason,
         latency_ms = @latencyMs,
         stage_timings = @stageTimings,
+        upstream_payment_proof = COALESCE(@upstreamPaymentProof, upstream_payment_proof),
         resolved_at = @resolvedAt,
         resolution_seq = (SELECT COALESCE(MAX(resolution_seq), 0) + 1 FROM spend_ledger)
     WHERE id = @id
@@ -101,7 +111,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
   const listResolvedStmt = db.prepare(`
     SELECT id, resolution_seq, service_id, upstream, rail, network, route,
            delivered, latency_ms, settled_sats, charged_usd, loss_sats,
-           failure_reason, resolved_at
+           failure_reason, resolved_at, app_referer, app_title
     FROM spend_ledger
     WHERE resolution_seq IS NOT NULL
       AND resolution_seq > @sinceSeq
@@ -115,9 +125,14 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
     resolve.run({
       id,
       delivered: outcome.delivered ? 1 : 0,
+      chargedUsd:
+        typeof outcome.chargedUsd === 'number' && Number.isFinite(outcome.chargedUsd)
+          ? outcome.chargedUsd
+          : null,
       failureReason: outcome.failureReason ?? null,
       latencyMs: outcome.latencyMs ?? null,
       stageTimings: outcome.stageTimings ? JSON.stringify(outcome.stageTimings) : null,
+      upstreamPaymentProof: outcome.upstreamPaymentProof ?? null,
       resolvedAt
     });
     if (!receiptStore) return null;
@@ -160,11 +175,18 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
 
   return {
     recordSettlement(rec: SettlementRecord): number {
+      const normalizedCogsUsd =
+        typeof rec.cogsUsd === 'number' && Number.isFinite(rec.cogsUsd) && rec.cogsUsd >= 0
+          ? rec.cogsUsd
+          : 0;
       const result = insert.run({
         ...rec,
         vkId: rec.vkId ?? null,
+        cogsUsd: normalizedCogsUsd,
         upstreamPaymentProof: rec.upstreamPaymentProof ?? null,
         toolSchemaHash: rec.toolSchemaHash ?? null,
+        appReferer: rec.appReferer ?? null,
+        appTitle: rec.appTitle ?? null,
         sats: rec.settledSats + rec.feeSats
       });
       return Number(result.lastInsertRowid);

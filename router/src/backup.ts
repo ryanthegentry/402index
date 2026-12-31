@@ -55,11 +55,16 @@ const SECRET_ENV_KEYS = [
   'ROUTER_INTERNAL_SECRET',
   'ROUTER_STATE_KEY',
   'STRIPE_SECRET_KEY',
+  'STRIPE_WEBHOOK_SECRET',
+  'X402_FACILITATOR_API_KEY',
   'GOLEM_HTTP_API_KEY',
   'REDIS_URL',
-  'ROUTER_RECEIPT_SIGNING_KEY'
+  'ROUTER_RECEIPT_SIGNING_KEY',
+  'PRIVY_APP_SECRET',
+  'PRIVY_AUTHORIZATION_KEY'
 ] as const;
 
+const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
 const REMOTE_REPO_SCHEME = /^(?:s3|sftp|rest|b2|azure|gs|rclone|https?):/i;
 
 export interface PublicBackupStatus {
@@ -337,6 +342,45 @@ function addPemRedactionTokens(raw: unknown, secretValues: Set<string>): void {
   }
 }
 
+function addPrivyRedactionTokens(
+  source: Record<string, string | undefined>,
+  secretValues: Set<string>
+): void {
+  const rawAuthKey = source.PRIVY_AUTHORIZATION_KEY;
+  if (typeof rawAuthKey === 'string' && rawAuthKey.trim().length > 0) {
+    addPemRedactionTokens(rawAuthKey, secretValues);
+    const trimmed = rawAuthKey.trim();
+    if (/^(?:wallet-auth|wallet-api):/i.test(trimmed)) {
+      const stripped = trimmed.replace(/^(?:wallet-auth|wallet-api):/i, '').trim();
+      if (stripped.length > 0) {
+        addSecretToken(secretValues, stripped, 1);
+        addPemRedactionTokens(stripped, secretValues);
+      }
+    }
+  }
+
+  const rawAppId = source.PRIVY_APP_ID;
+  const rawAppSecret = source.PRIVY_APP_SECRET;
+  if (typeof rawAppId === 'string' && typeof rawAppSecret === 'string') {
+    const appId = rawAppId.trim();
+    const appSecret = rawAppSecret.trim();
+    if (appId.length > 0 && appSecret.length > 0) {
+      addSecretToken(
+        secretValues,
+        Buffer.from(`${appId}:${appSecret}`, 'utf8').toString('base64'),
+        4
+      );
+      if (rawAppId !== appId || rawAppSecret !== appSecret) {
+        addSecretToken(
+          secretValues,
+          Buffer.from(`${rawAppId}:${rawAppSecret}`, 'utf8').toString('base64'),
+          4
+        );
+      }
+    }
+  }
+}
+
 export function sanitizeBackupText(
   input: unknown,
   env: Record<string, string | undefined> = {},
@@ -352,9 +396,16 @@ export function sanitizeBackupText(
       addSecretToken(secretValues, val, 1);
     }
   }
+  for (const [key, val] of Object.entries(source)) {
+    if (!VENDOR_KEY_ENV_RE.test(key)) continue;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      addSecretToken(secretValues, val, 1);
+    }
+  }
   addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues);
   addRedisUrlRedactionTokens(source.REDIS_URL, secretValues);
   addPemRedactionTokens(source.ROUTER_RECEIPT_SIGNING_KEY, secretValues);
+  addPrivyRedactionTokens(source, secretValues);
 
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length);
   for (const secret of sortedSecrets) {
@@ -366,8 +417,16 @@ export function sanitizeBackupText(
   // Redact URL userinfo (user:pass@ or user@ after ://)
   text = text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1[REDACTED]@');
 
-  // Redact Authorization headers and AWS4-HMAC-SHA256 signatures
+  // Redact Authorization headers, API-key headers, Privy authorization signatures, and AWS4-HMAC-SHA256 signatures
   text = text.replace(/(authorization\s*[:=]\s*)([^\r\n;]+)/gi, '$1[REDACTED]');
+  text = text.replace(
+    /(["']?(?:x-api-key|api-?key|x-auth-token|x-access-token|x-vendor-key|x-secret-key)["']?\s*[:=]\s*["']?)([^\r\n;,}"']+)/gi,
+    '$1[REDACTED]'
+  );
+  text = text.replace(
+    /(["']?privy-authorization-signature["']?\s*[:=]\s*["']?)([^\r\n;,}"']+)/gi,
+    '$1[REDACTED]'
+  );
   text = text.replace(/(AWS4-HMAC-SHA256\s+)[^\r\n]+/gi, '$1[REDACTED]');
 
   // Redact AWS/S3 pre-signed URL query params (X-Amz-*, Signature, AWSAccessKeyId)
@@ -385,6 +444,14 @@ export function sanitizeBackupText(
 }
 
 export function secretEnvFromConfig(config: RouterConfig): Record<string, string | undefined> {
+  const vendorKeyEntries: Record<string, string | undefined> = {};
+  if (config.vendorKeys && typeof config.vendorKeys === 'object') {
+    for (const [k, v] of Object.entries(config.vendorKeys)) {
+      if (VENDOR_KEY_ENV_RE.test(k) && typeof v === 'string' && v.trim().length > 0) {
+        vendorKeyEntries[k] = v;
+      }
+    }
+  }
   return {
     PATH: config.backup.pathEnv,
     RESTIC_REPOSITORY: config.backup.repository,
@@ -400,9 +467,15 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     ROUTER_INTERNAL_SECRET: config.internalSecret,
     ROUTER_STATE_KEY: config.stateKeyHex,
     STRIPE_SECRET_KEY: config.stripeSecretKey,
+    STRIPE_WEBHOOK_SECRET: config.stripeWebhookSecret,
+    X402_FACILITATOR_API_KEY: config.x402FacilitatorApiKey,
     GOLEM_HTTP_API_KEY: config.golemHttpApiKey,
     REDIS_URL: config.redisUrl,
-    ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey
+    ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey,
+    PRIVY_APP_ID: config.privy.appId,
+    PRIVY_APP_SECRET: config.privy.appSecret,
+    PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey,
+    ...vendorKeyEntries
   };
 }
 

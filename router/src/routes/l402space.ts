@@ -1,5 +1,5 @@
 import type { Route, RouteQuote, UpstreamRequest } from './index.js';
-import { redeemHeaders } from './index.js';
+import { buildRedeemQuoteHeaders, mergeQuoteHeaders, mergeRedeemHeaders } from './index.js';
 import type { Candidate } from '../quote.js';
 import { fetchQuote } from '../quote.js';
 
@@ -10,10 +10,21 @@ import { fetchQuote } from '../quote.js';
 export function createL402SpaceRoute(): Route {
   return {
     name: 'l402space',
-    supports: (candidate: Candidate) => candidate.resaleTier?.toLowerCase() !== 'zero_cogs_public',
+    supports: (candidate: Candidate) => {
+      const tier = candidate.resaleTier?.toLowerCase();
+      return tier !== 'zero_cogs_public' && tier !== 'commercial_wholesale';
+    },
 
-    async quote(candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
-      const q = await fetchQuote(req.url, { method: req.method, body: req.body, fetchImpl: ctx.fetchImpl });
+    async quote(_candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
+      const quoteHeaders = mergeQuoteHeaders(req.headers, Boolean(req.body));
+      const q = await fetchQuote(req.url, {
+        method: req.method,
+        body: req.body,
+        headers: quoteHeaders,
+        fetchImpl: ctx.fetchImpl,
+        timeoutMs: ctx.timeoutMs
+      });
+      const redeemHeadersOut = buildRedeemQuoteHeaders(req.headers, req.idempotencyKey);
       return {
         route: 'l402space',
         paymentRequest: {
@@ -30,6 +41,7 @@ export function createL402SpaceRoute(): Route {
         redeemUrl: q.wrappedUrl,
         httpMethod: req.method,
         body: req.body,
+        ...(redeemHeadersOut ? { headers: redeemHeadersOut } : {}),
         credentialKind: 'token'
       };
     },
@@ -37,7 +49,7 @@ export function createL402SpaceRoute(): Route {
     async redeem(job, settlement, opts): Promise<Response> {
       return opts.fetchImpl(job.redeem_url, {
         method: job.http_method,
-        headers: redeemHeaders(job.credential, settlement.proof, Boolean(job.body)),
+        headers: mergeRedeemHeaders(job.headers, job.credential, settlement.proof, Boolean(job.body)),
         ...(job.body ? { body: job.body } : {}),
         signal: AbortSignal.timeout(opts.timeoutMs)
       });

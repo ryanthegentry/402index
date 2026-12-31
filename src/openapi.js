@@ -1347,6 +1347,495 @@ export const openapiSpec = {
       },
     },
 
+    '/v1/invoke': {
+      post: {
+        summary: 'Execute any capability or $0-COGS wrapper in a single round-trip via prepaid ledger billing',
+        operationId: 'v1Invoke',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL (http/https, query & fragment stripped)' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution analytics' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['capability'],
+            properties: {
+              capability: { type: 'string', description: 'Canonical capability slug or $0-COGS wrapper slug' },
+              input: { type: 'string', description: 'Optional plain-text input (mutually exclusive with params)' },
+              params: { type: 'object', additionalProperties: true, description: 'Optional structured parameters (mutually exclusive with input)' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000, default: 1.0, description: 'Maximum USD budget for this invocation' },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Invocation delivered and settled',
+            headers: {
+              'Cache-Control': { schema: { type: 'string', enum: ['no-store'] } },
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record' },
+            },
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                capability: { type: 'string' },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { description: 'Parsed JSON response body or raw text' },
+                raw_text: { type: 'string' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid JSON body or validation error' },
+          '401': { description: 'Missing or invalid Bearer <vk>.<macaroon> token' },
+          '402': { description: 'Insufficient balance or trial exhausted' },
+          '403': { description: 'Account frozen, killed, spend cap exceeded, or caveat denied' },
+          '409': { description: 'Idempotency key conflict or request in flight' },
+          '429': { description: 'Rate limit exceeded' },
+          '502': { description: 'Upstream provider failed (buyer charged $0)' },
+          '503': { description: 'No healthy payable provider available' },
+        },
+      },
+    },
+
+    '/v1/route/web-search': {
+      post: {
+        summary: 'Normalized web search across Exa, Parallel, Brave Search, and compatible web-search fallbacks',
+        operationId: 'v1RouteWebSearch',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['query'],
+            properties: {
+              query: { type: 'string', minLength: 1, maxLength: 500 },
+              num_results: { type: 'integer', minimum: 1, maximum: 20, default: 10 },
+              freshness: { type: 'string', enum: ['day', 'week', 'month', 'year'] },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized web search results',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['web-search'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/WebSearchData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/web-scrape': {
+      post: {
+        summary: 'Normalized webpage scraping to markdown/text/html across Firecrawl, Apify, and compatible fallbacks',
+        operationId: 'v1RouteWebScrape',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['url'],
+            properties: {
+              url: { type: 'string', format: 'uri', description: 'Target http/https URL to scrape' },
+              format: { type: 'string', enum: ['markdown', 'text', 'html'], default: 'markdown' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized webpage scrape output',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['web-scrape'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/WebScrapeData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/company-filings': {
+      post: {
+        summary: 'Normalized company filings and legal entity records across SEC EDGAR, GLEIF LEI, and France Annuaire des Entreprises',
+        operationId: 'v1RouteCompanyFilings',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['ticker_or_lei'],
+            properties: {
+              ticker_or_lei: { type: 'string', minLength: 1, maxLength: 200, description: 'SEC CIK (1-10 digits), 20-char LEI, ticker, or company name' },
+              filing_type: { type: 'string', description: 'Optional SEC form filter (e.g. 10-K, 10-Q)' },
+              limit: { type: 'integer', minimum: 1, maximum: 50, default: 10 },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized company filings and entity metadata',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['company-filings'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/CompanyFilingsData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/compliance-check': {
+      post: {
+        summary: 'Normalized sanctions screening, EU/XI VIES VAT validation, and CISA KEV vulnerability lookup',
+        operationId: 'v1RouteComplianceCheck',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['entity_name_or_vat'],
+            properties: {
+              entity_name_or_vat: { type: 'string', minLength: 2, maxLength: 200 },
+              jurisdiction: { type: 'string', description: 'Optional 2-letter country/VIES prefix' },
+              check_type: { type: 'string', enum: ['auto', 'sanctions', 'vat', 'kev'], default: 'auto' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized compliance check result',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['compliance-check'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/ComplianceCheckData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error (including invalid VAT format for check_type=vat)' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/crypto-market': {
+      post: {
+        summary: 'Normalized crypto prices, perp funding/OI, OHLCV candles, Bitcoin mempool fees, and BTC/EVM address balances',
+        operationId: 'v1RouteCryptoMarket',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['symbol'],
+            properties: {
+              symbol: { type: 'string', minLength: 1, maxLength: 128, description: 'Hyperliquid coin symbol (e.g. BTC), 0x EVM address, or Bitcoin address' },
+              metric: { type: 'string', enum: ['price', 'perp', 'candles', 'fees', 'address'], default: 'price' },
+              chain: { type: 'string', enum: ['ethereum', 'base', 'optimism', 'arbitrum', 'polygon'] },
+              interval: { type: 'string', enum: ['1m', '5m', '15m', '1h', '4h', '1d'] },
+              start_time_ms: { type: 'integer' },
+              end_time_ms: { type: 'integer' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized crypto market or on-chain result',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['crypto-market'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/CryptoMarketData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error or incompatible input shape' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/discover': {
+      get: {
+        summary: 'Discover canonical routes, $0-COGS wrappers, and directory services filtered by caller caveats',
+        operationId: 'v1Discover',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'q', in: 'query', schema: { type: 'string', maxLength: 200 }, description: 'Search query' },
+          { name: 'capability', in: 'query', schema: { type: 'string', maxLength: 64 }, description: 'Canonical capability filter' },
+          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'reseller'] }, description: 'Protocol filter' },
+          { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 25 }, description: 'Max service results' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        responses: {
+          '200': {
+            description: 'Merged caveat-filtered discovery catalog',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                canonical_routes: { type: 'array', items: { type: 'object' } },
+                services: { type: 'array', items: { type: 'object' } },
+                total: { type: 'integer' },
+                degraded: { type: 'boolean' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid or disallowed query parameter' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen or killed' },
+          '429': { description: 'Rate limited' },
+        },
+      },
+    },
+
+    '/v1/quote': {
+      post: {
+        summary: 'Probe a firm price quote for a canonical route, capability, or wrapper without reserving or settling funds',
+        operationId: 'v1Quote',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['capability'],
+            properties: {
+              capability: { type: 'string', description: 'Canonical route slug, capability slug, or $0-COGS wrapper slug' },
+              input: { type: 'string' },
+              params: { type: 'object', additionalProperties: true },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000, default: 1.0 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Firm quote returned with zero reservations or charges',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                capability: { type: 'string' },
+                service_id: { type: 'string' },
+                upstream: { type: 'string' },
+                rail: { type: 'string' },
+                route: { type: 'string' },
+                quoted_usd: { type: 'number' },
+                quoted_micros: { type: 'integer' },
+                cogs_usd: { type: 'number' },
+                expires_at: { type: ['integer', 'null'] },
+                candidates_considered: { type: 'integer' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen, killed, or caveat denied' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'Upstream quote failed' },
+          '503': { description: 'No healthy payable provider available' },
+        },
+      },
+    },
+
+    '/v1/account/balance': {
+      get: {
+        summary: 'Read prepaid USD/micros balance buckets and active key caveat bounds for the authenticated account',
+        operationId: 'v1AccountBalance',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        responses: {
+          '200': {
+            description: 'Account balances and key caveat summary (Cache-Control: no-store)',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                account_id: { type: 'string' },
+                balance: {
+                  type: 'object',
+                  properties: {
+                    paid_usd: { type: 'number' },
+                    trial_paid_usd: { type: 'number' },
+                    trial_zero_cogs_usd: { type: 'number' },
+                    total_usd: { type: 'number' },
+                    paid_micros: { type: 'integer' },
+                    trial_paid_micros: { type: 'integer' },
+                    trial_zero_cogs_micros: { type: 'integer' },
+                    total_micros: { type: 'integer' },
+                  },
+                },
+                key: {
+                  type: 'object',
+                  properties: {
+                    vk_id: { type: 'string' },
+                    max_usd_per_run: { type: ['number', 'null'] },
+                    max_usd_daily: { type: ['number', 'null'] },
+                    expires_at: { type: ['string', 'null'] },
+                    allowed_capabilities: { type: ['array', 'null'], items: { type: 'string' } },
+                    allowed_tiers: { type: ['array', 'null'], items: { type: 'string' } },
+                  },
+                },
+              },
+            } } },
+          },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen or killed' },
+          '429': { description: 'Rate limited' },
+        },
+      },
+    },
+
+    '/v1/receipts/{seq}/proof': {
+      get: {
+        summary: 'Fetch tenant-scoped RFC 6962 Merkle inclusion proof and Ed25519 Signed Tree Head for a delivery receipt',
+        operationId: 'v1ReceiptProof',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'seq', in: 'path', required: true, schema: { type: 'integer', minimum: 1 }, description: 'Monotonic receipt sequence number' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        responses: {
+          '200': {
+            description: 'Signed bilateral receipt Merkle inclusion proof',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                seq: { type: 'integer' },
+                tree_size: { type: 'integer' },
+                payload: { type: 'object' },
+                leaf_hash: { type: 'string' },
+                tree_root: { type: 'string' },
+                proof: { type: 'array', items: { type: 'object' } },
+                signature: { type: 'string' },
+                public_key_id: { type: 'string' },
+                public_key_pem: { type: 'string' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid receipt sequence number' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen or killed' },
+          '404': { description: 'Receipt not found or owned by another tenant' },
+          '429': { description: 'Rate limited' },
+          '503': { description: 'Merkle receipts are disabled' },
+        },
+      },
+    },
+
   },
 
   components: {
@@ -1488,10 +1977,12 @@ export const openapiSpec = {
           category: { type: ['string', 'null'] },
           capabilities: { type: 'array', items: { type: 'string' } },
           supply_tier: { type: 'string' },
+          resale_tier: { type: ['string', 'null'] },
           provider: { type: ['string', 'null'] },
           source: { type: ['string', 'null'] },
           health_status: { type: 'string' },
           http_method: { type: ['string', 'null'] },
+          input_schema: { type: ['object', 'null'] },
           price_usd: { type: ['number', 'null'] },
           price_sats: { type: ['integer', 'null'] },
           payment_asset: { type: ['string', 'null'] },
@@ -1521,9 +2012,11 @@ export const openapiSpec = {
           category: { type: ['string', 'null'] },
           capabilities: { type: 'array', items: { type: 'string' } },
           supply_tier: { type: 'string' },
+          resale_tier: { type: ['string', 'null'] },
           provider: { type: ['string', 'null'] },
           health_status: { type: 'string' },
           http_method: { type: ['string', 'null'] },
+          input_schema: { type: ['object', 'null'] },
           price_usd: { type: ['number', 'null'] },
           price_sats: { type: ['integer', 'null'] },
           payment_asset: { type: ['string', 'null'] },
@@ -1553,10 +2046,12 @@ export const openapiSpec = {
           category: { type: ['string', 'null'] },
           capabilities: { type: 'array', items: { type: 'string' } },
           supply_tier: { type: 'string' },
+          resale_tier: { type: ['string', 'null'] },
           provider: { type: ['string', 'null'] },
           source: { type: ['string', 'null'] },
           health_status: { type: 'string' },
           http_method: { type: ['string', 'null'] },
+          input_schema: { type: ['object', 'null'] },
           price_usd: { type: ['number', 'null'] },
           price_sats: { type: ['integer', 'null'] },
           payment_asset: { type: ['string', 'null'] },
@@ -1725,6 +2220,145 @@ export const openapiSpec = {
           status: { type: 'string', enum: ['pending', 'approved', 'rejected'] },
           created_at: { type: 'string' },
           reviewed_at: { type: ['string', 'null'] },
+        },
+      },
+      V1ProviderMeta: {
+        type: 'object',
+        properties: {
+          service_id: { type: 'string' },
+          upstream: { type: 'string' },
+          rail: { type: 'string' },
+          route: { type: 'string' },
+        },
+      },
+      V1BillingSummary: {
+        type: 'object',
+        properties: {
+          charged_usd: { type: 'number' },
+          charged_micros: { type: 'integer' },
+          paid_sats: { type: 'integer' },
+          latency_ms: { type: 'integer' },
+        },
+      },
+      V1MerkleReceiptSummary: {
+        type: 'object',
+        properties: {
+          receipt_seq: { type: 'integer' },
+          buyer_vk_id: { type: ['string', 'null'] },
+          tool_schema_hash: { type: ['string', 'null'] },
+          leaf_hash: { type: 'string' },
+          tree_root: { type: 'string' },
+          signature: { type: 'string' },
+          public_key_id: { type: 'string' },
+        },
+      },
+      WebSearchData: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          results: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                url: { type: 'string' },
+                snippet: { type: 'string' },
+                published_at: { type: ['string', 'null'] },
+              },
+            },
+          },
+        },
+      },
+      WebScrapeData: {
+        type: 'object',
+        properties: {
+          url: { type: 'string' },
+          markdown: { type: 'string' },
+          metadata: {
+            type: 'object',
+            properties: {
+              title: { type: ['string', 'null'] },
+              description: { type: ['string', 'null'] },
+              source_url: { type: ['string', 'null'] },
+            },
+          },
+          status: { type: 'integer' },
+        },
+      },
+      CompanyFilingsData: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          provider_slug: { type: 'string' },
+          entity: {
+            type: 'object',
+            properties: {
+              name: { type: ['string', 'null'] },
+              identifier: { type: ['string', 'null'] },
+              identifier_type: { type: 'string', enum: ['cik', 'lei', 'siren', 'ticker', 'query'] },
+              jurisdiction: { type: ['string', 'null'] },
+              status: { type: ['string', 'null'] },
+            },
+          },
+          filings: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                form: { type: ['string', 'null'] },
+                filed_at: { type: ['string', 'null'] },
+                accession_number: { type: ['string', 'null'] },
+                description: { type: ['string', 'null'] },
+                entity_name: { type: ['string', 'null'] },
+              },
+            },
+          },
+        },
+      },
+      ComplianceCheckData: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          check_type: { type: 'string', enum: ['sanctions', 'vat', 'kev'] },
+          provider_slug: { type: 'string' },
+          matched: { type: 'boolean' },
+          valid: { type: ['boolean', 'null'] },
+          matches: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: ['string', 'null'] },
+                name: { type: ['string', 'null'] },
+                category: { type: ['string', 'null'] },
+                status: { type: ['string', 'null'] },
+                details: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+        },
+      },
+      CryptoMarketData: {
+        type: 'object',
+        properties: {
+          symbol: { type: 'string' },
+          metric: { type: 'string' },
+          provider_slug: { type: 'string' },
+          price_usd: { type: ['number', 'null'] },
+          funding_rate: { type: ['number', 'null'] },
+          open_interest: { type: ['number', 'null'] },
+          fee_rates_sat_vb: { type: ['object', 'null'], additionalProperties: { type: ['number', 'null'] } },
+          balance: {
+            type: ['object', 'null'],
+            properties: {
+              confirmed: { type: ['string', 'null'] },
+              unit: { type: ['string', 'null'] },
+              chain: { type: ['string', 'null'] },
+            },
+          },
+          candles: { type: ['array', 'null'], items: { type: 'object', additionalProperties: true } },
+          raw: { type: 'object', additionalProperties: true },
         },
       },
     },

@@ -60,6 +60,21 @@ jobs:
         run: npm test
         working-directory: mcp-server
 
+  cli-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [24, 20]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run CLI tests
+        run: npm test
+        working-directory: packages/cli
+
   router-test:
     runs-on: ubuntu-latest
     strategy:

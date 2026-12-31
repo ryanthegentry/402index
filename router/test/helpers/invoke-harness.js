@@ -111,9 +111,11 @@ export async function startInvokeRouter(overrides = {}) {
   const { loadConfig } = await import('../../dist/config.js');
   const billing = overrides.billing ?? fakeBilling();
   const fetchImpl = overrides.fetchImpl ?? routingFetch(overrides.behavior);
+  const resolveDns = overrides.resolveDns ?? (async () => [{ address: '93.184.216.34', family: 4 }]);
   const { app, shutdown, routerDb } = createRouterApp(loadConfig(), {
     billing,
     fetchImpl,
+    resolveDns,
     adapter: overrides.adapter,
     btcUsd: async () => 50000,
     redeemTimeoutMs: overrides.redeemTimeoutMs,

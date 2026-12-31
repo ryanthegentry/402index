@@ -11,12 +11,41 @@ import { createLedger } from './ledger.js';
 import { createReceiptStore, type ReceiptStore } from './receipts.js';
 import { createCredentials } from './credentials.js';
 import { createBilling } from './billing/stripe.js';
+import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
+import {
+  createTrialFaucet,
+  type TrialSetupIntentStripeLike
+} from './billing/trial-faucet.js';
+import {
+  assertStripeBootSafety,
+  createStripePlansService,
+  isLiveStripeKey,
+  StripeBillingError,
+  type StripeBillingLike,
+  type StripePlansService
+} from './billing/stripe-plans.js';
+import { createStripeWebhooksRouter } from './routes/stripe-webhooks.js';
+import {
+  assertX402TopupBootSafety,
+  createX402TopupRouter,
+  type X402FacilitatorClient,
+  type X402TopupRateLimitConfig
+} from './routes/x402-topup.js';
+import {
+  createRestV1Router,
+  extractAttributionHeaders,
+  type RestV1RateLimitConfig
+} from './routes/rest-v1.js';
+import { createSaasResellerRoute } from './routes/saas-reseller.js';
 import {
   buildRegistry,
   createAdapterRegistry,
   type SettlementAdapter,
   type AdapterRegistry
 } from './settlement/index.js';
+import type { TempoClientInput } from './settlement/mpp-tempo.js';
+import { createPrivySignerProvider } from './settlement/privy-signer.js';
+import type { SignerProvider } from './settlement/signer.js';
 import { buildRoutes } from './routes/index.js';
 import { CANONICAL_CAPABILITIES, type VendorRegistry } from './vendors/registry.js';
 import {
@@ -26,8 +55,16 @@ import {
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
 import { createRegistration, type Registration } from './registration.js';
-import { registerInvokeTool, type InvokeDeps } from './tools/invoke.js';
-import { authContext, resolveToken, revokeTokenByHash, revokeVerificationKey } from './auth.js';
+import { attributionContext, type InvokeDeps } from './tools/invoke.js';
+import { registerMetaRouterTools } from './mcp-meta.js';
+import {
+  authContext,
+  resolveToken,
+  revokeTokenByHash,
+  revokeVerificationKey,
+  revokeVerificationKeyForPrincipal
+} from './auth.js';
+import { AccountsError, assertValidAccountId, createAccountsService } from './accounts.js';
 import { createRedisClient, type RedisClient } from './redis-client.js';
 import {
   HARD_MAX_DAILY_USD,
@@ -49,24 +86,38 @@ import {
 
 export interface RouterOverrides {
   billing?: InvokeDeps['billing'];
+  billingLedger?: BillingLedger;
   // single-adapter override, wrapped in a registry; test doubles may be partial
   adapter?: Partial<SettlementAdapter> & { name: string; minSats: number };
   registry?: AdapterRegistry;
   fetchImpl?: typeof fetch;
   btcUsd?: () => Promise<number>;
   redeemTimeoutMs?: number;
+  failoverBudgetMs?: number;
   registration?: Registration;
   registrationStripeImpl?: Parameters<typeof createRegistration>[1]['stripeImpl'];
   checkoutUrlFactory?: (principal: string) => Promise<string>; // legacy test seam
   setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
+  trialStripeImpl?: TrialSetupIntentStripeLike;
+  stripeBillingImpl?: StripeBillingLike;
+  x402Facilitator?: X402FacilitatorClient;
   backup?: BackupControllerOverrides;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
   receiptsRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  setupSessionRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  x402TopupRateLimit?: X402TopupRateLimitConfig;
+  restV1RateLimit?: RestV1RateLimitConfig;
+  mcpRateLimit?: RestV1RateLimitConfig;
+  mcpDiscoverTimeoutMs?: number;
   vendorRegistry?: VendorRegistry;
   resolveDns?: ResolveDnsFn;
+  signerProvider?: SignerProvider;
+  tempoClient?: TempoClientInput;
 }
 
 function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {
@@ -125,12 +176,22 @@ function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterR
     registry.register(normalized);
     return registry;
   }
-  return buildRegistry(config);
+  const signerProvider = overrides.signerProvider ?? createPrivySignerProvider(config.privy);
+  const hasConfiguredSigner =
+    overrides.signerProvider !== undefined ||
+    signerProvider.isConfigured('base') ||
+    signerProvider.isConfigured('tempo');
+  return buildRegistry({
+    ...config,
+    ...(hasConfiguredSigner ? { signerProvider } : {}),
+    tempoRpcUrl: config.tempoRpcUrl,
+    tempoClient: overrides.tempoClient
+  });
 }
 
 export function buildServer(deps: InvokeDeps): McpServer {
   const server = new McpServer({ name: '402index-router', version: '0.2.0' });
-  registerInvokeTool(server, deps);
+  registerMetaRouterTools(server, deps);
   return server;
 }
 
@@ -142,9 +203,26 @@ export function createRouterApp(
   shutdown: () => Promise<void>;
   routerDb: Database;
   spendCapStore: SpendCapStore;
+  billingLedger: BillingLedger;
+  stripePlans: StripePlansService;
   receiptStore: ReceiptStore | null;
 } {
+  assertStripeBootSafety(config);
+  assertX402TopupBootSafety(config);
+  const liveStripeKey = isLiveStripeKey(config.stripeSecretKey);
   const routerDb = openRouterDb(config.dataDir);
+  const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
+  const billingLedger =
+    overrides.billingLedger ??
+    createBillingLedger(routerDb, {
+      trialDailyCogsCapMicros: config.trialDailyCogsCapMicros
+    });
+  if (
+    overrides.billingLedger ||
+    routerDb.prepare("SELECT 1 FROM billing_reservations WHERE status = 'pending' LIMIT 1").get()
+  ) {
+    billingLedger.reapExpiredReservations(currentNowMs());
+  }
   const receiptStore: ReceiptStore | null = config.receiptsEnabled
     ? createReceiptStore(routerDb, { signingKey: config.receiptSigningKey })
     : null;
@@ -163,10 +241,24 @@ export function createRouterApp(
 
   const vendorRegistry = overrides.vendorRegistry ?? createDefaultZeroCogsRegistry();
 
+  const stripePlans = createStripePlansService(routerDb, {
+    config,
+    billingLedger,
+    spendCapStore,
+    stripeImpl: overrides.stripeBillingImpl,
+    nowMs: overrides.nowMs
+  });
+  const overageRetryScheduler =
+    config.stripeOverageRetryIntervalMs > 0
+      ? stripePlans.startOverageRetryScheduler(config.stripeOverageRetryIntervalMs)
+      : null;
+
   const deps: InvokeDeps = {
     config,
     routerDb,
     spendCapStore,
+    billingLedger,
+    stripePlans,
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
     ledger: createLedger(routerDb, { receiptStore }),
     credentials: createCredentials(routerDb),
@@ -184,6 +276,7 @@ export function createRouterApp(
     registry: registryFor(config, overrides),
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry,
+      vendorKeys: config.vendorKeys,
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs
@@ -191,21 +284,37 @@ export function createRouterApp(
     fetchImpl: overrides.fetchImpl ?? fetch,
     btcUsd: overrides.btcUsd ?? (() => btcUsdRate()),
     redeemTimeoutMs: overrides.redeemTimeoutMs,
+    failoverBudgetMs: overrides.failoverBudgetMs,
     nowMs: overrides.nowMs,
-    registration:
-      overrides.registration ??
-      (overrides.checkoutUrlFactory
-        ? {
-            checkoutUrlFor: overrides.checkoutUrlFactory,
-            completeIfRegistered: async () => false,
-            abandon: async () => {}
-          }
-        : overrides.registrationStripeImpl
-          ? createRegistration(routerDb, { stripeImpl: overrides.registrationStripeImpl })
-          : config.stripeSecretKey
-            ? createRegistration(routerDb, { stripeSecretKey: config.stripeSecretKey })
-            : undefined)
+    resolveDns: overrides.resolveDns,
+    registration: liveStripeKey
+      ? undefined
+      : (overrides.registration ??
+          (overrides.checkoutUrlFactory
+            ? {
+                checkoutUrlFor: overrides.checkoutUrlFactory,
+                completeIfRegistered: async () => false,
+                abandon: async () => {}
+              }
+            : overrides.registrationStripeImpl
+              ? createRegistration(routerDb, { stripeImpl: overrides.registrationStripeImpl })
+              : config.stripeSecretKey
+                ? createRegistration(routerDb, { stripeSecretKey: config.stripeSecretKey })
+                : undefined))
   };
+  const saasResellerRoute =
+    deps.routes.find((r) => r.name === 'saas-reseller') ??
+    createSaasResellerRoute({
+      registry: vendorRegistry,
+      vendorKeys: config.vendorKeys,
+      fetchImpl: overrides.fetchImpl,
+      resolveDns: overrides.resolveDns,
+      nowMs: overrides.nowMs
+    });
+  deps.vendorRegistry = vendorRegistry;
+  deps.saasResellerRoute = saasResellerRoute;
+  deps.receiptStore = receiptStore;
+  deps.mcpDiscoverTimeoutMs = overrides.mcpDiscoverTimeoutMs;
   const recovery =
     config.retryIntervalMinutes > 0
       ? startRecoverySchedule({
@@ -220,11 +329,20 @@ export function createRouterApp(
       : null;
   const handler = createMcpHandler(() => buildServer(deps), { legacy: config.legacyMode });
 
-  // Outer Express app mounts /internal/outcomes ahead of createMcpExpressApp's
-  // hostHeaderValidation middleware so Railway private-network pulls
-  // (Host: router.railway.internal:<port>) succeed when ROUTER_ALLOWED_HOSTS
-  // lists only the public hostname.
+  // Outer Express app mounts /webhooks/stripe (raw body) and /internal/* ahead of
+  // createMcpExpressApp's express.json() and hostHeaderValidation middleware.
   const app = express();
+
+  app.use(
+    createStripeWebhooksRouter({
+      db: routerDb,
+      config,
+      billingLedger,
+      spendCapStore,
+      stripePlans,
+      nowMs: overrides.nowMs
+    })
+  );
 
   app.get('/internal/outcomes', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -285,7 +403,6 @@ export function createRouterApp(
   });
 
   const backupSecretEnv = secretEnvFromConfig(config);
-  const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
 
   const requireInternalControlAuth = (req: Request, res: Response, next: NextFunction): void => {
     res.setHeader('Cache-Control', 'no-store');
@@ -490,9 +607,37 @@ export function createRouterApp(
         res.status(400).json({ ok: false, error: 'Exactly one of vk_id or token_hash is required' });
         return;
       }
+      let scopedPrincipal: string | null = null;
+      if (body.principal !== undefined && body.principal !== null) {
+        if (
+          typeof body.principal !== 'string' ||
+          body.principal.trim().length === 0 ||
+          body.principal.trim() !== body.principal ||
+          body.principal.length > 256
+        ) {
+          res.status(400).json({ ok: false, error: 'Invalid principal' });
+          return;
+        }
+        scopedPrincipal = body.principal;
+      }
       if (hasVk) {
         if (typeof body.vk_id !== 'string' || !VK_ID_RE.test(body.vk_id) || body.vk_id.startsWith('402r_')) {
           res.status(400).json({ ok: false, error: 'Invalid vk_id' });
+          return;
+        }
+        if (scopedPrincipal !== null) {
+          const revoked = revokeVerificationKeyForPrincipal(routerDb, body.vk_id, scopedPrincipal);
+          if (!revoked) {
+            res.status(404).json({
+              ok: false,
+              target: 'vk_id',
+              id: body.vk_id,
+              revoked: false,
+              error: 'Verification key not found for principal or already revoked'
+            });
+            return;
+          }
+          res.json({ ok: true, target: 'vk_id', id: body.vk_id, revoked: true });
           return;
         }
         const revoked = revokeVerificationKey(routerDb, body.vk_id);
@@ -504,6 +649,25 @@ export function createRouterApp(
         return;
       }
       const normalizedHash = body.token_hash.toLowerCase();
+      if (scopedPrincipal !== null) {
+        const resUpdate = routerDb
+          .prepare(
+            "UPDATE tokens SET revoked_at = datetime('now') WHERE token_hash = ? AND principal = ? AND revoked_at IS NULL"
+          )
+          .run(normalizedHash, scopedPrincipal);
+        if (resUpdate.changes === 0) {
+          res.status(404).json({
+            ok: false,
+            target: 'token_hash',
+            id: `${normalizedHash.slice(0, 8)}...`,
+            revoked: false,
+            error: 'Token not found for principal or already revoked'
+          });
+          return;
+        }
+        res.json({ ok: true, target: 'token_hash', id: `${normalizedHash.slice(0, 8)}...`, revoked: true });
+        return;
+      }
       const revoked = revokeTokenByHash(routerDb, normalizedHash);
       res.json({ ok: true, target: 'token_hash', id: `${normalizedHash.slice(0, 8)}...`, revoked });
     } catch (err) {
@@ -542,6 +706,410 @@ export function createRouterApp(
     }
   });
 
+  const trialFaucet = createTrialFaucet(routerDb, {
+    billingLedger,
+    stripeLiveBillingEnabled: config.stripeLiveBillingEnabled,
+    stripeSecretKey: config.stripeSecretKey,
+    stripeImpl: overrides.trialStripeImpl,
+    trialDailyCogsCapUsd: config.trialDailyCogsCapUsd,
+    nowMs: overrides.nowMs
+  });
+
+  const accountsService = createAccountsService(routerDb, {
+    encryptionKeyHex: config.stateKeyHex,
+    consolePublicUrl: config.consolePublicUrl,
+    billingLedger,
+    trialFaucet,
+    stripeLiveBillingEnabled: config.stripeLiveBillingEnabled,
+    nowMs: overrides.nowMs
+  });
+
+  const handleAccountsError = (res: Response, err: unknown): void => {
+    if (res.headersSent || res.writableEnded) return;
+    if (err instanceof AccountsError) {
+      if (err.retryAfterSec !== undefined) {
+        res.setHeader('Retry-After', String(err.retryAfterSec));
+      }
+      res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      return;
+    }
+    res.status(500).json({
+      ok: false,
+      error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv)
+    });
+  };
+
+  app.post('/internal/accounts/oauth/github', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.oauthGithubLogin({
+        github_id: body.github_id,
+        github_login: body.github_login,
+        email: body.email,
+        github_profile: body.github_profile
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/trial/claim', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, async (req: Request, res: Response) => {
+    try {
+      const accountId = assertValidAccountId(String(req.params.accountId));
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const result = await trialFaucet.claimTrial(accountId, {
+        method: body.method,
+        setup_intent_id: body.setup_intent_id
+      });
+      if (!result.ok) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code,
+          error: result.error
+        });
+        return;
+      }
+      const account = accountsService.getAccountById(accountId);
+      res.json({
+        ok: true,
+        granted: result.granted,
+        idempotent: result.idempotent,
+        grant: result.grant,
+        balance: result.balance,
+        ...(account ? { account } : {})
+      });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/waitlist', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const accountId = assertValidAccountId(String(req.params.accountId));
+      const result = accountsService.joinWaitlist(accountId);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  const handleStripeBillingError = (res: Response, err: unknown): void => {
+    if (res.headersSent || res.writableEnded) return;
+    if (err instanceof StripeBillingError) {
+      res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      return;
+    }
+    handleAccountsError(res, err);
+  };
+
+  app.post(
+    '/internal/accounts/:accountId/billing/checkout',
+    requireInternalControlAuth,
+    internalJsonParser,
+    internalJsonErrorHandler,
+    async (req: Request, res: Response) => {
+      try {
+        const accountId = assertValidAccountId(String(req.params.accountId));
+        const body =
+          req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+            ? (req.body as Record<string, unknown>)
+            : {};
+        const result = await stripePlans.createCheckoutSession({
+          accountId,
+          kind: body.kind,
+          itemId: body.item_id
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        handleStripeBillingError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/internal/accounts/:accountId/billing/portal',
+    requireInternalControlAuth,
+    internalJsonParser,
+    internalJsonErrorHandler,
+    async (req: Request, res: Response) => {
+      try {
+        const accountId = assertValidAccountId(String(req.params.accountId));
+        const result = await stripePlans.createPortalSession({ accountId });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        handleStripeBillingError(res, err);
+      }
+    }
+  );
+
+  app.get('/internal/accounts/:accountId', requireInternalControlAuth, async (req: Request, res: Response) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      let historyLimit = 50;
+      if (req.query.history_limit !== undefined) {
+        const raw = req.query.history_limit as string;
+        if (!/^\d+$/.test(raw)) {
+          res.status(400).json({ ok: false, error: 'Invalid history_limit parameter' });
+          return;
+        }
+        historyLimit = Math.min(200, Math.max(1, Number(raw)));
+      }
+      const accountId = String(req.params.accountId);
+      const data = accountsService.getAccountDashboard(accountId, historyLimit);
+      const billing = await stripePlans.getAccountBillingSummary(accountId);
+      res.json({ ok: true, ...data, billing });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.get('/internal/accounts/:accountId/keys', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      const keys = accountsService.listKeys(String(req.params.accountId));
+      res.json({ ok: true, keys });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/keys', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body))
+        ? (req.body as Record<string, unknown>)
+        : {};
+      const issued = accountsService.mintKey(String(req.params.accountId), {
+        max_usd_per_run: body.max_usd_per_run,
+        max_usd_daily: body.max_usd_daily,
+        expires_at: body.expires_at,
+        allowed_capabilities: body.allowed_capabilities,
+        allowed_tiers: body.allowed_tiers
+      });
+      res.json({ ok: true, ...issued });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/keys/attenuate', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.attenuateKey(String(req.params.accountId), {
+        token: body.token,
+        max_usd_per_run: body.max_usd_per_run,
+        max_usd_daily: body.max_usd_daily,
+        expires_at: body.expires_at,
+        allowed_capabilities: body.allowed_capabilities,
+        allowed_tiers: body.allowed_tiers
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/:accountId/keys/:vkId/revoke', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      const result = accountsService.revokeKey(String(req.params.accountId), String(req.params.vkId));
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.get('/internal/accounts/:accountId/history', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      let limit = 50;
+      if (req.query.limit !== undefined) {
+        const raw = req.query.limit as string;
+        if (!/^\d+$/.test(raw)) {
+          res.status(400).json({ ok: false, error: 'Invalid limit parameter' });
+          return;
+        }
+        limit = Math.min(200, Math.max(1, Number(raw)));
+      }
+      const history = accountsService.getAccountHistory(String(req.params.accountId), limit);
+      res.json({ ok: true, history });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/sessions', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.createSession(String(body.account_id ?? ''));
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/sessions/resolve', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.resolveSession(body.session_token);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/sessions/revoke', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const revoked = accountsService.revokeSession(body.session_token);
+      res.json({ ok: true, revoked });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/magic/start', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.createMagicLink(body.email);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/magic/consume', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.consumeMagicLink(body.token);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/start', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (_req: Request, res: Response) => {
+    try {
+      const result = accountsService.startDeviceAuth();
+      res.json(result);
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.get('/internal/auth/device/lookup', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      if (hasInvalidQueryParams(req)) {
+        res.status(400).json({ ok: false, error: 'Invalid query parameter' });
+        return;
+      }
+      const device = accountsService.lookupDeviceByUserCode(req.query.user_code);
+      if (!device) {
+        res.status(404).json({ ok: false, error: 'Device code not found' });
+        return;
+      }
+      res.json({ ok: true, device });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/approve', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.approveDeviceAuth({
+        user_code: body.user_code,
+        account_id: body.account_id,
+        max_usd_per_run: body.max_usd_per_run,
+        max_usd_daily: body.max_usd_daily,
+        expires_at: body.expires_at,
+        allowed_capabilities: body.allowed_capabilities,
+        allowed_tiers: body.allowed_tiers
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/deny', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.denyDeviceAuth({
+        user_code: body.user_code,
+        account_id: body.account_id
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/auth/device/poll', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'invalid_request', error_description: 'Request body must be a JSON object' });
+        return;
+      }
+      const outcome = accountsService.pollDeviceAuth(body.device_code);
+      if (!outcome.ok) {
+        res.status(400).json({
+          error: outcome.error,
+          error_description: outcome.error_description,
+          ...(outcome.interval !== undefined ? { interval: outcome.interval } : {})
+        });
+        return;
+      }
+      res.json(outcome);
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
   // The SDK's app-wide host validation is the DNS-rebinding/allow-list layer:
   // localhost-only by default (its own default), the ROUTER_ALLOWED_HOSTS
   // hostnames when configured. It covers /health and /setup as well as /mcp —
@@ -552,25 +1120,114 @@ export function createRouterApp(
     ...(config.allowedHosts.length > 0 ? { allowedHosts: config.allowedHosts } : {})
   });
   const nodeHandler = toNodeHandler(handler);
+  const mcpRateCfg: RestV1RateLimitConfig = {
+    maxRequests: overrides.mcpRateLimit?.maxRequests ?? 120,
+    windowMs: overrides.mcpRateLimit?.windowMs ?? 60_000,
+    maxBuckets: overrides.mcpRateLimit?.maxBuckets ?? 10_000
+  };
+  const createBoundedKeyLimiter = (cfg: RestV1RateLimitConfig) => {
+    const maxBuckets = cfg.maxBuckets ?? 10_000;
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } => {
+      let bucket = buckets.get(key);
+      if (!bucket || nowMs >= bucket.resetAt) {
+        if (!bucket && buckets.size >= maxBuckets) {
+          for (const [k, b] of buckets) {
+            if (nowMs >= b.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
+        }
+        bucket = { count: 1, resetAt: nowMs + cfg.windowMs };
+        buckets.set(key, bucket);
+        return { allowed: true };
+      }
+      if (bucket.count >= cfg.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+        return { allowed: false, retryAfterSec };
+      }
+      bucket.count += 1;
+      return { allowed: true };
+    };
+  };
+  const mcpIpLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const mcpKeyLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const mcpAccountLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const stmtGetMcpAccountFrozen = routerDb.prepare(
+    'SELECT frozen_at_ms FROM accounts WHERE account_id = ?'
+  );
+
   // express.json() has already drained the stream; hand the parsed body over explicitly.
   // With auth required, the bearer token names the principal (D3) and the
   // AsyncLocalStorage context carries it into the tool handler.
   mcpApp.all('/mcp', (req, res) => {
-    if (config.authMode === 'required') {
-      let auth = null;
+    res.setHeader('Cache-Control', 'no-store');
+    const origWriteHead = res.writeHead.bind(res);
+    res.writeHead = ((statusCode: number, ...rest: unknown[]) => {
+      const last = rest[rest.length - 1];
+      if (last && typeof last === 'object' && !Array.isArray(last)) {
+        const hdrs = { ...(last as Record<string, unknown>) };
+        for (const k of Object.keys(hdrs)) {
+          if (k.toLowerCase() === 'cache-control') delete hdrs[k];
+        }
+        hdrs['cache-control'] = 'no-store';
+        rest[rest.length - 1] = hdrs;
+      } else {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+      return (origWriteHead as (...args: unknown[]) => Response)(statusCode, ...rest);
+    }) as typeof res.writeHead;
+    const nowMs = currentNowMs();
+    const clientIp = extractProofClientIp(req);
+    const ipRl = mcpIpLimiter(clientIp, nowMs);
+    if (!ipRl.allowed) {
+      res.setHeader('Retry-After', String(ipRl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return;
+    }
+
+    let auth = null;
+    if (req.headers.authorization) {
       try {
         auth = resolveToken(routerDb, req.headers.authorization, {
-          ...(overrides.nowMs ? { nowMs: overrides.nowMs() } : {}),
+          ...(overrides.nowMs ? { nowMs } : {}),
           encryptionKeyHex: config.stateKeyHex
         });
       } catch {
         auth = null;
       }
-      if (!auth) {
-        res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
+    }
+    if (config.authMode === 'required' && !auth) {
+      res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
+      return;
+    }
+    if (auth) {
+      const accountRow = stmtGetMcpAccountFrozen.get(auth.principal) as
+        | { frozen_at_ms: number | null }
+        | undefined;
+      if (accountRow && accountRow.frozen_at_ms !== null) {
+        res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
         return;
       }
-      authContext.run(auth, () => nodeHandler(req, res, req.body));
+      const keyBucketId = auth.vkId ?? auth.tokenHash ?? auth.principal;
+      const keyRl = mcpKeyLimiter(keyBucketId, nowMs);
+      if (!keyRl.allowed) {
+        res.setHeader('Retry-After', String(keyRl.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return;
+      }
+      const acctRl = mcpAccountLimiter(auth.principal, nowMs);
+      if (!acctRl.allowed) {
+        res.setHeader('Retry-After', String(acctRl.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return;
+      }
+      const attribution = extractAttributionHeaders(req.headers);
+      attributionContext.run(attribution, () =>
+        authContext.run(auth!, () => nodeHandler(req, res, req.body))
+      );
       return;
     }
     nodeHandler(req, res, req.body);
@@ -804,37 +1461,201 @@ export function createRouterApp(
     }
   });
 
-  // The setup surface is the only human-interactive page (D2/D9) and it is
-  // deliberately unauthenticated — it is where tokens come from.
-  const setup: SetupSurface | null = overrides.setupStripeImpl
-    ? createSetup(routerDb, { stripeImpl: overrides.setupStripeImpl, publicUrl: config.publicUrl })
-    : config.stripeSecretKey
-      ? createSetup(routerDb, { stripeSecretKey: config.stripeSecretKey, publicUrl: config.publicUrl })
-      : null;
-  const reqBase = (req: Request) => `${req.protocol}://${req.get('host')}`;
-  const UNAVAILABLE = 'setup unavailable: STRIPE_SECRET_KEY is not configured';
-  mcpApp.get('/setup', (req, res) => {
-    if (!setup) return void res.status(503).send(UNAVAILABLE);
-    res.type('html').send(setup.page(reqBase(req)));
+  const createFixedWindowRateLimiter = (opts: { maxRequests: number; windowMs: number; maxBuckets?: number }) => {
+    const maxBuckets = opts.maxBuckets ?? 10_000;
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (req: Request, res: Response): boolean => {
+      const now = currentNowMs();
+      const clientIp = extractProofClientIp(req);
+      let bucket = buckets.get(clientIp);
+      if (!bucket || now >= bucket.resetAt) {
+        if (!bucket && buckets.size >= maxBuckets) {
+          for (const [k, b] of buckets) {
+            if (now >= b.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
+        }
+        bucket = { count: 1, resetAt: now + opts.windowMs };
+        buckets.set(clientIp, bucket);
+        return true;
+      }
+      if (bucket.count >= opts.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(429).json({ ok: false, error: 'Too many requests' });
+        return false;
+      }
+      bucket.count += 1;
+      return true;
+    };
+  };
+
+  const checkDeviceStartRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.deviceStartRateLimit?.maxRequests ?? 20,
+    windowMs: overrides.deviceStartRateLimit?.windowMs ?? 15 * 60_000,
+    maxBuckets: overrides.deviceStartRateLimit?.maxBuckets ?? 10_000
   });
-  mcpApp.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
-    if (!setup) return void res.status(503).send(UNAVAILABLE);
+  const checkDevicePollRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.devicePollRateLimit?.maxRequests ?? 120,
+    windowMs: overrides.devicePollRateLimit?.windowMs ?? 15 * 60_000,
+    maxBuckets: overrides.devicePollRateLimit?.maxBuckets ?? 10_000
+  });
+  const checkSetupSessionRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.setupSessionRateLimit?.maxRequests ?? 5,
+    windowMs: overrides.setupSessionRateLimit?.windowMs ?? 60 * 60_000,
+    maxBuckets: overrides.setupSessionRateLimit?.maxBuckets ?? 10_000
+  });
+
+  mcpApp.post('/v1/auth/device/start', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkDeviceStartRateLimit(req, res)) return;
     try {
-      const { url } = await setup.createSession((req.body ?? {}) as Record<string, unknown>, reqBase(req));
-      res.redirect(303, url);
+      res.json(accountsService.startDeviceAuth());
     } catch (err) {
-      res.status(502).send(`setup failed: ${(err as Error).message}`);
+      handleAccountsError(res, err);
     }
   });
-  mcpApp.get('/setup/complete', async (req, res) => {
-    if (!setup) return void res.status(503).send(UNAVAILABLE);
-    const sessionId = String(req.query.session_id ?? '');
-    if (!sessionId) return res.status(400).send('missing session_id');
+
+  mcpApp.post('/v1/auth/device/poll', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkDevicePollRateLimit(req, res)) return;
     try {
-      res.type('html').send(await setup.complete(sessionId, reqBase(req)));
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'invalid_request', error_description: 'Request body must be a JSON object' });
+        return;
+      }
+      const outcome = accountsService.pollDeviceAuth(body.device_code);
+      if (!outcome.ok) {
+        res.status(400).json({
+          error: outcome.error,
+          error_description: outcome.error_description,
+          ...(outcome.interval !== undefined ? { interval: outcome.interval } : {})
+        });
+        return;
+      }
+      res.json(outcome);
     } catch (err) {
-      res.status(502).send(`setup failed: ${(err as Error).message}`);
+      handleAccountsError(res, err);
     }
+  });
+
+  mcpApp.use(
+    createX402TopupRouter({
+      db: routerDb,
+      config,
+      billingLedger,
+      spendCapStore,
+      stripePlans,
+      accountsService,
+      facilitator: overrides.x402Facilitator,
+      fetchImpl: overrides.fetchImpl,
+      resolveDns: overrides.resolveDns,
+      rateLimit: overrides.x402TopupRateLimit,
+      nowMs: overrides.nowMs
+    })
+  );
+
+  mcpApp.use(
+    createRestV1Router({
+      db: routerDb,
+      config,
+      invokeDeps: deps,
+      billingLedger,
+      spendCapStore,
+      receiptStore,
+      vendorRegistry,
+      saasResellerRoute,
+      rateLimit: overrides.restV1RateLimit,
+      nowMs: overrides.nowMs
+    })
+  );
+
+  // The legacy unauthenticated /setup surface MUST NOT be bound when a live
+  // Stripe key is configured.
+  if (!liveStripeKey) {
+    const setup: SetupSurface | null = overrides.setupStripeImpl
+      ? createSetup(routerDb, { stripeImpl: overrides.setupStripeImpl, publicUrl: config.publicUrl })
+      : config.stripeSecretKey
+        ? createSetup(routerDb, { stripeSecretKey: config.stripeSecretKey, publicUrl: config.publicUrl })
+        : null;
+    const reqBase = (req: Request) => `${req.protocol}://${req.get('host')}`;
+    const UNAVAILABLE = 'setup unavailable: STRIPE_SECRET_KEY is not configured';
+    mcpApp.get('/setup', (req, res) => {
+      if (!setup) return void res.status(503).send(UNAVAILABLE);
+      res.type('html').send(setup.page(reqBase(req)));
+    });
+    mcpApp.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
+      if (!checkSetupSessionRateLimit(req, res)) return;
+      if (!setup) return void res.status(503).send(UNAVAILABLE);
+      try {
+        const { url } = await setup.createSession((req.body ?? {}) as Record<string, unknown>, reqBase(req));
+        res.redirect(303, url);
+      } catch (err) {
+        res.status(502).send(`setup failed: ${(err as Error).message}`);
+      }
+    });
+    mcpApp.get('/setup/complete', async (req, res) => {
+      if (!setup) return void res.status(503).send(UNAVAILABLE);
+      const sessionId = String(req.query.session_id ?? '');
+      if (!sessionId) return res.status(400).send('missing session_id');
+      try {
+        res.type('html').send(await setup.complete(sessionId, reqBase(req)));
+      } catch (err) {
+        res.status(502).send(`setup failed: ${(err as Error).message}`);
+      }
+    });
+  }
+
+  // 4-argument JSON error handler on mcpApp: converts body-parse errors to 400/413 JSON
+  mcpApp.use((err: unknown, _req: Request, res: Response, next: NextFunction): void => {
+    if (!err) {
+      next();
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const e = err as { type?: string; status?: number; message?: string };
+    if (e?.type === 'entity.too.large' || e?.status === 413) {
+      res.status(413).json({ ok: false, error: 'Request body too large' });
+      return;
+    }
+    if (err instanceof SyntaxError || e?.type === 'entity.parse.failed' || e?.status === 400) {
+      res.status(400).json({ ok: false, error: 'Invalid JSON body' });
+      return;
+    }
+    const msg = sanitizeBackupText(e?.message || String(err), backupSecretEnv);
+    res.status(500).json({ ok: false, error: msg });
+  });
+
+  // Narrow pre-mcpApp bridge for authenticated 402index -> router private mesh hops on /v1/* & /mcp.
+  // Always strips x-402-internal-proxy-secret; ONLY rewrites Host to allowedHosts[0] when all
+  // three checks pass (configured secret + private/loopback peer IP + constant-time match).
+  app.use((req: Request, _res: Response, next: NextFunction): void => {
+    const rawProxySecret = req.headers['x-402-internal-proxy-secret'];
+    delete req.headers['x-402-internal-proxy-secret'];
+
+    const isProxiedSurface =
+      req.path === '/v1' ||
+      req.path.startsWith('/v1/') ||
+      req.path === '/mcp' ||
+      req.path.startsWith('/mcp/');
+
+    if (
+      isProxiedSurface &&
+      config.allowedHosts.length > 0 &&
+      config.internalSecret.trim().length > 0 &&
+      isPrivateOrLoopbackIp(req.socket?.remoteAddress) &&
+      typeof rawProxySecret === 'string' &&
+      rawProxySecret.trim().length > 0 &&
+      constantTimeSecretEqual(rawProxySecret.trim(), config.internalSecret.trim())
+    ) {
+      req.headers.host = config.allowedHosts[0];
+    }
+    next();
   });
 
   app.use(mcpApp);
@@ -842,10 +1663,13 @@ export function createRouterApp(
     app,
     routerDb,
     spendCapStore,
+    billingLedger,
+    stripePlans,
     receiptStore,
     shutdown: async () => {
       backup.stop();
       recovery?.stop();
+      await overageRetryScheduler?.stop();
       await handler.close();
       await spendCapStore.close();
       if (routerDb.open) routerDb.close();

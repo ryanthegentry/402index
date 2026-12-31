@@ -1,0 +1,25 @@
+{
+  "name": "402index",
+  "owner": {
+    "name": "402 Index",
+    "url": "https://402index.io"
+  },
+  "metadata": {
+    "description": "402 Index agent skill and zero-wallet onboarding for paid APIs across L402, x402, MPP, and canonical failover routes.",
+    "version": "2.0.0"
+  },
+  "plugins": [
+    {
+      "name": "402index",
+      "description": "Discover, quote, route, and invoke paid APIs via 402index.io with zero wallet setup and offline-verifiable Ed25519 Merkle delivery receipts.",
+      "version": "2.0.0",
+      "source": "./",
+      "skills": [
+        "./skills/402index"
+      ],
+      "homepage": "https://402index.io",
+      "repository": "https://github.com/ryanthegentry/402index",
+      "license": "MIT"
+    }
+  ]
+}

@@ -292,6 +292,7 @@ describe('OpenAPI runtime schema parity', () => {
     assert.ok(body.candidates.length >= 1, 'Expected at least 1 discovery candidate')
     const itemSchema = spec.components.schemas.DiscoveryCandidate
     assert.ok(itemSchema, 'OpenAPI spec must declare DiscoveryCandidate schema')
+    assert.deepEqual(itemSchema.properties.input_schema, { type: ['object', 'null'] })
     assert.deepEqual(
       sortedKeys(body.candidates[0]),
       sortedKeys(itemSchema.properties),
@@ -473,6 +474,162 @@ describe('OpenAPI runtime schema parity', () => {
     for (const svc of falseBody.services) {
       assert.equal(svc.l402_compliant, 0)
       assert.ok(['v0_text', 'json', 'unknown'].includes(svc.l402_format))
+    }
+  })
+
+  it('proxied /v1/* endpoints match OpenAPI 3.1 response schemas against real createRouterApp (#535)', async (t) => {
+    const { existsSync, mkdtempSync, rmSync } = await import('node:fs')
+    const { dirname, join } = await import('node:path')
+    const { tmpdir } = await import('node:os')
+    const { fileURLToPath, pathToFileURL } = await import('node:url')
+    const testDir = dirname(fileURLToPath(import.meta.url))
+    const routerDistIndex = join(testDir, '..', 'router', 'dist', 'index.js')
+    if (!existsSync(routerDistIndex)) {
+      t.skip('router/dist not built in this CI job (covered unconditionally in router/test/ws5-rest-v1.test.js)')
+      return
+    }
+
+    const { createRouterApp } = await import(pathToFileURL(routerDistIndex).href)
+    const { loadConfig } = await import(pathToFileURL(join(testDir, '..', 'router', 'dist', 'config.js')).href)
+    const { issueVerificationKey } = await import(pathToFileURL(join(testDir, '..', 'router', 'dist', 'auth.js')).href)
+    const dataDir = mkdtempSync(join(tmpdir(), 'openapi-v1-parity-'))
+    const meshSecret = 'test-openapi-parity-mesh-secret'
+
+    const mockFetch = async (url) => {
+      const u = String(url)
+      if (u.includes('mempool.space/api/v1/fees/recommended')) {
+        return new Response(JSON.stringify({ fastestFee: 12, halfHourFee: 10, hourFee: 8, economyFee: 5, minimumFee: 2 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (u.includes('api.hyperliquid.xyz/info')) {
+        return new Response(JSON.stringify({ BTC: '95000.5' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ candidates: [], routes: [], services: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+
+    const cfg = loadConfig({
+      ROUTER_STATE_KEY: 'cd'.repeat(32),
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+      ROUTER_INTERNAL_SECRET: meshSecret,
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      SETTLEMENT_ADAPTER: 'mock',
+    })
+    const router = createRouterApp(cfg, {
+      fetchImpl: mockFetch,
+      btcUsd: async () => 100_000,
+      resolveDns: async () => [{ address: '93.184.216.34', family: 4 }],
+    })
+    const routerSrv = await new Promise(resolve => {
+      const s = router.app.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const routerPort = routerSrv.address().port
+    const prevUrl = process.env.ROUTER_INTERNAL_URL
+    const prevSecret = process.env.ROUTER_INTERNAL_SECRET
+
+    try {
+      const accountId = 'acct_' + '22'.repeat(16)
+      const now = Date.now()
+      router.routerDb.prepare(
+        'INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
+      ).run(accountId, 'parity@example.com', now, now)
+      router.billingLedger.creditAccount({
+        accountId,
+        kind: 'credit_pack',
+        bucket: 'paid',
+        amountMicros: 5_000_000,
+        refId: 'parity-seed-1',
+        nowMs: now,
+      })
+      const { token } = issueVerificationKey(router.routerDb, accountId, { encryptionKeyHex: cfg.stateKeyHex })
+
+      process.env.ROUTER_INTERNAL_URL = `http://127.0.0.1:${routerPort}`
+      process.env.ROUTER_INTERNAL_SECRET = meshSecret
+
+      const authHeaders = {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      }
+
+      // 1. GET /v1/account/balance
+      const balRes = await fetch(`${API}/v1/account/balance`, { headers: { Authorization: `Bearer ${token}` } })
+      assert.equal(balRes.status, 200)
+      const balBody = await balRes.json()
+      const balSchema = spec.paths['/v1/account/balance'].get.responses['200'].content['application/json'].schema
+      assert.deepEqual(sortedKeys(balBody), sortedKeys(balSchema.properties))
+      assert.deepEqual(sortedKeys(balBody.balance), sortedKeys(balSchema.properties.balance.properties))
+      assert.deepEqual(sortedKeys(balBody.key), sortedKeys(balSchema.properties.key.properties))
+
+      // 2. GET /v1/discover
+      const discRes = await fetch(`${API}/v1/discover?limit=5`, { headers: { Authorization: `Bearer ${token}` } })
+      assert.equal(discRes.status, 200)
+      const discBody = await discRes.json()
+      const discSchema = spec.paths['/v1/discover'].get.responses['200'].content['application/json'].schema
+      assert.deepEqual(sortedKeys(discBody), sortedKeys(discSchema.properties))
+
+      // 3. POST /v1/quote
+      const quoteRes = await fetch(`${API}/v1/quote`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ capability: 'crypto-market', params: { symbol: 'BTC', metric: 'price' } }),
+      })
+      assert.equal(quoteRes.status, 200)
+      const quoteBody = await quoteRes.json()
+      const quoteSchema = spec.paths['/v1/quote'].post.responses['200'].content['application/json'].schema
+      assert.deepEqual(sortedKeys(quoteBody), sortedKeys(quoteSchema.properties))
+
+      // 4. POST /v1/route/crypto-market
+      const routeRes = await fetch(`${API}/v1/route/crypto-market`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ symbol: 'BTC', metric: 'price' }),
+      })
+      assert.equal(routeRes.status, 200)
+      const routeBody = await routeRes.json()
+      const routeSchema = spec.paths['/v1/route/crypto-market'].post.responses['200'].content['application/json'].schema
+      assert.deepEqual(sortedKeys(routeBody), sortedKeys(routeSchema.properties))
+      assert.deepEqual(
+        sortedKeys(routeBody.data),
+        sortedKeys(spec.components.schemas.CryptoMarketData.properties),
+      )
+
+      // 5. POST /v1/invoke
+      const invRes = await fetch(`${API}/v1/invoke`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ capability: 'mempool-fees', params: {} }),
+      })
+      assert.equal(invRes.status, 200)
+      const invBody = await invRes.json()
+      const invSchema = spec.paths['/v1/invoke'].post.responses['200'].content['application/json'].schema
+      assert.deepEqual(sortedKeys(invBody), sortedKeys(invSchema.properties))
+
+      // 6. GET /v1/receipts/{seq}/proof
+      assert.ok(routeBody.receipt?.receipt_seq >= 1)
+      const proofRes = await fetch(`${API}/v1/receipts/${routeBody.receipt.receipt_seq}/proof`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      assert.equal(proofRes.status, 200)
+      const proofBody = await proofRes.json()
+      const proofSchema = spec.paths['/v1/receipts/{seq}/proof'].get.responses['200'].content['application/json'].schema
+      assert.deepEqual(sortedKeys(proofBody), sortedKeys(proofSchema.properties))
+    } finally {
+      if (prevUrl === undefined) delete process.env.ROUTER_INTERNAL_URL
+      else process.env.ROUTER_INTERNAL_URL = prevUrl
+      if (prevSecret === undefined) delete process.env.ROUTER_INTERNAL_SECRET
+      else process.env.ROUTER_INTERNAL_SECRET = prevSecret
+      await new Promise(r => routerSrv.close(r))
+      await router.shutdown()
+      rmSync(dataDir, { recursive: true, force: true })
     }
   })
 })

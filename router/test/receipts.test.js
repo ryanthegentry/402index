@@ -22,6 +22,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const fx402 = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'l402space-402.json'), 'utf8'));
 
 const STATE_KEY = 'ab'.repeat(32);
+const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
 
 const MIN_ENV = {
   ROUTER_STATE_KEY: STATE_KEY,
@@ -671,7 +672,7 @@ describe('5. Credential recovery appends second immutable receipt & scrubs PII',
       db,
       ledger,
       creds,
-      routes: buildRoutes(['direct-l402']),
+      routes: buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS }),
       fetchImpl: async () => new Response('recovered ok', { status: 200 }),
       timeoutMs: 5000
     });
@@ -799,6 +800,7 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     const { app, shutdown, routerDb } = createRouterApp(config, {
       billing: fakeBilling(),
       fetchImpl: dynamicFetch,
+      resolveDns: PUBLIC_DNS,
       adapter: realAdapter,
       btcUsd: async () => 50000
     });

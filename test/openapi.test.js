@@ -545,3 +545,51 @@ describe('OpenAPI, api-docs, and verify page parity for POST /api/v1/services/bu
     assert.ok(!vSection.includes('[101, 102, 103]'), 'verify page bulk-delete must not use integer ID example')
   })
 })
+
+// ─── Issue #535: WS5-1 REST Execution Gateway /v1/* OpenAPI 3.1 parity ──────
+
+describe('OpenAPI spec — WS5-1 /v1/* execution gateway routes (#535)', async () => {
+  const { openapiSpec } = await import('../src/openapi.js')
+
+  const expectedPaths = [
+    ['/v1/invoke', 'post'],
+    ['/v1/route/web-search', 'post'],
+    ['/v1/route/web-scrape', 'post'],
+    ['/v1/route/company-filings', 'post'],
+    ['/v1/route/compliance-check', 'post'],
+    ['/v1/route/crypto-market', 'post'],
+    ['/v1/discover', 'get'],
+    ['/v1/quote', 'post'],
+    ['/v1/account/balance', 'get'],
+    ['/v1/receipts/{seq}/proof', 'get'],
+  ]
+
+  it('documents all 10 /v1/* execution gateway paths with bearerAuth security', () => {
+    assert.ok(openapiSpec.components?.securitySchemes?.bearerAuth)
+    for (const [pathKey, method] of expectedPaths) {
+      const op = openapiSpec.paths[pathKey]?.[method]
+      assert.ok(op, `Missing OpenAPI operation ${method.toUpperCase()} ${pathKey}`)
+      assert.deepEqual(op.security, [{ bearerAuth: [] }], `${method.toUpperCase()} ${pathKey} must require bearerAuth`)
+      assert.ok(op.responses['200'], `${pathKey} must document 200`)
+      assert.ok(op.responses['401'], `${pathKey} must document 401`)
+      assert.ok(op.responses['403'], `${pathKey} must document 403`)
+      assert.ok(op.responses['429'], `${pathKey} must document 429`)
+    }
+  })
+
+  it('documents optional attribution and Idempotency-Key headers on execution routes', () => {
+    for (const pathKey of ['/v1/invoke', '/v1/route/web-search', '/v1/route/company-filings']) {
+      const params = openapiSpec.paths[pathKey].post.parameters || []
+      const names = params.map(p => p.name)
+      assert.ok(names.includes('Idempotency-Key'), `${pathKey} must document Idempotency-Key header`)
+      assert.ok(names.includes('X-402-Referer'), `${pathKey} must document X-402-Referer header`)
+      assert.ok(names.includes('X-402-Title'), `${pathKey} must document X-402-Title header`)
+    }
+  })
+
+  it('does not falsely claim UK Companies House or $0-COGS Financial Datasets', () => {
+    const raw = JSON.stringify(openapiSpec)
+    assert.equal(/UK Companies House/i.test(raw), false, 'OpenAPI must not claim UK Companies House')
+    assert.equal(/Financial Datasets/i.test(raw), false, 'OpenAPI must not claim Financial Datasets')
+  })
+})

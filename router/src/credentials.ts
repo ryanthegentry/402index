@@ -1,6 +1,8 @@
 import type { Database } from 'better-sqlite3';
 import type { Route } from './routes/index.js';
 import type { Ledger } from './ledger.js';
+import { clearDegradedCandidate } from './db.js';
+import { readAndValidateResponse } from './response-validator.js';
 
 // A paid L402 credential is a bearer asset, not a receipt. We bought it with
 // real sats; it stays valid after a failed delivery and can be redeemed
@@ -15,6 +17,7 @@ export interface CredentialRecord {
   redeemUrl: string;
   httpMethod: string;
   body: string | null;
+  headers?: Record<string, string> | null;
   credential: string;
   proof: string;
   settledSats: number;
@@ -23,11 +26,13 @@ export interface CredentialRecord {
 export interface StoredCredential extends Record<string, unknown> {
   id: number;
   ledger_id: number | null;
+  service_id: string | null;
   upstream: string;
   route: string;
   redeem_url: string;
   http_method: string;
   body: string | null;
+  headers_json: string | null;
   credential: string;
   proof: string;
   settled_sats: number;
@@ -36,21 +41,50 @@ export interface StoredCredential extends Record<string, unknown> {
   last_error: string | null;
 }
 
+function parseStoredHeaders(raw: string | null | undefined): Record<string, string> | null {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'string') out[k] = v;
+      }
+      return Object.keys(out).length > 0 ? out : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function createCredentials(db: Database) {
   const insert = db.prepare(`
     INSERT INTO paid_credentials
-      (ledger_id, service_id, upstream, route, redeem_url, http_method, body,
+      (ledger_id, service_id, upstream, route, redeem_url, http_method, body, headers_json,
        credential, proof, settled_sats, redeemed, attempts, paid_at)
     VALUES
-      (@ledgerId, @serviceId, @upstream, @route, @redeemUrl, @httpMethod, @body,
+      (@ledgerId, @serviceId, @upstream, @route, @redeemUrl, @httpMethod, @body, @headersJson,
        @credential, @proof, @settledSats, 0, 0, datetime('now'))
   `);
   return {
     record(rec: CredentialRecord): number {
-      return Number(insert.run(rec as unknown as Record<string, unknown>).lastInsertRowid);
+      const headersJson =
+        rec.headers && Object.keys(rec.headers).length > 0 ? JSON.stringify(rec.headers) : null;
+      return Number(
+        insert.run({
+          ...rec,
+          headersJson
+        } as unknown as Record<string, unknown>).lastInsertRowid
+      );
     },
     markRedeemed(id: number): void {
       db.prepare("UPDATE paid_credentials SET redeemed = 1, redeemed_at = datetime('now') WHERE id = ?").run(id);
+    },
+    markSuperseded(id: number, reason = 'superseded_by_failover'): void {
+      db.prepare(
+        "UPDATE paid_credentials SET ledger_id = NULL, last_error = ?, last_attempt_at = datetime('now') WHERE id = ?"
+      ).run(reason, id);
     },
     recordAttempt(id: number, error: string): void {
       db.prepare(
@@ -72,7 +106,7 @@ export type Credentials = ReturnType<typeof createCredentials>;
 
 // Re-attempts every credential we paid for but never redeemed. A recovery
 // repairs the ledger row too: the job did deliver, so the absorbed loss goes
-// back to zero.
+// back to zero, and any active degradation on (service_id, route) is cleared.
 export async function retryUnredeemed(deps: {
   db: Database;
   ledger: Ledger;
@@ -93,13 +127,31 @@ export async function retryUnredeemed(deps: {
     let delivered = false;
     let detail = '';
     try {
+      const headers = parseStoredHeaders(row.headers_json);
       const res = await route.redeem(
-        { redeem_url: row.redeem_url, http_method: row.http_method, body: row.body, credential: row.credential },
+        {
+          redeem_url: row.redeem_url,
+          http_method: row.http_method,
+          body: row.body,
+          credential: row.credential,
+          headers
+        },
         { proof: row.proof },
         { timeoutMs: deps.timeoutMs, fetchImpl: deps.fetchImpl }
       );
-      delivered = res.ok;
-      detail = delivered ? (await res.text()).slice(0, 200) : `upstream returned ${res.status}`;
+      if (!res.ok) {
+        delivered = false;
+        detail = `upstream returned ${res.status}`;
+      } else {
+        const validated = await readAndValidateResponse(res);
+        if (validated.ok) {
+          delivered = true;
+          detail = validated.text.slice(0, 200);
+        } else {
+          delivered = false;
+          detail = validated.code;
+        }
+      }
     } catch (err) {
       detail = `upstream unreachable: ${(err as Error).message}`;
     }
@@ -108,6 +160,9 @@ export async function retryUnredeemed(deps: {
       deps.creds.markRedeemed(row.id);
       if (row.ledger_id !== null) {
         deps.ledger.recordDelivery(row.ledger_id, { delivered: true, failureReason: undefined });
+      }
+      if (row.service_id) {
+        clearDegradedCandidate(deps.db, row.service_id, row.route);
       }
     } else {
       deps.creds.recordAttempt(row.id, detail);

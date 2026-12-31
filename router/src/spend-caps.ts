@@ -150,6 +150,12 @@ export interface SpendSummaryResult {
   active_kill_switches: KillSwitchRecord[];
 }
 
+export interface PrincipalUsageMicros {
+  committedMicros: number;
+  pendingMicros: number;
+  totalMicros: number;
+}
+
 export interface SpendCapStore {
   readonly backend: 'sqlite' | 'redis';
   preflight(params: PreflightParams): Promise<void>;
@@ -161,6 +167,7 @@ export interface SpendCapStore {
   isKilled(params: { principal: string; vkId?: string | null }): Promise<KillSwitchCheckResult>;
   setKillSwitch(params: SetKillSwitchParams): Promise<KillSwitchRecord>;
   listKillSwitches(params?: { includeInactive?: boolean }): Promise<KillSwitchRecord[]>;
+  getPrincipalUsageMicros(principal: string, nowMs?: number): Promise<PrincipalUsageMicros>;
   getSpendSummary(params?: SpendSummaryParams): Promise<SpendSummaryResult>;
   close(): Promise<void>;
 }
@@ -765,6 +772,17 @@ export class SqliteSpendCapStore implements SpendCapStore {
       actor: r.actor ?? null,
       updated_at_ms: r.updated_at_ms
     }));
+  }
+
+  async getPrincipalUsageMicros(principal: string, nowMs?: number): Promise<PrincipalUsageMicros> {
+    const p = normalizePrincipal(principal);
+    const resolvedNow = resolveNowMs(nowMs);
+    const sums = this.sumPrincipalSync(p, resolvedNow);
+    return {
+      committedMicros: sums.committed,
+      pendingMicros: sums.pending,
+      totalMicros: sums.committed + sums.pending
+    };
   }
 
   async getSpendSummary(params: SpendSummaryParams = {}): Promise<SpendSummaryResult> {
@@ -1775,6 +1793,27 @@ export class RedisSpendCapStore implements SpendCapStore {
       pending: Number(res?.[1] ?? 0),
       refundsCount: Number(res?.[2] ?? 0),
       refundsMicros: Number(res?.[3] ?? 0)
+    };
+  }
+
+  async getPrincipalUsageMicros(principal: string, nowMs?: number): Promise<PrincipalUsageMicros> {
+    const p = normalizePrincipal(principal);
+    const resolvedNow = resolveNowMs(nowMs);
+    const raw = await this.readScopeStats(
+      [
+        pPendingKeyFor(p),
+        pPendingAmtKeyFor(p),
+        pCommittedKeyFor(p),
+        pCommittedAmtKeyFor(p),
+        pRefundsKeyFor(p),
+        pRefundAmtKeyFor(p)
+      ],
+      resolvedNow
+    );
+    return {
+      committedMicros: raw.committed,
+      pendingMicros: raw.pending,
+      totalMicros: raw.committed + raw.pending
     };
   }
 

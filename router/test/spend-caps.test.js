@@ -217,9 +217,11 @@ async function startSpendCapRouter(t, extraEnv = {}, overrides = {}) {
   });
   const billing = overrides.billing ?? fakeBilling();
   const fetchImpl = overrides.fetchImpl ?? makeV2Fetch();
+  const resolveDns = overrides.resolveDns ?? (async () => [{ address: '93.184.216.34', family: 4 }]);
   const created = createRouterApp(config, {
     billing,
     fetchImpl,
+    resolveDns,
     adapter: overrides.adapter ?? realFundsMockAdapter,
     btcUsd: overrides.btcUsd ?? (async () => 50000),
     checkoutUrlFactory: overrides.checkoutUrlFactory,
