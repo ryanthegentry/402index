@@ -363,7 +363,7 @@ export function createRouterProxy(options = {}) {
 
     // Stream request body with strict 1 MiB cap and backpressure
     let receivedBytes = 0
-    if (req.method === 'GET' || req.method === 'HEAD') {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
       proxyReq.end()
       return
     }

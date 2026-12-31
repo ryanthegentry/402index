@@ -1,6 +1,10 @@
 import { join } from 'node:path';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
-import { createMcpExpressApp } from '@modelcontextprotocol/express';
+import {
+  hostHeaderValidation,
+  localhostHostValidation,
+  localhostOriginValidation
+} from '@modelcontextprotocol/express';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import type { Database } from 'better-sqlite3';
@@ -105,7 +109,6 @@ export interface RouterOverrides {
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
-  receiptsRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   setupSessionRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
@@ -1110,49 +1113,165 @@ export function createRouterApp(
     }
   });
 
-  // The SDK's app-wide host validation is the DNS-rebinding/allow-list layer:
-  // localhost-only by default (its own default), the ROUTER_ALLOWED_HOSTS
-  // hostnames when configured. It covers /health and /setup as well as /mcp —
-  // which is also why the Railway healthchecker cannot probe this app unless
-  // its Host header is on the list (DEPLOY.md).
-  const mcpApp = createMcpExpressApp({
-    host: config.bindHost,
-    ...(config.allowedHosts.length > 0 ? { allowedHosts: config.allowedHosts } : {})
+  // App-wide host validation is the DNS-rebinding/allow-list layer:
+  // localhost-only by default, or the ROUTER_ALLOWED_HOSTS hostnames when
+  // configured. It covers /health and /setup as well as /mcp. Localhost Origin
+  // validation applies only to non-CORS surfaces so /mcp, /v1/*, and
+  // /.well-known/* can serve explicit CORS preflights and headers cleanly.
+  const mcpApp = express();
+  mcpApp.use(express.json());
+  const isLoopbackBind = ['127.0.0.1', 'localhost', '::1'].includes(config.bindHost);
+  if (config.allowedHosts.length > 0) {
+    mcpApp.use(hostHeaderValidation(config.allowedHosts));
+  } else if (isLoopbackBind) {
+    mcpApp.use(localhostHostValidation());
+  }
+  if (isLoopbackBind) {
+    const localOriginGuard = localhostOriginValidation();
+    mcpApp.use((req: Request, res: Response, next: NextFunction): void => {
+      const p = req.path;
+      if (
+        p === '/mcp' ||
+        p.startsWith('/mcp/') ||
+        p === '/v1' ||
+        p.startsWith('/v1/') ||
+        p === '/.well-known' ||
+        p.startsWith('/.well-known/')
+      ) {
+        next();
+        return;
+      }
+      localOriginGuard(req, res, next);
+    });
+  }
+  const consoleOrigin = new URL(config.consolePublicUrl).origin;
+  const mcpWwwAuthenticate = `Bearer resource_metadata="${consoleOrigin}/.well-known/oauth-protected-resource"`;
+
+  const applyApiCorsHeaders = (req: Request, res: Response): void => {
+    if (config.corsAllowedOrigins.length === 0) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else {
+      res.vary('Origin');
+      const origin = req.headers.origin;
+      if (
+        typeof origin === 'string' &&
+        origin !== 'null' &&
+        config.corsAllowedOrigins.includes(origin)
+      ) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+      }
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id, MCP-Method, MCP-Name, Last-Event-ID, Idempotency-Key, PAYMENT-SIGNATURE, X-PAYMENT, X-402-Referer, X-402-Title'
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'MCP-Session-Id, MCP-Protocol-Version, WWW-Authenticate, Retry-After, PAYMENT-REQUIRED, PAYMENT-RESPONSE, Idempotency-Replayed'
+    );
+  };
+
+  const apiCorsMiddleware = (req: Request, res: Response, next: NextFunction): void => {
+    applyApiCorsHeaders(req, res);
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Max-Age', '86400');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(204).end();
+      return;
+    }
+    next();
+  };
+
+  // Express 5-safe prefix CORS middleware ahead of /mcp, /v1/auth/device/*, x402TopupRouter, and restV1Router
+  mcpApp.use('/mcp', apiCorsMiddleware);
+  mcpApp.use('/v1', apiCorsMiddleware);
+
+  // Express 5-safe RFC 9728 /.well-known metadata + compact JSON 404 sub-router
+  const wellKnownRouter = express.Router();
+  const prmMetadata = {
+    resource: `${consoleOrigin}/mcp`,
+    bearer_methods_supported: ['header'],
+    resource_documentation: `${consoleOrigin}/api-docs`,
+    scopes_supported: ['discover', 'invoke', 'account:read', 'receipts:read']
+  };
+  wellKnownRouter.use((_req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    next();
   });
+  for (const metaPath of ['/oauth-protected-resource', '/oauth-protected-resource/mcp']) {
+    wellKnownRouter.options(metaPath, (_req: Request, res: Response): void => {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(204).end();
+    });
+    wellKnownRouter.get(metaPath, (_req: Request, res: Response): void => {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.status(200).json(prmMetadata);
+    });
+  }
+  wellKnownRouter.use((_req: Request, res: Response): void => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({ error: 'Not found' });
+  });
+  mcpApp.use('/.well-known', wellKnownRouter);
+
   const nodeHandler = toNodeHandler(handler);
   const mcpRateCfg: RestV1RateLimitConfig = {
     maxRequests: overrides.mcpRateLimit?.maxRequests ?? 120,
     windowMs: overrides.mcpRateLimit?.windowMs ?? 60_000,
     maxBuckets: overrides.mcpRateLimit?.maxBuckets ?? 10_000
   };
+  const mcpAuthIpRateCfg: RestV1RateLimitConfig = {
+    maxRequests: overrides.mcpRateLimit?.authIpMaxRequests ?? config.authIpRateLimitMax,
+    windowMs: mcpRateCfg.windowMs,
+    maxBuckets: mcpRateCfg.maxBuckets
+  };
   const createBoundedKeyLimiter = (cfg: RestV1RateLimitConfig) => {
     const maxBuckets = cfg.maxBuckets ?? 10_000;
     const buckets = new Map<string, { count: number; resetAt: number }>();
-    return (key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } => {
-      let bucket = buckets.get(key);
-      if (!bucket || nowMs >= bucket.resetAt) {
-        if (!bucket && buckets.size >= maxBuckets) {
-          for (const [k, b] of buckets) {
-            if (nowMs >= b.resetAt) buckets.delete(k);
-          }
-          if (buckets.size >= maxBuckets) {
-            const oldest = buckets.keys().next().value;
-            if (oldest !== undefined) buckets.delete(oldest);
-          }
+    return {
+      peek(key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } {
+        const bucket = buckets.get(key);
+        if (!bucket || nowMs >= bucket.resetAt) {
+          return { allowed: true };
         }
-        bucket = { count: 1, resetAt: nowMs + cfg.windowMs };
-        buckets.set(key, bucket);
+        if (bucket.count >= cfg.maxRequests) {
+          const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+          return { allowed: false, retryAfterSec };
+        }
+        return { allowed: true };
+      },
+      check(key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } {
+        let bucket = buckets.get(key);
+        if (!bucket || nowMs >= bucket.resetAt) {
+          if (!bucket && buckets.size >= maxBuckets) {
+            for (const [k, b] of buckets) {
+              if (nowMs >= b.resetAt) buckets.delete(k);
+            }
+            if (buckets.size >= maxBuckets) {
+              const oldest = buckets.keys().next().value;
+              if (oldest !== undefined) buckets.delete(oldest);
+            }
+          }
+          bucket = { count: 1, resetAt: nowMs + cfg.windowMs };
+          buckets.set(key, bucket);
+          return { allowed: true };
+        }
+        if (bucket.count >= cfg.maxRequests) {
+          const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+          return { allowed: false, retryAfterSec };
+        }
+        bucket.count += 1;
         return { allowed: true };
       }
-      if (bucket.count >= cfg.maxRequests) {
-        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
-        return { allowed: false, retryAfterSec };
-      }
-      bucket.count += 1;
-      return { allowed: true };
     };
   };
-  const mcpIpLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const mcpUnauthIpLimiter = createBoundedKeyLimiter(mcpRateCfg);
+  const mcpAuthIpLimiter = createBoundedKeyLimiter(mcpAuthIpRateCfg);
   const mcpKeyLimiter = createBoundedKeyLimiter(mcpRateCfg);
   const mcpAccountLimiter = createBoundedKeyLimiter(mcpRateCfg);
   const stmtGetMcpAccountFrozen = routerDb.prepare(
@@ -1181,56 +1300,89 @@ export function createRouterApp(
     }) as typeof res.writeHead;
     const nowMs = currentNowMs();
     const clientIp = extractProofClientIp(req);
-    const ipRl = mcpIpLimiter(clientIp, nowMs);
-    if (!ipRl.allowed) {
-      res.setHeader('Retry-After', String(ipRl.retryAfterSec));
+    const authHeader = req.headers.authorization;
+    const hasBearerShape = typeof authHeader === 'string' && /^Bearer\s+\S+/i.test(authHeader.trim());
+
+    if (!hasBearerShape) {
+      const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthRl.allowed) {
+        res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return;
+      }
+      if (config.authMode === 'required') {
+        res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
+        res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
+        return;
+      }
+      nodeHandler(req, res, req.body);
+      return;
+    }
+
+    const authPeek = mcpAuthIpLimiter.peek(clientIp, nowMs);
+    if (!authPeek.allowed) {
+      res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
     }
 
     let auth = null;
-    if (req.headers.authorization) {
-      try {
-        auth = resolveToken(routerDb, req.headers.authorization, {
-          ...(overrides.nowMs ? { nowMs } : {}),
-          encryptionKeyHex: config.stateKeyHex
-        });
-      } catch {
-        auth = null;
-      }
+    try {
+      auth = resolveToken(routerDb, authHeader, {
+        ...(overrides.nowMs ? { nowMs } : {}),
+        encryptionKeyHex: config.stateKeyHex
+      });
+    } catch {
+      auth = null;
     }
-    if (config.authMode === 'required' && !auth) {
-      res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
-      return;
-    }
-    if (auth) {
-      const accountRow = stmtGetMcpAccountFrozen.get(auth.principal) as
-        | { frozen_at_ms: number | null }
-        | undefined;
-      if (accountRow && accountRow.frozen_at_ms !== null) {
-        res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
-        return;
-      }
-      const keyBucketId = auth.vkId ?? auth.tokenHash ?? auth.principal;
-      const keyRl = mcpKeyLimiter(keyBucketId, nowMs);
-      if (!keyRl.allowed) {
-        res.setHeader('Retry-After', String(keyRl.retryAfterSec));
+
+    if (!auth) {
+      const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthRl.allowed) {
+        res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
       }
-      const acctRl = mcpAccountLimiter(auth.principal, nowMs);
-      if (!acctRl.allowed) {
-        res.setHeader('Retry-After', String(acctRl.retryAfterSec));
-        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      if (config.authMode === 'required') {
+        res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
+        res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
         return;
       }
-      const attribution = extractAttributionHeaders(req.headers);
-      attributionContext.run(attribution, () =>
-        authContext.run(auth!, () => nodeHandler(req, res, req.body))
-      );
+      nodeHandler(req, res, req.body);
       return;
     }
-    nodeHandler(req, res, req.body);
+
+    const authIpRl = mcpAuthIpLimiter.check(clientIp, nowMs);
+    if (!authIpRl.allowed) {
+      res.setHeader('Retry-After', String(authIpRl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return;
+    }
+
+    const accountRow = stmtGetMcpAccountFrozen.get(auth.principal) as
+      | { frozen_at_ms: number | null }
+      | undefined;
+    if (accountRow && accountRow.frozen_at_ms !== null) {
+      res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
+      return;
+    }
+    const keyBucketId = auth.vkId ?? auth.tokenHash ?? auth.principal;
+    const keyRl = mcpKeyLimiter.check(keyBucketId, nowMs);
+    if (!keyRl.allowed) {
+      res.setHeader('Retry-After', String(keyRl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return;
+    }
+    const acctRl = mcpAccountLimiter.check(auth.principal, nowMs);
+    if (!acctRl.allowed) {
+      res.setHeader('Retry-After', String(acctRl.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return;
+    }
+    const attribution = extractAttributionHeaders(req.headers);
+    attributionContext.run(attribution, () =>
+      authContext.run(auth!, () => nodeHandler(req, res, req.body))
+    );
   });
 
   const backup = createBackupController({
@@ -1259,6 +1411,7 @@ export function createRouterApp(
 
   mcpApp.get('/zero-cogs/catalog', (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
 
     const now = currentNowMs();
     const clientIp = extractProofClientIp(req);
@@ -1279,16 +1432,31 @@ export function createRouterApp(
       if (bucket.count >= catalogRateMaxRequests) {
         const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
         res.setHeader('Retry-After', String(retryAfterSec));
-        res.setHeader('Cache-Control', 'no-store');
         res.status(429).json({ ok: false, error: 'Too many requests' });
         return;
       }
       bucket.count += 1;
     }
 
+    const internalSecret = config.internalSecret.trim();
+    const adminSecret = config.adminSecret.trim();
+    const authHeader = req.headers.authorization;
+    const bearerMatch =
+      typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const candidate = bearerMatch ? bearerMatch[1].trim() : '';
+    const authed =
+      res.locals.verifiedInternalProxy === true ||
+      (candidate.length > 0 &&
+        ((internalSecret.length > 0 && constantTimeSecretEqual(candidate, internalSecret)) ||
+          (adminSecret.length > 0 && constantTimeSecretEqual(candidate, adminSecret))));
+    if (!authed) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return;
+    }
+
     const queryKeys = Object.keys(req.query);
     if (hasInvalidQueryParams(req) || queryKeys.some((k) => k !== 'capability')) {
-      res.setHeader('Cache-Control', 'no-store');
       res.status(400).json({ ok: false, error: 'Invalid query parameter' });
       return;
     }
@@ -1297,77 +1465,13 @@ export function createRouterApp(
     if (req.query.capability !== undefined) {
       const rawCapability = req.query.capability;
       if (typeof rawCapability !== 'string' || !catalogCanonicalCapabilities.has(rawCapability)) {
-        res.setHeader('Cache-Control', 'no-store');
         res.status(400).json({ ok: false, error: 'Invalid capability parameter' });
         return;
       }
       capability = rawCapability;
     }
 
-    res.setHeader('Cache-Control', 'public, max-age=300');
     res.status(200).json(serializeZeroCogsCatalog(vendorRegistry, capability ? { capability } : undefined));
-  });
-
-  const proofRateMaxRequests = overrides.receiptsRateLimit?.maxRequests ?? 60;
-  const proofRateWindowMs = overrides.receiptsRateLimit?.windowMs ?? 60_000;
-  const proofRateMaxBuckets = overrides.receiptsRateLimit?.maxBuckets ?? 10_000;
-  const proofRateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-  mcpApp.get('/receipts/:seq/proof', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-
-    const now = currentNowMs();
-    const clientIp = extractProofClientIp(req);
-    let bucket = proofRateBuckets.get(clientIp);
-    if (!bucket || now >= bucket.resetAt) {
-      if (!bucket && proofRateBuckets.size >= proofRateMaxBuckets) {
-        for (const [k, b] of proofRateBuckets) {
-          if (now >= b.resetAt) proofRateBuckets.delete(k);
-        }
-        if (proofRateBuckets.size >= proofRateMaxBuckets) {
-          const oldest = proofRateBuckets.keys().next().value;
-          if (oldest !== undefined) proofRateBuckets.delete(oldest);
-        }
-      }
-      bucket = { count: 1, resetAt: now + proofRateWindowMs };
-      proofRateBuckets.set(clientIp, bucket);
-    } else {
-      if (bucket.count >= proofRateMaxRequests) {
-        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-        res.setHeader('Retry-After', String(retryAfterSec));
-        res.status(429).json({ ok: false, error: 'Too many requests' });
-        return;
-      }
-      bucket.count += 1;
-    }
-
-    if (!receiptStore) {
-      res.status(503).json({ ok: false, error: 'Merkle receipts are disabled' });
-      return;
-    }
-
-    const rawSeq = req.params.seq;
-    if (typeof rawSeq !== 'string' || !/^[1-9]\d*$/.test(rawSeq)) {
-      res.status(400).json({ ok: false, error: 'Invalid receipt sequence number' });
-      return;
-    }
-    const seq = Number(rawSeq);
-    if (!Number.isSafeInteger(seq)) {
-      res.status(400).json({ ok: false, error: 'Invalid receipt sequence number' });
-      return;
-    }
-
-    try {
-      const proof = receiptStore.getProof(seq);
-      if (!proof) {
-        res.status(404).json({ ok: false, error: 'Receipt not found' });
-        return;
-      }
-      res.status(200).json(proof);
-    } catch (err) {
-      if (res.headersSent || res.writableEnded) return;
-      res.status(500).json({ ok: false, error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv) });
-    }
   });
 
   const requireAdminBackupGuard = (req: Request, res: express.Response): boolean => {
@@ -1612,10 +1716,19 @@ export function createRouterApp(
   }
 
   // 4-argument JSON error handler on mcpApp: converts body-parse errors to 400/413 JSON
-  mcpApp.use((err: unknown, _req: Request, res: Response, next: NextFunction): void => {
+  mcpApp.use((err: unknown, req: Request, res: Response, next: NextFunction): void => {
     if (!err) {
       next();
       return;
+    }
+    const reqPath = req.path;
+    if (
+      reqPath === '/v1' ||
+      reqPath.startsWith('/v1/') ||
+      reqPath === '/mcp' ||
+      reqPath.startsWith('/mcp/')
+    ) {
+      applyApiCorsHeaders(req, res);
     }
     res.setHeader('Cache-Control', 'no-store');
     const e = err as { type?: string; status?: number; message?: string };
@@ -1631,28 +1744,32 @@ export function createRouterApp(
     res.status(500).json({ ok: false, error: msg });
   });
 
-  // Narrow pre-mcpApp bridge for authenticated 402index -> router private mesh hops on /v1/* & /mcp.
-  // Always strips x-402-internal-proxy-secret; ONLY rewrites Host to allowedHosts[0] when all
-  // three checks pass (configured secret + private/loopback peer IP + constant-time match).
-  app.use((req: Request, _res: Response, next: NextFunction): void => {
+  // Narrow pre-mcpApp bridge for authenticated 402index -> router private mesh hops on
+  // /v1/*, /mcp*, /health, and /zero-cogs/catalog. Always strips x-402-internal-proxy-secret
+  // and stores verification on res.locals.verifiedInternalProxy independently of allowedHosts.
+  // ONLY rewrites Host to allowedHosts[0] when all checks pass.
+  app.use((req: Request, res: Response, next: NextFunction): void => {
     const rawProxySecret = req.headers['x-402-internal-proxy-secret'];
     delete req.headers['x-402-internal-proxy-secret'];
 
-    const isProxiedSurface =
-      req.path === '/v1' ||
-      req.path.startsWith('/v1/') ||
-      req.path === '/mcp' ||
-      req.path.startsWith('/mcp/');
-
-    if (
-      isProxiedSurface &&
-      config.allowedHosts.length > 0 &&
-      config.internalSecret.trim().length > 0 &&
+    const expectedInternal = config.internalSecret.trim();
+    const verifiedInternalProxy =
+      expectedInternal.length > 0 &&
       isPrivateOrLoopbackIp(req.socket?.remoteAddress) &&
       typeof rawProxySecret === 'string' &&
       rawProxySecret.trim().length > 0 &&
-      constantTimeSecretEqual(rawProxySecret.trim(), config.internalSecret.trim())
-    ) {
+      constantTimeSecretEqual(rawProxySecret.trim(), expectedInternal);
+    res.locals.verifiedInternalProxy = verifiedInternalProxy;
+
+    const isMeshHostRewriteSurface =
+      req.path === '/v1' ||
+      req.path.startsWith('/v1/') ||
+      req.path === '/mcp' ||
+      req.path.startsWith('/mcp/') ||
+      req.path === '/health' ||
+      req.path === '/zero-cogs/catalog';
+
+    if (verifiedInternalProxy && config.allowedHosts.length > 0 && isMeshHostRewriteSurface) {
       req.headers.host = config.allowedHosts[0];
     }
     next();

@@ -24,6 +24,7 @@ export interface SafeDirectFetchOptions {
   timeoutMs?: number;
   fetchImpl: typeof fetch;
   resolveDns?: ResolveDnsFn;
+  maxRedirects?: number;
   blockCrossOriginRedirects?: boolean;
 }
 
@@ -102,6 +103,8 @@ export async function fetchWithSafeRedirects(
       ? AbortSignal.timeout(opts.timeoutMs)
       : undefined);
 
+  const maxRedirects = opts.maxRedirects ?? MAX_REDIRECT_HOPS;
+
   for (let hop = 0; ; hop++) {
     const res = await opts.fetchImpl(currentUrl, {
       method: currentMethod,
@@ -115,8 +118,13 @@ export async function fetchWithSafeRedirects(
 
     if (res.status >= 300 && res.status < 400) {
       await cancelBodyQuietly(res);
-      if (hop >= MAX_REDIRECT_HOPS) {
-        throw new RequestBuildError('SSRF_BLOCKED', `Exceeded maximum redirect hops (${MAX_REDIRECT_HOPS})`);
+      if (hop >= maxRedirects) {
+        throw new RequestBuildError(
+          'SSRF_BLOCKED',
+          maxRedirects === 0
+            ? 'Upstream redirects are not allowed'
+            : `Exceeded maximum redirect hops (${maxRedirects})`
+        );
       }
       const location = res.headers.get('location');
       if (!location || !location.trim()) {

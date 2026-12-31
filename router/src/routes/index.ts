@@ -91,7 +91,7 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
   'direct-l402': (opts) => createDirectL402Route({ resolveDns: opts?.resolveDns }),
   'direct-x402': (opts) => createDirectX402Route({ resolveDns: opts?.resolveDns }),
   'direct-mpp': (opts) => createDirectMppRoute({ resolveDns: opts?.resolveDns }),
-  'l402space': () => createL402SpaceRoute(),
+  'l402space': (opts) => createL402SpaceRoute({ resolveDns: opts?.resolveDns }),
   'saas-reseller': (opts) =>
     createSaasResellerRoute({
       registry: opts?.vendorRegistry ?? createVendorRegistry(),

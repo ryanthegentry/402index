@@ -51,7 +51,7 @@ test('M6a: the direct route quotes from the upstream challenge and redeems at th
 });
 
 test('M6b: the gateway route quotes the wrapped URL with the larger re-quoted amount', async () => {
-  const [gatewayRoute] = buildRoutes(['l402space']);
+  const [gatewayRoute] = buildRoutes(['l402space'], { resolveDns: PUBLIC_DNS });
   const q = await gatewayRoute.quote(CANDIDATE, UPSTREAM_REQ, { fetchImpl: routeFetch() });
   assert.equal(q.route, 'l402space');
   assert.equal(q.paymentRequest.amountSats, 580, 'gateway re-quote includes markup');

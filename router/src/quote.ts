@@ -1,4 +1,7 @@
 import type { Database } from 'better-sqlite3';
+import { assertSafeUpstreamUrl } from './request-builder.js';
+import { cancelBodyQuietly, fetchWithSafeRedirects } from './routes/safe-direct-fetch.js';
+import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { formatSqliteUtc } from './db.js';
 
 // Candidate selection from the LIVE 402index.io API plus the firm quote from
@@ -718,10 +721,13 @@ export async function fetchQuote(
     headers?: Record<string, string>;
     fetchImpl?: typeof fetch;
     timeoutMs?: number;
+    resolveDns?: ResolveDnsFn;
   } = {}
 ): Promise<Quote> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const wrappedUrl = wrapForGateway(upstreamUrl);
+  await assertSafeUpstreamUrl(upstreamUrl, { resolveDns: opts.resolveDns });
+  await assertSafeUpstreamUrl(wrappedUrl, { resolveDns: opts.resolveDns });
   const headers: Record<string, string> = {};
   if (opts.headers) {
     for (const [k, v] of Object.entries(opts.headers)) {
@@ -735,17 +741,20 @@ export async function fetchQuote(
   if (opts.body) {
     headers['content-type'] = 'application/json';
   }
-  const signal =
-    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-      ? AbortSignal.timeout(opts.timeoutMs)
-      : undefined;
-  const res = await fetchImpl(wrappedUrl, {
+  const { res } = await fetchWithSafeRedirects(wrappedUrl, {
     method: opts.method ?? 'GET',
     ...(opts.body ? { body: opts.body } : {}),
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
-    ...(signal ? { signal } : {})
+    ...(typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? { timeoutMs: opts.timeoutMs }
+      : {}),
+    fetchImpl,
+    resolveDns: opts.resolveDns,
+    maxRedirects: 0,
+    blockCrossOriginRedirects: true
   });
   if (res.status !== 402) {
+    await cancelBodyQuietly(res);
     throw new QuoteError('NO_CHALLENGE', `expected 402 from gateway, got ${res.status}`);
   }
   const www = res.headers.get('www-authenticate') ?? '';

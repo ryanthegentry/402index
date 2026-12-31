@@ -375,6 +375,109 @@ export function parseKeyBounds(input: KeyBoundsInput = {}): ParsedKeyBounds {
   };
 }
 
+const STORED_CAVEAT_KEYS = [
+  'maxUsdPerRun',
+  'maxUsdDaily',
+  'expiresAt',
+  'allowedCapabilities',
+  'allowedTiers'
+] as const;
+
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function parseStoredDeviceCaveats(rawJson: string): ParsedKeyBounds {
+  if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
+    throw new Error('Stored device caveats must be a non-empty JSON string');
+  }
+  const parsed: unknown = JSON.parse(rawJson, (key, value) => {
+    if (FORBIDDEN_JSON_KEYS.has(key)) {
+      throw new Error('Forbidden property in stored device caveats');
+    }
+    return value;
+  });
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    Array.isArray(parsed) ||
+    Object.getPrototypeOf(parsed) !== Object.prototype
+  ) {
+    throw new Error('Stored device caveats must be a plain object');
+  }
+  const ownKeys = Object.getOwnPropertyNames(parsed);
+  if (ownKeys.length !== STORED_CAVEAT_KEYS.length) {
+    throw new Error('Stored device caveats has unexpected key count');
+  }
+  for (const key of ownKeys) {
+    if (FORBIDDEN_JSON_KEYS.has(key)) {
+      throw new Error('Forbidden property in stored device caveats');
+    }
+  }
+  for (const key of STORED_CAVEAT_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(parsed, key)) {
+      throw new Error(`Stored device caveats missing required key ${key}`);
+    }
+  }
+
+  const obj = parsed as Record<string, unknown>;
+
+  let maxUsdPerRun: number | null = null;
+  if (obj.maxUsdPerRun !== null) {
+    if (typeof obj.maxUsdPerRun !== 'number' || !Number.isFinite(obj.maxUsdPerRun) || obj.maxUsdPerRun <= 0) {
+      throw new Error('Stored maxUsdPerRun must be a positive finite number or null');
+    }
+    maxUsdPerRun = obj.maxUsdPerRun;
+  }
+
+  let maxUsdDaily: number | null = null;
+  if (obj.maxUsdDaily !== null) {
+    if (typeof obj.maxUsdDaily !== 'number' || !Number.isFinite(obj.maxUsdDaily) || obj.maxUsdDaily <= 0) {
+      throw new Error('Stored maxUsdDaily must be a positive finite number or null');
+    }
+    maxUsdDaily = obj.maxUsdDaily;
+  }
+
+  let expiresAt: string | null = null;
+  if (obj.expiresAt !== null) {
+    if (typeof obj.expiresAt !== 'string' || obj.expiresAt.trim() !== obj.expiresAt) {
+      throw new Error('Stored expiresAt must be an ISO-8601 string or null');
+    }
+    const ms = parseStrictExpiresAt(obj.expiresAt);
+    expiresAt = new Date(ms).toISOString();
+  }
+
+  let allowedCapabilities: string[] | null = null;
+  if (obj.allowedCapabilities !== null) {
+    if (
+      !Array.isArray(obj.allowedCapabilities) ||
+      obj.allowedCapabilities.length === 0 ||
+      !obj.allowedCapabilities.every((item) => typeof item === 'string')
+    ) {
+      throw new Error('Stored allowedCapabilities must be a non-empty string array or null');
+    }
+    allowedCapabilities = normalizeCapabilitiesList(obj.allowedCapabilities);
+  }
+
+  let allowedTiers: string[] | null = null;
+  if (obj.allowedTiers !== null) {
+    if (
+      !Array.isArray(obj.allowedTiers) ||
+      obj.allowedTiers.length === 0 ||
+      !obj.allowedTiers.every((item) => typeof item === 'string')
+    ) {
+      throw new Error('Stored allowedTiers must be a non-empty string array or null');
+    }
+    allowedTiers = normalizeTiersList(obj.allowedTiers);
+  }
+
+  return {
+    maxUsdPerRun,
+    maxUsdDaily,
+    expiresAt,
+    allowedCapabilities,
+    allowedTiers
+  };
+}
+
 function serializeBalance(bal: AccountBalance | null, accountId: string): SerializedAccountBalance {
   if (!bal) {
     return {
@@ -861,14 +964,6 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
           error_description: 'Account is frozen'
         };
       }
-      const consumed = stmtConsumeApprovedDevice.run(nowMs, nowMs, hash, nowMs);
-      if (consumed.changes !== 1) {
-        return {
-          ok: false,
-          error: 'invalid_grant',
-          error_description: 'Device code is invalid or already consumed'
-        };
-      }
       let bounds: ParsedKeyBounds = {
         maxUsdPerRun: null,
         maxUsdDaily: null,
@@ -876,12 +971,25 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
         allowedCapabilities: null,
         allowedTiers: null
       };
-      if (row.caveats_json) {
+      if (row.caveats_json !== null) {
         try {
-          bounds = JSON.parse(row.caveats_json) as ParsedKeyBounds;
+          bounds = parseStoredDeviceCaveats(row.caveats_json);
         } catch {
-          // fallback to unbounded if corrupted
+          stmtMarkDeviceExpired.run(hash);
+          return {
+            ok: false,
+            error: 'invalid_grant',
+            error_description: 'Device authorization caveats are invalid'
+          };
         }
+      }
+      const consumed = stmtConsumeApprovedDevice.run(nowMs, nowMs, hash, nowMs);
+      if (consumed.changes !== 1) {
+        return {
+          ok: false,
+          error: 'invalid_grant',
+          error_description: 'Device code is invalid or already consumed'
+        };
       }
       const issued = issueVerificationKey(db, row.account_id, {
         maxUsdPerRun: bounds.maxUsdPerRun,

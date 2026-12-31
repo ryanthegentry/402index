@@ -797,7 +797,7 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
       return baseFetch(url, init);
     };
 
-    const { app, shutdown, routerDb } = createRouterApp(config, {
+    const { app, shutdown, routerDb, receiptStore } = createRouterApp(config, {
       billing: fakeBilling(),
       fetchImpl: dynamicFetch,
       resolveDns: PUBLIC_DNS,
@@ -870,11 +870,13 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.ok(failRes.body.result._meta?.['io.402index/receipt']?.receipt, 'failed invoke attaches receipt in _meta');
     assert.equal(failRes.body.result._meta['io.402index/receipt'].receipt.receipt_seq, 3);
 
-    // Verify all 3 receipts via public HTTP endpoint AND check zero raw preimage/principal/prompt leakage
+    // Root public GET /receipts/:seq/proof is removed (404); verify all 3 receipts via receiptStore
+    // and check zero raw preimage/principal/prompt leakage
     for (const seq of [1, 2, 3]) {
-      const proofRes = await fetch(`${baseUrl}/receipts/${seq}/proof`);
-      assert.equal(proofRes.status, 200);
-      const proofBody = await proofRes.json();
+      const removedRes = await fetch(`${baseUrl}/receipts/${seq}/proof`);
+      assert.equal(removedRes.status, 404);
+      const proofBody = receiptStore.getProof(seq);
+      assert.ok(proofBody, `expected proof for seq=${seq}`);
       assert.equal(verifyReceiptProof(proofBody).valid, true);
       assert.equal(proofBody.payload.upstream_payment_proof, expectedPaymentHash);
       const serialized = JSON.stringify(proofBody);
@@ -889,8 +891,8 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
 // =========================================================================
 // 8. HTTP Endpoints: GET /receipts/:seq/proof & GET /internal/receipts/root
 // =========================================================================
-describe('8. HTTP endpoints (public proof + internal root)', () => {
-  test('disabled mode returns 503 on /receipts/:seq/proof and 200 { ok: true, enabled: false } on /internal/receipts/root', async (t) => {
+describe('8. HTTP endpoints (removed root proof + internal root)', () => {
+  test('disabled mode returns 404 on removed /receipts/:seq/proof and 200 { ok: true, enabled: false } on /internal/receipts/root', async (t) => {
     const internalSecret = 'test-receipts-internal-secret';
     const dataDir = mkdtempSync(join(tmpdir(), 'receipts-http-disabled-'));
     const config = loadConfig({
@@ -910,9 +912,7 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
     });
 
     const proofRes = await fetch(`${baseUrl}/receipts/1/proof`);
-    assert.equal(proofRes.status, 503);
-    assert.equal(proofRes.headers.get('cache-control'), 'no-store');
-    assert.equal((await proofRes.json()).ok, false);
+    assert.equal(proofRes.status, 404);
 
     // /internal/receipts/root fails closed on missing/wrong auth
     const noAuth = await fetch(`${baseUrl}/internal/receipts/root`);
@@ -953,7 +953,7 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
     assert.equal(res.headers.get('cache-control'), 'no-store');
   });
 
-  test('enabled mode validates :seq, serves offline-verifiable proofs, enforces proxy-safe rate limits, and serves non-PII internal root', async (t) => {
+  test('enabled mode removes public /receipts/:seq/proof (404), produces offline-verifiable proofs, and serves non-PII internal root', async (t) => {
     const { verifyReceiptProof } = await import('../dist/receipts.js');
     const kp = makeEd25519Keypair();
     const internalSecret = 'test-receipts-internal-secret-enabled';
@@ -966,9 +966,7 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
       ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
     });
 
-    const { app, shutdown, routerDb, receiptStore } = createRouterApp(config, {
-      receiptsRateLimit: { maxRequests: 3, windowMs: 60_000, maxBuckets: 100 }
-    });
+    const { app, shutdown, routerDb, receiptStore } = createRouterApp(config);
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
@@ -986,53 +984,18 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
     const lid2 = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-http-2', principal: 'secret-principal-name' }));
     ledger.recordDelivery(lid2, { delivered: false, latencyMs: 200, failureReason: 'upstream returned 503' });
 
-    // Invalid :seq -> 400 (use distinct rightmost XFF per request so rate limit doesn't trip here)
-    const badSeqs = ['0', '-1', '01', '1abc', '9007199254740992'];
-    for (let i = 0; i < badSeqs.length; i++) {
-      const res = await rawHttpGet({
-        port,
-        path: `/receipts/${badSeqs[i]}/proof`,
-        headers: { 'X-Forwarded-For': `198.51.100.${i + 1}` }
-      });
-      assert.equal(res.status, 400, `expected 400 for seq=${badSeqs[i]}, got ${res.status}`);
-      assert.equal(res.headers['cache-control'], 'no-store');
-    }
-
-    // Missing :seq -> 404
-    const missing = await rawHttpGet({
-      port,
-      path: '/receipts/999/proof',
-      headers: { 'X-Forwarded-For': '198.51.100.50' }
-    });
-    assert.equal(missing.status, 404);
-    assert.equal(missing.headers['cache-control'], 'no-store');
-
-    // Valid :seq -> 200 passing verifyReceiptProof()
-    const valid = await rawHttpGet({
+    // Unauthenticated root /receipts/:seq/proof is removed (404)
+    const removedProof = await rawHttpGet({
       port,
       path: '/receipts/1/proof',
       headers: { 'X-Forwarded-For': '198.51.100.60' }
     });
-    assert.equal(valid.status, 200);
-    assert.equal(valid.headers['cache-control'], 'no-store');
-    assert.equal(verifyReceiptProof(valid.body).valid, true);
+    assert.equal(removedProof.status, 404);
 
-    // Rate limit 429 with spoofed leftmost X-Forwarded-For ignored (rightmost IP 203.0.113.9 is the real client)
-    for (let i = 1; i <= 3; i++) {
-      const okRes = await rawHttpGet({
-        port,
-        path: '/receipts/1/proof',
-        headers: { 'X-Forwarded-For': `10.0.0.${i}, 203.0.113.9` }
-      });
-      assert.equal(okRes.status, 200, `request ${i} should succeed`);
-    }
-    const limited = await rawHttpGet({
-      port,
-      path: '/receipts/1/proof',
-      headers: { 'X-Forwarded-For': '10.0.0.99, 203.0.113.9' }
-    });
-    assert.equal(limited.status, 429, 'spoofing leftmost XFF must not bypass rate limit');
-    assert.ok(Number(limited.headers['retry-after']) >= 1);
+    // Offline proof verification via receiptStore
+    const proof1 = receiptStore.getProof(1);
+    assert.ok(proof1);
+    assert.equal(verifyReceiptProof(proof1).valid, true);
 
     // /internal/receipts/root returns non-PII summary matching proof's tree_root
     const badQuery = await fetch(`${baseUrl}/internal/receipts/root?foo[bar]=1`, {
@@ -1050,8 +1013,8 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
     assert.equal(rootBody.enabled, true);
     assert.equal(rootBody.count, 2);
     assert.equal(rootBody.latest_seq, 2);
-    assert.equal(rootBody.tree_root, valid.body.tree_root);
-    assert.equal(rootBody.public_key_id, valid.body.public_key_id);
+    assert.equal(rootBody.tree_root, proof1.tree_root);
+    assert.equal(rootBody.public_key_id, proof1.public_key_id);
     assert.equal(rootBody.recent_receipts.length, 2);
     assert.equal(rootBody.recent_receipts[0].seq, 2);
     assert.equal(rootBody.recent_receipts[0].delivered, false);
@@ -1063,7 +1026,7 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
     assert.equal(Object.prototype.hasOwnProperty.call(rootBody.recent_receipts[0], 'payment_intent'), false);
   });
 
-  test('ROUTER_ALLOWED_HOSTS protects /receipts/:seq/proof while /internal/receipts/root bypasses it, and rate-limiter buckets stay bounded', async (t) => {
+  test('ROUTER_ALLOWED_HOSTS protects mcpApp while /internal/receipts/root bypasses it', async (t) => {
     const kp = makeEd25519Keypair();
     const internalSecret = 'test-receipts-host-secret';
     const dataDir = mkdtempSync(join(tmpdir(), 'receipts-http-hosts-'));
@@ -1077,9 +1040,7 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
       ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
     });
 
-    const { app, shutdown } = createRouterApp(config, {
-      receiptsRateLimit: { maxRequests: 2, windowMs: 60_000, maxBuckets: 2 }
-    });
+    const { app, shutdown } = createRouterApp(config);
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
@@ -1101,14 +1062,12 @@ describe('8. HTTP endpoints (public proof + internal root)', () => {
     assert.equal(internalRoot.status, 200);
     assert.equal(internalRoot.body.enabled, true);
 
-    // Allowed Host -> reaches handler (404 for nonexistent seq 1) and evicts oldest bucket cleanly past maxBuckets=2
-    for (const ip of ['198.51.100.1', '198.51.100.2', '198.51.100.3']) {
-      const r = await rawHttpGet({
-        port,
-        path: '/receipts/1/proof',
-        headers: { Host: 'router.402index.io', 'X-Forwarded-For': ip }
-      });
-      assert.equal(r.status, 404);
-    }
+    // Allowed Host -> removed route returns 404
+    const r = await rawHttpGet({
+      port,
+      path: '/receipts/1/proof',
+      headers: { Host: 'router.402index.io', 'X-Forwarded-For': '198.51.100.1' }
+    });
+    assert.equal(r.status, 404);
   });
 });

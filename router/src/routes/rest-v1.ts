@@ -31,6 +31,7 @@ import {
 
 export interface RestV1RateLimitConfig {
   maxRequests: number;
+  authIpMaxRequests?: number;
   windowMs: number;
   maxBuckets?: number;
 }
@@ -105,6 +106,17 @@ function createBoundedLimiter(cfg: RestV1RateLimitConfig) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
 
   return {
+    peek(key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } {
+      const bucket = buckets.get(key);
+      if (!bucket || nowMs >= bucket.resetAt) {
+        return { allowed: true };
+      }
+      if (bucket.count >= maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000));
+        return { allowed: false, retryAfterSec };
+      }
+      return { allowed: true };
+    },
     check(key: string, nowMs: number): { allowed: true } | { allowed: false; retryAfterSec: number } {
       let bucket = buckets.get(key);
       if (!bucket || nowMs >= bucket.resetAt) {
@@ -372,7 +384,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     windowMs: deps.rateLimit?.windowMs ?? 60_000,
     maxBuckets: deps.rateLimit?.maxBuckets ?? 10_000
   };
-  const ipLimiter = createBoundedLimiter(rateCfg);
+  const authIpRateCfg: RestV1RateLimitConfig = {
+    maxRequests: deps.rateLimit?.authIpMaxRequests ?? config.authIpRateLimitMax,
+    windowMs: rateCfg.windowMs,
+    maxBuckets: rateCfg.maxBuckets
+  };
+  const unauthIpLimiter = createBoundedLimiter(rateCfg);
+  const authIpLimiter = createBoundedLimiter(authIpRateCfg);
   const vkLimiter = createBoundedLimiter(rateCfg);
   const accountLimiter = createBoundedLimiter(rateCfg);
 
@@ -464,60 +482,91 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
   );
 
+  function sendUnauthorized(res: Response): null {
+    res.setHeader('WWW-Authenticate', 'Bearer');
+    res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    return null;
+  }
+
   async function authenticateRequest(req: Request, res: Response): Promise<AuthedRestContext | null> {
     res.setHeader('Cache-Control', 'no-store');
     const nowMs = currentNowMs();
-
-    // 1. Pre-auth per-IP rate limit
     const clientIp = extractClientIp(req);
-    const ipCheck = ipLimiter.check(clientIp, nowMs);
-    if (!ipCheck.allowed) {
-      res.setHeader('Retry-After', String(ipCheck.retryAfterSec));
+
+    const authHeader = req.headers.authorization;
+    const hasBearerShape = typeof authHeader === 'string' && /^Bearer\s+\S+/i.test(authHeader.trim());
+
+    // 1. Non-Bearer requests (missing auth, X-API-Key, cookies, etc.) charge unauthIpLimiter pre-auth
+    if (!hasBearerShape) {
+      const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthCheck.allowed) {
+        res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return null;
+      }
+      return sendUnauthorized(res);
+    }
+
+    // 2. Bearer-shaped requests: read-only peek on authIpLimiter before token verification
+    const authPeek = authIpLimiter.peek(clientIp, nowMs);
+    if (!authPeek.allowed) {
+      res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
     }
 
-    // 2. Strict Bearer <vk>.<macaroon> auth regardless of ROUTER_AUTH_MODE (rejects cookies and 402r_*)
-    const authHeader = req.headers.authorization;
-    const match = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    // 3. Strict Bearer <vk>.<macaroon> auth regardless of ROUTER_AUTH_MODE (rejects cookies and 402r_*)
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
     const rawToken = match ? match[1].trim() : '';
-    if (!rawToken || rawToken.startsWith('402r_') || !rawToken.includes('.')) {
-      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
-      return null;
-    }
 
     let resolved: AuthPrincipal | null = null;
-    try {
-      resolved = resolveToken(db, `Bearer ${rawToken}`, {
-        nowMs,
-        encryptionKeyHex: config.stateKeyHex
-      });
-    } catch {
-      resolved = null;
+    if (rawToken && !rawToken.startsWith('402r_') && rawToken.includes('.')) {
+      try {
+        resolved = resolveToken(db, `Bearer ${rawToken}`, {
+          nowMs,
+          encryptionKeyHex: config.stateKeyHex
+        });
+      } catch {
+        resolved = null;
+      }
     }
 
-    if (
-      !resolved ||
-      resolved.authKind !== 'vk_macaroon' ||
-      !resolved.vkId ||
-      !ACCOUNT_ID_RE.test(resolved.principal)
-    ) {
-      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+    const validPrincipal =
+      resolved !== null &&
+      resolved.authKind === 'vk_macaroon' &&
+      Boolean(resolved.vkId) &&
+      ACCOUNT_ID_RE.test(resolved.principal);
+
+    const account = validPrincipal
+      ? (stmtGetAccount.get(resolved!.principal) as AccountRow | undefined)
+      : undefined;
+
+    if (!validPrincipal || !account) {
+      // Failed auth charges ONLY unauthIpLimiter (never authIpLimiter)
+      const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthCheck.allowed) {
+        res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return null;
+      }
+      return sendUnauthorized(res);
+    }
+
+    // 4. Valid auth charges authIpLimiter (higher bounded NAT ceiling)
+    const authIpCheck = authIpLimiter.check(clientIp, nowMs);
+    if (!authIpCheck.allowed) {
+      res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
     }
 
-    const account = stmtGetAccount.get(resolved.principal) as AccountRow | undefined;
-    if (!account) {
-      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
-      return null;
-    }
     if (account.frozen_at_ms !== null) {
       res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
       return null;
     }
 
-    // 3. Post-auth per-key and per-account rate limits
-    const vkCheck = vkLimiter.check(resolved.vkId, nowMs);
+    // 5. Post-auth per-key and per-account rate limits
+    const vkCheck = vkLimiter.check(resolved!.vkId!, nowMs);
     if (!vkCheck.allowed) {
       res.setHeader('Retry-After', String(vkCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
@@ -530,9 +579,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       return null;
     }
 
-    // 4. Kill switch check
+    // 6. Kill switch check
     try {
-      const ks = await spendCapStore.isKilled({ principal: account.account_id, vkId: resolved.vkId });
+      const ks = await spendCapStore.isKilled({ principal: account.account_id, vkId: resolved!.vkId! });
       if (ks.killed) {
         res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
         return null;
@@ -545,13 +594,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       return null;
     }
 
-    // 5. Extract sanitized optional attribution strictly post-auth
+    // 7. Extract sanitized optional attribution strictly post-auth
     const attribution = extractAttributionHeaders(req.headers);
 
     return {
-      auth: resolved,
+      auth: resolved!,
       accountId: account.account_id,
-      vkId: resolved.vkId,
+      vkId: resolved!.vkId!,
       attribution,
       nowMs
     };
