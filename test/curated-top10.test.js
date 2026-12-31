@@ -36,7 +36,7 @@ import { pollSatring } from '../src/aggregators/satring.js'
 import { resolveProbeUrl } from '../src/health/checker.js'
 import { getAggregatorsHealth, recordAggregatorFailure, shouldSkipAggregator } from '../src/aggregators/watchdog.js'
 import { getVerification } from '../src/services/claim-check.js'
-import { loadCuratedListings } from '../src/listings.js'
+import { loadListings, loadCuratedListings } from '../src/listings.js'
 import { shutdown, resetShutdownState, runExclusive } from '../src/scheduler.js'
 import {
   CURATED_MANIFESTS_DIR,
@@ -743,13 +743,40 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
       assert.equal(r1.updated, 0)
       assert.equal(r1.skippedTombstones, 0)
 
-      // Second sync is fully idempotent
+      // Backdate updated_at across all three tables so any accidental write is immediately detectable
+      testDb.exec("UPDATE services SET updated_at = '2020-01-01 00:00:00'")
+      testDb.exec("UPDATE endpoint_capabilities SET updated_at = '2020-01-01 00:00:00'")
+      testDb.exec("UPDATE fallback_edges SET updated_at = '2020-01-01 00:00:00'")
+
+      // Second sync is fully idempotent with zero SQLite writes
+      const changesBefore = testDb.prepare('SELECT total_changes() AS c').get().c
       const r2 = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+      const changesAfter = testDb.prepare('SELECT total_changes() AS c').get().c
+      assert.equal(changesAfter - changesBefore, 0, 'unchanged second sync must execute 0 SQLite row writes')
       assert.equal(r2.synced, expectedCount)
       assert.equal(r2.created, 0)
-      assert.equal(r2.updated, expectedCount)
+      assert.equal(r2.updated, 0)
+      assert.equal(r2.skippedTombstones, 0)
+      assert.equal(r2.capabilitiesUpserted, 0)
       assert.equal(r2.capabilitiesPruned, 0)
+      assert.equal(r2.fallbacksUpserted, 0)
       assert.equal(r2.fallbacksPruned, 0)
+
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM services WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged sync must preserve services.updated_at'
+      )
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM endpoint_capabilities WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged sync must preserve endpoint_capabilities.updated_at'
+      )
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM fallback_edges WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged sync must preserve fallback_edges.updated_at'
+      )
 
       const serviceCount = testDb.prepare("SELECT COUNT(*) AS c FROM services WHERE supply_tier = 'tier1_curated'").get().c
       assert.equal(serviceCount, expectedCount)
@@ -788,6 +815,632 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
     } finally {
       globalThis.fetch = origFetch
       testDb.close()
+    }
+  })
+
+  it('uses idx_services_curated_source_id for GLOB curated/* lookups and excludes decoys', () => {
+    const testDb = createRichTestDb()
+    try {
+      testDb.prepare(`
+        INSERT INTO services (id, name, url, hostname, protocol, source, source_id, status)
+        VALUES
+          ('c-1', 'Curated 1', 'https://c1.example.test/api', 'c1.example.test', 'x402', 'curated', 'curated/alpha.yaml', 'active'),
+          ('c-2', 'Curated 2', 'https://c2.example.test/api', 'c2.example.test', 'MPP', 'mpp,curated', 'curated/beta.yaml', 'active'),
+          ('d-1', 'Decoy exact', 'https://d1.example.test/api', 'd1.example.test', 'x402', 'bazaar', 'curated', 'active'),
+          ('d-2', 'Decoy upper', 'https://d2.example.test/api', 'd2.example.test', 'x402', 'bazaar', 'CURATED/upper.yaml', 'active'),
+          ('d-3', 'Decoy nested', 'https://d3.example.test/api', 'd3.example.test', 'x402', 'bazaar', 'other/curated/nested.yaml', 'active'),
+          ('d-4', 'Decoy null', 'https://d4.example.test/api', 'd4.example.test', 'x402', 'bazaar', NULL, 'active')
+      `).run()
+
+      const sql = "SELECT id, url, protocol, source, status FROM services WHERE source_id GLOB 'curated/*'"
+      const planText = testDb.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(r => r.detail).join('\n')
+      assert.ok(
+        planText.includes('SEARCH services USING INDEX idx_services_curated_source_id'),
+        `expected SEARCH services USING INDEX idx_services_curated_source_id, got:\n${planText}`
+      )
+      const matched = testDb.prepare(sql).all().map(r => r.id).sort()
+      assert.deepEqual(matched, ['c-1', 'c-2'])
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('does not churn domain_verified=1 rows with divergent custom fields on unchanged re-sync', () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-curated-dv-nochurn-')
+    writeFileSync(join(dir, 'alpha.yaml'), [
+      'slug: alpha',
+      'name: "Manifest Alpha"',
+      'description: "Manifest description"',
+      'provider: "Manifest Provider"',
+      'url: "https://alpha-dv.example.test/v1"',
+      'protocol: x402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'category: web-search',
+      'price_usd: 0.01',
+      'price_sats: 10',
+      'payment_asset: USDC',
+      'payment_network: Base',
+      'capabilities:',
+      '  - web-search',
+    ].join('\n'), 'utf8')
+
+    try {
+      const r1 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      const alphaId = r1.servicesBySlug.alpha
+      assert.ok(alphaId)
+
+      testDb.prepare(`
+        UPDATE services SET
+          domain_verified = 1,
+          name = 'Verified Custom Name',
+          description = 'Verified Custom Desc',
+          category = 'custom-cat',
+          price_usd = 0.99,
+          price_sats = 999,
+          payment_asset = 'CUSTOM',
+          payment_network = 'CustomNet',
+          http_method = 'GET',
+          provider = 'Verified Corp',
+          source = 'bazaar,curated',
+          updated_at = '2020-01-01 00:00:00'
+        WHERE id = ?
+      `).run(alphaId)
+      testDb.exec("UPDATE endpoint_capabilities SET updated_at = '2020-01-01 00:00:00'")
+
+      const changesBefore = testDb.prepare('SELECT total_changes() AS c').get().c
+      const r2 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      const changesAfter = testDb.prepare('SELECT total_changes() AS c').get().c
+
+      assert.equal(changesAfter - changesBefore, 0, 'domain_verified=1 divergent row must execute 0 SQLite writes on re-sync')
+      assert.equal(r2.synced, 1)
+      assert.equal(r2.updated, 0)
+      assert.equal(r2.skippedTombstones, 0)
+      assert.equal(r2.capabilitiesUpserted, 0)
+      assert.equal(r2.capabilitiesPruned, 0)
+
+      const row = testDb.prepare('SELECT * FROM services WHERE id = ?').get(alphaId)
+      assert.equal(row.name, 'Verified Custom Name')
+      assert.equal(row.description, 'Verified Custom Desc')
+      assert.equal(row.category, 'custom-cat')
+      assert.equal(row.price_usd, 0.99)
+      assert.equal(row.price_sats, 999)
+      assert.equal(row.payment_asset, 'CUSTOM')
+      assert.equal(row.payment_network, 'CustomNet')
+      assert.equal(row.http_method, 'GET')
+      assert.equal(row.provider, 'Verified Corp')
+      assert.equal(row.updated_at, '2020-01-01 00:00:00')
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM endpoint_capabilities WHERE service_id = ? AND source = 'curated'").get(alphaId).c,
+        1
+      )
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('triggers real SQLite writes when individual repairable or mutable fields diverge in curated sync', () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-curated-repairs-')
+    writeFileSync(join(dir, 'primary.yaml'), [
+      'slug: primary',
+      'name: "Primary API"',
+      'description: "Primary description"',
+      'provider: "Primary Co"',
+      'url: "https://primary-rep.example.test/v1"',
+      'protocol: x402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'category: web-search',
+      'price_usd: 0.01',
+      'price_sats: 10',
+      'payment_asset: USDC',
+      'payment_network: Base',
+      'probe_body: \'{"q":"test"}\'',
+      'input_schema:',
+      '  type: object',
+      '  properties:',
+      '    q:',
+      '      type: string',
+      'output_schema:',
+      '  type: object',
+      'capabilities:',
+      '  - web-search',
+    ].join('\n'), 'utf8')
+    writeFileSync(join(dir, 'backup.yaml'), [
+      'slug: backup',
+      'name: "Backup API"',
+      'description: "Backup description"',
+      'provider: "Backup Co"',
+      'url: "https://backup-rep.example.test/v1"',
+      'protocol: x402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'capabilities:',
+      '  - web-search',
+      'fallback_for:',
+      '  - target: primary',
+      '    capability: web-search',
+      '    priority: 15',
+    ].join('\n'), 'utf8')
+
+    try {
+      const r1 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      const primaryId = r1.servicesBySlug.primary
+      const backupId = r1.servicesBySlug.backup
+
+      const mutations = [
+        {
+          label: 'upstream_missing_since',
+          mutate: () => testDb.prepare("UPDATE services SET upstream_missing_since = '2026-01-01 00:00:00' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT upstream_missing_since FROM services WHERE id = ?').get(primaryId).upstream_missing_since, null)
+          },
+        },
+        {
+          label: 'is_template = 1',
+          mutate: () => testDb.prepare('UPDATE services SET is_template = 1 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT is_template FROM services WHERE id = ?').get(primaryId).is_template, 0)
+          },
+        },
+        {
+          label: 'is_demo = 1',
+          mutate: () => testDb.prepare('UPDATE services SET is_demo = 1 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT is_demo FROM services WHERE id = ?').get(primaryId).is_demo, 0)
+          },
+        },
+        {
+          label: 'status = retired',
+          mutate: () => testDb.prepare("UPDATE services SET status = 'retired', retired_batch = 'b1', retired_at = '2026-01-01' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            const row = testDb.prepare('SELECT status, retired_batch, retired_at FROM services WHERE id = ?').get(primaryId)
+            assert.equal(row.status, 'active')
+            assert.equal(row.retired_batch, null)
+            assert.equal(row.retired_at, null)
+          },
+        },
+        {
+          label: 'status = pending',
+          mutate: () => testDb.prepare("UPDATE services SET status = 'pending' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT status FROM services WHERE id = ?').get(primaryId).status, 'active')
+          },
+        },
+        {
+          label: 'status = NULL',
+          mutate: () => testDb.prepare('UPDATE services SET status = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT status FROM services WHERE id = ?').get(primaryId).status, 'active')
+          },
+        },
+        {
+          label: 'source = bazaar',
+          mutate: () => testDb.prepare("UPDATE services SET source = 'bazaar' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT source FROM services WHERE id = ?').get(primaryId).source, 'bazaar,curated')
+          },
+        },
+        {
+          label: 'source = empty string',
+          mutate: () => testDb.prepare("UPDATE services SET source = '' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT source FROM services WHERE id = ?').get(primaryId).source, 'curated')
+          },
+        },
+        {
+          label: 'name drift',
+          mutate: () => testDb.prepare("UPDATE services SET name = 'Stale Name' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT name FROM services WHERE id = ?').get(primaryId).name, 'Primary API')
+          },
+        },
+        {
+          label: 'NULL -> non-NULL description',
+          mutate: () => testDb.prepare('UPDATE services SET description = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT description FROM services WHERE id = ?').get(primaryId).description, 'Primary description')
+          },
+        },
+        {
+          label: 'category drift',
+          mutate: () => testDb.prepare("UPDATE services SET category = 'other' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT category FROM services WHERE id = ?').get(primaryId).category, 'web-search')
+          },
+        },
+        {
+          label: 'price_usd drift',
+          mutate: () => testDb.prepare('UPDATE services SET price_usd = 0.99 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT price_usd FROM services WHERE id = ?').get(primaryId).price_usd, 0.01)
+          },
+        },
+        {
+          label: 'price_sats drift',
+          mutate: () => testDb.prepare('UPDATE services SET price_sats = 999 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT price_sats FROM services WHERE id = ?').get(primaryId).price_sats, 10)
+          },
+        },
+        {
+          label: 'payment_asset drift',
+          mutate: () => testDb.prepare("UPDATE services SET payment_asset = 'ETH' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT payment_asset FROM services WHERE id = ?').get(primaryId).payment_asset, 'USDC')
+          },
+        },
+        {
+          label: 'payment_network drift',
+          mutate: () => testDb.prepare("UPDATE services SET payment_network = 'Solana' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT payment_network FROM services WHERE id = ?').get(primaryId).payment_network, 'Base')
+          },
+        },
+        {
+          label: 'http_method drift',
+          mutate: () => testDb.prepare("UPDATE services SET http_method = 'GET' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT http_method FROM services WHERE id = ?').get(primaryId).http_method, 'POST')
+          },
+        },
+        {
+          label: 'provider drift',
+          mutate: () => testDb.prepare("UPDATE services SET provider = 'Other Co' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT provider FROM services WHERE id = ?').get(primaryId).provider, 'Primary Co')
+          },
+        },
+        {
+          label: 'NULL -> non-NULL input_schema',
+          mutate: () => testDb.prepare('UPDATE services SET input_schema = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.ok(testDb.prepare('SELECT input_schema FROM services WHERE id = ?').get(primaryId).input_schema)
+          },
+        },
+        {
+          label: 'NULL -> non-NULL output_schema',
+          mutate: () => testDb.prepare('UPDATE services SET output_schema = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.ok(testDb.prepare('SELECT output_schema FROM services WHERE id = ?').get(primaryId).output_schema)
+          },
+        },
+        {
+          label: 'probe_body drift',
+          mutate: () => testDb.prepare('UPDATE services SET probe_body = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT probe_body FROM services WHERE id = ?').get(primaryId).probe_body, '{"q":"test"}')
+          },
+        },
+        {
+          label: 'probe_status drift',
+          mutate: () => testDb.prepare("UPDATE services SET probe_status = 'unprobeable' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT probe_status FROM services WHERE id = ?').get(primaryId).probe_status, 'probeable')
+          },
+        },
+        {
+          label: 'hostname drift',
+          mutate: () => testDb.prepare('UPDATE services SET hostname = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT hostname FROM services WHERE id = ?').get(primaryId).hostname, 'primary-rep.example.test')
+          },
+        },
+        {
+          label: 'source_id drift',
+          mutate: () => testDb.prepare("UPDATE services SET source_id = 'curated/old.yaml' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT source_id FROM services WHERE id = ?').get(primaryId).source_id, 'curated/primary.yaml')
+          },
+        },
+        {
+          label: 'supply_tier drift',
+          mutate: () => testDb.prepare('UPDATE services SET supply_tier = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT supply_tier FROM services WHERE id = ?').get(primaryId).supply_tier, 'tier1_curated')
+          },
+        },
+        {
+          label: 'resale_tier drift',
+          mutate: () => testDb.prepare("UPDATE services SET resale_tier = 'open_mpp' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT resale_tier FROM services WHERE id = ?').get(primaryId).resale_tier, 'open_x402')
+          },
+        },
+        {
+          label: 'capability confidence drift',
+          mutate: () => testDb.prepare("UPDATE endpoint_capabilities SET confidence = 0.5 WHERE service_id = ? AND capability_slug = 'web-search'").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.capabilitiesUpserted, 1)
+            assert.equal(testDb.prepare("SELECT confidence FROM endpoint_capabilities WHERE service_id = ? AND capability_slug = 'web-search'").get(primaryId).confidence, 1.0)
+          },
+        },
+        {
+          label: 'capability source drift',
+          mutate: () => testDb.prepare("UPDATE endpoint_capabilities SET source = 'janitor' WHERE service_id = ? AND capability_slug = 'web-search'").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.capabilitiesUpserted, 1)
+            assert.equal(testDb.prepare("SELECT source FROM endpoint_capabilities WHERE service_id = ? AND capability_slug = 'web-search'").get(primaryId).source, 'curated')
+          },
+        },
+        {
+          label: 'fallback priority drift',
+          mutate: () => testDb.prepare("UPDATE fallback_edges SET priority = 99 WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").run(primaryId, backupId),
+          verify: (res) => {
+            assert.equal(res.fallbacksUpserted, 1)
+            assert.equal(testDb.prepare("SELECT priority FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").get(primaryId, backupId).priority, 15)
+          },
+        },
+        {
+          label: 'fallback source drift',
+          mutate: () => testDb.prepare("UPDATE fallback_edges SET source = 'janitor' WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").run(primaryId, backupId),
+          verify: (res) => {
+            assert.equal(res.fallbacksUpserted, 1)
+            assert.equal(testDb.prepare("SELECT source FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").get(primaryId, backupId).source, 'curated')
+          },
+        },
+      ]
+
+      for (const { label, mutate, verify } of mutations) {
+        mutate()
+        const before = testDb.prepare('SELECT total_changes() AS c').get().c
+        const res = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+        const after = testDb.prepare('SELECT total_changes() AS c').get().c
+        assert.ok(after - before > 0, `mutation "${label}" must trigger a real SQLite write`)
+        verify(res)
+
+        // Immediately following clean sync writes 0 rows
+        const beforeClean = testDb.prepare('SELECT total_changes() AS c').get().c
+        const clean = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+        const afterClean = testDb.prepare('SELECT total_changes() AS c').get().c
+        assert.equal(afterClean - beforeClean, 0, `post-"${label}" clean sync must execute 0 writes`)
+        assert.equal(clean.updated, 0)
+        assert.equal(clean.capabilitiesUpserted, 0)
+        assert.equal(clean.fallbacksUpserted, 0)
+      }
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('ensureCuratedColumnsSchema succeeds on a minimal services table lacking source_id', () => {
+    const minDb = new Database(':memory:')
+    try {
+      minDb.exec('CREATE TABLE services (id TEXT PRIMARY KEY, name TEXT)')
+      assert.doesNotThrow(() => ensureCuratedColumnsSchema(minDb))
+      const colNames = minDb.prepare('PRAGMA table_info(services)').all().map(c => c.name)
+      assert.ok(colNames.includes('supply_tier'))
+      assert.ok(colNames.includes('resale_tier'))
+      const idx = minDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_curated_source_id'").get()
+      assert.equal(idx, undefined, 'index must not be created when source_id column is absent')
+    } finally {
+      minDb.close()
+    }
+  })
+
+  it('loadListings() runs in one transaction with zero-write idempotency, post-commit embedFn dispatch, and error isolation', async () => {
+    const memDb = createTestDb()
+    const dir = makeTempDir('402index-exclusive-listings-')
+    const writeListing = (file, body) => writeFileSync(join(dir, file), body, 'utf8')
+
+    writeListing('svc-a.yaml', [
+      'name: "Exclusive A"',
+      'description: "First exclusive listing"',
+      'url: "https://excl-a.example.test/v1"',
+      'protocol: L402',
+      'price_sats: 25',
+      'price_usd: 0.02',
+      'payment_asset: BTC',
+      'payment_network: Lightning',
+      'category: tools',
+      'provider: "Provider A"',
+      'input:',
+      '  type: object',
+      'output:',
+      '  type: object',
+    ].join('\n'))
+    writeListing('svc-b.yaml', [
+      'name: "Exclusive B"',
+      'description: "Second exclusive listing"',
+      'url: "https://excl-b.example.test/v1"',
+      'protocol: x402',
+      'price_usd: 0.05',
+      'category: data',
+      'provider: "Provider B"',
+    ].join('\n'))
+
+    try {
+      // 1. First load: wraps in a single transaction and schedules embedFn once per new row after commit
+      let txnCalls = 0
+      const origTransaction = memDb.transaction.bind(memDb)
+      memDb.transaction = (fn) => {
+        txnCalls++
+        return origTransaction(fn)
+      }
+
+      const embeddedIds = []
+      const embedFn = async (id) => {
+        embeddedIds.push(id)
+      }
+
+      const loaded1 = loadListings(memDb, { listingsDir: dir, embedFn })
+      assert.equal(loaded1, 2)
+      assert.equal(txnCalls, 1, 'loadListings must open exactly one database.transaction()')
+      assert.equal(embeddedIds.length, 0, 'embedFn must be deferred via setImmediate after transaction commit')
+
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(embeddedIds.length, 2, 'embedFn must fire once per newly inserted listing')
+
+      // 2. Unchanged re-run (even when registered_at === updated_at AND when source/source_id differ):
+      //    0 SQLite writes, 0 embedFn calls, updated_at preserved, loaded count preserved
+      memDb.prepare("UPDATE services SET registered_at = '2020-01-01 00:00:00', updated_at = '2020-01-01 00:00:00', source = 'bazaar', source_id = 'other-source-id' WHERE url = 'https://excl-a.example.test/v1'").run()
+      memDb.prepare("UPDATE services SET registered_at = '2020-01-01 00:00:00', updated_at = '2020-01-01 00:00:00' WHERE url = 'https://excl-b.example.test/v1'").run()
+
+      embeddedIds.length = 0
+      const changesBefore2 = memDb.prepare('SELECT total_changes() AS c').get().c
+      const loaded2 = loadListings(memDb, { listingsDir: dir, embedFn })
+      const changesAfter2 = memDb.prepare('SELECT total_changes() AS c').get().c
+
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(loaded2, 2)
+      assert.equal(changesAfter2 - changesBefore2, 0, 'unchanged loadListings re-run must execute 0 SQLite writes')
+      assert.equal(embeddedIds.length, 0, 'unchanged loadListings re-run must schedule 0 embedFn calls')
+      assert.equal(
+        memDb.prepare("SELECT COUNT(*) AS c FROM services WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged loadListings re-run must preserve updated_at'
+      )
+
+      // 3. Updating a field triggers a real write and updates updated_at without calling embedFn
+      writeListing('svc-a.yaml', [
+        'name: "Exclusive A Updated"',
+        'description: "First exclusive listing"',
+        'url: "https://excl-a.example.test/v1"',
+        'protocol: L402',
+        'price_sats: 25',
+        'price_usd: 0.02',
+        'payment_asset: BTC',
+        'payment_network: Lightning',
+        'category: tools',
+        'provider: "Provider A"',
+        'input:',
+        '  type: object',
+        'output:',
+        '  type: object',
+      ].join('\n'))
+
+      embeddedIds.length = 0
+      const changesBefore3 = memDb.prepare('SELECT total_changes() AS c').get().c
+      const loaded3 = loadListings(memDb, { listingsDir: dir, embedFn })
+      const changesAfter3 = memDb.prepare('SELECT total_changes() AS c').get().c
+      await new Promise((resolve) => setImmediate(resolve))
+
+      assert.equal(loaded3, 2)
+      assert.equal(changesAfter3 - changesBefore3, 1, 'updating 1 listing must execute exactly 1 SQLite write')
+      assert.equal(embeddedIds.length, 0, 'updating an existing listing must not schedule embedFn')
+      const updatedA = memDb.prepare("SELECT name, updated_at FROM services WHERE url = 'https://excl-a.example.test/v1'").get()
+      assert.equal(updatedA.name, 'Exclusive A Updated')
+      assert.notEqual(updatedA.updated_at, '2020-01-01 00:00:00')
+
+      // Verify the remaining 10 diff-guarded columns in loadListings() each trigger a real write
+      const listingMutations = [
+        ['description', 'UPDATE services SET description = NULL WHERE url = ?', 'First exclusive listing'],
+        ['price_sats', 'UPDATE services SET price_sats = 999 WHERE url = ?', 25],
+        ['price_usd', 'UPDATE services SET price_usd = 9.99 WHERE url = ?', 0.02],
+        ['payment_asset', "UPDATE services SET payment_asset = 'ETH' WHERE url = ?", 'BTC'],
+        ['payment_network', "UPDATE services SET payment_network = 'Base' WHERE url = ?", 'Lightning'],
+        ['category', "UPDATE services SET category = 'other' WHERE url = ?", 'tools'],
+        ['input_schema', 'UPDATE services SET input_schema = NULL WHERE url = ?', '{"type":"object"}'],
+        ['output_schema', 'UPDATE services SET output_schema = NULL WHERE url = ?', '{"type":"object"}'],
+        ['provider', 'UPDATE services SET provider = NULL WHERE url = ?', 'Provider A'],
+        ['hostname', 'UPDATE services SET hostname = NULL WHERE url = ?', 'excl-a.example.test'],
+      ]
+      for (const [col, mutateSql, expectedVal] of listingMutations) {
+        memDb.prepare(mutateSql).run('https://excl-a.example.test/v1')
+        embeddedIds.length = 0
+        const beforeCol = memDb.prepare('SELECT total_changes() AS c').get().c
+        loadListings(memDb, { listingsDir: dir, embedFn })
+        const afterCol = memDb.prepare('SELECT total_changes() AS c').get().c
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.equal(afterCol - beforeCol, 1, `loadListings must update when ${col} differs`)
+        assert.equal(embeddedIds.length, 0, `updating ${col} must not schedule embedFn`)
+        const row = memDb.prepare(`SELECT ${col} AS val FROM services WHERE url = ?`).get('https://excl-a.example.test/v1')
+        assert.equal(row.val, expectedVal)
+      }
+
+      // 4. Error isolation: malformed YAML + invalid protocol DB CHECK error do not abort valid new listing
+      writeListing('malformed.yaml', ':\n  - [unclosed')
+      writeListing('bad-protocol.yaml', [
+        'name: "Invalid Protocol"',
+        'url: "https://bad-proto.example.test/v1"',
+        'protocol: INVALID_PROTO',
+      ].join('\n'))
+      writeListing('svc-c.yaml', [
+        'name: "Exclusive C"',
+        'url: "https://excl-c.example.test/v1"',
+        'protocol: MPP',
+        'category: search',
+      ].join('\n'))
+
+      embeddedIds.length = 0
+      const loaded4 = loadListings(memDb, { listingsDir: dir, embedFn })
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(loaded4, 3, 'valid listings must still load when malformed YAML and per-row DB errors exist')
+      assert.equal(embeddedIds.length, 1, 'only newly inserted valid svc-c should trigger embedFn')
+      const svcC = memDb.prepare("SELECT id, name FROM services WHERE url = 'https://excl-c.example.test/v1'").get()
+      assert.equal(svcC?.name, 'Exclusive C')
+      assert.equal(embeddedIds[0], svcC.id)
+
+      // 5. Zero valid listings parsed skips opening a transaction
+      const emptyDir = makeTempDir('402index-empty-listings-')
+      writeFileSync(join(emptyDir, 'featured.yaml'), 'featured_urls: []\n', 'utf8')
+      writeFileSync(join(emptyDir, 'broken.yaml'), ':\n  - [broken', 'utf8')
+      const txnBeforeEmpty = txnCalls
+      const loadedEmpty = loadListings(memDb, { listingsDir: emptyDir, embedFn })
+      assert.equal(loadedEmpty, 0)
+      assert.equal(txnCalls, txnBeforeEmpty, 'zero valid listings must skip opening database.transaction()')
+
+      // 6. Transaction throw schedules 0 embedFn calls
+      const throwDir = makeTempDir('402index-throw-listings-')
+      writeFileSync(join(throwDir, 'svc-d.yaml'), [
+        'name: "Exclusive D"',
+        'url: "https://excl-d.example.test/v1"',
+        'protocol: x402',
+      ].join('\n'), 'utf8')
+
+      memDb.transaction = (fn) => () => {
+        origTransaction(() => {
+          fn()
+          throw new Error('simulated commit failure')
+        })()
+      }
+      embeddedIds.length = 0
+      assert.throws(
+        () => loadListings(memDb, { listingsDir: throwDir, embedFn }),
+        /simulated commit failure/
+      )
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(embeddedIds.length, 0, 'failed transaction must schedule 0 embedFn calls')
+      assert.equal(
+        memDb.prepare("SELECT COUNT(*) AS c FROM services WHERE url = 'https://excl-d.example.test/v1'").get().c,
+        0,
+        'failed transaction must roll back inserted row'
+      )
+    } finally {
+      memDb.close()
     }
   })
 

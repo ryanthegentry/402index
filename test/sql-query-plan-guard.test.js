@@ -113,11 +113,11 @@ function createClonedServicesDb({ withSyncState = true } = {}) {
 function seedSkewedDataset(mem) {
   const insSvc = mem.prepare(`
     INSERT INTO services (
-      id, name, description, url, hostname, protocol, category, source,
+      id, name, description, url, hostname, protocol, category, source, source_id,
       health_status, status, provider_deleted, deleted_at, featured,
       domain_verified, is_template, is_demo, retired_batch, price_usd
     ) VALUES (
-      @id, @name, @description, @url, @hostname, @protocol, @category, @source,
+      @id, @name, @description, @url, @hostname, @protocol, @category, @source, @source_id,
       @health_status, @status, @provider_deleted, @deleted_at, @featured,
       @domain_verified, @is_template, @is_demo, @retired_batch, @price_usd
     )
@@ -137,6 +137,7 @@ function seedSkewedDataset(mem) {
     aiActiveX402Ids: [],
     satringActiveX402Ids: [],
     curatedActiveX402Ids: [],
+    curatedSourceIdIds: [],
   }
 
   mem.transaction(() => {
@@ -156,6 +157,7 @@ function seedSkewedDataset(mem) {
         protocol: i % 20 === 0 ? 'L402' : 'x402',
         category: i % 10 < 7 ? 'uncategorized' : otherCats[i % otherCats.length],
         source: 'bazaar',
+        source_id: i % 10 === 0 ? null : `bazaar-ret-${i}`,
         health_status: i % 2 === 0 ? 'unknown' : 'down',
         status: 'retired',
         provider_deleted: 0,
@@ -215,23 +217,36 @@ function seedSkewedDataset(mem) {
 
       // Source distribution on active x402: ~94% bazaar, small satring, small curated, small merged 'bazaar,curated'
       let source = 'bazaar'
+      let sourceId = i % 15 === 0 ? null : `bazaar-act-${i}`
       if (protocol === 'x402' && !isSoftDeleted && !isQuarantined) {
         if (i >= 100 && i < 120) {
           source = 'satring'
+          sourceId = `satring-${i}`
           expected.satringActiveX402Ids.push(id)
         } else if (i >= 120 && i < 130) {
           source = 'curated'
+          sourceId = `curated/svc-${i - 120}.yaml`
           expected.curatedActiveX402Ids.push(id)
+          expected.curatedSourceIdIds.push(id)
         } else if (i >= 130 && i < 140) {
           source = 'bazaar,curated'
+          sourceId = `curated/svc-${i - 120}.yaml`
           expected.curatedActiveX402Ids.push(id)
+          expected.curatedSourceIdIds.push(id)
         } else if (i >= 140 && i < 180) {
           source = 'self-registered'
+          if (i === 140) sourceId = 'curated'
+          else if (i === 141) sourceId = 'CURATED/upper.yaml'
+          else if (i === 142) sourceId = 'other/curated/nested.yaml'
+          else if (i === 143) sourceId = null
+          else sourceId = `self-${i}`
         }
       } else if (protocol === 'L402') {
         source = 'satring'
+        sourceId = `satring-l402-${i}`
       } else if (protocol === 'MPP') {
         source = 'mpp'
+        sourceId = `mpp-${i}`
       }
 
       insSvc.run({
@@ -243,6 +258,7 @@ function seedSkewedDataset(mem) {
         protocol,
         category,
         source,
+        source_id: sourceId,
         health_status: healthStatus,
         status: 'active',
         provider_deleted: isSoftDeleted ? 1 : 0,
@@ -446,12 +462,82 @@ describe('sqlite_stat4 per-index analysis and skewed-cardinality query-plan guar
     const mem = createClonedServicesDb()
     try {
       const expected = seedSkewedDataset(mem)
-      await dbMod.analyzeServicesIndexesAsync(mem, { force: true })
+      const curatedQuerySql = "SELECT id, url, protocol, source, status FROM services WHERE source_id GLOB 'curated/*'"
 
       const variants = [
         { label: 'no-graph-join', extra: { _hasGraphScores: false, _useGraphDemotion: false, _useGraphJoin: false } },
         { label: 'with-graph-join', extra: { _hasGraphScores: true, _useGraphDemotion: true, _useGraphJoin: true } },
       ]
+
+      const checkCuratedGlobQuery = (stage) => {
+        const plan = getPlanText(mem, curatedQuerySql, {})
+        assert.ok(
+          plan.includes('SEARCH services USING INDEX idx_services_curated_source_id'),
+          `[${stage}] listCuratedTaggedServices expected SEARCH services USING INDEX idx_services_curated_source_id, got:\n${plan}`
+        )
+        const rows = mem.prepare(curatedQuerySql).all()
+        assert.equal(rows.length, 20, `[${stage}] expected exactly 20 curated/* rows, got ${rows.length}`)
+        assert.deepEqual(
+          rows.map(r => r.id).sort(),
+          [...expected.curatedSourceIdIds].sort(),
+          `[${stage}] curated/* query must return only lowercase curated/* rows and exclude decoys`
+        )
+      }
+
+      const cursorTok = servicesMod.encodeServiceCursor('act-00100')
+      const skewedQueryCases = [
+        { protocol: 'x402' },
+        { protocol: 'x402', cursor: cursorTok },
+        { health: 'healthy', protocol: 'x402' },
+        { category: 'ai', protocol: 'x402' },
+        { source: 'satring', protocol: 'x402' },
+        { source: 'curated', protocol: 'x402' },
+        { category: 'uncategorized', protocol: 'x402' },
+        { health: 'unknown', protocol: 'x402' },
+        { source: 'bazaar', protocol: 'x402' },
+      ]
+
+      // Before ANALYZE: curated GLOB uses idx_services_curated_source_id, and NO other skewed query selects it
+      checkCuratedGlobQuery('pre-ANALYZE')
+      for (const opts of skewedQueryCases) {
+        for (const { label, extra } of variants) {
+          const resolvedSources = (opts.source && servicesMod.VALID_SOURCE.has(opts.source))
+            ? servicesMod.resolveMatchingSources(mem, opts.source)
+            : undefined
+          const q = servicesMod.buildServiceQuery({
+            ...opts,
+            ...extra,
+            ...(resolvedSources !== undefined ? { _resolvedSources: resolvedSources } : {}),
+          })
+          if (opts.cursor === undefined) {
+            const countPlan = getPlanText(mem, `SELECT COUNT(*) AS c FROM services ${q.where}`, q.params)
+            assert.ok(
+              !countPlan.includes('idx_services_curated_source_id'),
+              `[pre-ANALYZE ${label}] COUNT(*) for ${JSON.stringify(opts)} must never select idx_services_curated_source_id:\n${countPlan}`
+            )
+          }
+          const selectSql = opts.cursor !== undefined
+            ? `SELECT ${servicesMod.API_COLUMNS} FROM services ${q.join} ${q.where} ${q.orderBy} LIMIT @_cursorLimit`
+            : `SELECT ${servicesMod.API_COLUMNS} FROM services ${q.join} ${q.where} ${q.orderBy} LIMIT @limit OFFSET @offset`
+          const selectParams = opts.cursor !== undefined
+            ? { ...q.params, _cursorLimit: q.limit + 1 }
+            : { ...q.params, limit: q.limit, offset: q.offset }
+          const selectPlan = getPlanText(mem, selectSql, selectParams)
+          assert.ok(
+            !selectPlan.includes('idx_services_curated_source_id'),
+            `[pre-ANALYZE ${label}] SELECT for ${JSON.stringify(opts)} must never select idx_services_curated_source_id:\n${selectPlan}`
+          )
+        }
+      }
+
+      await dbMod.analyzeServicesIndexesAsync(mem, { force: true })
+
+      // After ANALYZE: sqlite_stat1 includes idx_services_curated_source_id and curated GLOB still uses it
+      const hasCuratedStat1 = mem.prepare(
+        "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'services' AND idx = 'idx_services_curated_source_id'"
+      ).get()
+      assert.ok(hasCuratedStat1, 'sqlite_stat1 must include idx_services_curated_source_id after ANALYZE')
+      checkCuratedGlobQuery('post-ANALYZE')
 
       const checkPlans = (opts, { expectIndex, forbidTempBtree = false }) => {
         for (const { label, extra } of variants) {
@@ -471,6 +557,10 @@ describe('sqlite_stat4 per-index analysis and skewed-cardinality query-plan guar
               countPlan.includes(expectIndex),
               `[${label}] COUNT(*) for ${JSON.stringify(opts)} expected ${expectIndex}, got:\n${countPlan}`
             )
+            assert.ok(
+              !countPlan.includes('idx_services_curated_source_id'),
+              `[${label}] COUNT(*) for ${JSON.stringify(opts)} must never select idx_services_curated_source_id:\n${countPlan}`
+            )
           }
 
           // SELECT plan
@@ -485,6 +575,10 @@ describe('sqlite_stat4 per-index analysis and skewed-cardinality query-plan guar
             selectPlan.includes(expectIndex),
             `[${label}] SELECT for ${JSON.stringify(opts)} expected ${expectIndex}, got:\n${selectPlan}`
           )
+          assert.ok(
+            !selectPlan.includes('idx_services_curated_source_id'),
+            `[${label}] SELECT for ${JSON.stringify(opts)} must never select idx_services_curated_source_id:\n${selectPlan}`
+          )
           if (forbidTempBtree) {
             assert.ok(
               !selectPlan.includes('USE TEMP B-TREE FOR ORDER BY'),
@@ -498,7 +592,6 @@ describe('sqlite_stat4 per-index analysis and skewed-cardinality query-plan guar
       checkPlans({ protocol: 'x402' }, { expectIndex: 'idx_services_active_protocol_id' })
 
       // 2. protocol=x402 + cursor -> idx_services_active_protocol_id with zero TEMP B-TREE FOR ORDER BY
-      const cursorTok = servicesMod.encodeServiceCursor('act-00100')
       checkPlans(
         { protocol: 'x402', cursor: cursorTok },
         { expectIndex: 'idx_services_active_protocol_id', forbidTempBtree: true },

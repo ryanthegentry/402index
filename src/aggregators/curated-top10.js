@@ -515,11 +515,40 @@ function getStmts(database) {
             ELSE services.source || ',curated'
           END,
           updated_at = datetime('now')
-        WHERE services.provider_deleted = 0 OR services.provider_deleted IS NULL
+        WHERE (services.provider_deleted = 0 OR services.provider_deleted IS NULL)
+          AND (
+            (
+              services.domain_verified IS NOT 1 AND (
+                services.name IS NOT excluded.name
+                OR services.description IS NOT excluded.description
+                OR services.category IS NOT excluded.category
+                OR services.price_usd IS NOT excluded.price_usd
+                OR services.price_sats IS NOT excluded.price_sats
+                OR services.payment_asset IS NOT excluded.payment_asset
+                OR services.payment_network IS NOT excluded.payment_network
+                OR services.http_method IS NOT excluded.http_method
+                OR services.provider IS NOT excluded.provider
+              )
+            )
+            OR services.input_schema IS NOT excluded.input_schema
+            OR services.output_schema IS NOT excluded.output_schema
+            OR services.probe_body IS NOT excluded.probe_body
+            OR services.probe_status IS NOT excluded.probe_status
+            OR services.hostname IS NOT COALESCE(excluded.hostname, services.hostname)
+            OR services.source_id IS NOT excluded.source_id
+            OR services.supply_tier IS NOT 'tier1_curated'
+            OR services.resale_tier IS NOT excluded.resale_tier
+            OR services.is_template IS NOT 0
+            OR services.is_demo IS NOT 0
+            OR services.status IS NULL
+            OR services.status IN ('pending', 'retired')
+            OR services.upstream_missing_since IS NOT NULL
+            OR (services.source IS NULL OR (services.source != 'curated' AND instr(',' || services.source || ',', ',curated,') = 0))
+          )
         RETURNING *
       `),
       listCuratedTaggedServices: database.prepare(
-        "SELECT id, url, protocol, source, status FROM services WHERE source_id LIKE 'curated/%'"
+        "SELECT id, url, protocol, source, status FROM services WHERE source_id GLOB 'curated/*'"
       ),
       reconcileOrphanedCurated: database.prepare(`
         UPDATE services
@@ -538,6 +567,8 @@ function getStmts(database) {
           confidence = 1.0,
           source = 'curated',
           updated_at = datetime('now')
+        WHERE endpoint_capabilities.confidence IS NOT 1.0
+           OR endpoint_capabilities.source IS NOT 'curated'
       `),
       listCuratedCapabilities: database.prepare(
         "SELECT service_id, capability_slug FROM endpoint_capabilities WHERE source = 'curated'"
@@ -552,6 +583,8 @@ function getStmts(database) {
           priority = excluded.priority,
           source = 'curated',
           updated_at = datetime('now')
+        WHERE fallback_edges.priority IS NOT excluded.priority
+           OR fallback_edges.source IS NOT 'curated'
       `),
       listCuratedFallbacks: database.prepare(
         "SELECT from_service_id, to_service_id, capability_slug FROM fallback_edges WHERE source = 'curated'"
@@ -626,16 +659,20 @@ export function syncCuratedManifests({
         resale_tier: manifest.resale_tier,
       })
 
-      if (!row) {
+      if (!row && !existing) {
         skippedTombstones++
         continue
       }
 
-      if (existing) updated++
-      else created++
+      const serviceId = row ? row.id : existing.id
+      if (existing) {
+        if (row) updated++
+      } else {
+        created++
+      }
 
-      activeServiceBySlug.set(manifest.slug, { id: row.id, manifest, row })
-      activeServiceIds.push(row.id)
+      activeServiceBySlug.set(manifest.slug, { id: serviceId, manifest, row: row || null })
+      activeServiceIds.push(serviceId)
     }
 
     // Reconcile orphaned curated/* rows whose (url, protocol) is absent from loaded manifests
@@ -665,8 +702,8 @@ export function syncCuratedManifests({
       for (const capSlug of manifest.capabilities) {
         const key = `${serviceId}\0${capSlug}`
         desiredCapKeys.add(key)
-        stmts.upsertCapability.run({ service_id: serviceId, capability_slug: capSlug })
-        capabilitiesUpserted++
+        const res = stmts.upsertCapability.run({ service_id: serviceId, capability_slug: capSlug })
+        capabilitiesUpserted += res.changes
       }
     }
 
@@ -694,13 +731,13 @@ export function syncCuratedManifests({
         if (fromId === toId) continue
         const key = `${fromId}\0${toId}\0${fb.capability}`
         desiredEdgeKeys.add(key)
-        stmts.upsertFallbackEdge.run({
+        const res = stmts.upsertFallbackEdge.run({
           from_service_id: fromId,
           to_service_id: toId,
           capability_slug: fb.capability,
           priority: fb.priority,
         })
-        fallbacksUpserted++
+        fallbacksUpserted += res.changes
       }
     }
 

@@ -78,6 +78,7 @@ export function createTestDb() {
     CREATE INDEX idx_services_hostname ON services(hostname);
     CREATE INDEX idx_services_active_protocol_id ON services(protocol, id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL);
     CREATE INDEX idx_services_active_id ON services(id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL);
+    CREATE INDEX idx_services_curated_source_id ON services(source_id) WHERE source_id GLOB 'curated/*';
 
     CREATE TABLE health_checks (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -692,6 +692,20 @@ try {
   console.warn(`[db] Featured index note: ${err.message}`)
 }
 
+// Partial index for syncCuratedManifests() listCuratedTaggedServices ("source_id GLOB 'curated/*'").
+// Holds only the ~192 curated rows, avoiding a full-table scan post-listen during boot.listings.
+// Built once pre-listen under healthcheckTimeout after table-rebuild migrations.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_curated_source_id'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_curated_source_id ON services(source_id) WHERE source_id GLOB 'curated/*'")
+    console.log(`[db] Created index idx_services_curated_source_id in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Curated source_id index note: ${err.message}`)
+}
+
 // Partial indexes matching ACTIVE in src/services/visibility.js literally, so
 // GET /api/v1/services?protocol=... and keyset ?cursor= queries use indexed scans
 // over only active rows (skipping ~345k retired rows) with zero temp B-tree sorts.
@@ -1301,6 +1315,9 @@ export function ensureCuratedColumnsSchema(database = db) {
   if (!cols.has('resale_tier')) {
     database.exec('ALTER TABLE services ADD COLUMN resale_tier TEXT')
     console.log('[db] Added column: resale_tier')
+  }
+  if (cols.has('source_id')) {
+    database.exec("CREATE INDEX IF NOT EXISTS idx_services_curated_source_id ON services(source_id) WHERE source_id GLOB 'curated/*'")
   }
 }
 
