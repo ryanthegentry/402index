@@ -29,6 +29,7 @@ export const SORT_COLUMNS = {
 
 export const SUPPORTED_SERVICE_QUERY_PARAMS = new Set([
   'category',
+  'cursor',
   'exclude_templates',
   'featured',
   'health',
@@ -53,7 +54,7 @@ export const SUPPORTED_SERVICE_QUERY_PARAMS = new Set([
   'verified',
 ])
 
-const NON_FILTER_QUERY_PARAMS = new Set(['limit', 'offset', 'l402'])
+const NON_FILTER_QUERY_PARAMS = new Set(['limit', 'offset', 'l402', 'cursor'])
 
 /**
  * Inspect Object.keys(query) and return a deterministically sorted list of

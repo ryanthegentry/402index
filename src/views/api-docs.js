@@ -56,8 +56,9 @@ export function apiDocsPage() {
               <tr><td>l402</td><td>string</td><td>Set to <code>require</code> to immediately request an L402 payment challenge instead of using the free tier</td></tr>
               <tr><td>sort</td><td>string</td><td>Sort by: <code>name</code>, <code>price</code>, <code>latency</code>, <code>uptime</code>, <code>reliability</code>, <code>registered_at</code></td></tr>
               <tr><td>order</td><td>string</td><td>Sort order: <code>asc</code> or <code>desc</code></td></tr>
+              <tr><td>cursor</td><td>string</td><td>Opaque keyset pagination cursor (ordered by <code>id ASC</code>). Pass <code>?cursor=</code> on page 1 and follow <code>next_cursor</code> until <code>null</code> (<code>total</code> is <code>null</code> in cursor mode). Cannot be combined with <code>offset &gt; 0</code>, <code>q</code>/<code>search</code>, or explicit <code>sort</code>/<code>order</code>.</td></tr>
               <tr><td>limit</td><td>integer</td><td>Results per page (default 50, max 200)</td></tr>
-              <tr><td>offset</td><td>integer</td><td>Pagination offset</td></tr>
+              <tr><td>offset</td><td>integer</td><td>Pagination offset (max 10,000; max 1,000 for hybrid <code>?q=</code>/<code>?search=</code> without explicit <code>?sort=</code>). For deep traversal, use <code>?cursor=</code> or <code>/api/v1/catalog.jsonl.gz</code>.</td></tr>
             </tbody>
           </table>
           <h4>Verification Tiers</h4>
@@ -92,8 +93,8 @@ export function apiDocsPage() {
               <tr><th scope="col">Status</th><th scope="col">Meaning</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>200</code></td><td>Paginated list of services matching the filters.</td></tr>
-              <tr><td><code>400</code></td><td>Unsupported query parameter(s). Returns <code>error</code>, <code>unsupported_params</code>, and <code>supported_params</code>.</td></tr>
+              <tr><td><code>200</code></td><td>Paginated list of services matching the filters. Non-cursor responses return <code>{ services, total, limit, offset }</code>; keyset cursor responses (<code>?cursor=</code>) return <code>{ services, total: null, limit, offset: 0, next_cursor }</code>.</td></tr>
+              <tr><td><code>400</code></td><td>Invalid query parameters: unsupported parameter(s) (returns <code>error</code>, <code>unsupported_params</code>, and <code>supported_params</code>), <code>offset</code> above cap, or invalid/incompatible <code>cursor</code> combination (returns <code>error</code>).</td></tr>
               <tr><td><code>402</code></td><td>L402 payment required (free tier rate limit exceeded or L402 challenge requested). Returns a Lightning invoice in the <code>WWW-Authenticate</code> header.</td></tr>
             </tbody>
           </table>

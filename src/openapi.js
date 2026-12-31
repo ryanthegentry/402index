@@ -41,8 +41,9 @@ export const openapiSpec = {
           { name: 'exclude_templates', in: 'query', schema: { type: 'boolean' }, description: 'Exclude template, demo, and template-cluster endpoints from results' },
           { name: 'quarantined', in: 'query', schema: { type: 'boolean' }, description: 'Include services on quarantined hosts when true' },
           { name: 'l402', in: 'query', schema: { type: 'string', enum: ['require'] }, description: 'Set to "require" to immediately request an L402 payment challenge instead of using the free tier' },
+          { name: 'cursor', in: 'query', schema: { type: 'string' }, description: 'Opaque keyset pagination cursor (ordered by id ASC). Pass ?cursor= to start page 1 and follow next_cursor. Cannot be combined with offset > 0, text search (q/search), or explicit sort/order.' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Results per page' },
-          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0 }, description: 'Pagination offset' },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Pagination offset (max 10000; max 1000 for hybrid ?q=/?search= without explicit ?sort=). For deep catalog traversal, use ?cursor= (following next_cursor) or /api/v1/catalog.jsonl.gz.' },
         ],
         responses: {
           '200': {
@@ -61,17 +62,18 @@ export const openapiSpec = {
               type: 'object',
               properties: {
                 services: { type: 'array', items: { $ref: '#/components/schemas/Service' } },
-                total: { type: 'integer' },
+                total: { type: ['integer', 'null'], description: 'Total matching services, or null in keyset cursor mode (?cursor=)' },
                 limit: { type: 'integer' },
                 offset: { type: 'integer' },
+                next_cursor: { type: ['string', 'null'], description: 'Present only in cursor mode (?cursor=). Opaque cursor for the next page, or null on the final page.' },
               },
             } } },
           },
           '400': {
-            description: 'Unsupported query parameter(s)',
+            description: 'Invalid query parameters — unsupported parameter(s), offset above cap (max 10000; max 1000 for hybrid ?q=/?search=), or invalid/incompatible ?cursor= combination',
             content: { 'application/json': { schema: {
               type: 'object',
-              required: ['error', 'unsupported_params', 'supported_params'],
+              required: ['error'],
               properties: {
                 error: { type: 'string' },
                 unsupported_params: { type: 'array', items: { type: 'string' } },

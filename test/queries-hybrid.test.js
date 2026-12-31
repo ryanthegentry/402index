@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 // Store original fetch — we stub it to prevent live OpenAI calls
 const originalFetch = globalThis.fetch
 
-let db, SQLITE_VEC_AVAILABLE, logQuery
+let db, SQLITE_VEC_AVAILABLE, logQuery, flushQueryLog
 let queryServices, queryServicesHybrid, buildServiceQuery, buildHybridComparator, API_COLUMNS
 let embedQuery, cosineSimilarity, getCircuitState, resetCircuit, resetQueryEmbeddingCache
 let startServer, stopServer, API
@@ -93,6 +93,7 @@ before(async () => {
   db = dbMod.default
   SQLITE_VEC_AVAILABLE = dbMod.SQLITE_VEC_AVAILABLE
   logQuery = dbMod.logQuery
+  flushQueryLog = dbMod.flushQueryLog
 
   ;({ resetQueryEmbeddingCache } = await import('../src/services/embeddings.js'))
 
@@ -339,9 +340,11 @@ describe('Group B — timeouts and graceful fallback (#150)', () => {
   })
 
   it('B8: logQuery persists degradedReason to query_log table', async () => {
-    // Insert a log entry with a degraded reason via logQuery
+    // Insert a log entry with a degraded reason via logQuery and flush async buffer
+    flushQueryLog()
     const before = db.prepare('SELECT MAX(id) as maxId FROM query_log').get()
     logQuery({ queryText: 'test-b8', degradedReason: 'embed-error' })
+    flushQueryLog()
     const row = db.prepare('SELECT degraded_reason FROM query_log WHERE id > ?').get(before.maxId || 0)
     assert.ok(row, 'query_log row should exist')
     assert.equal(row.degraded_reason, 'embed-error', 'degraded_reason column should persist the reason code')
@@ -668,9 +671,9 @@ describe('Group H — overlap dedup: overlap service beyond likeCap exercised by
 
 // ─── GROUP I: likeCap boundary arithmetic (#162 P7) ──────────────────────────
 
-describe('Group I — likeCap boundary: parametric tests for offset+limit combos (#162)', () => {
-  for (const [offset, rawLimit] of [[0, 50], [950, 100], [0, 200], [1500, 50]]) {
-    const likeCap = Math.max(1000, offset + rawLimit)
+describe('Group I — likeCap boundary: parametric tests for offset+limit combos (#162, #555)', () => {
+  for (const [offset, rawLimit] of [[0, 50], [950, 100], [0, 200], [1000, 200]]) {
+    const likeCap = Math.min(1200, Math.max(1000, offset + rawLimit))
     const totalServices = likeCap + 50 // enough to exceed likeCap
 
     it(`T-likecap-boundary (offset=${offset}, rawLimit=${rawLimit}): likeCap=${likeCap}, total stable, no dups across pages`, async () => {
@@ -1023,12 +1026,14 @@ describe('Group P13 — search & health_status aliases across hybrid search, /ap
     stubOpenAIOnly(async () => ({ ok: false, status: 500, json: async () => ({}) }))
 
     try {
+      flushQueryLog()
       const beforeId = db.prepare('SELECT COALESCE(MAX(id), 0) AS maxId FROM query_log').get().maxId
       const res = await originalFetch(`${API}/api/v1/services?search=AliasHttpSearch&health_status=healthy`)
       assert.equal(res.status, 200)
       const body = await res.json()
       assert.deepEqual(body.services.map(s => s.id), ['norm-http-ok'])
 
+      flushQueryLog()
       const logRow = db.prepare('SELECT query_text, filters FROM query_log WHERE id > ? ORDER BY id DESC LIMIT 1').get(beforeId)
       assert.ok(logRow, 'query_log row should be written')
       assert.equal(logRow.query_text, 'AliasHttpSearch')

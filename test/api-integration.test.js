@@ -317,11 +317,15 @@ describe('GET /api/v1/services — Edge Cases', () => {
     assert.equal(r.body.total, 0)
   })
 
-  it('very large offset → should return empty services array', async () => {
-    const r = await api('/services?offset=9999999')
-    assert.equal(r.status, 200)
-    assert.equal(r.body.services.length, 0)
-    assert.ok(r.body.total > 0, 'total should still reflect unfiltered count')
+  it('large offset within cap → returns empty services array; offset above cap → returns 400', async () => {
+    const withinCap = await api('/services?offset=9999')
+    assert.equal(withinCap.status, 200)
+    assert.equal(withinCap.body.services.length, 0)
+    assert.ok(withinCap.body.total > 0, 'total should still reflect unfiltered count')
+
+    const aboveCap = await api('/services?offset=9999999')
+    assert.equal(aboveCap.status, 400)
+    assert.match(aboveCap.body.error, /\?cursor=/)
   })
 })
 

@@ -40,6 +40,7 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
       l402apps: 110_000,
       paymentBackfill: 135_000,
       sponge: 150_000,
+      vecPrune: 165_000,
       satring: 180_000,
       mppscan: 210_000,
       bazaar: 240_000,

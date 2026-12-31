@@ -288,4 +288,42 @@ describe('embedQueryForRead single-flight coalescing (#551)', () => {
     assert.strictEqual(r2.embedding, r3.embedding)
     assert.equal(fetchCount, 2)
   })
+
+  it('normalizes cache/coalescing keys via NFC + trim + toLowerCase and reads process.env.OPENAI_API_KEY dynamically (#555)', async () => {
+    let fetchCount = 0
+    const authHeaders = []
+    const seenInputs = []
+
+    globalThis.fetch = async (_url, opts) => {
+      fetchCount++
+      authHeaders.push(opts?.headers?.Authorization)
+      seenInputs.push(JSON.parse(opts.body).input)
+      return makeOkResponse(11)
+    }
+
+    process.env.OPENAI_API_KEY = 'dynamic-key-1'
+    const r1 = await embedQueryForRead('  Weather Forecast  ', 1500)
+    assert.equal(r1.degradedReason, null)
+    assert.equal(fetchCount, 1)
+    assert.equal(seenInputs[0], 'weather forecast')
+    assert.equal(authHeaders[0], 'Bearer dynamic-key-1', 'callOpenAI must read process.env.OPENAI_API_KEY dynamically')
+
+    // Case/whitespace variant hits cache with zero extra fetches
+    const r2 = await embedQueryForRead('WEATHER FORECAST', 1500)
+    assert.equal(r2.degradedReason, null)
+    assert.equal(fetchCount, 1)
+    assert.strictEqual(r2.embedding, r1.embedding)
+
+    // Rotating process.env.OPENAI_API_KEY at runtime takes effect on next fetch
+    process.env.OPENAI_API_KEY = 'dynamic-key-2'
+    const r3 = await embedQueryForRead('  CAF\u0045\u0301  ', 1500)
+    assert.equal(r3.degradedReason, null)
+    assert.equal(fetchCount, 2)
+    assert.equal(seenInputs[1], 'caf\u00e9')
+    assert.equal(authHeaders[1], 'Bearer dynamic-key-2', 'Updated OPENAI_API_KEY must be sent on subsequent requests')
+
+    const r4 = await embedQueryForRead('caf\u00e9', 1500)
+    assert.equal(fetchCount, 2)
+    assert.strictEqual(r4.embedding, r3.embedding)
+  })
 })

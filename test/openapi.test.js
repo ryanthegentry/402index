@@ -366,7 +366,7 @@ describe('OpenAPI & api-docs parity for GET /api/v1/services and UUID IDs (#336)
   const { apiDocsPage } = await import('../src/views/api-docs.js')
   const { SUPPORTED_SERVICE_QUERY_PARAMS, VALID_SOURCE } = await import('../src/queries/service-params.js')
 
-  it('GET /api/v1/services documents exactly all 23 supported query params', () => {
+  it('GET /api/v1/services documents exactly all 24 supported query params', () => {
     const paramNames = openapiSpec.paths['/api/v1/services'].get.parameters.map(p => p.name).sort()
     assert.deepEqual(paramNames, [...SUPPORTED_SERVICE_QUERY_PARAMS].sort())
   })

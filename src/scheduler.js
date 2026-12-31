@@ -15,7 +15,14 @@ import {
 } from './health/checker.js'
 import { classifyServices } from './services/classify.js'
 import { captureSnapshot } from './services/daily-snapshot.js'
-import db, { runPaymentBackfill, runDeferredBootTasks, pruneAllAsync } from './db.js'
+import db, {
+  runPaymentBackfill,
+  runDeferredBootTasks,
+  pruneAllAsync,
+  pruneStaleVecEmbeddingsAsync,
+  flushQueryLog,
+  stopQueryLogFlusher,
+} from './db.js'
 import { recordSchedulerEvent } from './services/scheduler-events.js'
 import { runJob } from './util/diag.js'
 import { runExclusive, isJobRunning, asPromise, abortJob } from './services/job-lock.js'
@@ -359,6 +366,7 @@ export const DEFAULT_SCHEDULER_DELAYS_MS = {
   l402apps: 110_000,
   paymentBackfill: 135_000,
   sponge: 150_000,
+  vecPrune: 165_000,
   satring: 180_000,
   mppscan: 210_000,
   bazaar: 240_000,
@@ -386,6 +394,16 @@ function resolveIntervalMs(override, envValue, fallback) {
   if (envValue !== undefined && envValue !== null && envValue !== '') {
     const parsed = Number(envValue)
     if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return fallback
+}
+
+function resolveOptionalIntervalMs(override, envValue, fallback) {
+  if (override === 0) return 0
+  if (Number.isFinite(override) && override > 0) return override
+  if (envValue !== undefined && envValue !== null && String(envValue).trim() !== '') {
+    const parsed = Number(String(envValue).trim())
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed)
   }
   return fallback
 }
@@ -457,6 +475,7 @@ export function startScheduler({
   const deferredBootFn = tasks.runDeferredBootTasks ?? runDeferredBootTasks
   const paymentBackfillFn = tasks.paymentBackfill ?? ((d) => (d === db ? runPaymentBackfill() : runPaymentBackfill(d)))
   const bootPruneFn = tasks.pruneBoot ?? ((d, opts) => pruneAllAsync(d, { boot: true, ...opts }))
+  const vecPruneFn = tasks.vecPrune ?? pruneStaleVecEmbeddingsAsync
   const healthFn = tasks.health ?? runHealthCheckGuarded
 
   const bazaarFn = pollers.bazaar ?? runBazaarPoll
@@ -482,6 +501,7 @@ export function startScheduler({
   const l402appsDelay = resolveDelayMs(delays.l402apps, undefined, DEFAULT_SCHEDULER_DELAYS_MS.l402apps)
   const paymentBackfillDelay = resolveDelayMs(delays.paymentBackfill, undefined, DEFAULT_SCHEDULER_DELAYS_MS.paymentBackfill)
   const spongeDelay = resolveDelayMs(delays.sponge, undefined, DEFAULT_SCHEDULER_DELAYS_MS.sponge)
+  const vecPruneDelay = resolveDelayMs(delays.vecPrune, undefined, DEFAULT_SCHEDULER_DELAYS_MS.vecPrune)
   const satringDelay = resolveDelayMs(delays.satring, undefined, DEFAULT_SCHEDULER_DELAYS_MS.satring)
   const mppscanDelay = resolveDelayMs(delays.mppscan, undefined, DEFAULT_SCHEDULER_DELAYS_MS.mppscan)
   const bazaarDelay = resolveDelayMs(delays.bazaar, undefined, DEFAULT_SCHEDULER_DELAYS_MS.bazaar)
@@ -494,6 +514,7 @@ export function startScheduler({
   const mppInterval = resolveIntervalMs(intervals.mpp, env.MPP_POLL_INTERVAL_MS, 3_600_000)
   const mppscanInterval = resolveIntervalMs(intervals.mppscan, env.MPPSCAN_POLL_INTERVAL_MS, 86_400_000)
   const healthInterval = resolveIntervalMs(intervals.health, env.HEALTH_CHECK_INTERVAL_MS, 3_600_000)
+  const vecPruneInterval = resolveOptionalIntervalMs(intervals.vecPrune, env.VEC_PRUNE_INTERVAL_MS, 3_600_000)
 
   const isAborted = () => gen !== schedulerGeneration
 
@@ -529,6 +550,19 @@ export function startScheduler({
     trackBootTask(() => runJob('db.prune-boot', () => bootPruneFn(database, { shouldAbort: isAborted })))
       .catch(err => console.warn(`[db] Boot prune failed: ${err?.message || err}`))
   }, bootPruneDelay)
+
+  // Staggered chunked stale-vector pruning (src/db.js pruneStaleVecEmbeddingsAsync).
+  // VEC_PRUNE_INTERVAL_MS=0 cleanly disables scheduling.
+  if (vecPruneInterval > 0) {
+    const runVecPrune = () => {
+      runExclusive(
+        'db.vec-prune',
+        () => runJob('db.vec-prune', () => vecPruneFn(database, { shouldAbort: isAborted })),
+        { database },
+      ).catch(err => console.warn(`[db] Vec prune failed: ${err?.message || err}`))
+    }
+    scheduleStaggeredRecurring(vecPruneDelay, vecPruneInterval, runVecPrune, gen)
+  }
 
   // Health checks: initial sweep at +35s, recurring interval armed inside initial callback.
   healthInitialTimer = setTimeout(() => {
@@ -589,6 +623,9 @@ export function shutdown(
     requestCuratedClaimCheckAbort = requestCuratedClaimCheckShutdown,
     isStatsRunning = isStatsRefreshRunning,
     isBootTasksRunning: checkBootTasksRunning = isBootTasksRunning,
+    isVecPruneRunning = () => isJobRunning('db.vec-prune'),
+    flushQueryLog: flushQueryLogFn = flushQueryLog,
+    stopQueryLogFlusher: stopQueryLogFlusherFn = stopQueryLogFlusher,
     closeDatabase = exit === process.exit ? () => { if (db?.open) db.close() } : null,
   } = {}
 ) {
@@ -667,7 +704,8 @@ export function shutdown(
     isJanitorRunning() ||
     isCuratedClaimCheckRunning() ||
     isStatsRunning() ||
-    checkBootTasksRunning()
+    checkBootTasksRunning() ||
+    isVecPruneRunning()
   )
 
   const waitForJobs = () => new Promise((resolve) => {
@@ -695,6 +733,16 @@ export function shutdown(
   Promise.all([serverClosed, waitForJobs()])
     .then(async () => {
       if (exited) return
+      try {
+        stopQueryLogFlusherFn()
+      } catch (err) {
+        console.error('[scheduler] Failed to stop query log flusher:', err?.message || err)
+      }
+      try {
+        flushQueryLogFn()
+      } catch (err) {
+        console.error('[scheduler] Failed to flush query log:', err?.message || err)
+      }
       try {
         await closeGraphStore()
       } catch (err) {

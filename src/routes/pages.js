@@ -3,7 +3,7 @@ import { readFileSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import db, { logQuery } from '../db.js'
-import { queryServices, PAGE_COLUMNS, API_COLUMNS } from '../queries/services.js'
+import { queryServices, attachRelatedProtocols, PAGE_COLUMNS, API_COLUMNS } from '../queries/services.js'
 import { getCachedBtcUsdRate } from '../services/btc-price.js'
 import { homePage } from '../views/home.js'
 import { detailPage } from '../views/detail.js'
@@ -694,6 +694,7 @@ router.get('/', (req, res) => {
   const featuredServices = db.prepare(
     `SELECT ${API_COLUMNS} FROM services WHERE id IN (${placeholders}) AND (status = 'active' OR status IS NULL) AND ${NOT_QUARANTINED} AND health_status != 'down'`
   ).all(...FEATURED_IDS)
+  attachRelatedProtocols(db, featuredServices)
 
   // Preserve FEATURED_IDS order (SQL WHERE IN doesn't guarantee order)
   const idOrder = new Map(FEATURED_IDS.map((id, i) => [id, i]))

@@ -21,8 +21,9 @@ const HYDRATION_COLUMNS =
   'id, name, description, url, protocol, category, provider, source, health_status, http_method, price_usd, price_sats, payment_asset, payment_network, latency_p50_ms, reliability_score, featured, domain_verified, verified, is_template, is_demo, x402_payment_valid, lnget_compatible, hostname'
 
 const SERVICE_COLUMNS_CACHE = new WeakMap()
+const TABLE_EXISTENCE_CACHE = new WeakMap()
 
-function getServiceColumnSet(database) {
+export function getServiceColumnSet(database) {
   let cols = SERVICE_COLUMNS_CACHE.get(database)
   if (!cols) {
     try {
@@ -147,11 +148,22 @@ function sanitizeDegradedReason(reason) {
   return ALLOWED_DEGRADED_REASONS.has(reason) ? reason : 'graph-unavailable'
 }
 
-function hasTable(database, tableName) {
+export function hasTable(database, tableName) {
+  if (!database || (typeof database !== 'object' && typeof database !== 'function')) return false
+  let cache = TABLE_EXISTENCE_CACHE.get(database)
+  if (!cache) {
+    cache = new Map()
+    TABLE_EXISTENCE_CACHE.set(database, cache)
+  }
+  if (cache.has(tableName)) {
+    return cache.get(tableName)
+  }
   try {
-    return Boolean(
+    const exists = Boolean(
       database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName)
     )
+    cache.set(tableName, exists)
+    return exists
   } catch {
     return false
   }
