@@ -424,6 +424,7 @@ export const openapiSpec = {
                     enabled: { type: 'boolean' },
                     ready: { type: 'boolean' },
                     warming: { type: 'boolean' },
+                    reconciling: { type: 'boolean' },
                     count: { type: 'integer' },
                     engine: { type: ['string', 'null'], enum: ['wasm-simd', 'js', null] },
                   },

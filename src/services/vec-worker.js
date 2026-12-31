@@ -18,6 +18,7 @@ const ROWID_PAGE_SIZE = 500
 const BLOB_READ_BUDGET_PER_TURN = 16
 const WALL_BUDGET_MS_PER_TURN = 20
 const STALE_DELETE_CHUNK_SIZE = 2000
+const DEFAULT_HYDRATION_ACK_EVERY = 8
 
 const WORKER_SCRIPT_URL = new URL('./vec-worker-thread.js', import.meta.url)
 
@@ -91,15 +92,22 @@ export function createVecWorkerController({
   flushDelayMs,
   maxSnapshotVectors,
   forceJs = false,
+  hydrationAckEvery = DEFAULT_HYDRATION_ACK_EVERY,
+  runJob = (_name, fn) => fn(),
+  log = (line) => console.log(line),
   pause = () => new Promise(r => setImmediate(r)),
 } = {}) {
   const resolvedSnapshotPath = snapshotPath !== undefined
     ? snapshotPath
     : resolveVecSnapshotPath({ dbPath, env })
+  const effectiveAckEvery = Number.isFinite(hydrationAckEvery) && hydrationAckEvery >= 1
+    ? Math.trunc(hydrationAckEvery)
+    : DEFAULT_HYDRATION_ACK_EVERY
 
   let worker = null
   let ready = false
   let warming = false
+  let reconciling = false
   let count = 0
   let engine = null
   let shuttingDown = false
@@ -217,14 +225,17 @@ export function createVecWorkerController({
   }
 
   async function hydrateAndReconcile(gen, currentWorker, skipSnapshot, { onSnapshotStepComplete } = {}) {
+    const hydrateStart = performance.now()
     const isAborted = () => shuttingDown || gen !== generation || worker !== currentWorker || !database?.open
 
     let loadedSnapshot = false
     const snapshotRowids = new Map() // serviceId -> rowid
 
     if (resolvedSnapshotPath && !skipSnapshot && !isAborted()) {
+      const loadStart = performance.now()
       const snapRes = await sendRpc({ type: 'loadSnapshot', snapshotPath: resolvedSnapshotPath })
       if (isAborted()) return
+      const loadMs = Math.round(performance.now() - loadStart)
       if (snapRes?.ok) {
         onSnapshotStepComplete?.()
       }
@@ -240,12 +251,39 @@ export function createVecWorkerController({
       } else if (snapRes?.engine) {
         engine = snapRes.engine
       }
+      log(
+        `[vec-worker] snapshot load loaded=${loadedSnapshot} reason=${snapRes?.reason || snapRes?.error || 'none'} count=${loadedSnapshot ? count : 0} ms=${loadMs}`
+      )
+      if (loadedSnapshot && count > 0) {
+        ready = true
+        warming = false
+        reconciling = true
+        resolveReadyWaiters()
+      }
+    } else if (resolvedSnapshotPath && skipSnapshot && !isAborted()) {
+      log('[vec-worker] snapshot load loaded=false reason=skipped count=0 ms=0')
     }
 
     if (isAborted()) return
 
     let upsertsCount = 0
     let staleDeletesCount = 0
+    let upsertBatchesSinceAck = 0
+
+    async function dispatchUpsertBatch(items) {
+      if (isAborted()) return
+      upsertBatchesSinceAck++
+      if (upsertBatchesSinceAck >= effectiveAckEvery) {
+        upsertBatchesSinceAck = 0
+        const ack = await sendRpc({ type: 'upsertBatch', items })
+        if (isAborted()) return
+        if (!ack?.ok) {
+          throw new Error(`upsertBatch failed: ${ack?.error || ack?.reason || 'unknown'}`)
+        }
+      } else {
+        currentWorker.postMessage({ type: 'upsertBatch', items })
+      }
+    }
 
     const hasVecTable = hasSqliteTable(database, 'vec_service_embeddings')
     const hasRowidsTable = hasVecTable && hasSqliteTable(database, 'vec_service_embeddings_rowids')
@@ -326,8 +364,10 @@ export function createVecWorkerController({
             (performance.now() - turnStart) >= WALL_BUDGET_MS_PER_TURN
           ) {
             if (upsertChunk.length > 0) {
-              currentWorker.postMessage({ type: 'upsertBatch', items: upsertChunk })
+              const batchToSend = upsertChunk
               upsertChunk = []
+              await dispatchUpsertBatch(batchToSend)
+              if (isAborted()) return
             }
             await pause()
             if (isAborted()) return
@@ -337,7 +377,10 @@ export function createVecWorkerController({
         }
 
         if (upsertChunk.length > 0 && !isAborted()) {
-          currentWorker.postMessage({ type: 'upsertBatch', items: upsertChunk })
+          const batchToSend = upsertChunk
+          upsertChunk = []
+          await dispatchUpsertBatch(batchToSend)
+          if (isAborted()) return
         }
 
         if (batch.length < ROWID_PAGE_SIZE) break
@@ -347,31 +390,27 @@ export function createVecWorkerController({
         readsThisTurn = 0
         turnStart = performance.now()
       }
+    }
 
-      if (isAborted()) return
+    if (isAborted()) return
 
-      // Delete any snapshot IDs that no longer exist or are no longer eligible
-      if (snapshotRowids.size > 0) {
-        const staleIds = Array.from(snapshotRowids.keys())
-        staleDeletesCount = staleIds.length
-        for (let i = 0; i < staleIds.length; i += STALE_DELETE_CHUNK_SIZE) {
-          if (isAborted()) return
-          currentWorker.postMessage({
-            type: 'deleteBatch',
-            serviceIds: staleIds.slice(i, i + STALE_DELETE_CHUNK_SIZE),
-          })
-        }
-      }
-    } else if (snapshotRowids.size > 0) {
-      // No vec_service_embeddings table in DB -> clear any stale snapshot entries
+    // Delete any snapshot IDs that no longer exist or are no longer eligible
+    // (or all snapshot IDs when vec_service_embeddings tables are absent)
+    if (snapshotRowids.size > 0) {
       const staleIds = Array.from(snapshotRowids.keys())
       staleDeletesCount = staleIds.length
       for (let i = 0; i < staleIds.length; i += STALE_DELETE_CHUNK_SIZE) {
         if (isAborted()) return
-        currentWorker.postMessage({
-          type: 'deleteBatch',
-          serviceIds: staleIds.slice(i, i + STALE_DELETE_CHUNK_SIZE),
-        })
+        const chunk = staleIds.slice(i, i + STALE_DELETE_CHUNK_SIZE)
+        const ack = await sendRpc({ type: 'deleteBatch', serviceIds: chunk })
+        if (isAborted()) return
+        if (!ack?.ok) {
+          throw new Error(`deleteBatch failed: ${ack?.error || ack?.reason || 'unknown'}`)
+        }
+        if (i + STALE_DELETE_CHUNK_SIZE < staleIds.length) {
+          await pause()
+          if (isAborted()) return
+        }
       }
     }
 
@@ -379,6 +418,7 @@ export function createVecWorkerController({
 
     // Synchronously in ONE turn (zero await between drain, disabling buffering, and finalizeHydration):
     // ensures strict FIFO ordering with live post-commit mutations.
+    const bufferedMutationsCount = mutationBuffer.size
     for (const [serviceId, op] of mutationBuffer.entries()) {
       if (op.type === 'upsert') {
         currentWorker.postMessage({
@@ -408,13 +448,18 @@ export function createVecWorkerController({
     if (finalRes.engine) engine = finalRes.engine
     ready = true
     warming = false
+    reconciling = false
     everReadyForRun = true
     consecutiveCrashes = 0
     skipSnapshotOnNextStart = false
     resolveReadyWaiters()
-    armPeriodicFlush()
-    if (!loadedSnapshot || upsertsCount > 0 || staleDeletesCount > 0) {
-      scheduleDebouncedFlush()
+    const hydrateMs = Math.round(performance.now() - hydrateStart)
+    log(
+      `[vec-worker] hydration complete mode=${loadedSnapshot ? 'warm' : 'cold'} upserts=${upsertsCount} staleDeletes=${staleDeletesCount} buffered=${bufferedMutationsCount} count=${count} ms=${hydrateMs}`
+    )
+    return {
+      completed: true,
+      shouldScheduleFlush: !loadedSnapshot || upsertsCount > 0 || staleDeletesCount > 0 || bufferedMutationsCount > 0,
     }
   }
 
@@ -431,6 +476,7 @@ export function createVecWorkerController({
     let terminatedForHydrationError = false
     ready = false
     warming = true
+    reconciling = false
     everReadyForRun = false
     bufferingMutations = true
     mutationBuffer.clear()
@@ -491,6 +537,7 @@ export function createVecWorkerController({
       generation++
       ready = false
       warming = false
+      reconciling = false
       bufferingMutations = false
       mutationBuffer.clear()
       if (flushDebounceTimer) {
@@ -529,18 +576,26 @@ export function createVecWorkerController({
       respawnTimer.unref?.()
     })
 
-    const hydPromise = hydrateAndReconcile(gen, w, skipSnapshot, {
+    const hydPromise = runJob('vec.hydrate', () => hydrateAndReconcile(gen, w, skipSnapshot, {
       onSnapshotStepComplete: () => {
         snapshotStepComplete = true
       },
-    })
-      .then(() => {
+    }))
+      .then((hydResult) => {
         if (!shuttingDown && !database?.open && gen === generation && worker === w) {
           warming = false
           ready = false
+          reconciling = false
           bufferingMutations = false
           mutationBuffer.clear()
           w.terminate().catch(() => {})
+          return
+        }
+        if (hydResult?.completed && !shuttingDown && database?.open && gen === generation && worker === w) {
+          armPeriodicFlush()
+          if (hydResult.shouldScheduleFlush) {
+            scheduleDebouncedFlush()
+          }
         }
       })
       .catch((err) => {
@@ -550,6 +605,7 @@ export function createVecWorkerController({
         if (gen === generation && !shuttingDown) {
           warming = false
           ready = false
+          reconciling = false
           bufferingMutations = false
           mutationBuffer.clear()
           terminatedForHydrationError = snapshotStepComplete
@@ -686,13 +742,19 @@ export function createVecWorkerController({
     if (!targetPath || !worker || shuttingDown) {
       return { written: false, reason: 'disabled', bytes: 0, count }
     }
+    const flushStart = performance.now()
     const res = await sendRpc({ type: 'flushSnapshot', snapshotPath: targetPath })
-    return {
+    const flushMs = Math.round(performance.now() - flushStart)
+    const result = {
       written: Boolean(res?.written),
       reason: res?.reason ?? null,
       bytes: res?.bytes ?? 0,
       count: res?.count ?? count,
     }
+    log(
+      `[vec-worker] snapshot flush written=${result.written} reason=${result.reason || res?.error || 'none'} bytes=${result.bytes} count=${result.count} ms=${flushMs}`
+    )
+    return result
   }
 
   async function stop() {
@@ -713,6 +775,7 @@ export function createVecWorkerController({
     worker = null
     ready = false
     warming = false
+    reconciling = false
 
     if (w) {
       let termTimer = null
@@ -743,6 +806,7 @@ export function createVecWorkerController({
     return {
       ready,
       warming,
+      reconciling,
       count,
       engine,
     }
@@ -837,6 +901,7 @@ export function getVecWorkerStatus(env = process.env) {
       enabled,
       ready: false,
       warming: false,
+      reconciling: false,
       count: 0,
       engine: null,
     }
@@ -846,6 +911,7 @@ export function getVecWorkerStatus(env = process.env) {
     enabled,
     ready: enabled ? st.ready : false,
     warming: enabled ? st.warming : false,
+    reconciling: enabled ? st.reconciling : false,
     count: enabled ? st.count : 0,
     engine: enabled ? st.engine : null,
   }

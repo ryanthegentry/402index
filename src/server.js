@@ -15,7 +15,7 @@ import { createRouterProxy } from './routes/router-proxy.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
 import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
-import { diagConfig, diagHttpMiddleware, startDiagnostics } from './util/diag.js'
+import { diagConfig, diagHttpMiddleware, startDiagnostics, runJob } from './util/diag.js'
 import { startStatsCaches } from './services/stats-cache.js'
 import db, { DB_PATH } from './db.js'
 import { startVecWorker } from './services/vec-worker.js'
@@ -207,7 +207,7 @@ if (isDirectRun) {
     // background from a few seconds after listen, never in the request path.
     startStatsCaches()
     // Opt-in off-thread quantized vector search worker (no-op unless VEC_WORKER_ENABLED=true).
-    startVecWorker({ database: db, dbPath: DB_PATH })
+    startVecWorker({ database: db, dbPath: DB_PATH, runJob })
   })
 
   process.on('SIGTERM', () => shutdown(server, 'SIGTERM'))
