@@ -1057,6 +1057,59 @@ describe('WS6-4.4 Raw-body Stripe webhooks, idempotency, credit packs & plan all
     assert.equal(invRes.status, 200);
     assert.equal(r.billingLedger.getBalance(acctId, { nowMs: BASE_NOW_MS }).paidMicros, 125_000_000);
 
+    // Mid-cycle proration (subscription_update), $0 coupon, and overage-only invoices MUST NOT double-credit allowance
+    for (const [evId, invObj] of [
+      [
+        'evt_inv_proration_ignore',
+        {
+          id: 'in_proration_1',
+          status: 'paid',
+          currency: 'usd',
+          amount_paid: 2500,
+          customer: 'cus_test_1',
+          subscription: 'sub_builder_1',
+          billing_reason: 'subscription_update',
+          lines: { data: [{ price: { id: 'price_builder_test' } }] }
+        }
+      ],
+      [
+        'evt_inv_zero_ignore',
+        {
+          id: 'in_zero_1',
+          status: 'paid',
+          currency: 'usd',
+          amount_paid: 0,
+          customer: 'cus_test_1',
+          subscription: 'sub_builder_1',
+          billing_reason: 'subscription_cycle',
+          lines: { data: [{ price: { id: 'price_builder_test' } }] }
+        }
+      ],
+      [
+        'evt_inv_overage_only_ignore',
+        {
+          id: 'in_overage_only_1',
+          status: 'paid',
+          currency: 'usd',
+          amount_paid: 1500,
+          customer: 'cus_test_1',
+          subscription: 'sub_builder_1',
+          billing_reason: 'subscription_cycle',
+          lines: { data: [{ price: { id: 'price_overage_test' } }] }
+        }
+      ]
+    ]) {
+      const ignoredRes = await sendSignedWebhook(r.baseUrl, {
+        id: evId,
+        type: 'invoice.paid',
+        livemode: false,
+        data: { object: invObj }
+      });
+      assert.equal(ignoredRes.status, 200);
+      assert.equal(ignoredRes.json.ignored, true);
+      assert.equal(r.billingLedger.getBalance(acctId, { nowMs: BASE_NOW_MS }).paidMicros, 125_000_000);
+    }
+
     // customer.subscription.deleted updates status to canceled
     const delSub = await sendSignedWebhook(r.baseUrl, {
       id: 'evt_sub_del_1',

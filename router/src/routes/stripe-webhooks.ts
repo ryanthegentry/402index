@@ -482,6 +482,7 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
 
   function resolvePlanFromInvoice(invoice: Record<string, unknown>, existingSubPlan: PlanId | null): PlanId | null {
     const lines = (invoice.lines as { data?: Record<string, unknown>[] } | undefined)?.data;
+    let sawOnlyOverageLines = Array.isArray(lines) && lines.length > 0 && Boolean(config.stripePriceOverage);
     if (Array.isArray(lines)) {
       for (const line of lines) {
         const priceObj = (line.price ?? (line.pricing as { price_details?: { price?: unknown } } | undefined)?.price_details?.price) as
@@ -499,8 +500,13 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
           const prodPlan = (priceObj.product.metadata as Record<string, unknown> | undefined)?.plan_id;
           if (isKnownPlanId(prodPlan)) return prodPlan;
         }
+
+        if (!priceId || priceId !== config.stripePriceOverage) {
+          sawOnlyOverageLines = false;
+        }
       }
     }
+    if (sawOnlyOverageLines) return null;
     const subDetailsMeta = (
       (invoice.subscription_details as { metadata?: Record<string, unknown> } | undefined)?.metadata ??
       (invoice.parent as { subscription_details?: { metadata?: Record<string, unknown> } } | undefined)
@@ -686,6 +692,8 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
         const status = asNonEmptyString(invoice.status);
         const isPaid = status === 'paid' || invoice.paid === true;
         const currency = asNonEmptyString(invoice.currency)?.toLowerCase() ?? '';
+        const amountPaid =
+          typeof invoice.amount_paid === 'number' && Number.isFinite(invoice.amount_paid) ? invoice.amount_paid : 0;
         const billingReason = asNonEmptyString(invoice.billing_reason);
         const customerId = extractStripeId(invoice.customer);
         const paymentIntentId = extractStripeId(invoice.payment_intent);
@@ -696,8 +704,9 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
             (invoice.parent as { subscription_details?: { subscription?: unknown } } | undefined)
               ?.subscription_details?.subscription
           );
-        const isSubscriptionInvoice =
-          subscriptionId !== null || (billingReason !== null && billingReason.startsWith('subscription'));
+        const isEligibleBillingReason =
+          billingReason === 'subscription_create' || billingReason === 'subscription_cycle';
+        const isSubscriptionInvoice = subscriptionId !== null && isEligibleBillingReason;
 
         const existingSub = subscriptionId
           ? (stmtFindSubscriptionById.get(subscriptionId) as
@@ -719,7 +728,15 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
         const planId = resolvePlanFromInvoice(invoice, existingSub?.plan_id ?? null);
         const accountValid = accountId !== null && Boolean(stmtAccountExists.get(accountId));
 
-        if (!invoiceId || !isPaid || currency !== 'usd' || !isSubscriptionInvoice || !accountValid || !planId) {
+        if (
+          !invoiceId ||
+          !isPaid ||
+          amountPaid <= 0 ||
+          currency !== 'usd' ||
+          !isSubscriptionInvoice ||
+          !accountValid ||
+          !planId
+        ) {
           recordSimpleEventTxn.immediate(
             event.id,
             event.type,

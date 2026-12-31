@@ -1143,6 +1143,9 @@ async function handleColdCall(
                 overageAuthorizedMicros = m.chargedMicros;
                 authorizedViaOverage = true;
               } else {
+                await deps.spendCapStore
+                  .release({ runId, refundReason: null, refundedUsd: 0, nowMs: errNowMs })
+                  .catch(() => {});
                 throw partialErr;
               }
             }
