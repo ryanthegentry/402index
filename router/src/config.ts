@@ -1,3 +1,4 @@
+import { getAddress as checksumAddress } from 'viem';
 import { join } from 'node:path';
 import {
   DEFAULT_BACKUP_INTERVAL_MS,
@@ -21,9 +22,10 @@ import {
   DEFAULT_STRIPE_OVERAGE_METER_EVENT_NAME,
   isLiveStripeKey
 } from './billing/stripe-plans.js';
+import { assertX402TopupBootSafety } from './routes/x402-topup.js';
 import { usdToMicros } from './spend-caps.js';
 
-export { assertStripeBootSafety, isLiveStripeKey };
+export { assertStripeBootSafety, assertX402TopupBootSafety, isLiveStripeKey };
 
 export interface BackupConfig {
   enabled: boolean;
@@ -144,6 +146,14 @@ export interface RouterConfig {
   trialDailyCogsCapUsd: number;
   // Integer micro-USD equivalent of trialDailyCogsCapUsd
   trialDailyCogsCapMicros: number;
+  // Feature-flagged closed-loop Base USDC x402 top-up endpoint (default false)
+  x402TopupEnabled: boolean;
+  // Destination EVM address receiving Base USDC top-up payments (checksummed when enabled)
+  x402TopupPayTo: string;
+  // x402 facilitator base URL (trailing slashes stripped)
+  x402FacilitatorUrl: string;
+  // Optional Bearer API key for authenticating to the x402 facilitator
+  x402FacilitatorApiKey: string;
 }
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -413,6 +423,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   );
   const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
   const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
+  const x402TopupEnabled = parseStrictBooleanFlag(
+    env.X402_TOPUP_ENABLED,
+    'X402_TOPUP_ENABLED',
+    false
+  );
+  const x402TopupPayToRaw = (env.X402_TOPUP_PAY_TO ?? '').trim();
+  const x402FacilitatorUrl = (env.X402_FACILITATOR_URL ?? '').trim().replace(/\/+$/, '');
+  const x402FacilitatorApiKey = (env.X402_FACILITATOR_API_KEY ?? '').trim();
 
   const cfg: RouterConfig = {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
@@ -489,8 +507,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     stripeOverageMeterEventName,
     stripeOverageRetryIntervalMs,
     trialDailyCogsCapUsd,
-    trialDailyCogsCapMicros
+    trialDailyCogsCapMicros,
+    x402TopupEnabled,
+    x402TopupPayTo: x402TopupPayToRaw,
+    x402FacilitatorUrl,
+    x402FacilitatorApiKey
   };
   assertStripeBootSafety(cfg, env);
+  assertX402TopupBootSafety(cfg, env);
+  if (cfg.x402TopupEnabled) {
+    cfg.x402TopupPayTo = checksumAddress(cfg.x402TopupPayTo);
+  }
   return cfg;
 }

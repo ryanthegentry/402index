@@ -145,6 +145,9 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
   const stmtExpireAccountOpenCheckouts = db.prepare(
     "UPDATE stripe_checkout_sessions SET status = 'expired' WHERE account_id = ? AND status IN ('pending_create', 'open')"
   );
+  const stmtExpireAccountOpenX402Reservations = db.prepare(
+    "UPDATE x402_topup_reservations SET status = 'expired' WHERE account_id = ? AND status = 'pending'"
+  );
 
   function lookupAccountByCustomer(customerId: string | null): string | null {
     if (!customerId) return null;
@@ -264,14 +267,14 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
         params.nowMs
       );
 
-      const { completedLoads24hMicros, openCheckoutLoadsMicros, currentPaidMicros } =
+      const { completedLoads24hMicros, openLoadsMicros, currentPaidMicros } =
         stripePlans.readCapComponentsInTx(params.accountId, params.nowMs, params.sessionId);
 
       const exceedsDaily =
-        params.usageTotalMicros + completedLoads24hMicros + openCheckoutLoadsMicros + pack.amountMicros >
+        params.usageTotalMicros + completedLoads24hMicros + openLoadsMicros + pack.amountMicros >
         CLOSED_LOOP_DAILY_CAP_MICROS;
       const exceedsBalance =
-        currentPaidMicros + openCheckoutLoadsMicros + pack.amountMicros > CLOSED_LOOP_MAX_BALANCE_MICROS;
+        currentPaidMicros + openLoadsMicros + pack.amountMicros > CLOSED_LOOP_MAX_BALANCE_MICROS;
 
       if (exceedsDaily || exceedsBalance) {
         const updated = stmtMarkCheckoutOverCap.run(params.sessionId);
@@ -370,14 +373,14 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
         matchingOpenPlanSessionId = openRow?.stripe_session_id ?? null;
       }
 
-      const { completedLoads24hMicros, openCheckoutLoadsMicros } = stripePlans.readCapComponentsInTx(
+      const { completedLoads24hMicros, openLoadsMicros } = stripePlans.readCapComponentsInTx(
         params.accountId,
         params.nowMs,
         matchingOpenPlanSessionId
       );
 
       const exceedsDaily =
-        params.usageTotalMicros + completedLoads24hMicros + openCheckoutLoadsMicros + plan.allowanceMicros >
+        params.usageTotalMicros + completedLoads24hMicros + openLoadsMicros + plan.allowanceMicros >
         CLOSED_LOOP_DAILY_CAP_MICROS;
       if (exceedsDaily) {
         stmtInsertProcessedEvent.run(
@@ -476,6 +479,7 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       stmtRevokeAllSessions.run(params.nowMs, params.accountId);
       stmtExpireAccountDevices.run(params.accountId);
       stmtExpireAccountOpenCheckouts.run(params.accountId);
+      stmtExpireAccountOpenX402Reservations.run(params.accountId);
       return { duplicate: false };
     }
   );

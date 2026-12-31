@@ -26,6 +26,12 @@ import {
 } from './billing/stripe-plans.js';
 import { createStripeWebhooksRouter } from './routes/stripe-webhooks.js';
 import {
+  assertX402TopupBootSafety,
+  createX402TopupRouter,
+  type X402FacilitatorClient,
+  type X402TopupRateLimitConfig
+} from './routes/x402-topup.js';
+import {
   buildRegistry,
   createAdapterRegistry,
   type SettlementAdapter,
@@ -87,6 +93,7 @@ export interface RouterOverrides {
   setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
   trialStripeImpl?: TrialSetupIntentStripeLike;
   stripeBillingImpl?: StripeBillingLike;
+  x402Facilitator?: X402FacilitatorClient;
   backup?: BackupControllerOverrides;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
@@ -96,6 +103,7 @@ export interface RouterOverrides {
   setupSessionRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  x402TopupRateLimit?: X402TopupRateLimitConfig;
   vendorRegistry?: VendorRegistry;
   resolveDns?: ResolveDnsFn;
   signerProvider?: SignerProvider;
@@ -190,6 +198,7 @@ export function createRouterApp(
   receiptStore: ReceiptStore | null;
 } {
   assertStripeBootSafety(config);
+  assertX402TopupBootSafety(config);
   const liveStripeKey = isLiveStripeKey(config.stripeSecretKey);
   const routerDb = openRouterDb(config.dataDir);
   const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
@@ -1422,6 +1431,22 @@ export function createRouterApp(
       handleAccountsError(res, err);
     }
   });
+
+  mcpApp.use(
+    createX402TopupRouter({
+      db: routerDb,
+      config,
+      billingLedger,
+      spendCapStore,
+      stripePlans,
+      accountsService,
+      facilitator: overrides.x402Facilitator,
+      fetchImpl: overrides.fetchImpl,
+      resolveDns: overrides.resolveDns,
+      rateLimit: overrides.x402TopupRateLimit,
+      nowMs: overrides.nowMs
+    })
+  );
 
   // The legacy unauthenticated /setup surface MUST NOT be bound when a live
   // Stripe key is configured.
