@@ -5,6 +5,8 @@
 // - Dynamic env-var parsing on every call (never frozen at import time)
 
 export const DEFAULT_VEC_KNN_CACHE_TTL_MS = 60_000
+export const DEFAULT_VEC_SCAN_BUDGET_MS = 500
+export const DEFAULT_VEC_CIRCUIT_CONSECUTIVE_SLOW = 5
 export const DEFAULT_VEC_CIRCUIT_TRIP_MS = 2_000
 export const DEFAULT_VEC_CIRCUIT_COOLDOWN_MS = 60_000
 export const MAX_VEC_KNN_CACHE_ENTRIES = 200
@@ -21,6 +23,7 @@ let openedAt = null
 let cooldownUntil = null
 let lastSlowMs = null
 let trips = 0
+let consecutiveSlow = 0
 
 let _now = () => Date.now()
 
@@ -56,6 +59,16 @@ export function resolveVecKnnCacheTtlMs(env = process.env) {
   return parseNonNegativeInt(raw, DEFAULT_VEC_KNN_CACHE_TTL_MS)
 }
 
+export function resolveVecScanBudgetMs(env = process.env) {
+  const raw = env === process.env ? process.env.VEC_CIRCUIT_SLOW_MS : env?.VEC_CIRCUIT_SLOW_MS
+  return parseNonNegativeInt(raw, DEFAULT_VEC_SCAN_BUDGET_MS)
+}
+
+export function resolveVecCircuitConsecutiveSlow(env = process.env) {
+  const raw = env === process.env ? process.env.VEC_CIRCUIT_CONSECUTIVE_SLOW : env?.VEC_CIRCUIT_CONSECUTIVE_SLOW
+  return parseNonNegativeInt(raw, DEFAULT_VEC_CIRCUIT_CONSECUTIVE_SLOW)
+}
+
 export function resolveVecCircuitTripMs(env = process.env) {
   const raw = env === process.env ? process.env.VEC_CIRCUIT_TRIP_MS : env?.VEC_CIRCUIT_TRIP_MS
   return parseNonNegativeInt(raw, DEFAULT_VEC_CIRCUIT_TRIP_MS)
@@ -66,11 +79,30 @@ export function resolveVecCircuitCooldownMs(env = process.env) {
   return parseNonNegativeInt(raw, DEFAULT_VEC_CIRCUIT_COOLDOWN_MS)
 }
 
+function resolveVecCircuitConfig(env = process.env) {
+  const tripMs = resolveVecCircuitTripMs(env)
+  const cooldownMs = resolveVecCircuitCooldownMs(env)
+  const budgetMs = resolveVecScanBudgetMs(env)
+  const consecutiveThreshold = resolveVecCircuitConsecutiveSlow(env)
+  const singleEnabled = cooldownMs > 0 && tripMs > 0
+  const consecutiveEnabled = cooldownMs > 0 && consecutiveThreshold > 0 && budgetMs > 0
+  const enabled = singleEnabled || consecutiveEnabled
+  return {
+    tripMs,
+    cooldownMs,
+    budgetMs,
+    consecutiveThreshold,
+    singleEnabled,
+    consecutiveEnabled,
+    enabled,
+  }
+}
+
 function buildKnnCacheKey(db, qNormalized, k) {
   return JSON.stringify([getDbId(db), qNormalized, k])
 }
 
-export function getVecKnnCache(db, qNormalized, k, env = process.env) {
+export function getVecKnnCache(db, qNormalized, k, { env = process.env, countMiss = true } = {}) {
   const ttlMs = resolveVecKnnCacheTtlMs(env)
   if (ttlMs <= 0 || typeof qNormalized !== 'string' || qNormalized.length > MAX_VEC_KNN_QUERY_LENGTH) {
     return null
@@ -92,7 +124,9 @@ export function getVecKnnCache(db, qNormalized, k, env = process.env) {
     knnCache.delete(key)
   }
 
-  cacheMisses += 1
+  if (countMiss !== false) {
+    cacheMisses += 1
+  }
   return null
 }
 
@@ -144,33 +178,87 @@ export function resetVecKnnCache() {
 }
 
 export function isVecCircuitOpen(env = process.env) {
-  const tripMs = resolveVecCircuitTripMs(env)
-  const cooldownMs = resolveVecCircuitCooldownMs(env)
-  if (tripMs <= 0 || cooldownMs <= 0) return false
+  const { enabled } = resolveVecCircuitConfig(env)
+  if (!enabled) return false
   if (cooldownUntil === null) return false
   return _now() < cooldownUntil
 }
 
 export function recordVecScanTiming(startedAt, finishedAt, env = process.env) {
   const elapsedMs = Math.max(0, finishedAt - startedAt)
-  const tripMs = resolveVecCircuitTripMs(env)
-  const cooldownMs = resolveVecCircuitCooldownMs(env)
+  const {
+    tripMs,
+    cooldownMs,
+    budgetMs,
+    consecutiveThreshold,
+    singleEnabled,
+    consecutiveEnabled,
+  } = resolveVecCircuitConfig(env)
 
-  if (tripMs > 0 && cooldownMs > 0 && elapsedMs > tripMs) {
+  if (singleEnabled && elapsedMs > tripMs) {
+    consecutiveSlow = 0
     openedAt = finishedAt
     cooldownUntil = finishedAt + cooldownMs
     lastSlowMs = Math.trunc(elapsedMs)
     trips += 1
-    return { tripped: true, elapsedMs, tripMs, cooldownMs, cooldownUntil }
+    return {
+      tripped: true,
+      tripReason: 'single-scan',
+      elapsedMs,
+      tripMs,
+      budgetMs,
+      consecutiveCount: 0,
+      consecutiveThreshold,
+      cooldownMs,
+      cooldownUntil,
+    }
   }
 
-  return { tripped: false, elapsedMs, tripMs, cooldownMs, cooldownUntil: null }
+  if (consecutiveEnabled) {
+    if (elapsedMs > budgetMs) {
+      consecutiveSlow += 1
+      if (consecutiveSlow >= consecutiveThreshold) {
+        const consecutiveCount = consecutiveSlow
+        consecutiveSlow = 0
+        openedAt = finishedAt
+        cooldownUntil = finishedAt + cooldownMs
+        lastSlowMs = Math.trunc(elapsedMs)
+        trips += 1
+        return {
+          tripped: true,
+          tripReason: 'consecutive-slow',
+          elapsedMs,
+          tripMs,
+          budgetMs,
+          consecutiveCount,
+          consecutiveThreshold,
+          cooldownMs,
+          cooldownUntil,
+        }
+      }
+    } else {
+      consecutiveSlow = 0
+    }
+  } else {
+    consecutiveSlow = 0
+  }
+
+  return {
+    tripped: false,
+    tripReason: null,
+    elapsedMs,
+    tripMs,
+    budgetMs,
+    consecutiveCount: consecutiveSlow,
+    consecutiveThreshold,
+    cooldownMs,
+    cooldownUntil: null,
+  }
 }
 
 export function getVecCircuitState(env = process.env) {
-  const tripMs = resolveVecCircuitTripMs(env)
-  const cooldownMs = resolveVecCircuitCooldownMs(env)
-  const isOpen = tripMs > 0 && cooldownMs > 0 && cooldownUntil !== null && _now() < cooldownUntil
+  const { tripMs, cooldownMs, enabled } = resolveVecCircuitConfig(env)
+  const isOpen = enabled && cooldownUntil !== null && _now() < cooldownUntil
 
   return {
     state: isOpen ? 'open' : 'closed',
@@ -188,4 +276,5 @@ export function resetVecCircuitState() {
   cooldownUntil = null
   lastSlowMs = null
   trips = 0
+  consecutiveSlow = 0
 }
