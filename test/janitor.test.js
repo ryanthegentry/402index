@@ -1461,7 +1461,7 @@ describe('Issue #558 janitor stabilization: defaults, budget, concurrency, trans
     assert.equal(readdirSync(tmpDir).length, 0, 'must not write undo logs when contiguous prefix is empty')
   })
 
-  it('halts after 5 consecutive transient failures, halts immediately on 401/403, and does not pin cursor on 400', async () => {
+  it('halts after 5 consecutive transient failures, halts immediately on 401/403/404, and does not pin cursor on 400', async () => {
     // 1) 5 consecutive transient timeouts halt the tick
     const db1 = createFullTestDb()
     for (let i = 0; i < 8; i++) {
@@ -1483,8 +1483,8 @@ describe('Issue #558 janitor stabilization: defaults, budget, concurrency, trans
     assert.equal(res1.decideHaltReason, 'timeout')
     assert.equal(res1.processed, 0)
 
-    // 2) Immediate halt on api_error status 401 / 403
-    for (const status of [401, 403]) {
+    // 2) Immediate halt on api_error status 401 / 403 / 404
+    for (const status of [401, 403, 404]) {
       const dbAuth = createFullTestDb()
       for (let i = 0; i < 4; i++) {
         seedService(dbAuth, { id: `auth-${i}`, url: `https://au${i}.example.com/api`, hostname: `au${i}.example.com` })
@@ -1503,7 +1503,13 @@ describe('Issue #558 janitor stabilization: defaults, budget, concurrency, trans
       })
       assert.equal(authCalls, 1, `must halt immediately on HTTP ${status}`)
       assert.equal(resAuth.decideHaltReason, 'api_error')
+      assert.equal(resAuth.aborted, false)
       assert.equal(resAuth.processed, 0)
+      assert.equal(
+        dbAuth.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY),
+        undefined,
+        `janitor_cursor must not advance on HTTP ${status} halt`
+      )
     }
 
     // 3) Deterministic 400 skips writes for that row without pinning cursor
@@ -1635,5 +1641,191 @@ describe('Issue #558 janitor stabilization: defaults, budget, concurrency, trans
     // src-0 and src-1 must both see cand-good
     assert.ok(pairs.some(([a, b]) => a === 'src-0' && b === 'cand-good'))
     assert.ok(pairs.some(([a, b]) => a === 'src-1' && b === 'cand-good'))
+  })
+
+  it('logs a single redacted, single-line, <= 240-char error warning on 404 halt without leaking raw or URL-encoded GEMINI_API_KEY', async () => {
+    const database = createFullTestDb()
+    for (let i = 0; i < 3; i++) {
+      seedService(database, { id: `halt404-${i}`, url: `https://h404-${i}.example.com/api`, hostname: `h404-${i}.example.com` })
+    }
+
+    const secretKey = 'test-secret+key/val=99'
+    const encodedKey = encodeURIComponent(secretKey)
+    const rawError = `Model missing\nwith key ${secretKey} ${encodedKey} ${'x'.repeat(400)}`
+
+    const origWarn = console.warn
+    const warnings = []
+    console.warn = (...args) => warnings.push(args.join(' '))
+    try {
+      let calls = 0
+      const res = await runJanitorTick({
+        database,
+        env: {
+          JANITOR_MODE: 'dry-run',
+          JANITOR_BATCH_SIZE: '3',
+          JANITOR_UNDO_DIR: tmpDir,
+          GEMINI_API_KEY: secretKey,
+        },
+        concurrency: 1,
+        decide: makeMockDecide({
+          classifyCapabilities: async () => {
+            calls++
+            return {
+              ok: false,
+              skipped: true,
+              reason: 'api_error',
+              status: 404,
+              error: rawError,
+            }
+          },
+        }),
+      })
+
+      assert.equal(calls, 1)
+      assert.equal(res.decideHaltReason, 'api_error')
+      assert.equal(res.aborted, false)
+      assert.equal(res.processed, 0)
+      assert.equal(database.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY), undefined)
+
+      assert.equal(warnings.length, 1, `expected exactly 1 halt warning, got ${warnings.length}`)
+      const warning = warnings[0]
+      assert.equal(warning.includes('\n'), false, 'halt warning must be single-line')
+      assert.equal(warning.includes('\r'), false, 'halt warning must not contain CR')
+      assert.ok(warning.includes('404'), 'halt warning must include HTTP status 404')
+      assert.equal(warning.includes(secretKey), false, 'halt warning must not leak raw GEMINI_API_KEY')
+      assert.equal(warning.includes(encodedKey), false, 'halt warning must not leak URL-encoded GEMINI_API_KEY')
+
+      const errMatch = warning.match(/error=(.*)\)$/)
+      assert.ok(errMatch, `expected error=<snippet>) in warning: ${warning}`)
+      assert.ok(errMatch[1].length <= 240, `expected error snippet <= 240 chars, got ${errMatch[1].length}`)
+      assert.ok(errMatch[1].endsWith('...'), 'oversized error snippet must be truncated with ellipsis')
+    } finally {
+      console.warn = origWarn
+    }
+  })
+
+  it('logs 1 redacted warning with status=500 or status=none on consecutive-failure api_error halts and stays silent on budget_exhausted', async () => {
+    const secretKey = 'test-consec+key/secret=42'
+    const encodedKey = encodeURIComponent(secretKey)
+
+    const cases = [
+      { label: '500', status: 500, expectedStatus: 'status=500' },
+      { label: 'network', status: undefined, expectedStatus: 'status=none' },
+    ]
+
+    for (const tc of cases) {
+      const database = createFullTestDb()
+      for (let i = 0; i < 6; i++) {
+        seedService(database, { id: `cf-${tc.label}-${i}`, url: `https://cf-${tc.label}-${i}.example.com/api`, hostname: `cf-${tc.label}-${i}.example.com` })
+      }
+
+      const origWarn = console.warn
+      const warnings = []
+      console.warn = (...args) => warnings.push(args.join(' '))
+      try {
+        const res = await runJanitorTick({
+          database,
+          env: {
+            JANITOR_MODE: 'dry-run',
+            JANITOR_BATCH_SIZE: '6',
+            JANITOR_UNDO_DIR: tmpDir,
+            GEMINI_API_KEY: secretKey,
+          },
+          concurrency: 1,
+          maxConsecutiveFailures: 3,
+          decide: makeMockDecide({
+            classifyCapabilities: async () => ({
+              ok: false,
+              skipped: true,
+              reason: 'api_error',
+              status: tc.status,
+              error: `Upstream failure ${secretKey} ${encodedKey}`,
+            }),
+          }),
+        })
+
+        assert.equal(res.decideHaltReason, 'api_error')
+        assert.equal(res.aborted, false)
+        assert.equal(res.processed, 0)
+        assert.equal(warnings.length, 1, `${tc.label}: expected 1 halt warning, got ${warnings.length}`)
+        assert.ok(warnings[0].includes(tc.expectedStatus), `${tc.label}: expected ${tc.expectedStatus} in ${warnings[0]}`)
+        assert.equal(warnings[0].includes(secretKey), false, `${tc.label}: must not leak raw key`)
+        assert.equal(warnings[0].includes(encodedKey), false, `${tc.label}: must not leak encoded key`)
+      } finally {
+        console.warn = origWarn
+      }
+    }
+
+    // HALT_DECIDE_REASON_SET (budget_exhausted) must NOT emit the halt warning
+    const dbBudget = createFullTestDb()
+    seedService(dbBudget, { id: 'bud-silent-0', url: 'https://bs0.example.com/api', hostname: 'bs0.example.com' })
+    const origWarn = console.warn
+    const budgetWarnings = []
+    console.warn = (...args) => budgetWarnings.push(args.join(' '))
+    try {
+      const resBudget = await runJanitorTick({
+        database: dbBudget,
+        env: { JANITOR_MODE: 'dry-run', JANITOR_BATCH_SIZE: '4', JANITOR_UNDO_DIR: tmpDir, GEMINI_API_KEY: secretKey },
+        concurrency: 1,
+        decide: makeMockDecide({
+          classifyCapabilities: async () => ({ ok: false, skipped: true, reason: 'budget_exhausted' }),
+        }),
+      })
+      assert.equal(resBudget.decideHaltReason, 'budget_exhausted')
+      assert.equal(budgetWarnings.length, 0, 'budget_exhausted halt must not emit halt warning')
+    } finally {
+      console.warn = origWarn
+    }
+  })
+
+  it('halts cleanly under concurrency=4 with barrier-synchronized 404s: runs only initial wave (4 calls), emits 1 warning, aborted=false, processed=0', async () => {
+    const database = createFullTestDb()
+    for (let i = 0; i < 8; i++) {
+      seedService(database, { id: `wave-${i}`, url: `https://w${i}.example.com/api`, hostname: `w${i}.example.com` })
+    }
+
+    let calls = 0
+    let releaseBarrier
+    const barrier = new Promise((resolve) => { releaseBarrier = resolve })
+
+    const origWarn = console.warn
+    const warnings = []
+    console.warn = (...args) => warnings.push(args.join(' '))
+    try {
+      const summary = await runJanitorTick({
+        database,
+        env: {
+          JANITOR_MODE: 'dry-run',
+          JANITOR_BATCH_SIZE: '8',
+          JANITOR_UNDO_DIR: tmpDir,
+          GEMINI_API_KEY: 'test-barrier-key',
+        },
+        concurrency: 4,
+        decide: makeMockDecide({
+          classifyCapabilities: async () => {
+            calls++
+            if (calls === 4) releaseBarrier()
+            await barrier
+            return {
+              ok: false,
+              skipped: true,
+              reason: 'api_error',
+              status: 404,
+              error: 'models/gemini-3.5-flash-lite is not found',
+            }
+          },
+        }),
+      })
+
+      assert.equal(calls, 4, 'must not start any rows beyond the initial 4-worker wave')
+      assert.equal(warnings.length, 1, `expected exactly 1 halt warning across 4 concurrent 404s, got ${warnings.length}`)
+      assert.ok(warnings[0].includes('404'))
+      assert.equal(summary.decideHaltReason, 'api_error')
+      assert.equal(summary.aborted, false)
+      assert.equal(summary.processed, 0)
+      assert.equal(database.prepare('SELECT value FROM sync_state WHERE key = ?').get(JANITOR_CURSOR_KEY), undefined)
+    } finally {
+      console.warn = origWarn
+    }
   })
 })
