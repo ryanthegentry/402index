@@ -1,4 +1,5 @@
 import { SQLITE_VEC_AVAILABLE } from '../db.js'
+import { getActiveVecWorkerForDb } from '../services/vec-worker.js'
 import { ACTIVE, LISTED } from '../services/visibility.js'
 import { isGraphSearchEnabled, computeSupplyTier } from '../graph/sync.js'
 import {
@@ -742,7 +743,7 @@ export function buildHybridComparator({ q, likeNameIdSet, likeDescIdSet, semanti
  * Falls back to LIKE-only on any semantic failure.
  * Returns { services, total, limit, offset, degradedReason, semantic_cap }.
  */
-export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
+export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vecWorker } = {}) {
   const baseOpts = normalizeServiceQueryOpts(opts)
   const { q, sort } = baseOpts
 
@@ -810,14 +811,17 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
     return returnLikeOnly('no-api-key')
   }
 
+  const activeWorker = vecWorker ?? getActiveVecWorkerForDb(db)
+  const useVecWorker = Boolean(activeWorker)
+
   const effectiveK = Math.max(50, limit)
   let rawEntries = null // Array<[serviceId, cosine]> ordered by distance ASC
   let vecDegraded = null
   let vecRowCount = 0
   let knnCacheHit = false
 
-  // 2. When sqlite-vec is available: serve KNN cache hits even while the slow-vec breaker is open.
-  if (SQLITE_VEC_AVAILABLE) {
+  // 2. When worker mode or sqlite-vec is available: serve KNN cache hits before calling OpenAI.
+  if (useVecWorker || SQLITE_VEC_AVAILABLE) {
     const cachedKnn = getVecKnnCache(db, qNormalized)
     if (cachedKnn) {
       rawEntries = cachedKnn.entries
@@ -827,18 +831,13 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   }
 
   if (!knnCacheHit) {
-    // 3. Acquire slow-vec circuit / single-flight half-open trial lock BEFORE calling embedQueryForRead().
-    let trial = { allowed: true, isTrial: false, trialToken: null }
-    if (SQLITE_VEC_AVAILABLE) {
-      trial = tryAcquireVecCircuitTrial()
-      if (!trial.allowed) {
-        return returnLikeOnly('vec-slow-circuit')
+    if (useVecWorker) {
+      // Worker mode: check worker readiness BEFORE calling OpenAI; never touch legacy vec_circuit.
+      const readinessReason = activeWorker.checkReadiness()
+      if (readinessReason) {
+        return returnLikeOnly(readinessReason)
       }
-    }
 
-    let completedVecScan = false
-    try {
-      // Embed query via OpenAI (with its own query embedding cache + OpenAI circuit breaker).
       const { embedQueryForRead } = await import('../services/embeddings.js')
       const { embedding, degradedReason } = await embedQueryForRead(qNormalized, 1500)
 
@@ -846,74 +845,109 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
         return returnLikeOnly(degradedReason || 'embed-error')
       }
 
-      // 4. Re-check KNN cache (without double-counting misses) and slow-vec breaker after await,
-      //    then execute synchronous sqlite-vec KNN scan at FIXED_VEC_KNN_K=200, cache clean results,
-      //    and trip breaker if slow.
-      if (SQLITE_VEC_AVAILABLE) {
-        const postAwaitCachedKnn = getVecKnnCache(db, qNormalized, { countMiss: false })
-        if (postAwaitCachedKnn) {
-          rawEntries = postAwaitCachedKnn.entries
-          vecRowCount = postAwaitCachedKnn.rawRowCount
-          knnCacheHit = true
-        } else if (isVecCircuitOpen()) {
-          return returnLikeOnly('vec-slow-circuit')
-        } else {
-          const startedAt = vecNow()
-          try {
-            const blob = Buffer.from(embedding.buffer)
-            const rows = db.prepare(
-              'SELECT service_id, distance FROM vec_service_embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?'
-            ).all(blob, FIXED_VEC_KNN_K)
-            const finishedAt = vecNow()
-            vecRowCount = rows.length
-
-            if (rows.length === 0) {
-              // Separate "index not populated yet" from "no neighbours for this query".
-              // Count via compact rowids shadow table — NEVER scan vec_service_embeddings directly.
-              const indexed = db.prepare('SELECT COUNT(*) as c FROM vec_service_embeddings_rowids').get().c
-              if (indexed === 0) vecDegraded = 'vec-unbuilt'
-            }
-
-            const fullScores = new Map()
-            for (const row of rows) {
-              // vec0 uses default L2 distance; skip corrupt non-finite/negative rows
-              // (e.g. NaN vectors produce distance: null) before converting to cosine.
-              if (typeof row.distance !== 'number' || !Number.isFinite(row.distance) || row.distance < 0) continue
-              fullScores.set(row.service_id, l2DistanceToCosineSimilarity(row.distance))
-            }
-            rawEntries = Array.from(fullScores.entries())
-
-            if (!vecDegraded) {
-              completedVecScan = true
-              setVecKnnCache(db, qNormalized, fullScores, vecRowCount, { now: finishedAt })
-              const timing = recordVecScanTiming(startedAt, finishedAt)
-              if (timing.tripped && timing.tripReason === 'consecutive-slow') {
-                console.warn(
-                  `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${FIXED_VEC_KNN_K} (${timing.consecutiveCount} consecutive scans > ${timing.budgetMs}ms, cooldown ${timing.cooldownMs}ms)`
-                )
-              } else if (timing.tripped) {
-                console.warn(
-                  `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${FIXED_VEC_KNN_K} (trip ${timing.tripMs}ms, cooldown ${timing.cooldownMs}ms)`
-                )
-              } else if (timing.budgetMs > 0 && timing.elapsedMs > timing.budgetMs) {
-                console.warn(`[search] slow vec scan: ${timing.elapsedMs}ms for k=${FIXED_VEC_KNN_K} (budget ${timing.budgetMs}ms)`)
-              }
-            }
-          } catch (err) {
-            console.warn(`[search] vec query failed: ${err.message}`)
-            vecDegraded = 'vec-error'
-          }
-        }
+      const postAwaitCachedKnn = getVecKnnCache(db, qNormalized, { countMiss: false })
+      if (postAwaitCachedKnn) {
+        rawEntries = postAwaitCachedKnn.entries
+        vecRowCount = postAwaitCachedKnn.rawRowCount
+        knnCacheHit = true
       } else {
-        vecDegraded = 'vec-unavailable'
+        const searchRes = await activeWorker.search(embedding, { k: FIXED_VEC_KNN_K })
+        if (!searchRes?.ok) {
+          return returnLikeOnly(searchRes?.reason || 'vec-worker-unavailable')
+        }
+        rawEntries = Array.isArray(searchRes.results) ? searchRes.results : []
+        vecRowCount = rawEntries.length
+        setVecKnnCache(db, qNormalized, rawEntries, vecRowCount)
+      }
+    } else {
+      // 3. Acquire slow-vec circuit / single-flight half-open trial lock BEFORE calling embedQueryForRead().
+      let trial = { allowed: true, isTrial: false, trialToken: null }
+      if (SQLITE_VEC_AVAILABLE) {
+        trial = tryAcquireVecCircuitTrial()
+        if (!trial.allowed) {
+          return returnLikeOnly('vec-slow-circuit')
+        }
       }
 
-      if (vecDegraded) {
-        return returnLikeOnly(vecDegraded)
-      }
-    } finally {
-      if (trial.isTrial) {
-        releaseVecCircuitTrial(trial.trialToken, completedVecScan)
+      let completedVecScan = false
+      try {
+        // Embed query via OpenAI (with its own query embedding cache + OpenAI circuit breaker).
+        const { embedQueryForRead } = await import('../services/embeddings.js')
+        const { embedding, degradedReason } = await embedQueryForRead(qNormalized, 1500)
+
+        if (degradedReason || !embedding) {
+          return returnLikeOnly(degradedReason || 'embed-error')
+        }
+
+        // 4. Re-check KNN cache (without double-counting misses) and slow-vec breaker after await,
+        //    then execute synchronous sqlite-vec KNN scan at FIXED_VEC_KNN_K=200, cache clean results,
+        //    and trip breaker if slow.
+        if (SQLITE_VEC_AVAILABLE) {
+          const postAwaitCachedKnn = getVecKnnCache(db, qNormalized, { countMiss: false })
+          if (postAwaitCachedKnn) {
+            rawEntries = postAwaitCachedKnn.entries
+            vecRowCount = postAwaitCachedKnn.rawRowCount
+            knnCacheHit = true
+          } else if (isVecCircuitOpen()) {
+            return returnLikeOnly('vec-slow-circuit')
+          } else {
+            const startedAt = vecNow()
+            try {
+              const blob = Buffer.from(embedding.buffer)
+              const rows = db.prepare(
+                'SELECT service_id, distance FROM vec_service_embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?'
+              ).all(blob, FIXED_VEC_KNN_K)
+              const finishedAt = vecNow()
+              vecRowCount = rows.length
+
+              if (rows.length === 0) {
+                // Separate "index not populated yet" from "no neighbours for this query".
+                // Count via compact rowids shadow table — NEVER scan vec_service_embeddings directly.
+                const indexed = db.prepare('SELECT COUNT(*) as c FROM vec_service_embeddings_rowids').get().c
+                if (indexed === 0) vecDegraded = 'vec-unbuilt'
+              }
+
+              const fullScores = new Map()
+              for (const row of rows) {
+                // vec0 uses default L2 distance; skip corrupt non-finite/negative rows
+                // (e.g. NaN vectors produce distance: null) before converting to cosine.
+                if (typeof row.distance !== 'number' || !Number.isFinite(row.distance) || row.distance < 0) continue
+                fullScores.set(row.service_id, l2DistanceToCosineSimilarity(row.distance))
+              }
+              rawEntries = Array.from(fullScores.entries())
+
+              if (!vecDegraded) {
+                completedVecScan = true
+                setVecKnnCache(db, qNormalized, fullScores, vecRowCount, { now: finishedAt })
+                const timing = recordVecScanTiming(startedAt, finishedAt)
+                if (timing.tripped && timing.tripReason === 'consecutive-slow') {
+                  console.warn(
+                    `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${FIXED_VEC_KNN_K} (${timing.consecutiveCount} consecutive scans > ${timing.budgetMs}ms, cooldown ${timing.cooldownMs}ms)`
+                  )
+                } else if (timing.tripped) {
+                  console.warn(
+                    `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${FIXED_VEC_KNN_K} (trip ${timing.tripMs}ms, cooldown ${timing.cooldownMs}ms)`
+                  )
+                } else if (timing.budgetMs > 0 && timing.elapsedMs > timing.budgetMs) {
+                  console.warn(`[search] slow vec scan: ${timing.elapsedMs}ms for k=${FIXED_VEC_KNN_K} (budget ${timing.budgetMs}ms)`)
+                }
+              }
+            } catch (err) {
+              console.warn(`[search] vec query failed: ${err.message}`)
+              vecDegraded = 'vec-error'
+            }
+          }
+        } else {
+          vecDegraded = 'vec-unavailable'
+        }
+
+        if (vecDegraded) {
+          return returnLikeOnly(vecDegraded)
+        }
+      } finally {
+        if (trial.isTrial) {
+          releaseVecCircuitTrial(trial.trialToken, completedVecScan)
+        }
       }
     }
   }
@@ -995,6 +1029,6 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
   const paged = allCandidates.slice(offset, offset + limit)
   enrichApiServiceRows(db, paged, columns, hasGraphScores)
   // semantic_cap is true when raw KNN rows reached or exceeded effectiveK.
-  const vecTruncated = SQLITE_VEC_AVAILABLE && vecRowCount >= effectiveK
+  const vecTruncated = (useVecWorker || SQLITE_VEC_AVAILABLE) && vecRowCount >= effectiveK
   return { services: paged, total, limit, offset, degradedReason: null, semantic_cap: vecTruncated }
 }

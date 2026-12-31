@@ -9,6 +9,7 @@ import { createStatsCache, runStepsSync, ttlFromEnv } from '../../services/stats
 import { getPublicBackupStatus } from '../../services/backup.js'
 import { getPublicGraphStatus } from '../../graph/sync.js'
 import { getVecCircuitState, getVecKnnCacheStats } from '../../queries/vec-cache.js'
+import { getVecWorkerStatus } from '../../services/vec-worker.js'
 
 const router = Router()
 
@@ -229,6 +230,7 @@ router.get('/health', (req, res) => {
       })(),
       vec_circuit: getVecCircuitState(),
       vec_knn_cache: getVecKnnCacheStats(),
+      vec_worker: getVecWorkerStatus(),
       backup: getPublicBackupStatus(),
       graph: getPublicGraphStatus(),
     })

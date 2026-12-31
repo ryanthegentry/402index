@@ -35,6 +35,7 @@ import { runExclusive, isJobRunning, asPromise, abortJob } from './services/job-
 import { readBackupConfig, runScheduledBackupTick, BACKUP_JOB_NAME } from './services/backup.js'
 import { startOutcomesSyncScheduler, stopOutcomesSyncScheduler } from './services/outcomes-sync.js'
 import { stopStatsCaches, isStatsRefreshRunning } from './services/stats-cache.js'
+import { stopVecWorker } from './services/vec-worker.js'
 import {
   startGraphSyncScheduler,
   stopGraphSyncScheduler,
@@ -747,6 +748,7 @@ export function shutdown(
     isDerivedRefreshRunning = () => isJobRunning('derived-refresh'),
     flushQueryLog: flushQueryLogFn = flushQueryLog,
     stopQueryLogFlusher: stopQueryLogFlusherFn = stopQueryLogFlusher,
+    stopVecWorker: stopVecWorkerFn = stopVecWorker,
     closeDatabase = exit === process.exit ? () => { if (db?.open) db.close() } : null,
   } = {}
 ) {
@@ -873,6 +875,13 @@ export function shutdown(
         await closeGraphStore()
       } catch (err) {
         console.error('[scheduler] Failed to close graph store:', err?.message || err)
+      }
+      if (typeof stopVecWorkerFn === 'function') {
+        try {
+          await stopVecWorkerFn()
+        } catch (err) {
+          console.error('[scheduler] Failed to stop vec worker:', err?.message || err)
+        }
       }
       if (typeof closeDatabase === 'function') {
         try {

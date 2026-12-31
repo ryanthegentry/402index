@@ -208,7 +208,19 @@ describe('OpenAPI runtime schema parity', () => {
 
     const degradedEnum = spec.paths['/api/v1/services'].get.responses['200'].headers['X-402index-Search-Degraded'].schema.enum
     assert.ok(degradedEnum.includes('vec-slow-circuit'), 'OpenAPI X-402index-Search-Degraded enum must include vec-slow-circuit')
+    assert.ok(degradedEnum.includes('vec-warming'), 'OpenAPI X-402index-Search-Degraded enum must include vec-warming')
+    assert.ok(degradedEnum.includes('vec-worker-unavailable'), 'OpenAPI X-402index-Search-Degraded enum must include vec-worker-unavailable')
     assert.ok(apiDocsPage().includes('vec-slow-circuit'), 'api-docs page must document vec-slow-circuit degraded reason')
+    assert.ok(apiDocsPage().includes('vec-warming'), 'api-docs page must document vec-warming degraded reason')
+    assert.ok(apiDocsPage().includes('vec-worker-unavailable'), 'api-docs page must document vec-worker-unavailable degraded reason')
+
+    assert.ok(body.vec_worker && typeof body.vec_worker === 'object', 'Expected /api/v1/health to include vec_worker object')
+    assert.ok(healthSchema.properties.vec_worker, 'Expected OpenAPI /api/v1/health schema to declare vec_worker')
+    assert.deepEqual(
+      sortedKeys(body.vec_worker),
+      sortedKeys(healthSchema.properties.vec_worker.properties),
+      '/api/v1/health vec_worker keys drifted from OpenAPI schema',
+    )
 
     assert.ok(body.backup && typeof body.backup === 'object', 'Expected /api/v1/health to include backup object')
     assert.ok(healthSchema.properties.backup, 'Expected OpenAPI /api/v1/health schema to declare backup')

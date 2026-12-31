@@ -15,6 +15,8 @@
 // Storage is one integer per row plus one row per pass. A presence table appending ~85k URLs a
 // pass would add ~120 MB a day to a 4.6 GB volume.
 
+import { notifyVecWorkerDeleteBatch } from '../services/vec-worker.js'
+
 export const RETIRE_AFTER = 7
 const COMPLETE_SHARE = 0.9
 const CHUNK = 2000
@@ -98,6 +100,9 @@ export function pruneRetiredVectors(database, batch) {
     for (let i = 0; i < ids.length; i += VEC_DELETE_CHUNK) {
       const slice = ids.slice(i, i + VEC_DELETE_CHUNK)
       deleted += database.transaction(chunk => chunk.reduce((acc, id) => acc + del.run(id).changes, 0)).immediate(slice)
+      if (!database.inTransaction) {
+        notifyVecWorkerDeleteBatch(database, slice)
+      }
       try {
         if (database.pragma('freelist_count', { simple: true }) > 0) {
           database.pragma('incremental_vacuum(1000)')

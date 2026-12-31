@@ -10,6 +10,11 @@ import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
 import { instrumentDatabase, runJob } from './util/diag.js'
 import { normalizeUrl } from './services/url-normalize.js'
+import {
+  notifyVecWorkerUpsert,
+  notifyVecWorkerDelete,
+  notifyVecWorkerDeleteBatch,
+} from './services/vec-worker.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 export const DB_PATH = process.env.DB_PATH || join(__dirname, '..', 'data', '402index.db')
@@ -831,7 +836,14 @@ export function syncVecEmbedding(serviceId, blob, database = db) {
   try {
     const del = database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
     const ins = database.prepare('INSERT INTO vec_service_embeddings(service_id, embedding) VALUES (?, ?)')
-    database.transaction(() => { del.run(serviceId); ins.run(serviceId, blob) })()
+    let rowid = 0
+    database.transaction(() => {
+      del.run(serviceId)
+      rowid = Number(ins.run(serviceId, blob).lastInsertRowid)
+    })()
+    if (!database.inTransaction) {
+      notifyVecWorkerUpsert(database, serviceId, blob, rowid)
+    }
     return true
   } catch (err) {
     console.warn(`[db] syncVecEmbedding failed for ${serviceId}: ${err.message}`)
@@ -839,10 +851,13 @@ export function syncVecEmbedding(serviceId, blob, database = db) {
   }
 }
 
-export function deleteVecEmbedding(serviceId, database = db) {
+export function deleteVecEmbedding(serviceId, database = db, { notifyWorker = true } = {}) {
   if (!SQLITE_VEC_AVAILABLE) return false
   try {
     database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?').run(serviceId)
+    if (notifyWorker && !database.inTransaction) {
+      notifyVecWorkerDelete(database, serviceId)
+    }
     return true
   } catch (err) {
     console.warn(`[db] deleteVecEmbedding failed for ${serviceId}: ${err.message}`)
@@ -1720,7 +1735,7 @@ export function purgeSoftDeleted(database = db, retentionDays = 30, { maxVacuumS
       const doomed = database.prepare(
         "SELECT id FROM services WHERE provider_deleted = 1 AND deleted_at < datetime('now', ?)"
       ).all(cutoff).map(r => r.id)
-      if (doomed.length === 0) return 0
+      if (doomed.length === 0) return []
 
       const hasVerifications = Boolean(database.prepare(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'endpoint_verifications'"
@@ -1749,11 +1764,15 @@ export function purgeSoftDeleted(database = db, retentionDays = 30, { maxVacuumS
         }
         database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...chunk)
       }
-      return doomed.length
+      return doomed
     })
 
-    const removed = purge()
+    const doomed = purge()
+    const removed = doomed.length
     if (removed > 0) {
+      if (!database.inTransaction) {
+        notifyVecWorkerDeleteBatch(database, doomed)
+      }
       console.log(`[db] Hard-deleted ${removed} soft-deleted services older than ${retentionDays} days`)
       if (maxVacuumSteps > 0) drainFreelist(database, 1000, { maxSteps: maxVacuumSteps })
     }
@@ -2059,8 +2078,12 @@ export async function pruneStaleVecEmbeddingsAsync(
       const flushStaleChunk = async () => {
         if (staleChunkIds.length === 0) return true
         if (stopped()) return false
-        deleteBatchTx(staleChunkIds)
-        summary.deleted += staleChunkIds.length
+        const flushedIds = staleChunkIds
+        deleteBatchTx(flushedIds)
+        if (!database.inTransaction) {
+          notifyVecWorkerDeleteBatch(database, flushedIds)
+        }
+        summary.deleted += flushedIds.length
         cursorRowid = pendingRowid
         staleChunkIds = []
         await pause()

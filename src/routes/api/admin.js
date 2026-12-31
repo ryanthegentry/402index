@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { randomUUID, randomBytes, createHash } from 'crypto'
 import { mcpAllTime, MCP_USER_AGENT_PREDICATE } from '../../services/query-log-rollup.js'
 import db, { suppressBazaarUrl, unsuppressBazaarUrl, deleteVecEmbedding } from '../../db.js'
+import { notifyVecWorkerDelete } from '../../services/vec-worker.js'
 import { extractHostname } from '../../services/url-normalize.js'
 import { generateEmbedding } from '../../services/embeddings.js'
 import { registerUpsert } from '../../services/service-registration.js'
@@ -276,7 +277,7 @@ const deleteServiceTxn = db.transaction((id) => {
   if (!svc) return { changes: 0, url: null }
   db.prepare('DELETE FROM health_checks WHERE service_id = ?').run(id)
   db.prepare('DELETE FROM service_embeddings WHERE service_id = ?').run(id)
-  deleteVecEmbedding(id)
+  deleteVecEmbedding(id, db, { notifyWorker: false })
   const hasJanitorProposals = Boolean(db.prepare(
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
   ).get())
@@ -326,6 +327,7 @@ router.delete('/admin/services/:id', (req, res) => {
     if (result.changes === 0) {
       return res.status(404).json({ error: 'No service with that ID' })
     }
+    notifyVecWorkerDelete(db, req.params.id)
     res.json({ deleted: true, id: req.params.id, suppressed: Boolean(result.url) })
   } catch (err) {
     console.error('[admin] Delete failed:', err.message)
