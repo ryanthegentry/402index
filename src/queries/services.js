@@ -36,11 +36,6 @@ export {
 // consistent with the SQL LIKE path.
 const asciiLower = (s) => s.replace(/[A-Z]/g, c => c.toLowerCase())
 
-// Budget for the semantic scan itself. Measured on sqlite-vec 0.1.9: a top-50 KNN
-// over 80k × 1536-dim float32 vectors runs in ~20ms, so exceeding this means
-// something has changed, not that the index is inherently too slow.
-const VEC_SCAN_BUDGET_MS = 500
-
 const VALID_HEALTH = new Set(['healthy', 'degraded', 'down', 'unknown'])
 const VALID_PROBE_STATUS = new Set(['probeable', 'unprobeable'])
 
@@ -571,48 +566,62 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS) {
       return returnLikeOnly(degradedReason || 'embed-error')
     }
 
-    // 4. Execute synchronous sqlite-vec KNN scan, cache clean results, and trip slow-vec breaker if slow.
+    // 4. Re-check KNN cache (without double-counting misses) and slow-vec breaker after await,
+    //    then execute synchronous sqlite-vec KNN scan, cache clean results, and trip breaker if slow.
     if (SQLITE_VEC_AVAILABLE) {
-      const startedAt = vecNow()
-      try {
-        const blob = Buffer.from(embedding.buffer)
-        const rows = db.prepare(
-          `SELECT service_id, distance FROM vec_service_embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?`
-        ).all(blob, K)
-        const finishedAt = vecNow()
-        vecRowCount = rows.length
+      const postAwaitCachedKnn = getVecKnnCache(db, qNormalized, K, { countMiss: false })
+      if (postAwaitCachedKnn) {
+        semanticScores = postAwaitCachedKnn.semanticScores
+        vecRowCount = postAwaitCachedKnn.rawRowCount
+        knnCacheHit = true
+      } else if (isVecCircuitOpen()) {
+        return returnLikeOnly('vec-slow-circuit')
+      } else {
+        const startedAt = vecNow()
+        try {
+          const blob = Buffer.from(embedding.buffer)
+          const rows = db.prepare(
+            `SELECT service_id, distance FROM vec_service_embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?`
+          ).all(blob, K)
+          const finishedAt = vecNow()
+          vecRowCount = rows.length
 
-        if (rows.length === 0) {
-          // Separate "index not populated yet" from "no neighbours for this query".
-          // Only reached when KNN returns nothing, so this COUNT stays off the hot path.
-          const indexed = db.prepare('SELECT COUNT(*) as c FROM vec_service_embeddings').get().c
-          if (indexed === 0) vecDegraded = 'vec-unbuilt'
-        }
-
-        for (const row of rows) {
-          // vec0 uses default L2 distance; skip corrupt non-finite/negative rows
-          // (e.g. NaN vectors produce distance: null) before converting to cosine.
-          if (typeof row.distance !== 'number' || !Number.isFinite(row.distance) || row.distance < 0) continue
-          semanticScores.set(row.service_id, l2DistanceToCosineSimilarity(row.distance))
-        }
-
-        if (!vecDegraded) {
-          setVecKnnCache(db, qNormalized, K, semanticScores, vecRowCount, { now: finishedAt })
-          const timing = recordVecScanTiming(startedAt, finishedAt)
-          if (timing.tripped) {
-            console.warn(
-              `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${K} (trip ${timing.tripMs}ms, cooldown ${timing.cooldownMs}ms)`
-            )
-          } else if (timing.elapsedMs > VEC_SCAN_BUDGET_MS) {
-            console.warn(`[search] slow vec scan: ${timing.elapsedMs}ms for k=${K} (budget ${VEC_SCAN_BUDGET_MS}ms)`)
+          if (rows.length === 0) {
+            // Separate "index not populated yet" from "no neighbours for this query".
+            // Only reached when KNN returns nothing, so this COUNT stays off the hot path.
+            const indexed = db.prepare('SELECT COUNT(*) as c FROM vec_service_embeddings').get().c
+            if (indexed === 0) vecDegraded = 'vec-unbuilt'
           }
+
+          for (const row of rows) {
+            // vec0 uses default L2 distance; skip corrupt non-finite/negative rows
+            // (e.g. NaN vectors produce distance: null) before converting to cosine.
+            if (typeof row.distance !== 'number' || !Number.isFinite(row.distance) || row.distance < 0) continue
+            semanticScores.set(row.service_id, l2DistanceToCosineSimilarity(row.distance))
+          }
+
+          if (!vecDegraded) {
+            setVecKnnCache(db, qNormalized, K, semanticScores, vecRowCount, { now: finishedAt })
+            const timing = recordVecScanTiming(startedAt, finishedAt)
+            if (timing.tripped && timing.tripReason === 'consecutive-slow') {
+              console.warn(
+                `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${K} (${timing.consecutiveCount} consecutive scans > ${timing.budgetMs}ms, cooldown ${timing.cooldownMs}ms)`
+              )
+            } else if (timing.tripped) {
+              console.warn(
+                `[search] slow vec scan tripped circuit: ${timing.elapsedMs}ms for k=${K} (trip ${timing.tripMs}ms, cooldown ${timing.cooldownMs}ms)`
+              )
+            } else if (timing.budgetMs > 0 && timing.elapsedMs > timing.budgetMs) {
+              console.warn(`[search] slow vec scan: ${timing.elapsedMs}ms for k=${K} (budget ${timing.budgetMs}ms)`)
+            }
+          }
+        } catch (err) {
+          // A thrown error is not a deadline. Calling it `vec-deadline` is precisely how
+          // the missing-index bug hid: the log blamed a timeout that never happened while
+          // the real message — `no such table: vec_service_embeddings` — was swallowed.
+          console.warn(`[search] vec query failed: ${err.message}`)
+          vecDegraded = 'vec-error'
         }
-      } catch (err) {
-        // A thrown error is not a deadline. Calling it `vec-deadline` is precisely how
-        // the missing-index bug hid: the log blamed a timeout that never happened while
-        // the real message — `no such table: vec_service_embeddings` — was swallowed.
-        console.warn(`[search] vec query failed: ${err.message}`)
-        vecDegraded = 'vec-error'
       }
     } else {
       // There is no second vector store to fall back to: service_embeddings stopped holding
