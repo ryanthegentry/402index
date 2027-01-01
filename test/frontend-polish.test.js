@@ -201,6 +201,25 @@ describe('CSP configuration (integration)', () => {
     assert.ok(csp.includes("frame-ancestors 'none'"), 'should have frame-ancestors')
     assert.ok(csp.includes("object-src 'none'"), 'should have object-src')
   })
+
+  it('CSP form-action allows Zaprite and Stripe hosted checkout/portal redirects', async () => {
+    const csp = await getCSPHeader()
+    const formAction = csp.split(';').map(s => s.trim()).find(s => s.startsWith('form-action '))
+    assert.ok(formAction, `CSP should include form-action directive, got: ${csp}`)
+    assert.ok(formAction.includes("'self'"), `form-action should include 'self', got: ${formAction}`)
+    assert.ok(
+      formAction.includes('https://pay.zaprite.com'),
+      `form-action should allow https://pay.zaprite.com, got: ${formAction}`
+    )
+    assert.ok(
+      formAction.includes('https://checkout.stripe.com'),
+      `form-action should allow https://checkout.stripe.com, got: ${formAction}`
+    )
+    assert.ok(
+      formAction.includes('https://billing.stripe.com'),
+      `form-action should allow https://billing.stripe.com, got: ${formAction}`
+    )
+  })
 })
 
 // ─── E. Repo Hygiene ──────────────────────────────────────────────────────────

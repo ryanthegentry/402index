@@ -44,6 +44,7 @@ app.use(helmet({
       scriptSrcAttr: ["'unsafe-inline'"],
       objectSrc: ["'none'"],
       frameAncestors: ["'none'"],
+      formAction: ["'self'", "https://pay.zaprite.com", "https://checkout.stripe.com", "https://billing.stripe.com"],
     }
   }
 }))
