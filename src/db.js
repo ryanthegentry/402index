@@ -1288,6 +1288,102 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_reg_attempts_date ON registration_attempts(attempted_at);
 `)
 
+/**
+ * Idempotently scrub historical PII columns (`registration_attempts.ip_address`,
+ * `registration_attempts.contact_email`, `protocol_changes.contact_email`) in
+ * bounded rowid chunks. Skips gracefully on minimal test fixtures missing those
+ * tables or columns.
+ */
+export function scrubHistoricalPii(database = db, { chunkRows = 5000 } = {}) {
+  const result = { registrationAttemptsScrubbed: 0, protocolChangesScrubbed: 0 }
+  if (!database?.open) return result
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 5000
+
+  try {
+    const hasRegTable = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registration_attempts'"
+    ).get())
+    if (hasRegTable) {
+      const regCols = new Set(database.prepare('PRAGMA table_info(registration_attempts)').all().map(c => c.name))
+      const setParts = []
+      const whereParts = []
+      if (regCols.has('ip_address')) {
+        setParts.push('ip_address = NULL')
+        whereParts.push('ip_address IS NOT NULL')
+      }
+      if (regCols.has('contact_email')) {
+        setParts.push('contact_email = NULL')
+        whereParts.push('contact_email IS NOT NULL')
+      }
+      if (setParts.length > 0) {
+        const whereSql = whereParts.join(' OR ')
+        const hasPending = Boolean(database.prepare(
+          `SELECT 1 FROM registration_attempts WHERE ${whereSql} LIMIT 1`
+        ).get())
+        if (hasPending) {
+          const stmt = database.prepare(`
+            UPDATE registration_attempts
+            SET ${setParts.join(', ')}
+            WHERE rowid IN (
+              SELECT rowid FROM registration_attempts
+              WHERE ${whereSql}
+              LIMIT ?
+            )
+          `)
+          while (database.open) {
+            const changes = stmt.run(chunkSize).changes
+            result.registrationAttemptsScrubbed += changes
+            if (changes < chunkSize) break
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (database?.open) console.warn(`[db] registration_attempts PII scrub note: ${err.message}`)
+  }
+
+  try {
+    const hasPcTable = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'protocol_changes'"
+    ).get())
+    if (hasPcTable) {
+      const pcCols = new Set(database.prepare('PRAGMA table_info(protocol_changes)').all().map(c => c.name))
+      if (pcCols.has('contact_email')) {
+        const hasPending = Boolean(database.prepare(
+          'SELECT 1 FROM protocol_changes WHERE contact_email IS NOT NULL LIMIT 1'
+        ).get())
+        if (hasPending) {
+          const stmt = database.prepare(`
+            UPDATE protocol_changes
+            SET contact_email = NULL
+            WHERE rowid IN (
+              SELECT rowid FROM protocol_changes
+              WHERE contact_email IS NOT NULL
+              LIMIT ?
+            )
+          `)
+          while (database.open) {
+            const changes = stmt.run(chunkSize).changes
+            result.protocolChangesScrubbed += changes
+            if (changes < chunkSize) break
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (database?.open) console.warn(`[db] protocol_changes PII scrub note: ${err.message}`)
+  }
+
+  if (result.registrationAttemptsScrubbed > 0 || result.protocolChangesScrubbed > 0) {
+    console.log(
+      `[db] Scrubbed historical PII: registration_attempts=${result.registrationAttemptsScrubbed}, protocol_changes=${result.protocolChangesScrubbed}`
+    )
+  }
+  return result
+}
+
+scrubHistoricalPii(db)
+
 // ─── Query Log ──────────────────────────────────────────────────────────────
 
 db.exec(`

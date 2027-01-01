@@ -1,12 +1,10 @@
 import { Router } from 'express'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readOutcomesSyncConfig, redactSecrets } from '../services/outcomes-sync.js'
-import { isMagicLinkEmailConfigured, sendMagicLinkEmail } from '../services/console-email.js'
 import {
   consoleDashboardPage,
   consoleDevicePage,
   consoleLoginPage,
-  consoleMagicConfirmPage,
   consoleUnavailablePage,
 } from '../views/console.js'
 
@@ -18,13 +16,11 @@ const MAX_PROXY_RESPONSE_BYTES = 256 * 1024 // 256 KiB
 const SESSION_COOKIE_NAME = 'c402_session'
 const OAUTH_STATE_COOKIE_NAME = 'c402_oauth_state'
 const PREAUTH_CSRF_COOKIE_NAME = 'c402_preauth_csrf'
-const MAGIC_CSRF_COOKIE_NAME = 'c402_magic_csrf'
-const SESSION_COOKIE_MAX_AGE_SEC = 7 * 24 * 60 * 60 // 7 days
+const SESSION_COOKIE_MAX_AGE_SEC = 24 * 60 * 60 // 24 hours
 const OAUTH_STATE_COOKIE_MAX_AGE_SEC = 600 // 10 min
 const PREAUTH_CSRF_COOKIE_MAX_AGE_SEC = 900 // 15 min
 
 const VK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/
 
 let githubFetchImpl = fetch
@@ -78,12 +74,12 @@ function createBoundedRateLimiter({ maxRequests, windowMs, maxBuckets = 10_000 }
   }
 }
 
-const magicRequestIpLimiter = createBoundedRateLimiter({ maxRequests: 5, windowMs: 15 * 60_000 })
+const tokenAuthIpLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
+const accountCreateIpLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
 const deviceUiIpLimiter = createBoundedRateLimiter({ maxRequests: 20, windowMs: 15 * 60_000 })
 const deviceStartIpLimiter = createBoundedRateLimiter({ maxRequests: 20, windowMs: 15 * 60_000 })
 const devicePollIpLimiter = createBoundedRateLimiter({ maxRequests: 120, windowMs: 15 * 60_000 })
 const trialClaimLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
-const waitlistJoinLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
 const billingActionLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
 
 const ALLOWED_CHECKOUT_ITEMS = {
@@ -127,12 +123,12 @@ export function resetConsoleRateLimits() {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('resetConsoleRateLimits is not allowed in production')
   }
-  magicRequestIpLimiter.reset()
+  tokenAuthIpLimiter.reset()
+  accountCreateIpLimiter.reset()
   deviceUiIpLimiter.reset()
   deviceStartIpLimiter.reset()
   devicePollIpLimiter.reset()
   trialClaimLimiter.reset()
-  waitlistJoinLimiter.reset()
   billingActionLimiter.reset()
 }
 
@@ -162,7 +158,6 @@ function readConsoleConfig(env = process.env) {
     ? source.GITHUB_OAUTH_CLIENT_SECRET.trim()
     : ''
   const routerInternal = readOutcomesSyncConfig(source)
-  const magicEnabled = isMagicLinkEmailConfigured(source)
   const stripeLiveBillingEnabled =
     typeof source.STRIPE_LIVE_BILLING_ENABLED === 'string' &&
     source.STRIPE_LIVE_BILLING_ENABLED.trim() === 'true'
@@ -175,7 +170,6 @@ function readConsoleConfig(env = process.env) {
     githubClientId,
     githubClientSecret,
     githubEnabled: githubClientId.length > 0 && githubClientSecret.length > 0,
-    magicEnabled,
     stripeLiveBillingEnabled,
     routerInternal,
     isProduction,
@@ -250,6 +244,7 @@ export function sanitizeConsoleSecretText(input, env = process.env) {
     'ROUTER_INTERNAL_SECRET',
     'CONSOLE_SESSION_SECRET',
     'GITHUB_OAUTH_CLIENT_SECRET',
+    'TRIAL_DEDUP_PEPPER',
     'AUTH_RESEND_API_KEY',
     'RESEND_API_KEY',
     'ADMIN_SECRET',
@@ -274,7 +269,7 @@ export function sanitizeConsoleSecretText(input, env = process.env) {
       text = text.split(token).join('[REDACTED]')
     }
   }
-  text = text.replace(/\b(?:402r_[0-9a-f]+|gh[opusr]_[A-Za-z0-9_]+|vk_[0-9a-f]{32}\.[A-Za-z0-9_-]+)\b/g, '[REDACTED]')
+  text = text.replace(/\b(?:402r_[0-9a-f]+|402a_[A-Za-z0-9_-]+|beta_[A-Za-z0-9_-]+|gh[opusr]_[A-Za-z0-9_]+|vk_[0-9a-f]{32}\.[A-Za-z0-9_-]+)\b/g, '[REDACTED]')
   return text
 }
 
@@ -340,33 +335,10 @@ function renderConsoleLoginPage(req, res, cfg, status, opts = {}) {
   return res.status(status).type('html').send(
     consoleLoginPage({
       githubEnabled: cfg.githubEnabled,
-      magicEnabled: cfg.magicEnabled,
       csrfToken,
       ...opts,
     })
   )
-}
-
-function signMagicVerifyCsrfCookie(sessionSecret, nonce, magicToken) {
-  const tokenHash = createHash('sha256').update(magicToken, 'utf8').digest('hex')
-  const sig = hmacHex(sessionSecret, '402index-console:magic-verify-csrf:v1', `${nonce}.${tokenHash}`)
-  return `${nonce}.${sig}`
-}
-
-function verifyMagicVerifyCsrf(req, cfg, magicToken) {
-  const cookies = parseCookies(req.headers.cookie)
-  const rawCookie = cookies[MAGIC_CSRF_COOKIE_NAME]
-  const submitted = typeof req.body?.csrf_token === 'string' ? req.body.csrf_token : ''
-  if (typeof rawCookie !== 'string' || rawCookie.length === 0 || submitted.length === 0) {
-    return false
-  }
-  const parts = rawCookie.split('.')
-  if (parts.length !== 2) return false
-  const [nonce, sig] = parts
-  if (!nonce || !sig) return false
-  const tokenHash = createHash('sha256').update(magicToken, 'utf8').digest('hex')
-  const expectedSig = hmacHex(cfg.sessionSecret, '402index-console:magic-verify-csrf:v1', `${nonce}.${tokenHash}`)
-  return safeEqualStrings(sig, expectedSig) && safeEqualStrings(submitted, nonce)
 }
 
 function signOAuthStateCookie(sessionSecret, nonce, nextPath) {
@@ -657,25 +629,197 @@ consoleRouter.get('/', async (req, res) => {
       ? 'API key revoked.'
       : req.query.notice === 'trial_claimed'
         ? 'Free $1.00 trial credit claimed.'
-        : req.query.notice === 'waitlist_joined'
-          ? 'Live USD Beta Waitlist Confirmed.'
-          : req.query.notice === 'billing_success'
-            ? 'Payment completed! Your USD balance and subscription status will update shortly.'
-            : req.query.notice === 'billing_canceled'
-              ? 'Checkout canceled. No charge was made.'
-              : null
+        : req.query.notice === 'billing_success'
+          ? 'Payment completed! Your USD balance and subscription status will update shortly.'
+          : req.query.notice === 'billing_canceled'
+            ? 'Checkout canceled. No charge was made.'
+            : null
   return res.status(200).type('html').send(
     consoleDashboardPage(buildDashboardProps(dash.data, cfg, auth, { notice }))
   )
 })
 
-// GET /console/auth/github — initiate GitHub OAuth 2.0
+// POST /console/auth/token — Mullvad 402a_ token-paste sign-in
+consoleRouter.post('/auth/token', async (req, res) => {
+  const cfg = req.consoleConfig
+  const nextPath = sanitizeNextPath(typeof req.body?.next === 'string' ? req.body.next : '/console')
+
+  if (!verifyPreauthCsrf(req, cfg)) {
+    return renderConsoleLoginPage(req, res, cfg, 403, {
+      error: 'Invalid or expired sign-in form. Please try again.',
+      next: nextPath,
+    })
+  }
+
+  const ipCheck = tokenAuthIpLimiter.check(getClientIp(req))
+  if (!ipCheck.allowed) {
+    res.set('Retry-After', String(ipCheck.retryAfterSec))
+    return renderConsoleLoginPage(req, res, cfg, 429, {
+      error: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+      next: nextPath,
+    })
+  }
+
+  const rawToken = typeof req.body?.account_token === 'string'
+    ? req.body.account_token.trim()
+    : typeof req.body?.token === 'string'
+      ? req.body.token.trim()
+      : ''
+  if (!rawToken) {
+    return renderConsoleLoginPage(req, res, cfg, 400, {
+      error: 'Please paste your 402a_ account token.',
+      next: nextPath,
+    })
+  }
+
+  const oldSessionToken = readExistingSessionCookie(req)
+
+  const authRes = await callRouterInternal({
+    method: 'POST',
+    path: '/internal/accounts/auth/token',
+    body: { account_token: rawToken },
+  })
+  if (!authRes.ok) {
+    const status = [400, 401, 403].includes(authRes.status) ? authRes.status : 502
+    const msg = status === 401
+      ? 'Invalid account token. Please check your 402a_ token and try again.'
+      : status === 403
+        ? (authRes.error || 'Account is frozen.')
+        : status === 400
+          ? (authRes.error || 'Invalid account token format.')
+          : 'Unable to sign in right now. Please try again.'
+    return renderConsoleLoginPage(req, res, cfg, status, {
+      error: msg,
+      next: nextPath,
+    })
+  }
+
+  const newSessionToken =
+    typeof authRes.data?.session?.token === 'string' ? authRes.data.session.token.trim() : ''
+  if (!newSessionToken) {
+    return renderConsoleLoginPage(req, res, cfg, 502, {
+      error: 'Unable to sign in right now. Please try again.',
+      next: nextPath,
+    })
+  }
+
+  appendSetCookie(
+    res,
+    formatCookie(SESSION_COOKIE_NAME, newSessionToken, {
+      maxAge: SESSION_COOKIE_MAX_AGE_SEC,
+      path: '/console',
+      secure: cfg.isProduction,
+      sameSite: 'Lax',
+    })
+  )
+  if (oldSessionToken && !safeEqualStrings(oldSessionToken, newSessionToken)) {
+    await revokeSessionTokenBestEffort(oldSessionToken)
+  }
+  return res.redirect(303, nextPath)
+})
+
+// POST /console/accounts/create — create anonymous Mullvad account & render one-time 402a_ token directly in 200 no-store
+consoleRouter.post('/accounts/create', async (req, res) => {
+  const cfg = req.consoleConfig
+
+  if (!verifyPreauthCsrf(req, cfg)) {
+    return renderConsoleLoginPage(req, res, cfg, 403, {
+      error: 'Invalid or expired form. Please try again.',
+    })
+  }
+
+  const ipCheck = accountCreateIpLimiter.check(getClientIp(req))
+  if (!ipCheck.allowed) {
+    res.set('Retry-After', String(ipCheck.retryAfterSec))
+    return renderConsoleLoginPage(req, res, cfg, 429, {
+      error: 'Too many account creation requests. Please wait a few minutes and try again.',
+    })
+  }
+
+  const oldSessionToken = readExistingSessionCookie(req)
+
+  const createRes = await callRouterInternal({
+    method: 'POST',
+    path: '/internal/accounts/create',
+    body: {},
+  })
+  if (!createRes.ok) {
+    const status = createRes.status === 429 ? 429 : 502
+    if (status === 429 && createRes.retryAfter) res.set('Retry-After', createRes.retryAfter)
+    return renderConsoleLoginPage(req, res, cfg, status, {
+      error: status === 429
+        ? 'Too many account creation requests. Please wait and try again.'
+        : 'Could not create an anonymous account right now. Please try again.',
+    })
+  }
+
+  const account = createRes.data?.account
+  const accountToken =
+    typeof createRes.data?.account_token === 'string' ? createRes.data.account_token.trim() : ''
+  const newSessionToken =
+    typeof createRes.data?.session?.token === 'string' ? createRes.data.session.token.trim() : ''
+  if (!account?.account_id || !accountToken || !newSessionToken) {
+    return renderConsoleLoginPage(req, res, cfg, 502, {
+      error: 'Could not create an anonymous account right now. Please try again.',
+    })
+  }
+
+  appendSetCookie(
+    res,
+    formatCookie(SESSION_COOKIE_NAME, newSessionToken, {
+      maxAge: SESSION_COOKIE_MAX_AGE_SEC,
+      path: '/console',
+      secure: cfg.isProduction,
+      sameSite: 'Lax',
+    })
+  )
+  if (oldSessionToken && !safeEqualStrings(oldSessionToken, newSessionToken)) {
+    await revokeSessionTokenBestEffort(oldSessionToken)
+  }
+
+  const newAuth = {
+    sessionToken: newSessionToken,
+    csrfToken: deriveCsrfToken(cfg.sessionSecret, newSessionToken),
+    account,
+    balance: createRes.data.balance,
+    session: createRes.data.session,
+  }
+
+  res.set('Cache-Control', 'no-store')
+  const dash = await loadDashboardData(account.account_id)
+  if (!dash.ok) {
+    return res.status(200).type('html').send(
+      consoleDashboardPage({
+        account: newAuth.account,
+        balance: newAuth.balance,
+        trial: null,
+        billing: null,
+        liveBillingEnabled: false,
+        keys: [],
+        history: [],
+        csrfToken: newAuth.csrfToken,
+        createdAccountToken: accountToken,
+        error: 'Your anonymous account was created below, but refreshing your dashboard failed. Copy your one-time 402a_ token before leaving — lost unpaid tokens are non-recoverable.',
+      })
+    )
+  }
+
+  return res.status(200).type('html').send(
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, newAuth, {
+        createdAccountToken: accountToken,
+      })
+    )
+  )
+})
+
+// GET /console/auth/github — initiate ephemeral GitHub OAuth 2.0 (scope=read:user only)
 consoleRouter.get('/auth/github', (req, res) => {
   const cfg = req.consoleConfig
   if (!cfg.githubEnabled) {
     return res.status(503).type('html').send(
       consoleUnavailablePage({
-        title: 'GitHub Sign-In Unavailable',
+        title: 'GitHub Trial Unavailable',
         message: 'GitHub OAuth is not configured on this server.',
       })
     )
@@ -698,19 +842,19 @@ consoleRouter.get('/auth/github', (req, res) => {
   const params = new URLSearchParams({
     client_id: cfg.githubClientId,
     redirect_uri: redirectUri,
-    scope: 'read:user user:email',
+    scope: 'read:user',
     state: nonce,
   })
   return res.redirect(302, `https://github.com/login/oauth/authorize?${params.toString()}`)
 })
 
-// GET /console/auth/github/callback — verify state, exchange code, fetch verified email, rotate session
+// GET /console/auth/github/callback — ephemeral GitHub $1 trial check, renders 200 no-store with 402a_ + <vk>.<macaroon>
 consoleRouter.get('/auth/github/callback', async (req, res) => {
   const cfg = req.consoleConfig
   if (!cfg.githubEnabled) {
     return res.status(503).type('html').send(
       consoleUnavailablePage({
-        title: 'GitHub Sign-In Unavailable',
+        title: 'GitHub Trial Unavailable',
         message: 'GitHub OAuth is not configured on this server.',
       })
     )
@@ -733,7 +877,7 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
   const verifiedState = verifyOAuthStateCookie(cfg.sessionSecret, cookies[OAUTH_STATE_COOKIE_NAME], queryState)
   if (!verifiedState || !code) {
     return renderConsoleLoginPage(req, res, cfg, 403, {
-      error: 'GitHub sign-in state verification failed. Please try signing in again.',
+      error: 'GitHub sign-in state verification failed. Please try again.',
     })
   }
 
@@ -760,7 +904,6 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
   }
 
   let ghUser
-  let ghEmails
   let hasPublicEvents = false
   try {
     const ghHeaders = {
@@ -768,7 +911,6 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
       Accept: 'application/vnd.github+json',
     }
     ghUser = await fetchGitHubJson('https://api.github.com/user', { headers: ghHeaders })
-    ghEmails = await fetchGitHubJson('https://api.github.com/user/emails', { headers: ghHeaders })
     if (
       ghUser &&
       typeof ghUser.created_at === 'string' &&
@@ -790,27 +932,15 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
     }
   } catch {
     return renderConsoleLoginPage(req, res, cfg, 502, {
-      error: 'Could not retrieve your GitHub profile and verified email.',
+      error: 'Could not retrieve your GitHub profile.',
     })
   } finally {
     accessToken = ''
   }
 
-  if (!ghUser || (typeof ghUser.id !== 'number' && typeof ghUser.id !== 'string') || typeof ghUser.login !== 'string') {
+  if (!ghUser || (typeof ghUser.id !== 'number' && typeof ghUser.id !== 'string')) {
     return renderConsoleLoginPage(req, res, cfg, 502, {
       error: 'GitHub returned an incomplete user profile.',
-    })
-  }
-
-  const verifiedEmails = Array.isArray(ghEmails)
-    ? ghEmails.filter(
-        (e) => e && e.verified === true && typeof e.email === 'string' && e.email.trim().length > 0
-      )
-    : []
-  const chosenEmailObj = verifiedEmails.find((e) => e.primary === true) || verifiedEmails[0]
-  if (!chosenEmailObj) {
-    return renderConsoleLoginPage(req, res, cfg, 403, {
-      error: 'A verified email address on your GitHub account is required to sign in.',
     })
   }
 
@@ -832,30 +962,36 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
     type: typeof ghUser.type === 'string' && ghUser.type.trim().length > 0 ? ghUser.type.trim() : null,
   }
 
-  const loginRes = await callRouterInternal({
+  const trialRes = await callRouterInternal({
     method: 'POST',
-    path: '/internal/accounts/oauth/github',
+    path: '/internal/accounts/trial/github',
     body: {
       github_id: String(ghUser.id),
-      github_login: ghUser.login,
-      email: chosenEmailObj.email,
       github_profile: githubProfile,
     },
   })
 
-  if (!loginRes.ok) {
-    const status = loginRes.status === 409 ? 409 : 502
-    const msg = loginRes.status === 409
-      ? 'This email address is already linked to a different GitHub account.'
-      : 'Unable to complete sign-in. Please try again.'
+  if (!trialRes.ok) {
+    const status = [400, 403, 409, 503].includes(trialRes.status) ? trialRes.status : 502
+    const msg = [400, 403, 409, 503].includes(trialRes.status)
+      ? (trialRes.error || 'This GitHub account is not eligible for the free trial.')
+      : 'Unable to complete GitHub trial claim. Please try again.'
     return renderConsoleLoginPage(req, res, cfg, status, { error: msg })
   }
 
+  const account = trialRes.data?.account
+  const accountToken =
+    typeof trialRes.data?.account_token === 'string' ? trialRes.data.account_token.trim() : ''
   const newSessionToken =
-    typeof loginRes.data?.session?.token === 'string' ? loginRes.data.session.token.trim() : ''
-  if (!newSessionToken) {
+    typeof trialRes.data?.session?.token === 'string' ? trialRes.data.session.token.trim() : ''
+  const mintedToken =
+    typeof trialRes.data?.key?.token === 'string' ? trialRes.data.key.token.trim() : null
+  const mintedVkId =
+    typeof trialRes.data?.key?.vk_id === 'string' ? trialRes.data.key.vk_id.trim() : null
+
+  if (!account?.account_id || !accountToken || !newSessionToken) {
     return renderConsoleLoginPage(req, res, cfg, 502, {
-      error: 'Unable to complete sign-in. Please try again.',
+      error: 'Unable to complete GitHub trial claim. Please try again.',
     })
   }
 
@@ -871,174 +1007,52 @@ consoleRouter.get('/auth/github/callback', async (req, res) => {
   if (oldSessionToken && !safeEqualStrings(oldSessionToken, newSessionToken)) {
     await revokeSessionTokenBestEffort(oldSessionToken)
   }
-  return res.redirect(303, verifiedState.next)
-})
 
-// POST /console/auth/magic — send single-use Resend magic link
-consoleRouter.post('/auth/magic', async (req, res) => {
-  const cfg = req.consoleConfig
-  if (!cfg.magicEnabled) {
-    return res.status(503).type('html').send(
-      consoleUnavailablePage({
-        title: 'Email Sign-In Unavailable',
-        message: 'Email magic-link sign-in is not configured on this server.',
+  const newAuth = {
+    sessionToken: newSessionToken,
+    csrfToken: deriveCsrfToken(cfg.sessionSecret, newSessionToken),
+    account,
+    balance: trialRes.data.balance,
+    session: trialRes.data.session,
+  }
+  const nextLink = verifiedState.next !== '/console' ? verifiedState.next : null
+  const notice = 'Free $1.00 trial credit granted ($0.25 Paid Trial + $0.75 Zero-COGS Trial). Your GitHub identity was not stored.'
+
+  // Render one-time 402a_ and <vk>.<macaroon> directly in 200 Cache-Control: no-store (never redirect with secrets)
+  res.set('Cache-Control', 'no-store')
+  const dash = await loadDashboardData(account.account_id)
+  if (!dash.ok) {
+    return res.status(200).type('html').send(
+      consoleDashboardPage({
+        account: newAuth.account,
+        balance: newAuth.balance,
+        trial: null,
+        billing: null,
+        liveBillingEnabled: false,
+        keys: [],
+        history: [],
+        csrfToken: newAuth.csrfToken,
+        createdAccountToken: accountToken,
+        mintedToken,
+        mintedVkId,
+        nextLink,
+        notice,
+        error: 'Your trial account and API key were created below, but refreshing your dashboard failed. Copy both one-time credentials before leaving — lost unpaid 402a_ tokens are non-recoverable.',
       })
     )
   }
 
-  if (!verifyPreauthCsrf(req, cfg)) {
-    return renderConsoleLoginPage(req, res, cfg, 403, {
-      error: 'Invalid or expired sign-in form. Please try again.',
-    })
-  }
-
-  const ipCheck = magicRequestIpLimiter.check(getClientIp(req))
-  if (!ipCheck.allowed) {
-    res.set('Retry-After', String(ipCheck.retryAfterSec))
-    return renderConsoleLoginPage(req, res, cfg, 429, {
-      error: 'Too many sign-in link requests. Please wait a few minutes and try again.',
-    })
-  }
-
-  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
-  const nextPath = req.body?.next ? sanitizeNextPath(String(req.body.next)) : '/console'
-  if (!rawEmail || rawEmail.length > 254 || !EMAIL_RE.test(rawEmail)) {
-    return renderConsoleLoginPage(req, res, cfg, 400, {
-      error: 'Please enter a valid email address.',
-      next: nextPath,
-    })
-  }
-
-  const magicStart = await callRouterInternal({
-    method: 'POST',
-    path: '/internal/auth/magic/start',
-    body: { email: rawEmail },
-  })
-  if (!magicStart.ok) {
-    if (magicStart.status === 429) {
-      if (magicStart.retryAfter) res.set('Retry-After', magicStart.retryAfter)
-      return renderConsoleLoginPage(req, res, cfg, 429, {
-        error: 'Too many sign-in links requested for this email. Please wait and try again.',
-      })
-    }
-    return renderConsoleLoginPage(req, res, cfg, 502, {
-      error: 'Could not create sign-in link. Please try again shortly.',
-    })
-  }
-
-  const params = new URLSearchParams({ token: magicStart.data.token })
-  if (nextPath !== '/console') {
-    params.set('next', nextPath)
-  }
-  const magicUrl = `${cfg.consolePublicUrl}/console/auth/magic?${params.toString()}`
-  const emailRes = await sendMagicLinkEmail({
-    to: magicStart.data.email,
-    magicUrl,
-    expiresMinutes: 15,
-  })
-  if (!emailRes.ok) {
-    return renderConsoleLoginPage(req, res, cfg, emailRes.status === 503 ? 503 : 502, {
-      error: emailRes.status === 503
-        ? 'Email sign-in is not configured on this server.'
-        : 'Could not send sign-in email. Please try again shortly.',
-    })
-  }
-
-  // Generic, non-enumerating confirmation response
-  return renderConsoleLoginPage(req, res, cfg, 200, {
-    notice: 'If that email address can receive mail, a single-use sign-in link has been sent. It expires in 15 minutes.',
-  })
-})
-
-// GET /console/auth/magic — render confirmation form ONLY (never consumes on GET/HEAD)
-consoleRouter.get('/auth/magic', (req, res) => {
-  const cfg = req.consoleConfig
-  const token = typeof req.query.token === 'string' ? req.query.token.trim() : ''
-  const nextPath = req.query.next ? sanitizeNextPath(String(req.query.next)) : null
-  if (!token) {
-    return renderConsoleLoginPage(req, res, cfg, 400, {
-      error: 'Missing sign-in token.',
-    })
-  }
-  const nonce = randomBytes(24).toString('base64url')
-  const signedMagicCsrf = signMagicVerifyCsrfCookie(cfg.sessionSecret, nonce, token)
-  appendSetCookie(
-    res,
-    formatCookie(MAGIC_CSRF_COOKIE_NAME, signedMagicCsrf, {
-      maxAge: PREAUTH_CSRF_COOKIE_MAX_AGE_SEC,
-      path: '/console',
-      secure: cfg.isProduction,
-      sameSite: 'Lax',
-    })
-  )
   return res.status(200).type('html').send(
-    consoleMagicConfirmPage({ token, next: nextPath, csrfToken: nonce })
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, newAuth, {
+        createdAccountToken: accountToken,
+        mintedToken,
+        mintedVkId,
+        nextLink,
+        notice,
+      })
+    )
   )
-})
-
-// POST /console/auth/magic/verify — atomically consume single-use token and set session cookie
-consoleRouter.post('/auth/magic/verify', async (req, res) => {
-  const cfg = req.consoleConfig
-  const token = typeof req.body?.token === 'string' ? req.body.token.trim() : ''
-  const nextPath = sanitizeNextPath(typeof req.body?.next === 'string' ? req.body.next : '/console')
-  if (!token) {
-    return renderConsoleLoginPage(req, res, cfg, 400, {
-      error: 'Sign-in token is required.',
-    })
-  }
-
-  if (!verifyMagicVerifyCsrf(req, cfg, token)) {
-    return renderConsoleLoginPage(req, res, cfg, 403, {
-      error: 'Invalid or expired sign-in confirmation. Please open your sign-in link again.',
-    })
-  }
-
-  const oldSessionToken = readExistingSessionCookie(req)
-
-  const consumed = await callRouterInternal({
-    method: 'POST',
-    path: '/internal/auth/magic/consume',
-    body: { token },
-  })
-  if (!consumed.ok) {
-    const status = consumed.status === 401 ? 401 : 502
-    return renderConsoleLoginPage(req, res, cfg, status, {
-      error: status === 401
-        ? 'This sign-in link is invalid, expired, or has already been used. Please request a new link.'
-        : 'Unable to verify sign-in link right now.',
-    })
-  }
-
-  const newSessionToken =
-    typeof consumed.data?.session?.token === 'string' ? consumed.data.session.token.trim() : ''
-  if (!newSessionToken) {
-    return renderConsoleLoginPage(req, res, cfg, 502, {
-      error: 'Unable to verify sign-in link right now.',
-    })
-  }
-
-  appendSetCookie(
-    res,
-    formatCookie(MAGIC_CSRF_COOKIE_NAME, '', {
-      maxAge: 0,
-      path: '/console',
-      secure: cfg.isProduction,
-      sameSite: 'Lax',
-    })
-  )
-  appendSetCookie(
-    res,
-    formatCookie(SESSION_COOKIE_NAME, newSessionToken, {
-      maxAge: SESSION_COOKIE_MAX_AGE_SEC,
-      path: '/console',
-      secure: cfg.isProduction,
-      sameSite: 'Lax',
-    })
-  )
-  if (oldSessionToken && !safeEqualStrings(oldSessionToken, newSessionToken)) {
-    await revokeSessionTokenBestEffort(oldSessionToken)
-  }
-  return res.redirect(303, nextPath)
 })
 
 // POST /console/logout
@@ -1205,6 +1219,78 @@ consoleRouter.post('/keys/attenuate', async (req, res) => {
   )
 })
 
+// POST /console/keys/rotate
+consoleRouter.post('/keys/rotate', async (req, res) => {
+  const cfg = req.consoleConfig
+  const auth = await resolveAuthenticatedSession(req, cfg)
+  if (!auth) return res.redirect(303, '/console')
+  if (!verifyCsrf(req, auth)) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Forbidden', message: 'Invalid CSRF token.' })
+    )
+  }
+
+  const vkId = typeof req.body?.vk_id === 'string' ? req.body.vk_id.trim() : ''
+  if (!vkId || !VK_ID_RE.test(vkId) || vkId.startsWith('402r_')) {
+    return res.status(400).type('html').send(
+      consoleUnavailablePage({ title: 'Bad Request', message: 'Invalid key ID.' })
+    )
+  }
+
+  const rotRes = await callRouterInternal({
+    method: 'POST',
+    path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/keys/${encodeURIComponent(vkId)}/rotate`,
+  })
+
+  res.set('Cache-Control', 'no-store')
+  const dash = await loadDashboardData(auth.account.account_id)
+  if (!rotRes.ok) {
+    const status = [400, 403, 404].includes(rotRes.status) ? rotRes.status : 502
+    if (dash.ok) {
+      return res.status(status).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: rotRes.error || 'Key not found or already revoked.',
+          })
+        )
+      )
+    }
+    return res.status(status).type('html').send(
+      consoleUnavailablePage({ title: 'Error', message: rotRes.error || 'Could not rotate key.' })
+    )
+  }
+
+  const rotatedFromVkId = rotRes.data?.rotated_from_vk_id || vkId
+  if (!dash.ok) {
+    return res.status(200).type('html').send(
+      consoleDashboardPage({
+        account: auth.account,
+        balance: auth.balance,
+        trial: null,
+        billing: null,
+        liveBillingEnabled: false,
+        keys: [],
+        history: [],
+        csrfToken: auth.csrfToken,
+        mintedToken: rotRes.data.token,
+        mintedVkId: rotRes.data.vk_id,
+        rotatedFromVkId,
+        error: 'Your rotated API key was created below, but refreshing your dashboard failed. Copy this one-time key before leaving.',
+      })
+    )
+  }
+
+  return res.status(200).type('html').send(
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, auth, {
+        mintedToken: rotRes.data.token,
+        mintedVkId: rotRes.data.vk_id,
+        rotatedFromVkId,
+      })
+    )
+  )
+})
+
 // POST /console/keys/revoke
 consoleRouter.post('/keys/revoke', async (req, res) => {
   const cfg = req.consoleConfig
@@ -1316,68 +1402,6 @@ consoleRouter.post('/trial/claim', async (req, res) => {
     : 'Free $1.00 trial credit claimed ($0.25 Paid Trial + $0.75 Zero-COGS Trial).'
   return res.status(200).type('html').send(
     consoleDashboardPage(buildDashboardProps(dash.data, cfg, auth, { notice }))
-  )
-})
-
-// POST /console/waitlist/join — idempotently joins Live USD Beta waitlist when live billing is disabled
-consoleRouter.post('/waitlist/join', async (req, res) => {
-  const cfg = req.consoleConfig
-  const auth = await resolveAuthenticatedSession(req, cfg)
-  if (!auth) return res.redirect(303, '/console')
-  if (!verifyCsrf(req, auth)) {
-    return res.status(403).type('html').send(
-      consoleUnavailablePage({ title: 'Forbidden', message: 'Invalid CSRF token.' })
-    )
-  }
-
-  const rl = waitlistJoinLimiter.check(`${getClientIp(req)}:${auth.account.account_id}`)
-  if (!rl.allowed) {
-    res.set('Retry-After', String(rl.retryAfterSec))
-    const dash = await loadDashboardData(auth.account.account_id)
-    if (dash.ok) {
-      return res.status(429).type('html').send(
-        consoleDashboardPage(
-          buildDashboardProps(dash.data, cfg, auth, {
-            error: 'Too many waitlist requests. Please wait a few minutes and try again.',
-          })
-        )
-      )
-    }
-    return res.status(429).type('html').send(
-      consoleUnavailablePage({ title: 'Too Many Requests', message: 'Please wait and try again.' })
-    )
-  }
-
-  const wlRes = await callRouterInternal({
-    method: 'POST',
-    path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/waitlist`,
-    body: {},
-  })
-
-  const dash = await loadDashboardData(auth.account.account_id)
-  if (!dash.ok) {
-    return res.status(502).type('html').send(
-      consoleUnavailablePage({ title: 'Error', message: dash.error || 'Could not refresh console.' })
-    )
-  }
-
-  if (!wlRes.ok) {
-    const status = [400, 404, 409].includes(wlRes.status) ? wlRes.status : 502
-    return res.status(status).type('html').send(
-      consoleDashboardPage(
-        buildDashboardProps(dash.data, cfg, auth, {
-          error: wlRes.error || 'Could not join Live USD Beta waitlist.',
-        })
-      )
-    )
-  }
-
-  return res.status(200).type('html').send(
-    consoleDashboardPage(
-      buildDashboardProps(dash.data, cfg, auth, {
-        notice: 'Live USD Beta Waitlist Confirmed — we will notify you when paid top-ups open.',
-      })
-    )
   )
 })
 

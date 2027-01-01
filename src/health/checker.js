@@ -362,13 +362,10 @@ const upsertProtocolChange = () => stmt('upsertProtocolChange', `
   ON CONFLICT(url, detected_protocol, type) DO UPDATE SET
     last_detected_at = datetime('now'),
     detection_count = detection_count + 1,
-    service_id = excluded.service_id
+    service_id = excluded.service_id,
+    contact_email = NULL
   WHERE status != 'dismissed'
 `)
-
-const getDomainEmail = () => stmt('getDomainEmail',
-  "SELECT contact_email FROM domain_claims WHERE domain = ? AND status = 'verified'"
-)
 
 function calculateP50(serviceId) {
   const rows = getRecentLatencies().all(serviceId)
@@ -1073,8 +1070,6 @@ export function detectProtocolChanges(url, serviceId, protocol, allDetections, h
   const existingProtocols = new Set(existingRows.map(r => r.protocol))
 
   const hostname = getHostname(url)
-  const domainClaim = getDomainEmail().get(hostname)
-  const contactEmail = domainClaim?.contact_email || null
 
   // Additions: detected protocols not in existing service rows
   for (const [detectedProto] of allDetections) {
@@ -1087,7 +1082,7 @@ export function detectProtocolChanges(url, serviceId, protocol, allDetections, h
         registered_protocol: protocol,
         detected_protocol: detectedProto,
         type: 'addition',
-        contact_email: contactEmail,
+        contact_email: null,
       })
     }
   }
@@ -1106,7 +1101,7 @@ export function detectProtocolChanges(url, serviceId, protocol, allDetections, h
           registered_protocol: protocol,
           detected_protocol: existingProto,
           type: 'removal',
-          contact_email: contactEmail,
+          contact_email: null,
         })
       }
     }

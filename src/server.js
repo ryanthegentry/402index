@@ -167,9 +167,8 @@ app.use('/api/v1/admin', express.json({ limit: '10kb' }), adminAuth)
 const apiRequestLogger = (req, res, next) => {
   const start = Date.now()
   res.on('finish', () => {
-    const ip = req.ip || req.socket.remoteAddress
     const ua = req.get('user-agent') || '-'
-    console.log(`[api] ${req.method} ${req.originalUrl} ${res.statusCode} ua=${ua} ip=${ip} ${Date.now() - start}ms`)
+    console.log(`[api] ${req.method} ${req.originalUrl} ${res.statusCode} ua=${ua} ${Date.now() - start}ms`)
   })
   next()
 }
