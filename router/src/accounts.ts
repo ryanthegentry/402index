@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import {
   issueVerificationKey,
@@ -14,17 +14,25 @@ import {
   type MacaroonCaveat
 } from './macaroon.js';
 import type { BillingLedger, AccountBalance } from './billing/ledger.js';
-import { parseGithubProfile, type ParsedGithubProfile, type TrialFaucet } from './billing/trial-faucet.js';
+import {
+  computeTrialDedupHmac,
+  evaluateGithubProfileInRam,
+  parseGithubProfile,
+  TRIAL_PAID_GRANT_MICROS,
+  TRIAL_ZERO_COGS_GRANT_MICROS,
+  type TrialFaucet,
+  type TrialGrantRecord
+} from './billing/trial-faucet.js';
 
 export type AccountsErrorCode =
   | 'INVALID_INPUT'
   | 'NOT_FOUND'
   | 'CONFLICT'
-  | 'LIVE_BILLING_ENABLED'
   | 'ACCOUNT_FROZEN'
   | 'RATE_LIMITED'
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
+  | 'TRIAL_DEDUP_NOT_CONFIGURED'
   | 'AUTHORIZATION_PENDING'
   | 'SLOW_DOWN'
   | 'ACCESS_DENIED'
@@ -54,19 +62,6 @@ export class AccountsError extends Error {
 
 export interface DeveloperAccount {
   account_id: string;
-  email: string;
-  github_id: string | null;
-  github_login: string | null;
-  trial_granted_at_ms: number | null;
-  trial_grant_method: string | null;
-  waitlist_status: string | null;
-  waitlisted_at_ms: number | null;
-  github_created_at_ms: number | null;
-  github_public_repos: number | null;
-  github_public_gists: number | null;
-  github_has_public_events: boolean | null;
-  github_account_type: string | null;
-  github_eligibility_checked_at_ms: number | null;
   stripe_customer_id: string | null;
   frozen_at_ms: number | null;
   frozen_reason: string | null;
@@ -76,19 +71,7 @@ export interface DeveloperAccount {
 
 interface RawDeveloperAccountRow {
   account_id: string;
-  email: string;
-  github_id: string | null;
-  github_login: string | null;
-  trial_granted_at_ms: number | null;
-  trial_grant_method: string | null;
-  waitlist_status: string | null;
-  waitlisted_at_ms: number | null;
-  github_created_at_ms: number | null;
-  github_public_repos: number | null;
-  github_public_gists: number | null;
-  github_has_public_events: number | null;
-  github_account_type: string | null;
-  github_eligibility_checked_at_ms: number | null;
+  account_token_hash: string | null;
   stripe_customer_id: string | null;
   frozen_at_ms: number | null;
   frozen_reason: string | null;
@@ -99,22 +82,6 @@ interface RawDeveloperAccountRow {
 function toDeveloperAccount(row: RawDeveloperAccountRow): DeveloperAccount {
   return {
     account_id: row.account_id,
-    email: row.email,
-    github_id: row.github_id,
-    github_login: row.github_login,
-    trial_granted_at_ms: row.trial_granted_at_ms ?? null,
-    trial_grant_method: row.trial_grant_method ?? null,
-    waitlist_status: row.waitlist_status ?? null,
-    waitlisted_at_ms: row.waitlisted_at_ms ?? null,
-    github_created_at_ms: row.github_created_at_ms ?? null,
-    github_public_repos: row.github_public_repos ?? null,
-    github_public_gists: row.github_public_gists ?? null,
-    github_has_public_events:
-      row.github_has_public_events === null || row.github_has_public_events === undefined
-        ? null
-        : row.github_has_public_events === 1,
-    github_account_type: row.github_account_type ?? null,
-    github_eligibility_checked_at_ms: row.github_eligibility_checked_at_ms ?? null,
     stripe_customer_id: row.stripe_customer_id ?? null,
     frozen_at_ms: row.frozen_at_ms ?? null,
     frozen_reason: row.frozen_reason ?? null,
@@ -196,27 +163,22 @@ export interface AccountsServiceOptions {
   consolePublicUrl: string;
   billingLedger: BillingLedger;
   trialFaucet?: TrialFaucet;
+  trialDedupPepper?: string;
   stripeLiveBillingEnabled?: boolean;
   nowMs?: () => number;
   sessionTtlMs?: number;
-  magicLinkTtlMs?: number;
-  magicLinkMaxPerWindow?: number;
-  magicLinkWindowMs?: number;
   deviceCodeTtlMs?: number;
   devicePollIntervalSec?: number;
 }
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
+export const ACCOUNT_TOKEN_RE = /^402a_[A-Za-z0-9_-]{32,128}$/;
 const VK_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 // Excludes 0, O, 1, I, L (31 unambiguous uppercase alphanumeric chars)
 const DEVICE_USER_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const DEVICE_USER_CODE_RAW_RE = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{8}$/;
 
-const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const DEFAULT_MAGIC_LINK_TTL_MS = 15 * 60 * 1000; // 15 min
-const DEFAULT_MAGIC_LINK_MAX_PER_WINDOW = 3;
-const DEFAULT_MAGIC_LINK_WINDOW_MS = 15 * 60 * 1000; // 15 min
+export const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const DEFAULT_DEVICE_CODE_TTL_MS = 10 * 60 * 1000; // 10 min
 const DEFAULT_DEVICE_POLL_INTERVAL_SEC = 5;
 const PRUNE_BATCH_LIMIT = 100;
@@ -225,15 +187,8 @@ function sha256Hex(raw: string): string {
   return createHash('sha256').update(raw, 'utf8').digest('hex');
 }
 
-export function normalizeEmail(raw: unknown): string {
-  if (typeof raw !== 'string') {
-    throw new AccountsError('INVALID_INPUT', 400, 'email must be a string');
-  }
-  const normalized = raw.trim().toLowerCase();
-  if (normalized.length === 0 || normalized.length > 254 || !EMAIL_RE.test(normalized)) {
-    throw new AccountsError('INVALID_INPUT', 400, 'Invalid email address');
-  }
-  return normalized;
+function generateAccountToken(): string {
+  return `402a_${randomBytes(32).toString('base64url')}`;
 }
 
 export function assertValidAccountId(raw: unknown): string {
@@ -524,58 +479,82 @@ interface VerificationKeyListRow {
   created_at: string;
 }
 
+export type EphemeralGithubTrialResult =
+  | {
+      ok: true;
+      granted: true;
+      account: DeveloperAccount;
+      account_token: string;
+      key: {
+        vk_id: string;
+        token: string;
+        principal: string;
+        max_usd_per_run: number | null;
+        max_usd_daily: number | null;
+        expires_at: string | null;
+        allowed_capabilities: string[] | null;
+        allowed_tiers: string[] | null;
+      };
+      session: {
+        token: string;
+        created_at_ms: number;
+        expires_at_ms: number;
+      };
+      grant: TrialGrantRecord;
+      balance: SerializedAccountBalance;
+    }
+  | {
+      ok: false;
+      status: number;
+      code: string;
+      error: string;
+    };
+
 export function createAccountsService(db: Database, opts: AccountsServiceOptions) {
   const currentNowMs = () => (opts.nowMs ? opts.nowMs() : Date.now());
   const sessionTtlMs = opts.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
-  const magicLinkTtlMs = opts.magicLinkTtlMs ?? DEFAULT_MAGIC_LINK_TTL_MS;
-  const magicLinkMaxPerWindow = opts.magicLinkMaxPerWindow ?? DEFAULT_MAGIC_LINK_MAX_PER_WINDOW;
-  const magicLinkWindowMs = opts.magicLinkWindowMs ?? DEFAULT_MAGIC_LINK_WINDOW_MS;
   const deviceCodeTtlMs = opts.deviceCodeTtlMs ?? DEFAULT_DEVICE_CODE_TTL_MS;
   const devicePollIntervalSec = opts.devicePollIntervalSec ?? DEFAULT_DEVICE_POLL_INTERVAL_SEC;
   const consolePublicUrl = opts.consolePublicUrl.replace(/\/+$/, '');
+  const dedupPepper = typeof opts.trialDedupPepper === 'string' ? opts.trialDedupPepper.trim() : '';
 
-  // Prepared statements
   const ACCOUNT_SELECT =
-    `account_id, email, github_id, github_login, trial_granted_at_ms, trial_grant_method,
-     waitlist_status, waitlisted_at_ms, github_created_at_ms, github_public_repos,
-     github_public_gists, github_has_public_events, github_account_type,
-     github_eligibility_checked_at_ms, stripe_customer_id, frozen_at_ms, frozen_reason,
+    `account_id, account_token_hash, stripe_customer_id, frozen_at_ms, frozen_reason,
      created_at_ms, updated_at_ms`;
   const stmtFindAccountById = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE account_id = ?`);
-  const stmtFindAccountByEmail = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE email = ?`);
-  const stmtFindAccountByGithubId = db.prepare(`SELECT ${ACCOUNT_SELECT} FROM accounts WHERE github_id = ?`);
-  const stmtInsertAccount = db.prepare(
-    `INSERT INTO accounts (account_id, email, github_id, github_login, created_at_ms, updated_at_ms)
-     VALUES (?, ?, ?, ?, ?, ?)`
+  const stmtFindAccountByTokenHash = db.prepare(
+    `SELECT ${ACCOUNT_SELECT} FROM accounts WHERE account_token_hash = ?`
   );
-  const stmtLinkGithubToAccount = db.prepare(
-    `UPDATE accounts SET github_id = ?, github_login = ?, updated_at_ms = ?
-     WHERE account_id = ? AND github_id IS NULL`
-  );
-  const stmtUpdateGithubLogin = db.prepare(
-    `UPDATE accounts SET github_login = ?, updated_at_ms = ? WHERE account_id = ?`
-  );
-  const stmtUpdateGithubProfile = db.prepare(
-    `UPDATE accounts
-     SET github_created_at_ms = ?,
-         github_public_repos = ?,
-         github_public_gists = ?,
-         github_has_public_events = ?,
-         github_account_type = ?,
-         github_eligibility_checked_at_ms = ?,
-         updated_at_ms = ?
-     WHERE account_id = ?`
-  );
-  const stmtJoinWaitlist = db.prepare(
-    `UPDATE accounts
-     SET waitlist_status = 'waitlisted',
-         waitlisted_at_ms = COALESCE(waitlisted_at_ms, ?),
-         updated_at_ms = ?
-     WHERE account_id = ?`
+  const stmtInsertAnonymousAccount = db.prepare(
+    `INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, frozen_at_ms, frozen_reason, created_at_ms, updated_at_ms)
+     VALUES (?, ?, NULL, NULL, NULL, ?, ?)`
   );
   const stmtInitAccountBalance = db.prepare(
     `INSERT OR IGNORE INTO account_balances (account_id, paid_micros, trial_paid_micros, trial_zero_cogs_micros)
      VALUES (?, 0, 0, 0)`
+  );
+  const stmtCreditTrialBuckets = db.prepare(
+    `UPDATE account_balances
+     SET trial_paid_micros = trial_paid_micros + ?,
+         trial_zero_cogs_micros = trial_zero_cogs_micros + ?,
+         updated_at = datetime('now')
+     WHERE account_id = ?`
+  );
+  const stmtInsertLedgerTrialEntry = db.prepare(
+    `INSERT INTO billing_ledger_entries (account_id, kind, bucket, amount_micros, ref_id, created_at_ms)
+     VALUES (?, 'trial_grant', ?, ?, ?, ?)`
+  );
+  const stmtFindTrialGrantByDedupHmac = db.prepare(
+    'SELECT * FROM trial_grants WHERE dedup_hmac = ?'
+  );
+  const stmtFindTrialGrantByAccount = db.prepare(
+    'SELECT * FROM trial_grants WHERE account_id = ?'
+  );
+  const stmtInsertTrialGrant = db.prepare(
+    `INSERT INTO trial_grants
+      (account_id, grant_method, dedup_hmac, paid_trial_micros, zero_cogs_trial_micros,
+       beta_paid_micros, max_price_micros, excluded_host, ref_id, granted_at_ms)
+     VALUES (?, 'github', ?, ?, ?, 0, NULL, NULL, ?, ?)`
   );
 
   // Sessions
@@ -593,10 +572,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   );
   const stmtResolveSession = db.prepare(
     `SELECT s.account_id, s.created_at_ms AS session_created_at_ms, s.expires_at_ms AS session_expires_at_ms,
-            a.email, a.github_id, a.github_login, a.trial_granted_at_ms, a.trial_grant_method,
-            a.waitlist_status, a.waitlisted_at_ms, a.github_created_at_ms, a.github_public_repos,
-            a.github_public_gists, a.github_has_public_events, a.github_account_type,
-            a.github_eligibility_checked_at_ms, a.stripe_customer_id, a.frozen_at_ms, a.frozen_reason,
+            a.account_token_hash, a.stripe_customer_id, a.frozen_at_ms, a.frozen_reason,
             a.created_at_ms, a.updated_at_ms
      FROM account_sessions s
      INNER JOIN accounts a ON a.account_id = s.account_id
@@ -605,33 +581,6 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   const stmtRevokeSession = db.prepare(
     `UPDATE account_sessions SET revoked_at_ms = ?
      WHERE session_hash = ? AND revoked_at_ms IS NULL`
-  );
-
-  // Magic links
-  const stmtPruneMagicLinks = db.prepare(
-    `DELETE FROM magic_link_tokens
-     WHERE token_hash IN (
-       SELECT token_hash FROM magic_link_tokens
-       WHERE expires_at_ms <= ?
-       LIMIT ${PRUNE_BATCH_LIMIT}
-     )`
-  );
-  const stmtCountRecentMagicLinks = db.prepare(
-    `SELECT COUNT(*) AS count, MIN(created_at_ms) AS oldest_ms
-     FROM magic_link_tokens
-     WHERE email = ? AND created_at_ms > ?`
-  );
-  const stmtInsertMagicLink = db.prepare(
-    `INSERT INTO magic_link_tokens (token_hash, email, created_at_ms, expires_at_ms, used_at_ms)
-     VALUES (?, ?, ?, ?, NULL)`
-  );
-  const stmtConsumeMagicLink = db.prepare(
-    `UPDATE magic_link_tokens
-     SET used_at_ms = ?
-     WHERE token_hash = ? AND used_at_ms IS NULL AND expires_at_ms > ?`
-  );
-  const stmtGetMagicLinkEmail = db.prepare(
-    'SELECT email FROM magic_link_tokens WHERE token_hash = ?'
   );
 
   // CLI device codes
@@ -687,6 +636,12 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
      WHERE principal = ?
      ORDER BY created_at DESC, rowid DESC`
   );
+  const stmtGetActiveKeyForPrincipal = db.prepare(
+    `SELECT vk_id, principal, max_usd_per_run, max_usd_daily, expires_at,
+            allowed_capabilities, allowed_tiers, reputation_weight, revoked_at, created_at
+     FROM verification_keys
+     WHERE vk_id = ? AND principal = ? AND revoked_at IS NULL`
+  );
   const stmtAccountHistory = db.prepare(
     `SELECT
        sl.id AS ledger_id,
@@ -723,79 +678,48 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
     return { token: rawToken, created_at_ms: nowMs, expires_at_ms: expiresAtMs };
   }
 
-  function upsertAccountByEmailInTx(normalizedEmail: string, nowMs: number): DeveloperAccount {
-    const existing = stmtFindAccountByEmail.get(normalizedEmail) as RawDeveloperAccountRow | undefined;
-    if (existing) {
-      stmtInitAccountBalance.run(existing.account_id);
-      return toDeveloperAccount(existing);
+  function verifyAccountTokenInDb(rawToken: unknown): RawDeveloperAccountRow {
+    if (typeof rawToken !== 'string') {
+      throw new AccountsError('UNAUTHORIZED', 401, 'Invalid account token');
     }
-    const accountId = `acct_${randomBytes(16).toString('hex')}`;
-    stmtInsertAccount.run(accountId, normalizedEmail, null, null, nowMs, nowMs);
-    stmtInitAccountBalance.run(accountId);
-    const created = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow;
-    return toDeveloperAccount(created);
+    const trimmed = rawToken.trim();
+    if (!ACCOUNT_TOKEN_RE.test(trimmed)) {
+      throw new AccountsError('UNAUTHORIZED', 401, 'Invalid account token');
+    }
+    const candidateHash = sha256Hex(trimmed);
+    const row = stmtFindAccountByTokenHash.get(candidateHash) as RawDeveloperAccountRow | undefined;
+    if (!row || typeof row.account_token_hash !== 'string') {
+      throw new AccountsError('UNAUTHORIZED', 401, 'Invalid account token');
+    }
+    const a = Buffer.from(candidateHash, 'utf8');
+    const b = Buffer.from(row.account_token_hash, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new AccountsError('UNAUTHORIZED', 401, 'Invalid account token');
+    }
+    assertAccountNotFrozen(row);
+    return row;
   }
 
-  const upsertGithubAndCreateSessionTxn = db.transaction(
-    (
-      githubId: string,
-      githubLogin: string,
-      normalizedEmail: string,
-      githubProfile: ParsedGithubProfile | null,
-      nowMs: number
-    ) => {
-      let accountId: string;
-      const existingByGh = stmtFindAccountByGithubId.get(githubId) as RawDeveloperAccountRow | undefined;
-      if (existingByGh) {
-        stmtUpdateGithubLogin.run(githubLogin, nowMs, existingByGh.account_id);
-        stmtInitAccountBalance.run(existingByGh.account_id);
-        accountId = existingByGh.account_id;
-      } else {
-        const byEmail = stmtFindAccountByEmail.get(normalizedEmail) as RawDeveloperAccountRow | undefined;
-        if (byEmail) {
-          if (byEmail.github_id !== null && byEmail.github_id !== githubId) {
-            throw new AccountsError(
-              'CONFLICT',
-              409,
-              'Email address is already linked to a different GitHub account'
-            );
-          }
-          const linked = stmtLinkGithubToAccount.run(githubId, githubLogin, nowMs, byEmail.account_id);
-          if (linked.changes !== 1) {
-            throw new AccountsError(
-              'CONFLICT',
-              409,
-              'Email address is already linked to a different GitHub account'
-            );
-          }
-          stmtInitAccountBalance.run(byEmail.account_id);
-          accountId = byEmail.account_id;
-        } else {
-          accountId = `acct_${randomBytes(16).toString('hex')}`;
-          stmtInsertAccount.run(accountId, normalizedEmail, githubId, githubLogin, nowMs, nowMs);
-          stmtInitAccountBalance.run(accountId);
-        }
-      }
+  const createAnonymousAccountTxn = db.transaction((withSession: boolean, nowMs: number) => {
+    const accountId = `acct_${randomBytes(16).toString('hex')}`;
+    const accountToken = generateAccountToken();
+    const tokenHash = sha256Hex(accountToken);
+    stmtInsertAnonymousAccount.run(accountId, tokenHash, nowMs, nowMs);
+    stmtInitAccountBalance.run(accountId);
+    const row = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow;
+    const session = withSession ? createSessionInTx(accountId, nowMs) : undefined;
+    return {
+      account: toDeveloperAccount(row),
+      account_token: accountToken,
+      ...(session ? { session } : {})
+    };
+  });
 
-      if (githubProfile !== null) {
-        stmtUpdateGithubProfile.run(
-          githubProfile.createdAtMs,
-          githubProfile.publicRepos,
-          githubProfile.publicGists,
-          githubProfile.hasPublicEvents,
-          githubProfile.accountType,
-          nowMs,
-          nowMs,
-          accountId
-        );
-      }
-
-      const freshAccount = toDeveloperAccount(stmtFindAccountById.get(accountId) as RawDeveloperAccountRow);
-      assertAccountNotFrozen(freshAccount);
-      const session = createSessionInTx(accountId, nowMs);
-      return { account: freshAccount, session };
-    }
-  );
+  const loginWithAccountTokenTxn = db.transaction((rawToken: unknown, nowMs: number) => {
+    const row = verifyAccountTokenInDb(rawToken);
+    const session = createSessionInTx(row.account_id, nowMs);
+    return { account: toDeveloperAccount(row), session };
+  });
 
   const createSessionTxn = db.transaction((accountId: string, nowMs: number) => {
     const raw = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow | undefined;
@@ -807,59 +731,118 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
     return { account: toDeveloperAccount(raw), session };
   });
 
-  const joinWaitlistTxn = db.transaction((accountId: string, nowMs: number) => {
-    const raw = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow | undefined;
-    if (!raw) {
+  const rotateKeyTxn = db.transaction((accountId: string, vkId: string) => {
+    const account = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow | undefined;
+    if (!account) {
       throw new AccountsError('NOT_FOUND', 404, 'Account not found');
     }
-    stmtJoinWaitlist.run(nowMs, nowMs, accountId);
-    const updated = toDeveloperAccount(stmtFindAccountById.get(accountId) as RawDeveloperAccountRow);
-    return {
-      account: updated,
-      waitlist_status: 'waitlisted' as const,
-      waitlisted_at_ms: updated.waitlisted_at_ms ?? nowMs
-    };
-  });
-
-  const createMagicLinkTxn = db.transaction((normalizedEmail: string, nowMs: number) => {
-    stmtPruneMagicLinks.run(nowMs);
-    const windowStart = nowMs - magicLinkWindowMs;
-    const recent = stmtCountRecentMagicLinks.get(normalizedEmail, windowStart) as {
-      count: number;
-      oldest_ms: number | null;
-    };
-    if (recent.count >= magicLinkMaxPerWindow) {
-      const oldest = recent.oldest_ms ?? nowMs;
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + magicLinkWindowMs - nowMs) / 1000));
-      throw new AccountsError(
-        'RATE_LIMITED',
-        429,
-        'Too many magic link requests for this email',
-        { retryAfterSec }
-      );
-    }
-    const rawToken = randomBytes(32).toString('base64url');
-    const tokenHash = sha256Hex(rawToken);
-    const expiresAtMs = nowMs + magicLinkTtlMs;
-    stmtInsertMagicLink.run(tokenHash, normalizedEmail, nowMs, expiresAtMs);
-    return { token: rawToken, email: normalizedEmail, expires_at_ms: expiresAtMs };
-  });
-
-  const consumeMagicLinkTxn = db.transaction((rawToken: string, nowMs: number) => {
-    const tokenHash = sha256Hex(rawToken);
-    const updated = stmtConsumeMagicLink.run(nowMs, tokenHash, nowMs);
-    if (updated.changes !== 1) {
-      throw new AccountsError('UNAUTHORIZED', 401, 'Magic link is invalid, expired, or already used');
-    }
-    const row = stmtGetMagicLinkEmail.get(tokenHash) as { email: string } | undefined;
-    if (!row) {
-      throw new AccountsError('UNAUTHORIZED', 401, 'Magic link is invalid');
-    }
-    const account = upsertAccountByEmailInTx(row.email, nowMs);
     assertAccountNotFrozen(account);
-    const session = createSessionInTx(account.account_id, nowMs);
-    return { account, session };
+
+    const existing = stmtGetActiveKeyForPrincipal.get(vkId, accountId) as VerificationKeyListRow | undefined;
+    if (!existing) {
+      throw new AccountsError('NOT_FOUND', 404, 'Verification key not found or already revoked');
+    }
+
+    const revoked = revokeVerificationKeyForPrincipal(db, vkId, accountId);
+    if (!revoked) {
+      throw new AccountsError('NOT_FOUND', 404, 'Verification key not found or already revoked');
+    }
+
+    const allowedCapabilities = existing.allowed_capabilities
+      ? (JSON.parse(existing.allowed_capabilities) as string[])
+      : null;
+    const allowedTiers = existing.allowed_tiers
+      ? (JSON.parse(existing.allowed_tiers) as string[])
+      : null;
+
+    const issued = issueVerificationKey(db, accountId, {
+      maxUsdPerRun: existing.max_usd_per_run,
+      maxUsdDaily: existing.max_usd_daily,
+      expiresAt: existing.expires_at,
+      allowedCapabilities,
+      allowedTiers,
+      encryptionKeyHex: opts.encryptionKeyHex
+    });
+
+    return {
+      rotated_from_vk_id: vkId,
+      vk_id: issued.vkId,
+      token: issued.token,
+      principal: accountId,
+      max_usd_per_run: existing.max_usd_per_run,
+      max_usd_daily: existing.max_usd_daily,
+      expires_at: existing.expires_at,
+      allowed_capabilities: allowedCapabilities,
+      allowed_tiers: allowedTiers
+    };
   });
+
+  const claimEphemeralGithubTrialTxn = db.transaction(
+    (dedupHmac: string, nowMs: number): EphemeralGithubTrialResult => {
+      const existingGrant = stmtFindTrialGrantByDedupHmac.get(dedupHmac) as TrialGrantRecord | undefined;
+      if (existingGrant) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'TRIAL_ALREADY_CLAIMED_GITHUB',
+          error: 'A free trial has already been claimed with this GitHub account'
+        };
+      }
+
+      const accountId = `acct_${randomBytes(16).toString('hex')}`;
+      const accountToken = generateAccountToken();
+      const tokenHash = sha256Hex(accountToken);
+      const refId = `trial_grant:${accountId}`;
+
+      stmtInsertAnonymousAccount.run(accountId, tokenHash, nowMs, nowMs);
+      stmtInitAccountBalance.run(accountId);
+      stmtInsertTrialGrant.run(
+        accountId,
+        dedupHmac,
+        TRIAL_PAID_GRANT_MICROS,
+        TRIAL_ZERO_COGS_GRANT_MICROS,
+        refId,
+        nowMs
+      );
+      stmtInsertLedgerTrialEntry.run(accountId, 'paid_trial', TRIAL_PAID_GRANT_MICROS, refId, nowMs);
+      stmtInsertLedgerTrialEntry.run(accountId, 'zero_cogs_trial', TRIAL_ZERO_COGS_GRANT_MICROS, refId, nowMs);
+      stmtCreditTrialBuckets.run(TRIAL_PAID_GRANT_MICROS, TRIAL_ZERO_COGS_GRANT_MICROS, accountId);
+
+      const issuedKey = issueVerificationKey(db, accountId, {
+        encryptionKeyHex: opts.encryptionKeyHex
+      });
+      const session = createSessionInTx(accountId, nowMs);
+
+      const accountRow = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow;
+      const grant = stmtFindTrialGrantByAccount.get(accountId) as TrialGrantRecord;
+
+      return {
+        ok: true,
+        granted: true,
+        account: toDeveloperAccount(accountRow),
+        account_token: accountToken,
+        key: {
+          vk_id: issuedKey.vkId,
+          token: issuedKey.token,
+          principal: accountId,
+          max_usd_per_run: null,
+          max_usd_daily: null,
+          expires_at: null,
+          allowed_capabilities: null,
+          allowed_tiers: null
+        },
+        session,
+        grant,
+        balance: {
+          account_id: accountId,
+          paid_micros: 0,
+          trial_paid_micros: TRIAL_PAID_GRANT_MICROS,
+          trial_zero_cogs_micros: TRIAL_ZERO_COGS_GRANT_MICROS,
+          total_micros: TRIAL_PAID_GRANT_MICROS + TRIAL_ZERO_COGS_GRANT_MICROS
+        }
+      };
+    }
+  );
 
   const startDeviceAuthTxn = db.transaction((nowMs: number) => {
     stmtPruneDeviceCodes.run(nowMs);
@@ -1043,52 +1026,69 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   }
 
   return {
-    oauthGithubLogin(input: {
-      github_id: unknown;
-      github_login: unknown;
-      email: unknown;
-      github_profile?: unknown;
-    }) {
-      const githubId = typeof input.github_id === 'number'
-        ? String(input.github_id)
-        : typeof input.github_id === 'string'
-          ? input.github_id.trim()
-          : '';
-      if (githubId.length === 0 || githubId.length > 64) {
-        throw new AccountsError('INVALID_INPUT', 400, 'github_id must be a non-empty string');
-      }
-      const githubLogin = typeof input.github_login === 'string' ? input.github_login.trim() : '';
-      if (githubLogin.length === 0 || githubLogin.length > 128) {
-        throw new AccountsError('INVALID_INPUT', 400, 'github_login must be a non-empty string');
-      }
-      const normalizedEmail = normalizeEmail(input.email);
-      const githubProfile = parseGithubProfile(input.github_profile);
+    createAnonymousAccount(options: { createSession?: boolean } = {}) {
       const nowMs = currentNowMs();
-      const { account: initialAccount, session } = upsertGithubAndCreateSessionTxn.immediate(
-        githubId,
-        githubLogin,
-        normalizedEmail,
-        githubProfile,
-        nowMs
-      );
+      const created = createAnonymousAccountTxn.immediate(Boolean(options.createSession), nowMs);
+      return {
+        ...created,
+        balance: getBalanceSerialized(created.account.account_id, nowMs)
+      };
+    },
 
-      let trialClaim = null;
-      if (opts.trialFaucet) {
-        try {
-          trialClaim = opts.trialFaucet.tryGrantGithubTrial(initialAccount.account_id, nowMs);
-        } catch {
-          trialClaim = null;
-        }
-      }
+    authenticateAccountToken(rawToken: unknown): DeveloperAccount {
+      return toDeveloperAccount(verifyAccountTokenInDb(rawToken));
+    },
 
-      const freshRow = stmtFindAccountById.get(initialAccount.account_id) as RawDeveloperAccountRow | undefined;
-      const account = freshRow ? toDeveloperAccount(freshRow) : initialAccount;
+    loginWithAccountToken(rawToken: unknown) {
+      const nowMs = currentNowMs();
+      const { account, session } = loginWithAccountTokenTxn.immediate(rawToken, nowMs);
       return {
         account,
         balance: getBalanceSerialized(account.account_id, nowMs),
-        session,
-        ...(trialClaim ? { trial_claim: trialClaim } : {})
+        session
       };
+    },
+
+    claimEphemeralGithubTrial(input: {
+      github_id?: unknown;
+      github_profile?: unknown;
+      [key: string]: unknown;
+    }): EphemeralGithubTrialResult {
+      if (dedupPepper.length === 0) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'TRIAL_DEDUP_NOT_CONFIGURED',
+          error: 'Trial deduplication pepper is not configured'
+        };
+      }
+      const githubId =
+        typeof input.github_id === 'number' && Number.isSafeInteger(input.github_id)
+          ? String(input.github_id)
+          : typeof input.github_id === 'string'
+            ? input.github_id.trim()
+            : '';
+      if (githubId.length === 0 || githubId.length > 64) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_INPUT',
+          error: 'github_id must be a non-empty string'
+        };
+      }
+      const nowMs = currentNowMs();
+      const profile = parseGithubProfile(input.github_profile ?? input);
+      const elig = evaluateGithubProfileInRam(githubId, profile, nowMs);
+      if (!elig.eligible) {
+        return {
+          ok: false,
+          status: 403,
+          code: elig.code,
+          error: elig.reason
+        };
+      }
+      const dedupHmac = computeTrialDedupHmac(dedupPepper, 'github', githubId);
+      return claimEphemeralGithubTrialTxn.immediate(dedupHmac, nowMs);
     },
 
     getAccountDashboard(accountId: string, historyLimit = 50) {
@@ -1107,14 +1107,6 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
         keys: listKeys(validId),
         history: getAccountHistory(validId, historyLimit)
       };
-    },
-
-    joinWaitlist(accountId: string) {
-      const validId = assertValidAccountId(accountId);
-      if (opts.stripeLiveBillingEnabled === true) {
-        throw new AccountsError('LIVE_BILLING_ENABLED', 409, 'Live USD billing is already enabled');
-      }
-      return joinWaitlistTxn.immediate(validId, currentNowMs());
     },
 
     getAccountById(accountId: string): DeveloperAccount | null {
@@ -1165,24 +1157,6 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       return res.changes > 0;
     },
 
-    createMagicLink(rawEmail: unknown) {
-      const normalizedEmail = normalizeEmail(rawEmail);
-      return createMagicLinkTxn.immediate(normalizedEmail, currentNowMs());
-    },
-
-    consumeMagicLink(rawToken: unknown) {
-      if (typeof rawToken !== 'string' || rawToken.trim().length === 0) {
-        throw new AccountsError('UNAUTHORIZED', 401, 'Magic link token is required');
-      }
-      const nowMs = currentNowMs();
-      const { account, session } = consumeMagicLinkTxn.immediate(rawToken.trim(), nowMs);
-      return {
-        account,
-        balance: getBalanceSerialized(account.account_id, nowMs),
-        session
-      };
-    },
-
     listKeys,
 
     mintKey(accountId: string, boundsInput: KeyBoundsInput = {}) {
@@ -1219,6 +1193,14 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
           err instanceof Error ? err.message : 'Failed to issue verification key'
         );
       }
+    },
+
+    rotateKey(accountId: string, vkId: unknown) {
+      const validId = assertValidAccountId(accountId);
+      if (typeof vkId !== 'string' || !VK_ID_RE.test(vkId) || vkId.startsWith('402r_')) {
+        throw new AccountsError('INVALID_INPUT', 400, 'Invalid vk_id');
+      }
+      return rotateKeyTxn.immediate(validId, vkId);
     },
 
     attenuateKey(accountId: string, input: KeyBoundsInput & { token?: unknown }) {
@@ -1364,7 +1346,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
 
     denyDeviceAuth(input: { user_code: unknown; account_id: unknown }) {
       const accountId = assertValidAccountId(input.account_id);
-      const account = stmtFindAccountById.get(accountId) as DeveloperAccount | undefined;
+      const account = stmtFindAccountById.get(accountId) as RawDeveloperAccountRow | undefined;
       if (!account) {
         throw new AccountsError('NOT_FOUND', 404, 'Account not found');
       }

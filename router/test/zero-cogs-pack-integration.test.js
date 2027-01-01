@@ -363,13 +363,18 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
 
     // Notice: overrides.vendorRegistry is intentionally OMITTED!
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing: fakeBilling(),
+    const { app, shutdown, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:default-reseller'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));

@@ -1,7 +1,7 @@
 import type { Database } from 'better-sqlite3';
 import type { Route } from './routes/index.js';
 import type { Ledger } from './ledger.js';
-import { clearDegradedCandidate } from './db.js';
+import { clearDegradedCandidate, stripUrlQueryAndFragment } from './db.js';
 import { readAndValidateResponse } from './response-validator.js';
 
 // A paid L402 credential is a bearer asset, not a receipt. We bought it with
@@ -67,6 +67,38 @@ export function createCredentials(db: Database) {
       (@ledgerId, @serviceId, @upstream, @route, @redeemUrl, @httpMethod, @body, @headersJson,
        @credential, @proof, @settledSats, 0, 0, datetime('now'))
   `);
+  const stmtSelectUrls = db.prepare('SELECT upstream, redeem_url FROM paid_credentials WHERE id = ?');
+  const stmtMarkRedeemed = db.prepare(
+    `UPDATE paid_credentials
+     SET redeemed = 1,
+         redeemed_at = datetime('now'),
+         body = NULL,
+         headers_json = NULL,
+         upstream = ?,
+         redeem_url = ?
+     WHERE id = ?`
+  );
+  const stmtPruneExpiredRedeemed = db.prepare(
+    `DELETE FROM paid_credentials
+     WHERE id IN (
+       SELECT id FROM paid_credentials
+       WHERE redeemed = 1
+         AND redeemed_at IS NOT NULL
+         AND redeemed_at <= datetime('now', '-7 days')
+       LIMIT 100
+     )`
+  );
+  const markRedeemedTxn = db.transaction((id: number) => {
+    const existing = stmtSelectUrls.get(id) as { upstream: string; redeem_url: string } | undefined;
+    if (existing) {
+      stmtMarkRedeemed.run(
+        stripUrlQueryAndFragment(existing.upstream),
+        stripUrlQueryAndFragment(existing.redeem_url),
+        id
+      );
+    }
+    stmtPruneExpiredRedeemed.run();
+  });
   return {
     record(rec: CredentialRecord): number {
       const headersJson =
@@ -79,7 +111,7 @@ export function createCredentials(db: Database) {
       );
     },
     markRedeemed(id: number): void {
-      db.prepare("UPDATE paid_credentials SET redeemed = 1, redeemed_at = datetime('now') WHERE id = ?").run(id);
+      markRedeemedTxn.immediate(id);
     },
     markSuperseded(id: number, reason = 'superseded_by_failover'): void {
       db.prepare(

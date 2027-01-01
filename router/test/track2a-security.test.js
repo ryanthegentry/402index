@@ -81,14 +81,14 @@ async function startRouter(t, envOverrides = {}, overrides = {}) {
   return { ...appBundle, cfg, port, baseUrl: `http://127.0.0.1:${port}` };
 }
 
-function seedAccountAndKey(router, { accountId, email }) {
+function seedAccountAndKey(router, { accountId }) {
   const now = Date.now();
   router.routerDb
     .prepare(
-      `INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms)
-       VALUES (?, ?, ?, ?)`
+      `INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms)
+       VALUES (?, NULL, ?, ?)`
     )
-    .run(accountId, email, now, now);
+    .run(accountId, now, now);
   const { vkId, token } = issueVerificationKey(router.routerDb, accountId, {
     encryptionKeyHex: router.cfg.stateKeyHex
   });
@@ -680,12 +680,8 @@ describe('Track 2A.5: Corrupt caveats_json fails closed in pollDeviceAuth', () =
       nowMs: () => now
     });
 
-    const login = accountsService.oauthGithubLogin({
-      github_id: '4242',
-      github_login: 'caveat-dev',
-      email: 'caveat@example.com'
-    });
-    const accountId = login.account.account_id;
+    const created = accountsService.createAnonymousAccount();
+    const accountId = created.account.account_id;
 
     const corruptPayloads = [
       '{bad',

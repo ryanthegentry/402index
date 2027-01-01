@@ -21,7 +21,7 @@ export interface StatePayload {
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
   toolSchemaHash?: string | null;
-  billingMode?: 'legacy' | 'ledger';
+  billingMode?: 'ledger';
   reservedMicros?: number;
   overageAuthorizedMicros?: number;
   usedZeroCogsTrial?: boolean;
@@ -104,7 +104,7 @@ function isStatePayload(value: unknown): value is StatePayload {
   ) {
     return false;
   }
-  if (p.billingMode !== undefined && p.billingMode !== 'legacy' && p.billingMode !== 'ledger') {
+  if (p.billingMode !== undefined && p.billingMode !== 'ledger') {
     return false;
   }
   if (

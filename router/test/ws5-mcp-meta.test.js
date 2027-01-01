@@ -99,7 +99,6 @@ function seedAccountAndKey(
   router,
   {
     accountId = 'acct_' + 'aa'.repeat(16),
-    email = 'meta@example.com',
     paidMicros = 5_000_000,
     trialPaidMicros = 0,
     trialZeroCogsMicros = 0,
@@ -111,10 +110,10 @@ function seedAccountAndKey(
   const now = Date.now();
   router.routerDb
     .prepare(
-      `INSERT INTO accounts (account_id, email, stripe_customer_id, frozen_at_ms, created_at_ms, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, frozen_at_ms, created_at_ms, updated_at_ms)
+       VALUES (?, NULL, ?, ?, ?, ?)`
     )
-    .run(accountId, email, stripeCustomerId, frozenAtMs, now, now);
+    .run(accountId, stripeCustomerId, frozenAtMs, now, now);
   if (paidMicros > 0) {
     router.billingLedger.creditAccount({
       accountId,

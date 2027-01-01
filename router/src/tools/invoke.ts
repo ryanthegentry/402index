@@ -31,7 +31,6 @@ import { extractX402SettlementTxHash, X402ParseError } from '../challenge-x402.j
 import { ChallengeError, extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
-import type { Registration } from '../registration.js';
 import { clearDegradedCandidate, formatSqliteUtc, recordDegradedCandidate } from '../db.js';
 import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
 import {
@@ -130,7 +129,6 @@ export interface DirectQuoteSuccess {
 
 export type DirectQuoteResult = DirectQuoteSuccess | DirectLedgerFailure;
 
-const MIN_CHARGE_USD = 0.5; // Stripe's PaymentIntent floor; the binding inbound constraint
 const MAX_DEAD_CANDIDATES = 3;
 const MAX_FAILOVER_HOPS = 2; // up to 2 fallback hops => at most 3 total attempts
 const MAX_STORED_FAILOVER_CANDIDATES = 5;
@@ -149,17 +147,10 @@ export function computeExecTtlMs(deps: {
   return Math.max(baseTtlMs, MAX_PAY_TIMEOUT_MS + Math.max(redeemTimeoutMs, failoverBudgetMs) + 60_000);
 }
 
-interface BillingLike {
-  authorize(quotedUsd: number, opts?: { paymentMethod?: string; customer?: string }): Promise<{ paymentIntentId: string; chargedUsd: number }>;
-  capture(paymentIntentId: string, opts?: { amountToCaptureUsd?: number }): Promise<{ status: string }>;
-  void(paymentIntentId: string): Promise<{ status: string }>;
-}
-
 export interface InvokeDeps {
   config: RouterConfig;
   routerDb: Database;
   guards: ReturnType<typeof createGuards>;
-  billing: BillingLike;
   registry: AdapterRegistry;
   routes: Route[];
   ledger: Ledger;
@@ -168,7 +159,6 @@ export interface InvokeDeps {
   btcUsd: () => Promise<number>;
   redeemTimeoutMs?: number;
   failoverBudgetMs?: number;
-  registration?: Registration;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
   billingLedger?: BillingLedger;
@@ -247,7 +237,7 @@ interface FailoverCandidateDescriptor {
 
 interface JobMaterial {
   runId: string;
-  billingMode: 'legacy' | 'ledger';
+  billingMode: 'ledger';
   serviceId: string;
   upstream: string;
   route: string;
@@ -292,14 +282,6 @@ export function errResult(text: string, meta?: Record<string, unknown>) {
     isError: true,
     ...(meta ? { _meta: meta } : {})
   };
-}
-
-async function safeVoid(billing: BillingLike, paymentIntentId: string): Promise<void> {
-  try {
-    await billing.void(paymentIntentId);
-  } catch (err) {
-    console.warn(`[invoke] billing.void(${paymentIntentId}) failed: ${(err as Error)?.message ?? String(err)}`);
-  }
 }
 
 function safeReleaseLedger(billingLedger: BillingLedger, refId: string, nowMs: number): void {
@@ -438,69 +420,6 @@ function areAllCandidatesResellerOnly(candidates: Candidate[] | undefined): bool
   return check(candidates);
 }
 
-export interface MandateReservation {
-  principal: string;
-  reservedUsd: number;
-  createdAt: string;
-  expiresAt: string;
-}
-
-export function tryReserveMandate(
-  db: Database,
-  principal: string,
-  amountUsd: number
-): MandateReservation | null {
-  if (!Number.isFinite(amountUsd) || amountUsd < 0) return null;
-  return db
-    .transaction((): MandateReservation | null => {
-      const upd = db
-        .prepare(
-          `UPDATE mandates
-           SET spent_usd = ROUND((spent_usd + @amt) * 1000000.0) / 1000000.0
-           WHERE principal = @principal
-             AND expires_at > datetime('now')
-             AND ROUND((spent_usd + @amt) * 1000000.0) <= ROUND(budget_usd * 1000000.0)`
-        )
-        .run({ principal, amt: amountUsd });
-      if (upd.changes !== 1) return null;
-      const row = db
-        .prepare('SELECT created_at, expires_at FROM mandates WHERE principal = ?')
-        .get(principal) as { created_at: string; expires_at: string } | undefined;
-      if (!row) return null;
-      return {
-        principal,
-        reservedUsd: amountUsd,
-        createdAt: row.created_at,
-        expiresAt: row.expires_at
-      };
-    })
-    .immediate();
-}
-
-export function releaseMandateSpend(
-  db: Database,
-  reservation: MandateReservation,
-  amountUsd: number
-): void {
-  if (!Number.isFinite(amountUsd) || amountUsd <= 0) return;
-  try {
-    db.prepare(
-      `UPDATE mandates
-       SET spent_usd = MAX(0, ROUND((spent_usd - @amt) * 1000000.0) / 1000000.0)
-       WHERE principal = @principal
-         AND created_at = @createdAt
-         AND expires_at = @expiresAt`
-    ).run({
-      principal: reservation.principal,
-      amt: amountUsd,
-      createdAt: reservation.createdAt,
-      expiresAt: reservation.expiresAt
-    });
-  } catch (err) {
-    console.warn(`[invoke] releaseMandateSpend failed: ${(err as Error)?.message ?? String(err)}`);
-  }
-}
-
 interface OverageReserveSuccess {
   ok: true;
   ledgerRes: LedgerReservation | null;
@@ -593,80 +512,6 @@ function reserveLedgerWithOverageFallback(
     }
     return { ok: false, error: err };
   }
-}
-
-function maybeTriggerTrialWaitlist(
-  deps: EffectiveInvokeDeps,
-  params: {
-    principal: string;
-    allowZeroCogsTrial: boolean;
-    allowPaidTrial: boolean;
-    chargedMicros: number;
-    nowMs: number;
-  }
-): { code: 'TRIAL_EXHAUSTED_WAITLIST'; message: string; meta: Record<string, unknown> } | null {
-  if (deps.config.stripeLiveBillingEnabled) return null;
-  if (!params.allowZeroCogsTrial && !params.allowPaidTrial) return null;
-  if (deps.stripePlans?.getActiveSubscription(params.principal)) return null;
-
-  const bal = deps.billingLedger.getBalance(params.principal, { nowMs: params.nowMs });
-  if (!bal || bal.paidMicros > 0) return null;
-
-  const exhaustedBucket = params.allowZeroCogsTrial ? 'zero_cogs_trial' : 'paid_trial';
-  const eligibleTrialMicros =
-    exhaustedBucket === 'zero_cogs_trial' ? bal.trialZeroCogsMicros : bal.trialPaidMicros;
-
-  const pendingSql =
-    exhaustedBucket === 'zero_cogs_trial'
-      ? `SELECT 1 FROM billing_reservations
-         WHERE account_id = ? AND status = 'pending' AND expires_at_ms > ? AND trial_zero_cogs_debited_micros > 0
-         LIMIT 1`
-      : `SELECT 1 FROM billing_reservations
-         WHERE account_id = ? AND status = 'pending' AND expires_at_ms > ? AND trial_paid_debited_micros > 0
-         LIMIT 1`;
-  if (deps.routerDb.prepare(pendingSql).get(params.principal, params.nowMs)) {
-    return null;
-  }
-
-  let isExhausted = eligibleTrialMicros === 0;
-  if (!isExhausted && eligibleTrialMicros < params.chargedMicros) {
-    const hasPriorCommit = Boolean(
-      deps.routerDb
-        .prepare(
-          `SELECT 1 FROM billing_ledger_entries
-           WHERE account_id = ? AND kind = 'commit' AND bucket = ?
-           LIMIT 1`
-        )
-        .get(params.principal, exhaustedBucket)
-    );
-    isExhausted = hasPriorCommit;
-  }
-  if (!isExhausted) return null;
-
-  const updated = deps.routerDb
-    .prepare(
-      `UPDATE accounts
-       SET waitlist_status = 'waitlisted',
-           waitlisted_at_ms = COALESCE(waitlisted_at_ms, ?),
-           updated_at_ms = ?
-       WHERE account_id = ? AND trial_granted_at_ms IS NOT NULL`
-    )
-    .run(params.nowMs, params.nowMs, params.principal);
-  if (updated.changes !== 1) return null;
-
-  const consoleUrl = `${deps.config.consolePublicUrl.replace(/\/+$/, '')}/console`;
-  return {
-    code: 'TRIAL_EXHAUSTED_WAITLIST',
-    message: `TRIAL_EXHAUSTED_WAITLIST: Your ${exhaustedBucket} trial credit is exhausted. You are on the Live USD Beta waitlist at ${consoleUrl}.`,
-    meta: {
-      'io.402index/error': {
-        code: 'TRIAL_EXHAUSTED_WAITLIST',
-        waitlist_status: 'waitlisted',
-        exhausted_bucket: exhaustedBucket,
-        console_url: consoleUrl
-      }
-    }
-  };
 }
 
 function toFailoverDescriptors(primaryId: string, fallbacks: Candidate[] | undefined): FailoverCandidateDescriptor[] {
@@ -864,13 +709,6 @@ export function principalOf(mcpReq: McpReqSurface): string {
   return info?.name ?? 'unknown-client';
 }
 
-function getMandate(db: Database, principal: string): { budgetUsd: number; spentUsd: number } | null {
-  const row = db
-    .prepare("SELECT budget_usd, spent_usd FROM mandates WHERE principal = ? AND expires_at > datetime('now')")
-    .get(principal) as { budget_usd: number; spent_usd: number } | undefined;
-  return row ? { budgetUsd: row.budget_usd, spentUsd: row.spent_usd } : null;
-}
-
 export async function executeLegacyInvoke(
   deps: InvokeDeps,
   args: InvokeArgs,
@@ -926,14 +764,12 @@ export function registerInvokeTool(server: McpServer, deps: InvokeDeps): void {
   );
 }
 
-// Candidate → route ladder → quote + card hold. Returns everything execution
-// needs; consent (or a mandate) decides whether execution happens in this
-// round trip or the next.
+// Candidate → route ladder → firm ledger quote. Returns everything execution
+// needs; consent decides whether execution happens in this round trip or the next.
 async function prepareJob(
   deps: EffectiveInvokeDeps,
   args: InvokeArgs,
   limits: PrincipalLimits,
-  billingMode: 'legacy' | 'ledger',
   auth?: AuthPrincipal,
   overrides?: PrepareJobOverrides
 ): Promise<
@@ -1038,7 +874,7 @@ async function prepareJob(
 
   let hasPaidTrialOnly = false;
   let orderedCandidates = routableCandidates;
-  if (billingMode === 'ledger') {
+  {
     const principalBalance = deps.billingLedger.getBalance(limits.principal, { nowMs: currentNowMs(deps) });
     const hasActiveSub = Boolean(deps.stripePlans?.getActiveSubscription(limits.principal));
     const hasPaid = Boolean((principalBalance && principalBalance.paidMicros > 0) || hasActiveSub);
@@ -1174,81 +1010,57 @@ async function prepareJob(
         failures.push(`${candidate.url} via ${route.name}: rail ${pr.rail} is designed but unfunded`);
         continue;
       }
-      let quoteUsd: number;
-      let chargedUsd: number;
-      let chargedMicros: number;
-      let cogsUsd: number;
-      let allowZeroCogsTrial = false;
-      let allowPaidTrial = false;
+      let priced: PricedQuote;
+      try {
+        priced = priceQuoteMicros({
+          paymentRequest: pr,
+          cogsUsd: quote.cogsUsd,
+          btcUsd,
+          spreadBps: deps.config.spreadBps,
+          zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
+        });
+      } catch (err) {
+        failures.push(`${candidate.url} via ${route.name}: pricing failed (${(err as Error).message})`);
+        continue;
+      }
+      const effectiveMaxPriceMicros = usdToMicros(effectiveMaxPriceUsd);
+      if (priced.buyerPriceMicros > effectiveMaxPriceMicros) {
+        failures.push(
+          `${candidate.url} via ${route.name}: firm quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds budget ${formatChargedUsd(effectiveMaxPriceMicros)}`
+        );
+        continue;
+      }
+      const chargedMicros = priced.buyerPriceMicros;
+      const chargedUsd = microsToUsd(chargedMicros);
+      const quoteUsd = chargedUsd;
+      const cogsUsd = microsToUsd(priced.cogsMicros);
+      const allowZeroCogsTrial =
+        priced.allowZeroCogsTrial &&
+        pr.rail === 'reseller' &&
+        pr.network === 'zero-cogs' &&
+        priced.cogsMicros === 0 &&
+        candidate.resaleTier?.toLowerCase() === 'zero_cogs_public';
 
-      if (billingMode === 'ledger') {
-        let priced: PricedQuote;
-        try {
-          priced = priceQuoteMicros({
-            paymentRequest: pr,
-            cogsUsd: quote.cogsUsd,
-            btcUsd,
-            spreadBps: deps.config.spreadBps,
-            zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
-          });
-        } catch (err) {
-          failures.push(`${candidate.url} via ${route.name}: pricing failed (${(err as Error).message})`);
-          continue;
-        }
-        const effectiveMaxPriceMicros = usdToMicros(effectiveMaxPriceUsd);
-        if (priced.buyerPriceMicros > effectiveMaxPriceMicros) {
-          failures.push(
-            `${candidate.url} via ${route.name}: firm quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds budget ${formatChargedUsd(effectiveMaxPriceMicros)}`
+      let allowPaidTrial = false;
+      if (!allowZeroCogsTrial) {
+        const paidTrialCheck = evaluatePaidTrialEndpoint({
+          candidate: {
+            url: candidate.url,
+            capabilities: candidate.capabilities,
+            supplyTier: candidate.supplyTier ?? null,
+            resaleTier: candidate.resaleTier ?? null
+          },
+          paymentRequest: pr,
+          buyerPriceMicros: priced.buyerPriceMicros,
+          cogsMicros: priced.cogsMicros
+        });
+        allowPaidTrial = paidTrialCheck.allowed;
+        if (!allowPaidTrial && hasPaidTrialOnly) {
+          trialPolicyRejections.push(
+            `${candidate.url} via ${route.name}: ${paidTrialCheck.reason ?? 'endpoint not allowed on paid trial'}`
           );
           continue;
         }
-        chargedMicros = priced.buyerPriceMicros;
-        chargedUsd = microsToUsd(chargedMicros);
-        quoteUsd = chargedUsd;
-        cogsUsd = microsToUsd(priced.cogsMicros);
-        allowZeroCogsTrial =
-          priced.allowZeroCogsTrial &&
-          pr.rail === 'reseller' &&
-          pr.network === 'zero-cogs' &&
-          priced.cogsMicros === 0 &&
-          candidate.resaleTier?.toLowerCase() === 'zero_cogs_public';
-
-        if (allowZeroCogsTrial) {
-          allowPaidTrial = false;
-        } else {
-          const paidTrialCheck = evaluatePaidTrialEndpoint({
-            candidate: {
-              url: candidate.url,
-              capabilities: candidate.capabilities,
-              supplyTier: candidate.supplyTier ?? null,
-              resaleTier: candidate.resaleTier ?? null
-            },
-            paymentRequest: pr,
-            buyerPriceMicros: priced.buyerPriceMicros,
-            cogsMicros: priced.cogsMicros
-          });
-          allowPaidTrial = paidTrialCheck.allowed;
-          if (!allowPaidTrial && hasPaidTrialOnly) {
-            trialPolicyRejections.push(
-              `${candidate.url} via ${route.name}: ${paidTrialCheck.reason ?? 'endpoint not allowed on paid trial'}`
-            );
-            continue;
-          }
-        }
-      } else {
-        quoteUsd =
-          typeof pr.amountUsd === 'number' && Number.isFinite(pr.amountUsd)
-            ? pr.amountUsd
-            : pr.amountSats !== null
-              ? Math.round((pr.amountSats / 1e8) * btcUsd * 100) / 100
-              : NaN;
-        chargedUsd = Math.max(Math.round(quoteUsd * 100), Math.round(MIN_CHARGE_USD * 100)) / 100;
-        if (!(chargedUsd <= args.max_price_usd)) {
-          failures.push(`${candidate.url} via ${route.name}: firm quote $${chargedUsd} exceeds budget $${args.max_price_usd}`);
-          continue;
-        }
-        chargedMicros = usdToMicros(chargedUsd);
-        cogsUsd = typeof quote.cogsUsd === 'number' && Number.isFinite(quote.cogsUsd) ? quote.cogsUsd : 0;
       }
       try {
         await deps.spendCapStore.preflight({
@@ -1278,7 +1090,7 @@ async function prepareJob(
       return {
         ok: true,
         material: {
-          billingMode,
+          billingMode: 'ledger',
           serviceId: candidate.id,
           upstream: candidate.url,
           route: quote.route,
@@ -1357,46 +1169,8 @@ async function handleColdCall(
   }
 
   console.log(`[invoke] cold call from "${principal}": ${args.capability} (max $${args.max_price_usd})`);
-  const billingMode: 'ledger' | 'legacy' = deps.billingLedger.hasAccount(principal) ? 'ledger' : 'legacy';
-  let card: { payment_method: string; customer?: string | null } | undefined;
 
-  if (billingMode === 'legacy') {
-    const cardStmt = deps.routerDb.prepare('SELECT payment_method, customer FROM cards WHERE principal = ?');
-    card = cardStmt.get(principal) as { payment_method: string; customer?: string | null } | undefined;
-    if (!card && deps.registration) {
-      // the agent may be retrying after the human finished the hosted Checkout
-      try {
-        if (await deps.registration.completeIfRegistered(principal)) {
-          card = cardStmt.get(principal) as { payment_method: string; customer?: string | null } | undefined;
-        }
-      } catch (err) {
-        return errResult(`REGISTRATION_CHECK_FAILED: ${(err as Error).message}`);
-      }
-    }
-    if (!card) {
-      if (!deps.registration) {
-        return errResult('REGISTRATION_UNAVAILABLE: no card on file and no registration flow configured');
-      }
-      let url: string;
-      try {
-        url = await deps.registration.checkoutUrlFor(principal);
-      } catch (err) {
-        return errResult(`REGISTRATION_UNAVAILABLE: ${(err as Error).message}`);
-      }
-      return inputRequired({
-        inputRequests: {
-          register: inputRequired.elicitUrl({
-            message:
-              'No card on file for this agent. Register a card once at this Stripe Checkout page, then retry — ' +
-              'future invocations can run with zero interruptions under a standing budget.',
-            url
-          })
-        }
-      });
-    }
-  }
-
-  const prepared = await prepareJob(deps, args, limits, billingMode, auth);
+  const prepared = await prepareJob(deps, args, limits, auth);
   if (!prepared.ok) return errResult(prepared.error, prepared.meta);
   const m = prepared.material;
 
@@ -1407,245 +1181,172 @@ async function handleColdCall(
     return errResult('TOKEN_REVOKED: credential revoked before authorization');
   }
 
-  const mandateReservation = tryReserveMandate(deps.routerDb, principal, m.chargedUsd);
-  const willMandate = mandateReservation !== null;
-  let mandatePassedToExec = false;
+  const baseTtlMs = deps.config.reservationTtlMs ?? 300_000;
+  const spendCapReserveTtlMs = Math.max(baseTtlMs, deps.config.stateTtlSeconds * 1000);
+  const ledgerReserveTtlMs = Math.max(1_000, deps.config.stateTtlSeconds * 1000);
+  const runId = randomBytes(16).toString('hex');
 
   try {
-    const baseTtlMs = deps.config.reservationTtlMs ?? 300_000;
-    const execTtlMs = computeExecTtlMs(deps);
-    const spendCapReserveTtlMs = willMandate ? execTtlMs : Math.max(baseTtlMs, deps.config.stateTtlSeconds * 1000);
-    const ledgerReserveTtlMs = willMandate ? execTtlMs : Math.max(1_000, deps.config.stateTtlSeconds * 1000);
-    const runId = randomBytes(16).toString('hex');
-
-    try {
-      await deps.spendCapStore.reserve({
-        principal,
-        vkId: auth?.vkId ?? null,
-        runId,
-        amountUsd: m.chargedUsd,
-        maxPerRunUsd: limits.maxUsdPerRun ?? null,
-        maxDailyUsd: limits.maxUsdDaily ?? null,
-        nowMs: currentNowMs(deps),
-        ttlMs: spendCapReserveTtlMs
-      });
-    } catch (err) {
-      if (err instanceof GuardError) return errResult(`${err.code}: ${err.message}`);
-      throw err;
-    }
-
-    const authStart = Date.now();
-    let paymentIntentId: string;
-    let reservedMicros = m.chargedMicros;
-    let overageAuthorizedMicros = 0;
-    let usedZeroCogsTrial = false;
-    let usedPaidTrial = false;
-
-    if (billingMode === 'ledger') {
-      const reserveNowMs = currentNowMs(deps);
-      const ledgerAttempt = reserveLedgerWithOverageFallback(deps, {
-        accountId: principal,
-        refId: runId,
-        amountMicros: m.chargedMicros,
-        allowZeroCogsTrial: m.allowZeroCogsTrial,
-        allowPaidTrial: m.allowPaidTrial,
-        ttlMs: ledgerReserveTtlMs,
-        nowMs: reserveNowMs
-      });
-
-      if (!ledgerAttempt.ok) {
-        const err = ledgerAttempt.error;
-        const errNowMs = currentNowMs(deps);
-        await deps.spendCapStore
-          .release({ runId, refundReason: null, refundedUsd: 0, nowMs: errNowMs })
-          .catch(() => {});
-        if (err instanceof LedgerError) {
-          if (err.code === 'TRIAL_DAILY_COGS_CAP_REACHED') {
-            return errResult(`TRIAL_DAILY_COGS_CAP_REACHED: ${err.message}`, {
-              'io.402index/error': {
-                code: 'TRIAL_DAILY_COGS_CAP_REACHED',
-                daily_cogs_cap_usd: deps.config.trialDailyCogsCapUsd
-              }
-            });
-          }
-          if (err.code === 'INSUFFICIENT_BALANCE') {
-            if (!m.allowZeroCogsTrial && !m.allowPaidTrial) {
-              const bal = deps.billingLedger.getBalance(principal, { nowMs: errNowMs });
-              if (bal && bal.paidMicros === 0 && bal.trialPaidMicros > 0) {
-                return errResult(
-                  'TRIAL_ENDPOINT_NOT_ALLOWED: endpoint is not eligible for free trial credits; add paid balance to invoke it.',
-                  {
-                    'io.402index/error': {
-                      code: 'TRIAL_ENDPOINT_NOT_ALLOWED'
-                    }
-                  }
-                );
-              }
-            } else {
-              const wl = maybeTriggerTrialWaitlist(deps, {
-                principal,
-                allowZeroCogsTrial: m.allowZeroCogsTrial,
-                allowPaidTrial: m.allowPaidTrial,
-                chargedMicros: m.chargedMicros,
-                nowMs: errNowMs
-              });
-              if (wl) {
-                return errResult(wl.message, wl.meta);
-              }
-            }
-          }
-          return errResult(`${err.code}: ${err.message}`);
-        }
-        throw err;
-      }
-
-      reservedMicros = ledgerAttempt.reservedMicros;
-      overageAuthorizedMicros = ledgerAttempt.overageAuthorizedMicros;
-      paymentIntentId = `ledger:${runId}`;
-      usedZeroCogsTrial = ledgerAttempt.ledgerRes?.usedZeroCogsTrial ?? false;
-      usedPaidTrial = ledgerAttempt.ledgerRes?.usedPaidTrial ?? false;
-    } else {
-      let billingAuth: { paymentIntentId: string; chargedUsd: number };
-      try {
-        billingAuth = await deps.billing.authorize(m.quoteUsd, {
-          paymentMethod: card!.payment_method,
-          customer: card!.customer ?? undefined
-        });
-      } catch (err) {
-        await deps.spendCapStore
-          .release({ runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
-          .catch(() => {});
-        throw err;
-      }
-      paymentIntentId = billingAuth.paymentIntentId;
-    }
-    m.stageTimings.authorize_ms = Date.now() - authStart;
-
-    // A standing budget the agent granted earlier covers this charge: execute
-    // in THIS round trip. No interruption — this is the TTFP kill shot.
-    if (willMandate) {
-      mandatePassedToExec = true;
-      return executeJob(
-        deps,
-        {
-          ...m,
-          runId,
-          billingMode,
-          reservedMicros,
-          overageAuthorizedMicros,
-          usedZeroCogsTrial,
-          usedPaidTrial,
-          paymentIntentId,
-          args
-        },
-        { principal, limits, mandated: true, mandateReservation, auth }
-      );
-    }
-
-    m.stageTimings.consent_start = Date.now(); // epoch marker; replaced by consent_wait_ms on retry
-    const nonce = runId;
-    let blob: string;
-    try {
-      const payload: StatePayload = {
-        principal,
-        upstream: m.upstream,
-        serviceId: m.serviceId,
-        argsDigest,
-        quotedSats: m.quotedSats,
-        quotedUsd: m.chargedUsd,
-        paymentIntentId,
-        issuedAt: Math.floor(currentNowMs(deps) / 1000),
-        ttlSeconds: deps.config.stateTtlSeconds,
-        nonce,
-        vkId: auth?.vkId ?? null,
-        candidateCapabilities: m.candidateCapabilities,
-        candidateSupplyTier: m.candidateSupplyTier,
-        toolSchemaHash: m.toolSchemaHash,
-        billingMode,
-        reservedMicros,
-        overageAuthorizedMicros,
-        usedZeroCogsTrial,
-        usedPaidTrial
-      };
-      deps.routerDb
-        .prepare(
-          `INSERT INTO pending_jobs
-             (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
-              route, rail, network, btc_usd, stage_timings,
-              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
-              asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
-              cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
-              overage_authorized_micros)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
-          m.candidatesConsidered, m.route, m.rail, m.network, m.btcUsd,
-          JSON.stringify(m.stageTimings),
-          auth?.vkId ?? null,
-          m.chargedUsd,
-          JSON.stringify(m.candidateCapabilities),
-          m.candidateSupplyTier,
-          m.toolSchemaHash,
-          m.asset,
-          m.amount,
-          m.amountUsd,
-          m.payTo,
-          m.expiresAt,
-          m.headers ? JSON.stringify(m.headers) : null,
-          m.wrapperParams ? JSON.stringify(m.wrapperParams) : null,
-          m.cogsUsd,
-          m.failoverCandidates && m.failoverCandidates.length > 0 ? JSON.stringify(m.failoverCandidates) : null,
-          billingMode,
-          reservedMicros,
-          usedZeroCogsTrial ? 1 : 0,
-          usedPaidTrial ? 1 : 0,
-          overageAuthorizedMicros
-        );
-      blob = mintState(deps.config.stateKeyHex, payload);
-    } catch (err) {
-      try {
-        deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(nonce);
-      } catch {
-        // ignore cleanup error
-      }
-      if (billingMode === 'ledger') {
-        if (reservedMicros > 0) safeReleaseLedger(deps.billingLedger, runId, currentNowMs(deps));
-      } else {
-        await safeVoid(deps.billing, paymentIntentId);
-      }
-      await deps.spendCapStore
-        .release({ runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
-        .catch(() => {});
-      throw err;
-    }
-
-    const host = new URL(m.upstream).host;
-    const via = m.route === 'l402space' ? 'quoted firm by l402.space' : 'quoted directly by the provider';
-    return inputRequired({
-      inputRequests: {
-        consent: inputRequired.elicit({
-          message:
-            `${formatChargedUsd(m.chargedMicros)} — ${host}, ${via}. Approve? ` +
-            'Optionally grant a standing budget (standing_budget_usd, standing_budget_days) to skip this question under it.',
-          requestedSchema: {
-            type: 'object',
-            properties: {
-              approve: { type: 'boolean' },
-              standing_budget_usd: { type: 'number' },
-              standing_budget_days: { type: 'number' }
-            },
-            required: ['approve']
-          }
-        })
-      },
-      requestState: blob
+    await deps.spendCapStore.reserve({
+      principal,
+      vkId: auth?.vkId ?? null,
+      runId,
+      amountUsd: m.chargedUsd,
+      maxPerRunUsd: limits.maxUsdPerRun ?? null,
+      maxDailyUsd: limits.maxUsdDaily ?? null,
+      nowMs: currentNowMs(deps),
+      ttlMs: spendCapReserveTtlMs
     });
-  } finally {
-    if (mandateReservation && !mandatePassedToExec) {
-      releaseMandateSpend(deps.routerDb, mandateReservation, mandateReservation.reservedUsd);
-    }
+  } catch (err) {
+    if (err instanceof GuardError) return errResult(`${err.code}: ${err.message}`);
+    throw err;
   }
+
+  const authStart = Date.now();
+  const reserveNowMs = currentNowMs(deps);
+  const ledgerAttempt = reserveLedgerWithOverageFallback(deps, {
+    accountId: principal,
+    refId: runId,
+    amountMicros: m.chargedMicros,
+    allowZeroCogsTrial: m.allowZeroCogsTrial,
+    allowPaidTrial: m.allowPaidTrial,
+    ttlMs: ledgerReserveTtlMs,
+    nowMs: reserveNowMs
+  });
+
+  if (!ledgerAttempt.ok) {
+    const err = ledgerAttempt.error;
+    const errNowMs = currentNowMs(deps);
+    await deps.spendCapStore
+      .release({ runId, refundReason: null, refundedUsd: 0, nowMs: errNowMs })
+      .catch(() => {});
+    if (err instanceof LedgerError) {
+      if (err.code === 'TRIAL_DAILY_COGS_CAP_REACHED') {
+        return errResult(`TRIAL_DAILY_COGS_CAP_REACHED: ${err.message}`, {
+          'io.402index/error': {
+            code: 'TRIAL_DAILY_COGS_CAP_REACHED',
+            daily_cogs_cap_usd: deps.config.trialDailyCogsCapUsd
+          }
+        });
+      }
+      if (err.code === 'INSUFFICIENT_BALANCE') {
+        if (!m.allowZeroCogsTrial && !m.allowPaidTrial) {
+          const bal = deps.billingLedger.getBalance(principal, { nowMs: errNowMs });
+          if (bal && bal.paidMicros === 0 && bal.trialPaidMicros > 0) {
+            return errResult(
+              'TRIAL_ENDPOINT_NOT_ALLOWED: endpoint is not eligible for free trial credits; add paid balance to invoke it.',
+              {
+                'io.402index/error': {
+                  code: 'TRIAL_ENDPOINT_NOT_ALLOWED'
+                }
+              }
+            );
+          }
+        }
+      }
+      return errResult(`${err.code}: ${err.message}`);
+    }
+    throw err;
+  }
+
+  const reservedMicros = ledgerAttempt.reservedMicros;
+  const overageAuthorizedMicros = ledgerAttempt.overageAuthorizedMicros;
+  const paymentIntentId = `ledger:${runId}`;
+  const usedZeroCogsTrial = ledgerAttempt.ledgerRes?.usedZeroCogsTrial ?? false;
+  const usedPaidTrial = ledgerAttempt.ledgerRes?.usedPaidTrial ?? false;
+  m.stageTimings.authorize_ms = Date.now() - authStart;
+
+  m.stageTimings.consent_start = Date.now(); // epoch marker; replaced by consent_wait_ms on retry
+  const nonce = runId;
+  let blob: string;
+  try {
+    const payload: StatePayload = {
+      principal,
+      upstream: m.upstream,
+      serviceId: m.serviceId,
+      argsDigest,
+      quotedSats: m.quotedSats,
+      quotedUsd: m.chargedUsd,
+      paymentIntentId,
+      issuedAt: Math.floor(currentNowMs(deps) / 1000),
+      ttlSeconds: deps.config.stateTtlSeconds,
+      nonce,
+      vkId: auth?.vkId ?? null,
+      candidateCapabilities: m.candidateCapabilities,
+      candidateSupplyTier: m.candidateSupplyTier,
+      toolSchemaHash: m.toolSchemaHash,
+      billingMode: 'ledger',
+      reservedMicros,
+      overageAuthorizedMicros,
+      usedZeroCogsTrial,
+      usedPaidTrial
+    };
+    deps.routerDb
+      .prepare(
+        `INSERT INTO pending_jobs
+           (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
+            route, rail, network, btc_usd, stage_timings,
+            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
+            asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
+            cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
+            overage_authorized_micros)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
+        m.candidatesConsidered, m.route, m.rail, m.network, m.btcUsd,
+        JSON.stringify(m.stageTimings),
+        auth?.vkId ?? null,
+        m.chargedUsd,
+        JSON.stringify(m.candidateCapabilities),
+        m.candidateSupplyTier,
+        m.toolSchemaHash,
+        m.asset,
+        m.amount,
+        m.amountUsd,
+        m.payTo,
+        m.expiresAt,
+        m.headers ? JSON.stringify(m.headers) : null,
+        m.wrapperParams ? JSON.stringify(m.wrapperParams) : null,
+        m.cogsUsd,
+        m.failoverCandidates && m.failoverCandidates.length > 0 ? JSON.stringify(m.failoverCandidates) : null,
+        'ledger',
+        reservedMicros,
+        usedZeroCogsTrial ? 1 : 0,
+        usedPaidTrial ? 1 : 0,
+        overageAuthorizedMicros
+      );
+    blob = mintState(deps.config.stateKeyHex, payload);
+  } catch (err) {
+    try {
+      deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(nonce);
+    } catch {
+      // ignore cleanup error
+    }
+    if (reservedMicros > 0) safeReleaseLedger(deps.billingLedger, runId, currentNowMs(deps));
+    await deps.spendCapStore
+      .release({ runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
+      .catch(() => {});
+    throw err;
+  }
+
+  const host = new URL(m.upstream).host;
+  const via = m.route === 'l402space' ? 'quoted firm by l402.space' : 'quoted directly by the provider';
+  return inputRequired({
+    inputRequests: {
+      consent: inputRequired.elicit({
+        message: `${formatChargedUsd(m.chargedMicros)} — ${host}, ${via}. Approve?`,
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            approve: { type: 'boolean' }
+          },
+          required: ['approve']
+        }
+      })
+    },
+    requestState: blob
+  });
 }
 
 async function handleRetry(
@@ -1681,15 +1382,10 @@ async function handleRetry(
   }
 
   const runId = payload.nonce;
-  const billingMode: 'ledger' | 'legacy' = payload.billingMode === 'ledger' ? 'ledger' : 'legacy';
   const abortBeforeExecute = async (reasonText: string) => {
     deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
-    if (billingMode === 'ledger') {
-      if (payload.reservedMicros === undefined || payload.reservedMicros > 0) {
-        safeReleaseLedger(deps.billingLedger, runId, currentNowMs(deps));
-      }
-    } else {
-      await safeVoid(deps.billing, payload.paymentIntentId);
+    if (payload.reservedMicros === undefined || payload.reservedMicros > 0) {
+      safeReleaseLedger(deps.billingLedger, runId, currentNowMs(deps));
     }
     await deps.spendCapStore
       .release({
@@ -1704,28 +1400,18 @@ async function handleRetry(
 
   const retryKs = await deps.spendCapStore.isKilled({ principal, vkId: auth?.vkId ?? null });
   if (retryKs.killed) {
-    return abortBeforeExecute(`${killSwitchMessage(retryKs)} — hold voided, you were charged $0.`);
+    return abortBeforeExecute(`${killSwitchMessage(retryKs)} — reservation released, you were charged $0.`);
   }
   if (isCredentialRevoked(deps.routerDb, auth)) {
-    return abortBeforeExecute('TOKEN_REVOKED: credential has been revoked — hold voided, you were charged $0.');
+    return abortBeforeExecute('TOKEN_REVOKED: credential has been revoked — reservation released, you were charged $0.');
   }
 
   const consent = mcpReq.inputResponses?.['consent'] as
-    | { action?: string; content?: { approve?: unknown; standing_budget_usd?: unknown; standing_budget_days?: unknown } }
+    | { action?: string; content?: { approve?: unknown } }
     | undefined;
   const approved = consent?.action === 'accept' && consent.content?.approve === true;
   if (!approved) {
-    return abortBeforeExecute(
-      billingMode === 'ledger'
-        ? 'Consent declined — reservation released and you were charged $0.'
-        : 'Consent declined — the card hold was voided and you were charged $0.'
-    );
-  }
-
-  if (auth?.authKind === 'vk_macaroon' && consent?.content?.standing_budget_usd !== undefined) {
-    return abortBeforeExecute(
-      'MANDATE_DENIED: delegated tokens cannot create or modify standing mandates — hold voided, you were charged $0.'
-    );
+    return abortBeforeExecute('Consent declined — reservation released and you were charged $0.');
   }
 
   const job = deps.routerDb
@@ -1817,7 +1503,7 @@ async function handleRetry(
         : Math.max(0, usdToMicros(payload.quotedUsd) - overageAuthorizedMicros);
   const totalAuthorizedMicros = reservedMicros + overageAuthorizedMicros;
 
-  if (billingMode === 'ledger' && overageAuthorizedMicros > 0) {
+  if (overageAuthorizedMicros > 0) {
     if (!deps.stripePlans?.getActiveSubscription(principal)) {
       return abortBeforeExecute(
         'ACCOUNT_FROZEN: active non-frozen subscription required for metered overage — reservation released, you were charged $0.'
@@ -1825,7 +1511,7 @@ async function handleRetry(
     }
   }
 
-  if (billingMode === 'ledger' && reservedMicros > 0) {
+  if (reservedMicros > 0) {
     try {
       deps.billingLedger.extendReservation({
         refId: runId,
@@ -1840,19 +1526,6 @@ async function handleRetry(
       await abortBeforeExecute('LEDGER_ERROR: failed to extend ledger reservation — reservation released, you were charged $0.');
       throw err;
     }
-  }
-
-  const budgetUsd = Number(consent?.content?.standing_budget_usd);
-  if (Number.isFinite(budgetUsd) && budgetUsd > 0) {
-    const days = Math.max(1, Number(consent?.content?.standing_budget_days) || 7);
-    deps.routerDb
-      .prepare(
-        `INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at)
-         VALUES (?, ?, 0, datetime('now', ?))
-         ON CONFLICT(principal) DO UPDATE SET budget_usd = excluded.budget_usd,
-           spent_usd = 0, expires_at = excluded.expires_at, created_at = datetime('now')`
-      )
-      .run(principal, budgetUsd, `+${days} days`);
   }
 
   const stages: Record<string, number> = job.stage_timings ? JSON.parse(job.stage_timings) : {};
@@ -1896,7 +1569,7 @@ async function handleRetry(
     deps,
     {
       runId,
-      billingMode,
+      billingMode: 'ledger',
       serviceId: payload.serviceId,
       upstream: payload.upstream,
       route: effectiveRoute,
@@ -2072,7 +1745,6 @@ async function executeJob(
     principal: string;
     limits: PrincipalLimits;
     mandated: boolean;
-    mandateReservation?: MandateReservation | null;
     auth?: AuthPrincipal;
     resolveCandidateRequest?: CandidateRequestResolver;
     attribution?: AttributionInfo;
@@ -2109,16 +1781,11 @@ async function executeJob(
 
   let billingFinalized = false;
   let reservationFinalized = false;
-  let mandateFinalized = false;
 
   const abortBeforeSettlement = async (reasonText: string) => {
     const safeReason = sanitizeBackupText(reasonText, secretEnv);
     if (!billingFinalized) {
-      if (m.billingMode === 'ledger') {
-        if (m.reservedMicros > 0) safeReleaseLedger(deps.billingLedger, m.runId, currentNowMs(deps));
-      } else {
-        await safeVoid(deps.billing, m.paymentIntentId);
-      }
+      if (m.reservedMicros > 0) safeReleaseLedger(deps.billingLedger, m.runId, currentNowMs(deps));
       billingFinalized = true;
     }
     if (!reservationFinalized) {
@@ -2126,10 +1793,6 @@ async function executeJob(
         .release({ runId: m.runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
         .catch(() => {});
       reservationFinalized = true;
-    }
-    if (!mandateFinalized && opts.mandateReservation) {
-      releaseMandateSpend(deps.routerDb, opts.mandateReservation, opts.mandateReservation.reservedUsd);
-      mandateFinalized = true;
     }
     return errResult(safeReason);
   };
@@ -2202,7 +1865,7 @@ async function executeJob(
       hopStartedWall: number;
     }) => {
       const capStart = Date.now();
-      if (m.billingMode === 'ledger') {
+      {
         const nowCommitMs = currentNowMs(deps);
         const actualCovered = Math.min(m.reservedMicros, win.hop.chargedMicros);
         const actualOverage = Math.max(0, win.hop.chargedMicros - actualCovered);
@@ -2271,12 +1934,6 @@ async function executeJob(
         } else if (!billingFinalized) {
           billingFinalized = true;
         }
-      } else if (win.hop.chargedUsd < reservedCeilingUsd) {
-        await deps.billing.capture(m.paymentIntentId, { amountToCaptureUsd: win.hop.chargedUsd });
-        billingFinalized = true;
-      } else {
-        await deps.billing.capture(m.paymentIntentId);
-        billingFinalized = true;
       }
       m.stageTimings.capture_ms = Date.now() - capStart;
 
@@ -2296,27 +1953,6 @@ async function executeJob(
       m.stageTimings.total_ms = Object.entries(m.stageTimings)
         .filter(([k]) => k !== 'consent_wait_ms' && k !== 'total_ms')
         .reduce((sum, [, v]) => sum + v, 0);
-
-      try {
-        if (opts.mandated) {
-          if (opts.mandateReservation) {
-            const refundDelta =
-              Math.round((opts.mandateReservation.reservedUsd - win.hop.chargedUsd) * 1_000_000) / 1_000_000;
-            if (refundDelta > 0) {
-              releaseMandateSpend(deps.routerDb, opts.mandateReservation, refundDelta);
-            }
-          }
-          mandateFinalized = true;
-        } else if (getMandate(deps.routerDb, opts.principal)) {
-          deps.routerDb
-            .prepare("UPDATE mandates SET spent_usd = ROUND((spent_usd + ?) * 1000000.0) / 1000000.0 WHERE principal = ? AND expires_at > datetime('now')")
-            .run(win.hop.chargedUsd, opts.principal);
-        }
-      } catch (err) {
-        console.warn(
-          `[invoke] mandate spent_usd update failed after charge: ${sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv)}`
-        );
-      }
 
       let receiptSummary: AppendedReceiptSummary | null = null;
       if (win.ledgerId !== null) {
@@ -2423,7 +2059,7 @@ async function executeJob(
     > => {
       const hopStartedWall = Date.now();
 
-      if (m.billingMode === 'ledger' && m.reservedMicros > 0) {
+      if (m.reservedMicros > 0) {
         try {
           deps.billingLedger.extendReservation({
             refId: m.runId,
@@ -2487,7 +2123,7 @@ async function executeJob(
               appTitle: attr?.appTitle ?? null
             });
           }
-          if (m.billingMode === 'ledger' && m.usedPaidTrial && uncertainCogsUsd > 0) {
+          if (m.usedPaidTrial && uncertainCogsUsd > 0) {
             const uncertainCogsMicros = usdToMicros(uncertainCogsUsd, { allowZero: true });
             if (uncertainCogsMicros > 0) {
               deps.billingLedger.recordPaidTrialCogsLoss({
@@ -2590,7 +2226,7 @@ async function executeJob(
         });
       }
 
-      if (m.billingMode === 'ledger' && m.reservedMicros > 0) {
+      if (m.reservedMicros > 0) {
         try {
           deps.billingLedger.extendReservation({
             refId: m.runId,
@@ -2624,7 +2260,7 @@ async function executeJob(
       }
 
       const safeFailure = redeemOut.failure ?? 'unknown';
-      if (m.billingMode === 'ledger' && m.usedPaidTrial && hopCogsUsd > 0) {
+      if (m.usedPaidTrial && hopCogsUsd > 0) {
         const hopCogsMicros = usdToMicros(hopCogsUsd, { allowZero: true });
         if (hopCogsMicros > 0) {
           deps.billingLedger.recordPaidTrialCogsLoss({
@@ -2770,10 +2406,10 @@ async function executeJob(
         const fbCaveat = checkCandidateCaveats(opts.auth, fb.capabilities, fb.supplyTier);
         if (!fbCaveat.ok) continue;
 
-        if (m.billingMode === 'ledger' && m.usedZeroCogsTrial && fb.resaleTier?.toLowerCase() !== 'zero_cogs_public') {
+        if (m.usedZeroCogsTrial && fb.resaleTier?.toLowerCase() !== 'zero_cogs_public') {
           continue;
         }
-        if (m.billingMode === 'ledger' && m.usedPaidTrial) {
+        if (m.usedPaidTrial) {
           const fbStaticAllowed = isPaidTrialCandidateAllowed({
             url: fb.url,
             capabilities: fb.capabilities,
@@ -2893,66 +2529,47 @@ async function executeJob(
             if (hopBtcUsd === null) continue;
           }
 
-          let fbChargedMicros: number;
-          let fbChargedUsd: number;
-          let fbCogsUsd: number;
-
-          if (m.billingMode === 'ledger') {
-            let fbPriced: PricedQuote;
-            try {
-              fbPriced = priceQuoteMicros({
-                paymentRequest: fbPr,
-                cogsUsd: fbQuote.cogsUsd,
-                btcUsd: effectiveBtcUsd,
-                spreadBps: deps.config.spreadBps,
-                zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
-              });
-            } catch {
-              continue;
-            }
-            if (
-              m.usedZeroCogsTrial &&
-              (fbPr.rail !== 'reseller' ||
-                fbPr.network !== 'zero-cogs' ||
-                fbPriced.cogsMicros > 0 ||
-                !fbPriced.allowZeroCogsTrial)
-            ) {
-              continue;
-            }
-            if (m.usedPaidTrial) {
-              const fbPaidCheck = evaluatePaidTrialEndpoint({
-                candidate: {
-                  url: fbCandidate.url,
-                  capabilities: fbCandidate.capabilities,
-                  supplyTier: fbCandidate.supplyTier ?? null,
-                  resaleTier: fbCandidate.resaleTier ?? null
-                },
-                paymentRequest: fbPr,
-                buyerPriceMicros: fbPriced.buyerPriceMicros,
-                cogsMicros: fbPriced.cogsMicros
-              });
-              if (!fbPaidCheck.allowed) continue;
-            }
-            if (!(fbPriced.buyerPriceMicros <= totalAuthorizedMicros && fbPriced.buyerPriceMicros <= effectiveMaxPriceMicros)) {
-              continue;
-            }
-            fbChargedMicros = fbPriced.buyerPriceMicros;
-            fbChargedUsd = microsToUsd(fbChargedMicros);
-            fbCogsUsd = microsToUsd(fbPriced.cogsMicros);
-          } else {
-            const fbQuoteUsd =
-              typeof fbPr.amountUsd === 'number' && Number.isFinite(fbPr.amountUsd)
-                ? fbPr.amountUsd
-                : fbPr.amountSats !== null
-                  ? Math.round((fbPr.amountSats / 1e8) * effectiveBtcUsd * 100) / 100
-                  : NaN;
-            fbChargedUsd = Math.max(Math.round(fbQuoteUsd * 100), Math.round(MIN_CHARGE_USD * 100)) / 100;
-            if (!(fbChargedUsd <= reservedCeilingUsd && fbChargedUsd <= effectiveMaxPriceUsd)) {
-              continue;
-            }
-            fbChargedMicros = usdToMicros(fbChargedUsd);
-            fbCogsUsd = typeof fbQuote.cogsUsd === 'number' && Number.isFinite(fbQuote.cogsUsd) ? fbQuote.cogsUsd : 0;
+          let fbPriced: PricedQuote;
+          try {
+            fbPriced = priceQuoteMicros({
+              paymentRequest: fbPr,
+              cogsUsd: fbQuote.cogsUsd,
+              btcUsd: effectiveBtcUsd,
+              spreadBps: deps.config.spreadBps,
+              zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
+            });
+          } catch {
+            continue;
           }
+          if (
+            m.usedZeroCogsTrial &&
+            (fbPr.rail !== 'reseller' ||
+              fbPr.network !== 'zero-cogs' ||
+              fbPriced.cogsMicros > 0 ||
+              !fbPriced.allowZeroCogsTrial)
+          ) {
+            continue;
+          }
+          if (m.usedPaidTrial) {
+            const fbPaidCheck = evaluatePaidTrialEndpoint({
+              candidate: {
+                url: fbCandidate.url,
+                capabilities: fbCandidate.capabilities,
+                supplyTier: fbCandidate.supplyTier ?? null,
+                resaleTier: fbCandidate.resaleTier ?? null
+              },
+              paymentRequest: fbPr,
+              buyerPriceMicros: fbPriced.buyerPriceMicros,
+              cogsMicros: fbPriced.cogsMicros
+            });
+            if (!fbPaidCheck.allowed) continue;
+          }
+          if (!(fbPriced.buyerPriceMicros <= totalAuthorizedMicros && fbPriced.buyerPriceMicros <= effectiveMaxPriceMicros)) {
+            continue;
+          }
+          const fbChargedMicros = fbPriced.buyerPriceMicros;
+          const fbChargedUsd = microsToUsd(fbChargedMicros);
+          const fbCogsUsd = microsToUsd(fbPriced.cogsMicros);
 
           const nextHopCogsUsd = computeHopCogsUsd({
             rail: fbPr.rail,
@@ -3038,7 +2655,6 @@ async function executeJob(
           break;
         }
         if (
-          m.billingMode === 'ledger' &&
           m.usedPaidTrial &&
           deps.billingLedger.isDailyPaidTrialCapExceeded({ nowMs: currentNowMs(deps) })
         ) {
@@ -3084,12 +2700,8 @@ async function executeJob(
       }
     }
 
-    // All hops failed (or failover aborted): release/void once and release 100% of spend cap reservation once
-    if (m.billingMode === 'ledger') {
-      if (m.reservedMicros > 0) safeReleaseLedger(deps.billingLedger, m.runId, currentNowMs(deps));
-    } else {
-      await safeVoid(deps.billing, m.paymentIntentId);
-    }
+    // All hops failed (or failover aborted): release once and release 100% of spend cap reservation once
+    if (m.reservedMicros > 0) safeReleaseLedger(deps.billingLedger, m.runId, currentNowMs(deps));
     billingFinalized = true;
     await deps.spendCapStore.release({
       runId: m.runId,
@@ -3098,15 +2710,8 @@ async function executeJob(
       nowMs: currentNowMs(deps)
     });
     reservationFinalized = true;
-    if (!mandateFinalized && opts.mandateReservation) {
-      releaseMandateSpend(deps.routerDb, opts.mandateReservation, opts.mandateReservation.reservedUsd);
-      mandateFinalized = true;
-    }
 
-    const releasePhrase =
-      m.billingMode === 'ledger'
-        ? `reservation ${m.paymentIntentId} was released and you were charged $0.`
-        : `card hold ${m.paymentIntentId} was voided and you were charged $0.`;
+    const releasePhrase = `reservation ${m.paymentIntentId} was released and you were charged $0.`;
     const failText =
       `UPSTREAM_FAILED (${sanitizeBackupText(lastFailure, secretEnv)}) — ${releasePhrase}` +
       (lastDegradeCandidate
@@ -3122,11 +2727,7 @@ async function executeJob(
   } finally {
     const wasBillingFinalized = billingFinalized;
     if (!billingFinalized) {
-      if (m.billingMode === 'ledger') {
-        if (m.reservedMicros > 0) safeReleaseLedger(deps.billingLedger, m.runId, currentNowMs(deps));
-      } else {
-        await safeVoid(deps.billing, m.paymentIntentId);
-      }
+      if (m.reservedMicros > 0) safeReleaseLedger(deps.billingLedger, m.runId, currentNowMs(deps));
       billingFinalized = true;
     }
     if (!reservationFinalized && !wasBillingFinalized) {
@@ -3134,10 +2735,6 @@ async function executeJob(
         .release({ runId: m.runId, refundReason: null, refundedUsd: 0, nowMs: currentNowMs(deps) })
         .catch(() => {});
       reservationFinalized = true;
-    }
-    if (!mandateFinalized && opts.mandateReservation) {
-      releaseMandateSpend(deps.routerDb, opts.mandateReservation, opts.mandateReservation.reservedUsd);
-      mandateFinalized = true;
     }
   }
 }
@@ -3262,7 +2859,7 @@ export async function quoteDirectCandidates(
     max_price_usd: options.maxPriceUsd
   };
 
-  const prepared = await prepareJob(effectiveDeps, args, limits, 'ledger', auth, {
+  const prepared = await prepareJob(effectiveDeps, args, limits, auth, {
     candidatesOverride: options.candidatesOverride,
     resolveCandidateRequest: options.resolveCandidateRequest,
     skipDegrade: options.skipDegrade ?? true
@@ -3359,7 +2956,7 @@ export async function executeDirectLedgerCall(
     max_price_usd: options.maxPriceUsd
   };
 
-  const prepared = await prepareJob(effectiveDeps, args, limits, 'ledger', auth, {
+  const prepared = await prepareJob(effectiveDeps, args, limits, auth, {
     candidatesOverride: options.candidatesOverride,
     resolveCandidateRequest: options.resolveCandidateRequest,
     skipDegrade: options.skipDegrade ?? false
@@ -3477,23 +3074,6 @@ export async function executeDirectLedgerCall(
                   code: 'TRIAL_ENDPOINT_NOT_ALLOWED'
                 }
               }
-            };
-          }
-        } else {
-          const wl = maybeTriggerTrialWaitlist(effectiveDeps, {
-            principal,
-            allowZeroCogsTrial: m.allowZeroCogsTrial,
-            allowPaidTrial: m.allowPaidTrial,
-            chargedMicros: m.chargedMicros,
-            nowMs: errNowMs
-          });
-          if (wl) {
-            return {
-              ok: false,
-              code: wl.code,
-              status: 402,
-              error: wl.message,
-              details: wl.meta
             };
           }
         }

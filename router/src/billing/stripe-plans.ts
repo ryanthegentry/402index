@@ -274,7 +274,6 @@ export interface StripePlansServiceOptions {
 
 interface AccountBillingRow {
   account_id: string;
-  email: string;
   stripe_customer_id: string | null;
   frozen_at_ms: number | null;
   frozen_reason: string | null;
@@ -315,7 +314,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
   }
 
   const stmtGetAccount = db.prepare(
-    `SELECT account_id, email, stripe_customer_id, frozen_at_ms, frozen_reason
+    `SELECT account_id, stripe_customer_id, frozen_at_ms, frozen_reason
      FROM accounts WHERE account_id = ?`
   );
   const stmtSetAccountCustomerIfNull = db.prepare(
@@ -535,7 +534,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     }
   );
 
-  async function ensureStripeCustomer(accountId: string, email: string, nowMs: number): Promise<string> {
+  async function ensureStripeCustomer(accountId: string, nowMs: number): Promise<string> {
     const existing = stmtGetAccount.get(accountId) as AccountBillingRow | undefined;
     if (!existing) {
       throw new StripeBillingError('ACCOUNT_NOT_FOUND', 404, 'Account not found');
@@ -553,7 +552,6 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     try {
       created = await stripe.customers.create(
         {
-          email,
           metadata: { account_id: accountId }
         },
         {
@@ -582,7 +580,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
       requestedMicros: number;
       usageTotalMicros: number;
       nowMs: number;
-    }): { reservationId: string; expiresAtMs: number; email: string } => {
+    }): { reservationId: string; expiresAtMs: number } => {
       const account = stmtGetAccount.get(params.accountId) as AccountBillingRow | undefined;
       if (!account) {
         throw new StripeBillingError('ACCOUNT_NOT_FOUND', 404, 'Account not found');
@@ -632,7 +630,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
         params.nowMs,
         expiresAtMs
       );
-      return { reservationId, expiresAtMs, email: account.email };
+      return { reservationId, expiresAtMs };
     }
   );
 
@@ -690,7 +688,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
 
     // 3. Call Stripe strictly OUTSIDE SQLite tx; release quota on any error
     try {
-      const customerId = await ensureStripeCustomer(input.accountId, reserved.email, nowMs);
+      const customerId = await ensureStripeCustomer(input.accountId, nowMs);
       const stripe = getStripeClient();
       const successUrl = `${consoleBase}/console?notice=billing_success&session_id={CHECKOUT_SESSION_ID}`;
       const cancelUrl = `${consoleBase}/console?notice=billing_canceled`;

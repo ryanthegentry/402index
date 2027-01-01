@@ -321,8 +321,8 @@ describe('Track 2E (#594): Wave-A settleability filtering across quote, routes, 
     const now = Date.now();
     const accountId = 'acct_' + '55'.repeat(16);
     router.routerDb
-      .prepare('INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)')
-      .run(accountId, 'wavea@example.com', now, now);
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(accountId, now, now);
     const { token } = issueVerificationKey(router.routerDb, accountId, { encryptionKeyHex: cfg.stateKeyHex });
 
     // Mode B: unsettleable service_id rejected

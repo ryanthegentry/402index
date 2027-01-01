@@ -16,6 +16,7 @@ import { createLedger } from '../dist/ledger.js';
 import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
 import { buildRoutes } from '../dist/routes/index.js';
 import { createRouterApp } from '../dist/index.js';
+import { issueVerificationKey } from '../dist/auth.js';
 import { fakeBilling } from './helpers/invoke-harness.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -238,8 +239,7 @@ describe('3. End-to-end invoke & retryUnredeemed response validation integration
       throw new Error(`unexpected URL ${u}`);
     };
 
-    const { app, shutdown, routerDb, receiptStore } = createRouterApp(config, {
-      billing,
+    const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(config, {
       fetchImpl,
       adapter: realAdapter,
       btcUsd: async () => 50000,
@@ -254,14 +254,25 @@ describe('3. End-to-end invoke & retryUnredeemed response validation integration
     });
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('agent-1', 'pm_card');
+    const accountId = 'acct_' + 'cc'.repeat(16);
+    const nowMs = Date.now();
     routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES (?, 50, 0, datetime('now', '+7 days'))")
-      .run('agent-1');
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(accountId, nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 50_000_000,
+      refId: 'seed:agent-1',
+      nowMs
+    });
+    const { token } = issueVerificationKey(routerDb, accountId, { encryptionKeyHex: config.stateKeyHex });
 
     const res = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
+        Authorization: `Bearer ${token}`,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
         'mcp-method': 'tools/call',
@@ -286,14 +297,13 @@ describe('3. End-to-end invoke & retryUnredeemed response validation integration
     assert.equal(res.result.isError, true);
     assert.match(res.result.content[0].text, /upstream_soft_error/);
     assert.equal(res.result.content[0].text.includes('SECRET_UPSTREAM_STACK_TRACE_XYZ'), false);
-    assert.equal(billing.calls.void.length, 1, 'hold voided on HTTP 200 soft-error');
-    assert.equal(billing.calls.capture.length, 0);
+    assert.equal(billingLedger.getBalance(accountId).paidMicros, 50_000_000, 'ledger reservation released on HTTP 200 soft-error');
 
     // Spend cap refund event recorded
     const refund = routerDb.prepare('SELECT refunded_micros, reason FROM refund_events').get();
     assert.ok(refund, 'spendCapStore.release recorded refund_event');
     assert.equal(refund.reason, 'upstream_soft_error');
-    assert.equal(refund.refunded_micros, 500_000);
+    assert.ok(refund.refunded_micros > 0, 'refunded_micros recorded for ledger-priced call');
 
     // Merkle receipt #1 has canonical failureReason and zero raw upstream text
     const proof = receiptStore.getProof(1);
@@ -330,6 +340,7 @@ describe('3. End-to-end invoke & retryUnredeemed response validation integration
     const clientErrRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
+        Authorization: `Bearer ${token}`,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
         'mcp-method': 'tools/call',
@@ -352,7 +363,7 @@ describe('3. End-to-end invoke & retryUnredeemed response validation integration
     }).then((r) => r.json());
     assert.equal(clientErrRes.result.isError, true);
     assert.match(clientErrRes.result.content[0].text, /upstream_soft_error/);
-    assert.equal(billing.calls.void.length, 2, 'hold voided on client input soft-error');
+    assert.equal(billingLedger.getBalance(accountId).paidMicros, 50_000_000, 'ledger reservation released on client input soft-error');
     assert.equal(
       routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c,
       0,

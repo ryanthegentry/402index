@@ -814,8 +814,7 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
       return baseFetch(url, init);
     };
 
-    const { app, shutdown, routerDb, receiptStore } = createRouterApp(config, {
-      billing: fakeBilling(),
+    const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(config, {
       fetchImpl: dynamicFetch,
       resolveDns: PUBLIC_DNS,
       adapter: realAdapter,
@@ -831,25 +830,43 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
       await new Promise((resolve) => server.close(resolve));
     });
 
-    // Seed cards for both principals
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice-delegated', 'pm_card_a');
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('bob-legacy', 'pm_card_b');
+    // Seed ledger balances for both principals
+    const aliceAcct = 'acct_' + 'a1'.repeat(16);
+    const nowMs = Date.now();
+    routerDb
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(aliceAcct, nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId: aliceAcct,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:alice'
+    });
+    billingLedger.creditAccount({
+      accountId: 'bob-legacy',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:bob'
+    });
 
-    // Issue vk_macaroon for alice-delegated and legacy 402r_ for bob-legacy
-    const { vkId, token: vkToken } = issueVerificationKey(routerDb, 'alice-delegated', {
+    // Issue vk_macaroon for alice-delegated (1-RT account-backed) and legacy 402r_ for bob-legacy (2-RT consent)
+    const { vkId, token: vkToken } = issueVerificationKey(routerDb, aliceAcct, {
       encryptionKeyHex: STATE_KEY
     });
     const legacyToken = issueToken(routerDb, 'bob-legacy');
 
-    // Give bob-legacy a mandate so bob runs single-round-trip mandated flow; alice runs 2-round-trip consent flow
-    routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES (?, 100, 0, datetime('now', '+7 days'))")
-      .run('bob-legacy');
-
     const invokeArgs = { capability: 'ai-llm', input: 'hello secret prompt', max_price_usd: 1.0 };
 
-    // A) Legacy 402r_ caller — mandated single-round-trip
-    const bobRes = await callMcp(baseUrl, invokeArgs, { token: legacyToken });
+    // A) Legacy 402r_ caller — two-round-trip consent flow
+    const bobFirst = await callMcp(baseUrl, invokeArgs, { token: legacyToken });
+    assert.ok(bobFirst.body.result.requestState, 'expected consent elicitation for legacy 402r_ caller');
+    const bobRes = await callMcp(baseUrl, invokeArgs, {
+      token: legacyToken,
+      requestState: bobFirst.body.result.requestState,
+      inputResponses: { consent: { action: 'accept', content: { approve: true } } }
+    });
     assert.ok(!bobRes.body.result.isError, JSON.stringify(bobRes.body));
     const bobStruct = bobRes.body.result.structuredContent;
     const bobMeta = bobRes.body.result._meta['io.402index/receipt'];
@@ -859,14 +876,8 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.equal(bobStruct.receipt.buyer_vk_id, null, 'legacy 402r_ caller MUST have buyer_vk_id: null (never principal)');
     assert.match(bobStruct.receipt.tool_schema_hash, /^[0-9a-f]{64}$/);
 
-    // B) Delegated vk_macaroon caller — two-round-trip consent flow
-    const aliceFirst = await callMcp(baseUrl, invokeArgs, { token: vkToken });
-    assert.ok(aliceFirst.body.result.requestState, 'expected consent elicitation');
-    const aliceSecond = await callMcp(baseUrl, invokeArgs, {
-      token: vkToken,
-      requestState: aliceFirst.body.result.requestState,
-      inputResponses: { consent: { action: 'accept', content: { approve: true } } }
-    });
+    // B) Delegated vk_macaroon caller — single-round-trip ledger flow
+    const aliceSecond = await callMcp(baseUrl, invokeArgs, { token: vkToken });
     assert.ok(!aliceSecond.body.result.isError, JSON.stringify(aliceSecond.body));
     const aliceStruct = aliceSecond.body.result.structuredContent;
     const aliceMeta = aliceSecond.body.result._meta['io.402index/receipt'];
@@ -876,12 +887,12 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.equal(
       aliceStruct.receipt.tool_schema_hash,
       bobStruct.receipt.tool_schema_hash,
-      'tool_schema_hash must match across mandated and consent flows'
+      'tool_schema_hash must match across direct-ledger and consent flows'
     );
 
     // C) Post-settlement UPSTREAM_FAILED — isError: true, NO structuredContent, _meta carries receipt summary
     redeemStatus = 502;
-    const failRes = await callMcp(baseUrl, invokeArgs, { token: legacyToken });
+    const failRes = await callMcp(baseUrl, invokeArgs, { token: vkToken });
     assert.equal(failRes.body.result.isError, true);
     assert.equal(failRes.body.result.structuredContent, undefined, 'failed invoke MUST omit structuredContent');
     assert.ok(failRes.body.result._meta?.['io.402index/receipt']?.receipt, 'failed invoke attaches receipt in _meta');
@@ -898,7 +909,7 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
       assert.equal(proofBody.payload.upstream_payment_proof, expectedPaymentHash);
       const serialized = JSON.stringify(proofBody);
       assert.equal(serialized.includes(rawPreimage), false, 'raw preimage must NEVER appear');
-      assert.equal(serialized.includes('alice-delegated'), false, 'principal must NEVER appear');
+      assert.equal(serialized.includes(aliceAcct), false, 'principal must NEVER appear');
       assert.equal(serialized.includes('bob-legacy'), false, 'principal must NEVER appear');
       assert.equal(serialized.includes('hello secret prompt'), false, 'buyer input must NEVER appear');
     }

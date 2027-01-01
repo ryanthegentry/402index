@@ -807,8 +807,8 @@ describe('OpenAPI runtime schema parity', () => {
       const accountId = 'acct_' + '22'.repeat(16)
       const now = Date.now()
       router.routerDb.prepare(
-        'INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
-      ).run(accountId, 'parity@example.com', now, now)
+        'INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)'
+      ).run(accountId, now, now)
       router.billingLedger.creditAccount({
         accountId,
         kind: 'credit_pack',

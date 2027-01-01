@@ -290,7 +290,7 @@ export function resolveToken(
 ): AuthPrincipal | null {
   if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) return null;
   const raw = authorization.slice('Bearer '.length).trim();
-  if (raw.length === 0) return null;
+  if (raw.length === 0 || raw.startsWith('402a_')) return null;
 
   if (!raw.startsWith('402r_') && raw.includes('.')) {
     try {

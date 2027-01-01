@@ -567,14 +567,19 @@ describe('3. NCBI_API_KEY isolation across quote, SQLite pending_jobs, cache & r
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
 
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing: fakeBilling(),
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:wave1d-ncbi'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));

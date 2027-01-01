@@ -984,12 +984,12 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       return;
     }
 
-    // Step 3: Strict Bearer authentication (never cookies, never 402r_*, regardless of ROUTER_AUTH_MODE)
+    // Step 3: Strict Bearer authentication (never cookies, never 402r_*, never 402a_*, regardless of ROUTER_AUTH_MODE)
     const authHeader = req.headers.authorization;
     const bearerMatch =
       typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
     const rawToken = bearerMatch ? bearerMatch[1].trim() : '';
-    if (!rawToken || rawToken.startsWith('402r_')) {
+    if (!rawToken || rawToken.startsWith('402r_') || rawToken.startsWith('402a_')) {
       res.setHeader('WWW-Authenticate', 'Bearer');
       res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
       return;

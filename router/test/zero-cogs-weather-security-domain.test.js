@@ -725,14 +725,19 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:wave1c-404'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -758,9 +763,9 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
     const parsed404 = JSON.parse(done1.result.content[0].text);
     assert.equal(parsed404.found, false);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 0);
-    assert.equal(billing.calls.capture.length, 1);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000 - 10_000);
 
-    // 2. 503 failure voids hold and degrades candidate
+    // 2. 503 failure releases reservation and degrades candidate
     mode = '503';
     const args503 = {
       capability: 'domain-intel',
@@ -773,7 +778,7 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
       requestState: cold2.result.requestState
     });
     assert.equal(done2.result.isError, true);
-    assert.equal(billing.calls.void.length, 1);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000 - 10_000);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 1);
   });
 });
@@ -1180,14 +1185,19 @@ describe('6. CISA KEV shared cache, >2 MiB payload, post-cache filtering, and SQ
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:wave1c-kev'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -1231,7 +1241,7 @@ describe('6. CISA KEV shared cache, >2 MiB payload, post-cache filtering, and SQ
     const cold2 = await callInvoke(baseUrl, args2);
     const done2 = await callInvoke(baseUrl, args2, {
       inputResponses: {
-        consent: { action: 'accept', content: { approve: true, standing_budget_usd: 10, standing_budget_days: 7 } }
+        consent: { action: 'accept', content: { approve: true } }
       },
       requestState: cold2.result.requestState
     });
@@ -1241,20 +1251,26 @@ describe('6. CISA KEV shared cache, >2 MiB payload, post-cache filtering, and SQ
     assert.equal(parsed2.vulnerabilities[0].cve_id, 'CVE-2024-38077');
     assert.equal(kevFetches, 1, 'second distinct query must hit shared CISA cache without re-fetching');
 
-    // Query 3: cve_id filter via standing mandate path (no pending_jobs) -> also forwards params & hits cache!
+    // Query 3: cve_id filter via consent flow -> also forwards params & hits cache!
     const args3 = {
       capability: 'ai-security',
       input: JSON.stringify({ cve_id: 'cve-2024-21413' }),
       max_price_usd: 1.0
     };
-    const done3 = await callInvoke(baseUrl, args3);
+    const cold3 = await callInvoke(baseUrl, args3);
+    const done3 = await callInvoke(baseUrl, args3, {
+      inputResponses: {
+        consent: { action: 'accept', content: { approve: true } }
+      },
+      requestState: cold3.result.requestState
+    });
     assert.ok(!done3.result.isError, JSON.stringify(done3.result));
     const parsed3 = JSON.parse(done3.result.content[0].text);
     assert.equal(parsed3.total_matches, 1);
     assert.equal(parsed3.vulnerabilities[0].cve_id, 'CVE-2024-21413');
     assert.equal(parsed3.vulnerabilities[0].product, 'Outlook');
     assert.equal(parsed3.vulnerabilities[0].known_ransomware_campaign_use, false);
-    assert.equal(kevFetches, 1, 'standing mandate query must reuse cached CISA feed without re-fetching');
+    assert.equal(kevFetches, 1, 'third query must reuse cached CISA feed without re-fetching');
   });
 });
 

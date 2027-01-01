@@ -103,21 +103,46 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['overage_authorized_micros', 'INTEGER NOT NULL DEFAULT 0']
 ];
 
-const ACCOUNT_COLUMNS: [string, string][] = [
-  ['trial_granted_at_ms', 'INTEGER'],
-  ['trial_grant_method', 'TEXT'],
-  ['waitlist_status', 'TEXT'],
-  ['waitlisted_at_ms', 'INTEGER'],
-  ['github_created_at_ms', 'INTEGER'],
-  ['github_public_repos', 'INTEGER'],
-  ['github_public_gists', 'INTEGER'],
-  ['github_has_public_events', 'INTEGER'],
-  ['github_account_type', 'TEXT'],
-  ['github_eligibility_checked_at_ms', 'INTEGER'],
-  ['stripe_customer_id', 'TEXT'],
-  ['frozen_at_ms', 'INTEGER'],
-  ['frozen_reason', 'TEXT']
-];
+const ZERO_PII_ACCOUNT_COLUMNS = [
+  'account_id',
+  'account_token_hash',
+  'stripe_customer_id',
+  'frozen_at_ms',
+  'frozen_reason',
+  'created_at_ms',
+  'updated_at_ms'
+] as const;
+
+const PEPPERED_TRIAL_GRANT_COLUMNS = [
+  'grant_id',
+  'account_id',
+  'grant_method',
+  'dedup_hmac',
+  'paid_trial_micros',
+  'zero_cogs_trial_micros',
+  'beta_paid_micros',
+  'max_price_micros',
+  'excluded_host',
+  'ref_id',
+  'granted_at_ms'
+] as const;
+
+export function stripUrlQueryAndFragment(raw: string): string {
+  if (typeof raw !== 'string' || raw.length === 0) return raw;
+  try {
+    const parsed = new URL(raw);
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    const qIdx = raw.indexOf('?');
+    const hIdx = raw.indexOf('#');
+    let cut = raw.length;
+    if (qIdx !== -1 && qIdx < cut) cut = qIdx;
+    if (hIdx !== -1 && hIdx < cut) cut = hIdx;
+    return raw.slice(0, cut);
+  }
+}
 
 const BILLING_RESERVATION_COLUMNS: [string, string][] = [
   ['allow_paid_trial', 'INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1))'],
@@ -252,17 +277,57 @@ function migratePaidCredentials(db: Database.Database): void {
   if (!existing.has('headers_json')) {
     db.exec('ALTER TABLE paid_credentials ADD COLUMN headers_json TEXT');
   }
-}
-
-// A saved PaymentMethod is only chargeable later when attached to a Stripe
-// Customer, and the PaymentIntent must name that Customer — learned live on
-// the first hosted walkthrough. The customer id lives beside the card.
-function migrateCards(db: Database.Database): void {
-  const existing = new Set(
-    (db.prepare('PRAGMA table_info(cards)').all() as { name: string }[]).map((c) => c.name)
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_paid_credentials_redeemed_at ON paid_credentials (redeemed, redeemed_at)'
   );
-  if (!existing.has('customer')) {
-    db.exec('ALTER TABLE cards ADD COLUMN customer TEXT');
+
+  // Backfill redeemed_at for any legacy redeemed rows missing a timestamp,
+  // scrub sensitive body/headers/query/fragment from historical redeemed rows,
+  // and prune redeemed rows older than 7 days in bounded 100-row batches.
+  const scrubTx = db.transaction(() => {
+    db.exec(
+      'UPDATE paid_credentials SET redeemed_at = paid_at WHERE redeemed = 1 AND redeemed_at IS NULL'
+    );
+    const dirtyRows = db
+      .prepare(
+        `SELECT id, upstream, redeem_url
+         FROM paid_credentials
+         WHERE redeemed = 1
+           AND (
+             body IS NOT NULL
+             OR headers_json IS NOT NULL
+             OR instr(redeem_url, '?') > 0
+             OR instr(redeem_url, '#') > 0
+             OR instr(upstream, '?') > 0
+             OR instr(upstream, '#') > 0
+           )`
+      )
+      .all() as { id: number; upstream: string; redeem_url: string }[];
+    const stmtScrub = db.prepare(
+      'UPDATE paid_credentials SET body = NULL, headers_json = NULL, upstream = ?, redeem_url = ? WHERE id = ?'
+    );
+    for (const row of dirtyRows) {
+      stmtScrub.run(
+        stripUrlQueryAndFragment(row.upstream),
+        stripUrlQueryAndFragment(row.redeem_url),
+        row.id
+      );
+    }
+  });
+  scrubTx.immediate();
+
+  const stmtPrune = db.prepare(
+    `DELETE FROM paid_credentials
+     WHERE id IN (
+       SELECT id FROM paid_credentials
+       WHERE redeemed = 1
+         AND redeemed_at IS NOT NULL
+         AND redeemed_at <= datetime('now', '-7 days')
+       LIMIT 100
+     )`
+  );
+  while (stmtPrune.run().changes === 100) {
+    // continue draining in bounded 100-row batches
   }
 }
 
@@ -279,17 +344,146 @@ function migratePendingJobs(db: Database.Database): void {
 }
 
 function migrateAccounts(db: Database.Database): void {
-  const existing = new Set(
-    (db.prepare('PRAGMA table_info(accounts)').all() as { name: string }[]).map((c) => c.name)
-  );
-  for (const [name, type] of ACCOUNT_COLUMNS) {
-    if (!existing.has(name)) {
-      db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${type}`);
-    }
+  const cols = (db.prepare('PRAGMA table_info(accounts)').all() as { name: string }[]).map((c) => c.name);
+  const existing = new Set(cols);
+  const matchesZeroPii =
+    cols.length === ZERO_PII_ACCOUNT_COLUMNS.length &&
+    ZERO_PII_ACCOUNT_COLUMNS.every((name, idx) => cols[idx] === name);
+
+  if (!matchesZeroPii) {
+    const tokenHashExpr = existing.has('account_token_hash') ? 'account_token_hash' : 'NULL';
+    const stripeCustExpr = existing.has('stripe_customer_id') ? 'stripe_customer_id' : 'NULL';
+    const frozenAtExpr = existing.has('frozen_at_ms') ? 'frozen_at_ms' : 'NULL';
+    const frozenReasonExpr = existing.has('frozen_reason') ? 'frozen_reason' : 'NULL';
+
+    const rebuild = db.transaction(() => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_accounts_email;
+        DROP INDEX IF EXISTS idx_accounts_github_id;
+        DROP INDEX IF EXISTS idx_accounts_stripe_customer_id;
+        DROP TABLE IF EXISTS accounts_v2;
+        CREATE TABLE accounts_v2 (
+          account_id TEXT PRIMARY KEY,
+          account_token_hash TEXT UNIQUE,
+          stripe_customer_id TEXT,
+          frozen_at_ms INTEGER,
+          frozen_reason TEXT,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO accounts_v2 (
+          account_id,
+          account_token_hash,
+          stripe_customer_id,
+          frozen_at_ms,
+          frozen_reason,
+          created_at_ms,
+          updated_at_ms
+        )
+        SELECT
+          account_id,
+          ${tokenHashExpr},
+          ${stripeCustExpr},
+          ${frozenAtExpr},
+          ${frozenReasonExpr},
+          created_at_ms,
+          updated_at_ms
+        FROM accounts;
+        DROP TABLE accounts;
+        ALTER TABLE accounts_v2 RENAME TO accounts;
+      `);
+    });
+    rebuild.immediate();
   }
+
   db.exec(`
+    DROP INDEX IF EXISTS idx_accounts_email;
+    DROP INDEX IF EXISTS idx_accounts_github_id;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_stripe_customer_id
-      ON accounts (stripe_customer_id) WHERE stripe_customer_id IS NOT NULL
+      ON accounts (stripe_customer_id) WHERE stripe_customer_id IS NOT NULL;
+  `);
+}
+
+function migrateTrialGrants(db: Database.Database): void {
+  const cols = (db.prepare('PRAGMA table_info(trial_grants)').all() as { name: string }[]).map((c) => c.name);
+  const existing = new Set(cols);
+  const tableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trial_grants'")
+    .get() as { sql?: string } | undefined;
+  const tableSql = tableRow?.sql ?? '';
+  const hasAllCols =
+    cols.length === PEPPERED_TRIAL_GRANT_COLUMNS.length &&
+    PEPPERED_TRIAL_GRANT_COLUMNS.every((name, idx) => cols[idx] === name);
+  const hasUpdatedChecks =
+    tableSql.includes("'beta_invite'") &&
+    tableSql.includes("'provider_domain'") &&
+    tableSql.includes('paid_trial_micros >= 0');
+
+  if (!hasAllCols || !hasUpdatedChecks) {
+    const dedupHmacExpr = existing.has('dedup_hmac') ? 'dedup_hmac' : 'NULL';
+    const paidTrialExpr = existing.has('paid_trial_micros') ? 'COALESCE(paid_trial_micros, 0)' : '0';
+    const zeroCogsExpr = existing.has('zero_cogs_trial_micros') ? 'COALESCE(zero_cogs_trial_micros, 0)' : '0';
+    const betaPaidExpr = existing.has('beta_paid_micros') ? 'COALESCE(beta_paid_micros, 0)' : '0';
+    const maxPriceExpr = existing.has('max_price_micros') ? 'max_price_micros' : 'NULL';
+    const excludedHostExpr = existing.has('excluded_host') ? 'excluded_host' : 'NULL';
+
+    const rebuild = db.transaction(() => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_trial_grants_github_id;
+        DROP INDEX IF EXISTS idx_trial_grants_card_fingerprint;
+        DROP INDEX IF EXISTS idx_trial_grants_method;
+        DROP TABLE IF EXISTS trial_grants_v2;
+        CREATE TABLE trial_grants_v2 (
+          grant_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          account_id TEXT NOT NULL UNIQUE,
+          grant_method TEXT NOT NULL CHECK (grant_method IN ('github', 'stripe_setup_intent', 'beta_invite', 'provider_domain')),
+          dedup_hmac TEXT UNIQUE,
+          paid_trial_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_trial_micros >= 0),
+          zero_cogs_trial_micros INTEGER NOT NULL DEFAULT 0 CHECK (zero_cogs_trial_micros >= 0),
+          beta_paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (beta_paid_micros >= 0),
+          max_price_micros INTEGER CHECK (max_price_micros IS NULL OR max_price_micros > 0),
+          excluded_host TEXT,
+          ref_id TEXT NOT NULL UNIQUE,
+          granted_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO trial_grants_v2 (
+          grant_id,
+          account_id,
+          grant_method,
+          dedup_hmac,
+          paid_trial_micros,
+          zero_cogs_trial_micros,
+          beta_paid_micros,
+          max_price_micros,
+          excluded_host,
+          ref_id,
+          granted_at_ms
+        )
+        SELECT
+          grant_id,
+          account_id,
+          grant_method,
+          ${dedupHmacExpr},
+          ${paidTrialExpr},
+          ${zeroCogsExpr},
+          ${betaPaidExpr},
+          ${maxPriceExpr},
+          ${excludedHostExpr},
+          ref_id,
+          granted_at_ms
+        FROM trial_grants;
+        DROP TABLE trial_grants;
+        ALTER TABLE trial_grants_v2 RENAME TO trial_grants;
+      `);
+    });
+    rebuild.immediate();
+  }
+
+  db.exec(`
+    DROP INDEX IF EXISTS idx_trial_grants_github_id;
+    DROP INDEX IF EXISTS idx_trial_grants_card_fingerprint;
+    CREATE INDEX IF NOT EXISTS idx_trial_grants_method
+      ON trial_grants (grant_method);
   `);
 }
 
@@ -356,11 +550,6 @@ export function openRouterDb(dataDir: string): Database.Database {
       expires_at TEXT,
       PRIMARY KEY (service_id, route)
     );
-    CREATE TABLE IF NOT EXISTS cards (
-      principal TEXT PRIMARY KEY,
-      payment_method TEXT NOT NULL,
-      registered_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
     CREATE TABLE IF NOT EXISTS pending_jobs (
       nonce TEXT PRIMARY KEY,
       invoice TEXT NOT NULL,
@@ -413,13 +602,6 @@ export function openRouterDb(dataDir: string): Database.Database {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_verification_keys_principal ON verification_keys (principal);
-    CREATE TABLE IF NOT EXISTS mandates (
-      principal TEXT PRIMARY KEY,
-      budget_usd REAL NOT NULL,
-      spent_usd REAL NOT NULL DEFAULT 0,
-      expires_at TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
     CREATE TABLE IF NOT EXISTS backup_runs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       kind TEXT NOT NULL CHECK (kind IN ('backup', 'verify')),
@@ -551,29 +733,13 @@ export function openRouterDb(dataDir: string): Database.Database {
       WHERE trial_paid_debited_micros > 0;
     CREATE TABLE IF NOT EXISTS accounts (
       account_id TEXT PRIMARY KEY,
-      email TEXT NOT NULL,
-      github_id TEXT,
-      github_login TEXT,
-      trial_granted_at_ms INTEGER,
-      trial_grant_method TEXT,
-      waitlist_status TEXT,
-      waitlisted_at_ms INTEGER,
-      github_created_at_ms INTEGER,
-      github_public_repos INTEGER,
-      github_public_gists INTEGER,
-      github_has_public_events INTEGER,
-      github_account_type TEXT,
-      github_eligibility_checked_at_ms INTEGER,
+      account_token_hash TEXT UNIQUE,
       stripe_customer_id TEXT,
       frozen_at_ms INTEGER,
       frozen_reason TEXT,
       created_at_ms INTEGER NOT NULL,
       updated_at_ms INTEGER NOT NULL
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email
-      ON accounts (email);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_github_id
-      ON accounts (github_id) WHERE github_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS processed_stripe_events (
       stripe_event_id TEXT PRIMARY KEY,
       event_type TEXT NOT NULL,
@@ -687,18 +853,18 @@ export function openRouterDb(dataDir: string): Database.Database {
     CREATE TABLE IF NOT EXISTS trial_grants (
       grant_id INTEGER PRIMARY KEY AUTOINCREMENT,
       account_id TEXT NOT NULL UNIQUE,
-      grant_method TEXT NOT NULL CHECK (grant_method IN ('github', 'stripe_setup_intent')),
-      github_id TEXT,
-      card_fingerprint TEXT,
-      paid_trial_micros INTEGER NOT NULL CHECK (paid_trial_micros > 0),
-      zero_cogs_trial_micros INTEGER NOT NULL CHECK (zero_cogs_trial_micros > 0),
+      grant_method TEXT NOT NULL CHECK (grant_method IN ('github', 'stripe_setup_intent', 'beta_invite', 'provider_domain')),
+      dedup_hmac TEXT UNIQUE,
+      paid_trial_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_trial_micros >= 0),
+      zero_cogs_trial_micros INTEGER NOT NULL DEFAULT 0 CHECK (zero_cogs_trial_micros >= 0),
+      beta_paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (beta_paid_micros >= 0),
+      max_price_micros INTEGER CHECK (max_price_micros IS NULL OR max_price_micros > 0),
+      excluded_host TEXT,
       ref_id TEXT NOT NULL UNIQUE,
       granted_at_ms INTEGER NOT NULL
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_trial_grants_github_id
-      ON trial_grants (github_id) WHERE github_id IS NOT NULL;
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_trial_grants_card_fingerprint
-      ON trial_grants (card_fingerprint) WHERE card_fingerprint IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_trial_grants_method
+      ON trial_grants (grant_method);
     CREATE TABLE IF NOT EXISTS trial_paid_cogs_losses (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ref_id TEXT NOT NULL,
@@ -719,17 +885,6 @@ export function openRouterDb(dataDir: string): Database.Database {
       ON account_sessions (account_id);
     CREATE INDEX IF NOT EXISTS idx_account_sessions_expires
       ON account_sessions (expires_at_ms);
-    CREATE TABLE IF NOT EXISTS magic_link_tokens (
-      token_hash TEXT PRIMARY KEY,
-      email TEXT NOT NULL,
-      created_at_ms INTEGER NOT NULL,
-      expires_at_ms INTEGER NOT NULL,
-      used_at_ms INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_email_created
-      ON magic_link_tokens (email, created_at_ms);
-    CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_expires
-      ON magic_link_tokens (expires_at_ms);
     CREATE TABLE IF NOT EXISTS cli_device_codes (
       device_code_hash TEXT PRIMARY KEY,
       user_code TEXT NOT NULL UNIQUE,
@@ -777,13 +932,18 @@ export function openRouterDb(dataDir: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_app_attribution_last_seen
       ON app_attribution (last_seen_at_ms);
+    DROP TABLE IF EXISTS magic_link_tokens;
+    DROP TABLE IF EXISTS cards;
+    DROP TABLE IF EXISTS mandates;
+    DROP TABLE IF EXISTS setup_sessions;
+    DROP TABLE IF EXISTS pending_registrations;
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);
   migrateDegradedCandidates(db);
   migratePaidCredentials(db);
-  migrateCards(db);
   migrateAccounts(db);
+  migrateTrialGrants(db);
   migrateBillingLedgerEntries(db);
   migrateBillingReservations(db);
   migrateRestIdempotencyKeys(db);
