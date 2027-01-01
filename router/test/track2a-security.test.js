@@ -251,6 +251,55 @@ describe('Track 2A.2: /zero-cogs/catalog gating, no-store & private-mesh Host re
     });
     assert.equal(badCatalog.status, 403);
   });
+
+  test('Track 2E (#594): router/railway.json sets healthcheckPath="/health" and narrowly allows GET/HEAD /health for Host: healthcheck.railway.app from loopback without weakening 403s', async (t) => {
+    const railwayJson = JSON.parse(readFileSync(join(__dirname, '..', 'railway.json'), 'utf8'));
+    assert.equal(railwayJson?.deploy?.healthcheckPath, '/health');
+
+    const router = await startRouter(t, {
+      ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+      ROUTER_INTERNAL_SECRET: INTERNAL_SECRET
+    });
+
+    // Allowed: GET /health and HEAD /health with Host: healthcheck.railway.app (and optional :port) from loopback
+    for (const host of ['healthcheck.railway.app', 'healthcheck.railway.app:8080', 'HEALTHCHECK.RAILWAY.APP']) {
+      const getRes = await rawHttpRequest({
+        port: router.port,
+        method: 'GET',
+        path: '/health',
+        headers: { Host: host }
+      });
+      assert.equal(getRes.status, 200, `GET /health with Host: ${host} must return 200`);
+      assert.equal(getRes.json?.status, 'ok');
+
+      const headRes = await rawHttpRequest({
+        port: router.port,
+        method: 'HEAD',
+        path: '/health',
+        headers: { Host: host }
+      });
+      assert.equal(headRes.status, 200, `HEAD /health with Host: ${host} must return 200`);
+    }
+
+    // Disallowed: non-GET/HEAD on /health, other paths with healthcheck.railway.app, lookalike hosts, and unauthenticated internal host
+    const blockedCases = [
+      ['POST /health healthcheck.railway.app', { method: 'POST', path: '/health', host: 'healthcheck.railway.app' }],
+      ['GET /mcp healthcheck.railway.app', { method: 'GET', path: '/mcp', host: 'healthcheck.railway.app' }],
+      ['GET /v1/discover healthcheck.railway.app', { method: 'GET', path: '/v1/discover', host: 'healthcheck.railway.app' }],
+      ['GET /setup healthcheck.railway.app', { method: 'GET', path: '/setup', host: 'healthcheck.railway.app' }],
+      ['GET /health lookalike subdomain', { method: 'GET', path: '/health', host: 'healthcheck.railway.app.evil.com' }],
+      ['GET /health unauthenticated internal', { method: 'GET', path: '/health', host: 'router.railway.internal:8080' }]
+    ];
+    for (const [label, c] of blockedCases) {
+      const res = await rawHttpRequest({
+        port: router.port,
+        method: c.method,
+        path: c.path,
+        headers: { Host: c.host }
+      });
+      assert.equal(res.status, 403, `${label} must stay 403, got ${res.status}`);
+    }
+  });
 });
 
 // =========================================================================

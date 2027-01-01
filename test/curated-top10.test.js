@@ -1,7 +1,8 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'node:dns'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, unlinkSync, cpSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, unlinkSync, cpSync, existsSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,7 +24,8 @@ import { classifyServices, flagTemplates, flagDemos, computeClassification } fro
 import { computeHostFanout, computeAuthorityScores } from '../src/graph/rank.js'
 import { syncGraphOnce, resetGraphSyncShutdown } from '../src/graph/sync.js'
 import { LADYBUG_AVAILABLE, createGraphStore } from '../src/graph/ladybug.js'
-import { discoverServicesV2, getCapabilityRoutes } from '../src/queries/graph-search.js'
+import { discoverServicesV2, getCapabilityRoutes, getServiceFallbacks } from '../src/queries/graph-search.js'
+import { buildCatalogSnapshotAsync, resetCatalogSnapshotState } from '../src/services/catalog-snapshot.js'
 import { queryServices } from '../src/queries/services.js'
 import { runJanitorTick, approveProposal, resetJanitorShutdown } from '../src/ops/janitor.js'
 import { pollMPP } from '../src/aggregators/mpp.js'
@@ -3312,6 +3314,232 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       }
     } finally {
       await store.close()
+      testDb.close()
+    }
+  })
+
+  it('Track 2E (#594): retires example-test.yaml idempotently (with/without retired_batch, empty dir, 0 extra txns) and excludes from catalog.jsonl.gz', async () => {
+    assert.equal(existsSync(join(ROOT, 'listings', 'example-test.yaml')), false, 'listings/example-test.yaml must be moved out of listings/')
+    assert.equal(existsSync(join(ROOT, 'docs', 'examples', 'example-test.yaml')), true, 'docs/examples/example-test.yaml must exist')
+
+    const runRetirementCheck = async (memDb, hasRetiredCols) => {
+      memDb.prepare(`
+        INSERT INTO services (id, name, url, protocol, source, source_id, status, hostname)
+        VALUES ('ex-test-1', 'Test Service (402 Status)', 'https://httpstat.us/402', 'x402', 'exclusive', 'example-test.yaml', 'active', 'httpstat.us')
+      `).run()
+
+      // Directory containing ONLY example-test.yaml + featured.yaml -> 0 valid listings parsed
+      const emptyDir = makeTempDir('402index-ex-retire-empty-')
+      writeFileSync(join(emptyDir, 'example-test.yaml'), 'name: "Test"\nurl: "https://httpstat.us/402"\nprotocol: x402\n', 'utf8')
+      writeFileSync(join(emptyDir, 'example-test.yml'), 'name: "Test"\nurl: "https://httpstat.us/402"\nprotocol: x402\n', 'utf8')
+      writeFileSync(join(emptyDir, 'featured.yaml'), 'featured_urls: []\n', 'utf8')
+
+      let txnCalls = 0
+      const origTransaction = memDb.transaction.bind(memDb)
+      memDb.transaction = (fn) => {
+        txnCalls++
+        return origTransaction(fn)
+      }
+
+      const loaded1 = loadListings(memDb, { listingsDir: emptyDir, embedFn: async () => {} })
+      assert.equal(loaded1, 0, 'example-test.yaml and example-test.yml must be skipped')
+      assert.equal(txnCalls, 0, 'retirement must not open an extra database.transaction() when 0 listings parsed')
+
+      const row1 = memDb.prepare("SELECT status, updated_at FROM services WHERE url = 'https://httpstat.us/402' AND protocol = 'x402'").get()
+      assert.equal(row1?.status, 'retired')
+      if (hasRetiredCols) {
+        const meta = memDb.prepare("SELECT retired_batch, retired_at FROM services WHERE url = 'https://httpstat.us/402' AND protocol = 'x402'").get()
+        assert.equal(meta?.retired_batch, 'example-test-cleanup')
+        assert.ok(meta?.retired_at, 'retired_at must be populated when column exists')
+      }
+
+      // Repeat run executes 0 writes
+      const changesBefore = memDb.prepare('SELECT total_changes() AS c').get().c
+      const loaded2 = loadListings(memDb, { listingsDir: emptyDir, embedFn: async () => {} })
+      const changesAfter = memDb.prepare('SELECT total_changes() AS c').get().c
+      assert.equal(loaded2, 0)
+      assert.equal(changesAfter - changesBefore, 0, 'repeat loadListings() must perform 0 writes for already-retired example-test row')
+
+      // Non-empty dir still opens exactly 1 transaction
+      const nonEmptyDir = makeTempDir('402index-ex-retire-nonempty-')
+      writeFileSync(join(nonEmptyDir, 'real.yaml'), 'name: "Real"\nurl: "https://real.example.test/api"\nprotocol: x402\n', 'utf8')
+      txnCalls = 0
+      const loaded3 = loadListings(memDb, { listingsDir: nonEmptyDir, embedFn: async () => {} })
+      assert.equal(loaded3, 1)
+      assert.equal(txnCalls, 1, 'non-empty loadListings() must still open exactly 1 transaction')
+
+      // Excluded from catalog.jsonl.gz snapshot
+      resetCatalogSnapshotState()
+      const snap = await buildCatalogSnapshotAsync(memDb, { mode: 'buffer' })
+      assert.ok(snap?.buffer, 'expected snapshot buffer')
+      const lines = gunzipSync(snap.buffer).toString('utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+      assert.equal(lines.some(r => r.url === 'https://httpstat.us/402'), false, 'retired httpstat.us/402 must not appear in catalog.jsonl.gz')
+      assert.equal(lines.some(r => r.url === 'https://real.example.test/api'), true, 'active exclusive listing must appear in catalog.jsonl.gz')
+    }
+
+    // 1. Minimal test DB (without retired_batch / retired_at columns)
+    const minDb = createTestDb()
+    try {
+      await runRetirementCheck(minDb, false)
+    } finally {
+      minDb.close()
+    }
+
+    // 2. Full production-like DB (with retired_batch / retired_at columns)
+    const fullDb = createRichTestDb()
+    fullDb.exec('ALTER TABLE services ADD COLUMN retired_batch TEXT; ALTER TABLE services ADD COLUMN retired_at TEXT;')
+    try {
+      await runRetirementCheck(fullDb, true)
+    } finally {
+      fullDb.close()
+    }
+  })
+
+  it('Track 2E (#594): validates :key+ templates, non-empty schema-valid L402 POST probe_body, zero priority ties, and mpp_intent persistence/hydration', async () => {
+    // 1. loadCuratedManifests() rejects probeable :key+ manifest missing input_schema.pathParams.key
+    const badCatchAllDir = makeTempDir('402index-curated-catchall-')
+    writeFileSync(join(badCatchAllDir, 'bad-storage.yaml'), [
+      'slug: bad-storage',
+      'name: Bad Catch-All Storage',
+      'provider: TestProvider',
+      'url: https://storage.example.com/:key+',
+      'protocol: MPP',
+      'http_method: PUT',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_mpp',
+      'probe_status: probeable',
+      'capabilities:',
+      '  - utilities',
+    ].join('\n'), 'utf8')
+    assert.throws(
+      () => loadCuratedManifests(badCatchAllDir),
+      /unresolved template parameter "key"/i,
+      'loadCuratedManifests must reject probeable :key+ manifest without input_schema.pathParams.key'
+    )
+
+    // 2. Reject invalid mpp_intent or mpp_intent on non-MPP manifest
+    const badIntentDir = makeTempDir('402index-curated-bad-intent-')
+    writeFileSync(join(badIntentDir, 'bad-intent.yaml'), [
+      'slug: bad-intent',
+      'name: Bad Intent',
+      'provider: TestProvider',
+      'url: https://intent.example.com/v1',
+      'protocol: x402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'mpp_intent: session',
+      'capabilities:',
+      '  - utilities',
+    ].join('\n'), 'utf8')
+    assert.throws(
+      () => loadCuratedManifests(badIntentDir),
+      /mpp_intent/i,
+      'loadCuratedManifests must reject mpp_intent on non-MPP manifest'
+    )
+
+    // 3. Validate all real manifests in listings/curated/:
+    //    - 0 L402 POST manifests with probe_body: "{}"
+    //    - every L402 POST probe_body parses as JSON satisfying input_schema.required & property types
+    //    - 0 duplicate (target, capability, priority) tuples
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+
+    const emptyL402 = []
+    for (const m of manifests) {
+      if (m.protocol === 'L402' && m.http_method === 'POST') {
+        assert.ok(typeof m.probe_body === 'string', `${m.slug}: L402 POST must have string probe_body`)
+        if (m.probe_body.trim() === '{}') emptyL402.push(m.slug)
+        const parsedBody = JSON.parse(m.probe_body)
+        assert.equal(typeof parsedBody, 'object')
+        assert.ok(parsedBody !== null && !Array.isArray(parsedBody))
+        assert.ok(Object.keys(parsedBody).length > 0, `${m.slug}: L402 POST probe_body must not be empty object`)
+        const schema = m.input_schema ? JSON.parse(m.input_schema) : null
+        if (schema && Array.isArray(schema.required)) {
+          for (const reqKey of schema.required) {
+            assert.ok(Object.prototype.hasOwnProperty.call(parsedBody, reqKey), `${m.slug}: probe_body missing required key "${reqKey}"`)
+          }
+        }
+        if (schema && schema.properties) {
+          for (const [k, v] of Object.entries(parsedBody)) {
+            const prop = schema.properties[k]
+            if (!prop?.type) continue
+            if (prop.type === 'string') assert.equal(typeof v, 'string', `${m.slug}.${k} must be string`)
+            else if (prop.type === 'integer') assert.ok(Number.isInteger(v), `${m.slug}.${k} must be integer`)
+            else if (prop.type === 'number') assert.equal(typeof v, 'number', `${m.slug}.${k} must be number`)
+            else if (prop.type === 'boolean') assert.equal(typeof v, 'boolean', `${m.slug}.${k} must be boolean`)
+            else if (prop.type === 'array') assert.ok(Array.isArray(v), `${m.slug}.${k} must be array`)
+            else if (prop.type === 'object') assert.ok(v && typeof v === 'object' && !Array.isArray(v), `${m.slug}.${k} must be object`)
+          }
+        }
+      }
+    }
+    assert.deepEqual(emptyL402, [], 'Zero curated L402 POST manifests may have probe_body: "{}"')
+
+    const seenPriorityTuples = new Map()
+    const duplicateTuples = []
+    for (const m of manifests) {
+      for (const fb of m.fallback_for) {
+        const tuple = `${fb.target}|${fb.capability}|${fb.priority}`
+        if (seenPriorityTuples.has(tuple)) {
+          duplicateTuples.push(`${tuple} (${seenPriorityTuples.get(tuple)} vs ${m.slug})`)
+        } else {
+          seenPriorityTuples.set(tuple, m.slug)
+        }
+      }
+    }
+    assert.deepEqual(duplicateTuples, [], `Zero duplicate (target, capability, priority) tuples allowed, found: ${duplicateTuples.join(', ')}`)
+
+    // 4. mpp_intent tags on manifests + real :memory: SQLite persistence, orphan reconciliation, and discovery hydration
+    for (const sessionSlug of ['conduit-mpp-rpc', 'anthropic-mpp', 'anthropic-mpp-chat', 'openai-mpp-responses', 'kernel-browsers']) {
+      assert.equal(bySlug.get(sessionSlug)?.mpp_intent, 'session', `${sessionSlug} must have mpp_intent: session`)
+    }
+    assert.equal(bySlug.get('browserbase')?.mpp_intent, null, 'browserbase must have mpp_intent: null')
+
+    const testDb = createRichTestDb()
+    try {
+      const synced = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+      const conduitId = synced.servicesBySlug['conduit-mpp-rpc']
+      const browserbaseId = synced.servicesBySlug.browserbase
+      const alchemyMppId = synced.servicesBySlug['alchemy-mpp-rpc']
+
+      assert.equal(testDb.prepare('SELECT mpp_intent FROM services WHERE id = ?').get(conduitId)?.mpp_intent, 'session')
+      assert.equal(testDb.prepare('SELECT mpp_intent FROM services WHERE id = ?').get(browserbaseId)?.mpp_intent, null)
+
+      // All 33+ Wave-A-unsettleable curated rows remain active in public directory
+      const unsettleableCount = testDb.prepare(`
+        SELECT COUNT(*) AS c FROM services
+        WHERE status = 'active'
+          AND (
+            (protocol = 'MPP' AND payment_network = 'Tempo' AND payment_asset = 'OUSD')
+            OR (protocol = 'x402' AND payment_network = 'Solana')
+            OR (protocol = 'MPP' AND payment_network = 'Stripe')
+            OR (protocol = 'MPP' AND mpp_intent = 'session')
+          )
+      `).get().c
+      assert.ok(unsettleableCount >= 34, `Expected >= 34 active unsettleable curated rows in public DB, got ${unsettleableCount}`)
+
+      // Hydrated via discoverServicesV2, getCapabilityRoutes, and getServiceFallbacks
+      const disc = await discoverServicesV2({ graphStore: null, db: testDb, q: 'Conduit', limit: 20 })
+      const conduitDisc = disc.candidates.find(c => c.id === conduitId)
+      assert.equal(conduitDisc?.mpp_intent, 'session')
+
+      const routes = await getCapabilityRoutes({ graphStore: null, db: testDb, slug: 'onchain-data', limit: 100 })
+      const conduitRoute = routes.routes.find(r => r.id === conduitId)
+      assert.equal(conduitRoute?.mpp_intent, 'session')
+      const alchemyRoute = routes.routes.find(r => r.id === alchemyMppId)
+      const conduitFbOnAlchemy = alchemyRoute?.fallbacks.find(f => f.id === conduitId)
+      assert.equal(conduitFbOnAlchemy?.mpp_intent, 'session')
+
+      const fbs = await getServiceFallbacks({ graphStore: null, db: testDb, serviceId: alchemyMppId, limit: 20 })
+      const conduitFb = fbs.fallbacks.find(f => f.id === conduitId)
+      assert.equal(conduitFb?.mpp_intent, 'session')
+
+      // Orphan reconciliation clears mpp_intent
+      const emptyCuratedDir = makeTempDir('402index-curated-orphan-intent-')
+      syncCuratedManifests({ database: testDb, manifestsDir: emptyCuratedDir })
+      assert.equal(testDb.prepare('SELECT mpp_intent FROM services WHERE id = ?').get(conduitId)?.mpp_intent, null)
+    } finally {
       testDb.close()
     }
   })

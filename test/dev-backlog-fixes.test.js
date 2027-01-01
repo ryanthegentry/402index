@@ -440,4 +440,48 @@ describe('resolveProbeUrl for Bazaar template rows', () => {
       'https://api.example.com/v1/us/filings?ticker=AAPL&period=annual',
     )
   })
+
+  it('resolves :key+ catch-all templates, rejects traversal/control chars, and leaves mid-segment colons untouched (#594)', () => {
+    // Single-segment catch-all consumes trailing +
+    assert.equal(
+      resolveProbeUrl('https://storage.mpp.tempo.xyz/:key+', JSON.stringify({ pathParams: { key: 'probe-test' } })),
+      'https://storage.mpp.tempo.xyz/probe-test',
+    )
+
+    // Multi-segment catch-all preserves / while encoding individual segments
+    assert.equal(
+      resolveProbeUrl('https://storage.mpp.tempo.xyz/:key+', JSON.stringify({ pathParams: { key: 'dir/sub dir/file.json' } })),
+      'https://storage.mpp.tempo.xyz/dir/sub%20dir/file.json',
+    )
+
+    // Reject traversal, empty segments, leading/trailing slash, backslash, and control chars on catch-all & single params
+    for (const badVal of ['..', '.', '../secret', 'dir/../secret', 'dir//file', '/leading', 'trailing/', 'dir\\file', 'bad\nkey']) {
+      assert.equal(
+        resolveProbeUrl('https://storage.mpp.tempo.xyz/:key+', JSON.stringify({ pathParams: { key: badVal } })),
+        'https://storage.mpp.tempo.xyz/:key+',
+        `catch-all must reject unsafe pathParam ${JSON.stringify(badVal)}`,
+      )
+    }
+    for (const badSingle of ['..', '.', 'a/b', 'a\\b', 'bad\nval']) {
+      assert.equal(
+        resolveProbeUrl('https://api.example.com/v1/:id', JSON.stringify({ pathParams: { id: badSingle } })),
+        'https://api.example.com/v1/:id',
+        `single :param must reject unsafe pathParam ${JSON.stringify(badSingle)}`,
+      )
+      assert.equal(
+        resolveProbeUrl('https://api.example.com/v1/{id}', JSON.stringify({ pathParams: { id: badSingle } })),
+        'https://api.example.com/v1/{id}',
+        `{param} must reject unsafe pathParam ${JSON.stringify(badSingle)}`,
+      )
+    }
+
+    // Literal mid-segment colons like coingecko:bitcoin are untouched even when pathParams has matching key
+    assert.equal(
+      resolveProbeUrl(
+        'https://coins.llama.fi/prices/current/coingecko:bitcoin',
+        JSON.stringify({ pathParams: { bitcoin: 'should-not-replace' } }),
+      ),
+      'https://coins.llama.fi/prices/current/coingecko:bitcoin',
+    )
+  })
 })

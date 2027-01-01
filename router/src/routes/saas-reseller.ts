@@ -406,7 +406,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
               let dataset: unknown;
               try {
                 dataset = dc.parseDataset(
-                  { status: res.status, headers: res.headers, url: safeUrlString },
+                  { status: res.status, headers: res.headers, url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString) },
                   res.bodyText
                 );
               } catch (err) {
@@ -483,7 +483,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         let parsed: unknown;
         try {
           parsed = spec.parseResponse(
-            { status: res.status, headers: res.headers, url: safeUrlString },
+            { status: res.status, headers: res.headers, url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString) },
             res.bodyText,
             validatedParams
           );

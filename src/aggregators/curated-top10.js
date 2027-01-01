@@ -36,12 +36,13 @@ const ALLOWED_PROTOCOLS = new Set(['L402', 'x402', 'both', 'MPP'])
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE'])
 const ALLOWED_RESALE_TIERS = new Set(['open_mpp', 'open_x402', 'open_l402', 'commercial_self_serve', 'zero_cogs_public'])
 const ALLOWED_PROBE_STATUSES = new Set(['probeable', 'unprobeable'])
+const ALLOWED_MPP_INTENTS = new Set(['charge', 'session'])
 const CANONICAL_CAPABILITY_SET = new Set(CANONICAL_CAPABILITIES)
 const VALID_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const JSON_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
 const BAZAAR_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'])
 const CURLY_PATH_PARAM_RE = /(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_-]*)(?:\}|%7[Dd])/g
-const COLON_SEGMENT_PARAM_RE = /(?:^|\/):([A-Za-z_][A-Za-z0-9_-]*)(?=\/|$)/g
+const COLON_SEGMENT_PARAM_RE = /(?:^|\/):([A-Za-z_][A-Za-z0-9_-]*)\+?(?=\/|$)/g
 
 const stmtCache = new WeakMap()
 
@@ -287,6 +288,17 @@ function validateManifestDoc(rawDoc, file) {
     paymentNetwork = rawDoc.payment_network.trim()
   }
 
+  let mppIntent = null
+  if (rawDoc.mpp_intent !== undefined && rawDoc.mpp_intent !== null) {
+    if (typeof rawDoc.mpp_intent !== 'string' || !ALLOWED_MPP_INTENTS.has(rawDoc.mpp_intent.trim())) {
+      throw new Error(`[curated] ${file}: invalid mpp_intent "${rawDoc.mpp_intent}"`)
+    }
+    if (rawDoc.protocol !== 'MPP') {
+      throw new Error(`[curated] ${file}: mpp_intent is only allowed when protocol is "MPP"`)
+    }
+    mppIntent = rawDoc.mpp_intent.trim()
+  }
+
   let probeBody = null
   if (rawDoc.probe_body !== undefined && rawDoc.probe_body !== null) {
     if (typeof rawDoc.probe_body === 'string') {
@@ -388,6 +400,7 @@ function validateManifestDoc(rawDoc, file) {
     price_sats: priceSats,
     payment_asset: paymentAsset,
     payment_network: paymentNetwork,
+    mpp_intent: mppIntent,
     probe_body: probeBody,
     input_schema: inputSchema,
     output_schema: outputSchema,
@@ -475,12 +488,12 @@ function getStmts(database) {
       upsertService: database.prepare(`
         INSERT INTO services (
           id, name, description, url, protocol, price_sats, price_usd,
-          payment_asset, payment_network, category, input_schema, output_schema,
+          payment_asset, payment_network, mpp_intent, category, input_schema, output_schema,
           provider, source, source_id, http_method, probe_body, probe_status,
           hostname, status, is_template, is_demo, supply_tier, resale_tier
         ) VALUES (
           @id, @name, @description, @url, @protocol, @price_sats, @price_usd,
-          @payment_asset, @payment_network, @category, @input_schema, @output_schema,
+          @payment_asset, @payment_network, @mpp_intent, @category, @input_schema, @output_schema,
           @provider, 'curated', @source_id, @http_method, @probe_body, @probe_status,
           @hostname, 'active', 0, 0, 'tier1_curated', @resale_tier
         )
@@ -492,6 +505,7 @@ function getStmts(database) {
           price_sats = CASE WHEN services.domain_verified = 1 THEN services.price_sats ELSE excluded.price_sats END,
           payment_asset = CASE WHEN services.domain_verified = 1 THEN services.payment_asset ELSE excluded.payment_asset END,
           payment_network = CASE WHEN services.domain_verified = 1 THEN services.payment_network ELSE excluded.payment_network END,
+          mpp_intent = excluded.mpp_intent,
           http_method = CASE WHEN services.domain_verified = 1 THEN services.http_method ELSE excluded.http_method END,
           provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE excluded.provider END,
           input_schema = excluded.input_schema,
@@ -530,6 +544,7 @@ function getStmts(database) {
                 OR services.provider IS NOT excluded.provider
               )
             )
+            OR services.mpp_intent IS NOT excluded.mpp_intent
             OR services.input_schema IS NOT excluded.input_schema
             OR services.output_schema IS NOT excluded.output_schema
             OR services.probe_body IS NOT excluded.probe_body
@@ -554,6 +569,7 @@ function getStmts(database) {
         UPDATE services
         SET supply_tier = NULL,
             resale_tier = NULL,
+            mpp_intent = NULL,
             source_id = NULL,
             source = @source,
             status = @status,
@@ -647,6 +663,7 @@ export function syncCuratedManifests({
         price_usd: manifest.price_usd,
         payment_asset: manifest.payment_asset,
         payment_network: manifest.payment_network,
+        mpp_intent: manifest.mpp_intent,
         category: manifest.category,
         input_schema: manifest.input_schema,
         output_schema: manifest.output_schema,

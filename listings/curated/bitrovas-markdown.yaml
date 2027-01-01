@@ -14,7 +14,7 @@ payment_network: Lightning
 category: doc-parse
 capabilities:
   - doc-parse
-probe_body: "{}"
+probe_body: "{\"content_base64\":\"PGgxPkhlbGxvPC9oMT4=\",\"filename\":\"probe.html\"}"
 input_schema:
   type: object
   properties:

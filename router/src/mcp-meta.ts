@@ -5,7 +5,7 @@ import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js'
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import { formatChargedUsd } from './billing/pricing.js';
 import { formatSqliteUtc } from './db.js';
-import { resolveApiBases, toCapabilitySlug, type Candidate } from './quote.js';
+import { isWaveASettleableCandidate, resolveApiBases, toCapabilitySlug, type Candidate } from './quote.js';
 import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
@@ -385,6 +385,17 @@ function buildTelemetryFromRow(row: Record<string, unknown> | null): {
   };
 }
 
+function isWaveASettleableCatalogRow(row: Record<string, unknown>): boolean {
+  return isWaveASettleableCandidate({
+    resaleTier: normalizeSupplyTier(row.resale_tier),
+    protocol: asNullableString(row.protocol),
+    rails: normalizeRailsList(row),
+    paymentNetwork: asNullableString(row.payment_network),
+    paymentAsset: asNullableString(row.payment_asset),
+    mppIntent: asNullableString(row.mpp_intent)
+  });
+}
+
 function catalogRowToCandidate(
   row: Record<string, unknown>,
   db: Database,
@@ -402,8 +413,11 @@ function catalogRowToCandidate(
   const degradedRoutes = loadActiveDegradedRoutes(db, id, nowMs);
   const resaleTier = normalizeSupplyTier(row.resale_tier);
   const wrapperSlug = asNullableString(row.wrapper_slug);
+  const paymentNetwork = asNullableString(row.payment_network);
+  const paymentAsset = asNullableString(row.payment_asset);
+  const mppIntent = asNullableString(row.mpp_intent);
 
-  return {
+  const candidate: Candidate = {
     id,
     name: asNullableString(row.name) ?? url,
     url,
@@ -416,6 +430,9 @@ function catalogRowToCandidate(
     belowCatalogFloor: false,
     protocol: asNullableString(row.protocol) ?? undefined,
     rails,
+    ...(paymentNetwork !== null ? { paymentNetwork } : {}),
+    ...(paymentAsset !== null ? { paymentAsset } : {}),
+    ...(mppIntent !== null ? { mppIntent } : {}),
     deliveryRate: asNullableNumber(row.delivery_rate),
     deliveryVerified: isTruthyFlag(row.delivery_verified),
     capabilities: normalizeCapabilitiesList(row.capabilities),
@@ -424,6 +441,8 @@ function catalogRowToCandidate(
     ...(resaleTier ? { resaleTier } : {}),
     ...(wrapperSlug ? { wrapperSlug } : {})
   };
+  if (!isWaveASettleableCandidate(candidate)) return null;
+  return candidate;
 }
 
 function fallbackDescriptorFromRow(row: Record<string, unknown>, idx: number) {
@@ -1110,14 +1129,19 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           });
           if (!upstream.ok) {
             degraded = true;
-          } else if (upstream.rows.length > 0) {
-            const firstRow = upstream.rows[0];
-            telemetry = buildTelemetryFromRow(firstRow);
-            const rawFbs = Array.isArray(firstRow.fallbacks) ? firstRow.fallbacks.filter(isPlainObject) : [];
-            if (rawFbs.length > 0) {
-              fallbackChain = rawFbs.map((fb, idx) => fallbackDescriptorFromRow(fb, idx));
-            } else {
-              fallbackChain = upstream.rows.slice(1, 6).map((r, idx) => fallbackDescriptorFromRow(r, idx));
+          } else {
+            const settleableRows = upstream.rows.filter((r) => isWaveASettleableCatalogRow(r));
+            if (settleableRows.length > 0) {
+              const firstRow = settleableRows[0];
+              telemetry = buildTelemetryFromRow(firstRow);
+              const rawFbs = Array.isArray(firstRow.fallbacks)
+                ? firstRow.fallbacks.filter((fb): fb is Record<string, unknown> => isPlainObject(fb) && isWaveASettleableCatalogRow(fb))
+                : [];
+              if (rawFbs.length > 0) {
+                fallbackChain = rawFbs.map((fb, idx) => fallbackDescriptorFromRow(fb, idx));
+              } else {
+                fallbackChain = settleableRows.slice(1, 6).map((r, idx) => fallbackDescriptorFromRow(r, idx));
+              }
             }
           }
         } else {
@@ -1348,7 +1372,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           input_schema: candidate.inputSchema ?? null,
           quote,
           telemetry: buildTelemetryFromRow(fetched.row),
-          fallback_chain: fetched.fallbacks.map((fb, idx) => fallbackDescriptorFromRow(fb, idx)),
+          fallback_chain: fetched.fallbacks
+            .filter((fb) => isWaveASettleableCatalogRow(fb))
+            .map((fb, idx) => fallbackDescriptorFromRow(fb, idx)),
           degraded: false
         };
 
@@ -1385,6 +1411,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       } else {
         const eligibleRows = upstream.rows.filter((r) => {
           if (isExcludedCatalogRow(r) || r.health_status !== 'healthy') return false;
+          if (!isWaveASettleableCatalogRow(r)) return false;
           const caps = normalizeCapabilitiesList(r.capabilities);
           const tier = normalizeSupplyTier(r.supply_tier);
           return checkCandidateCaveats(auth, caps, tier).ok;
@@ -1392,7 +1419,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         if (eligibleRows.length > 0) {
           topRow = eligibleRows[0];
           inputSchema = parseBoundedInputSchema(topRow.input_schema);
-          const rawFbs = Array.isArray(topRow.fallbacks) ? topRow.fallbacks.filter(isPlainObject) : [];
+          const rawFbs = Array.isArray(topRow.fallbacks)
+            ? topRow.fallbacks.filter((fb): fb is Record<string, unknown> => isPlainObject(fb) && isWaveASettleableCatalogRow(fb))
+            : [];
           fallbackChain =
             rawFbs.length > 0
               ? rawFbs.map((fb, idx) => fallbackDescriptorFromRow(fb, idx))

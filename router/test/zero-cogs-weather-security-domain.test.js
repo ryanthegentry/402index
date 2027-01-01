@@ -451,9 +451,82 @@ describe('3. Cross-origin RDAP 302 redirects, header stripping, and SSRF lockdow
     assert.equal(seenCalls.length, 2);
     assert.equal(body.found, true);
     assert.equal(body.domain, 'example.com');
+    assert.equal(
+      body.source_url,
+      'https://rdap.verisign.com/com/v1/domain/example.com',
+      'rdap-domain source_url must reflect post-redirect canonical URL'
+    );
     assert.deepEqual(body.nameservers, ['a.iana-servers.net', 'b.iana-servers.net']);
     assert.equal(body.registrar?.name, 'RESERVED-Internet Assigned Numbers Authority');
     assert.equal(body.dnssec_signed, true);
+
+    // rdap-ip post-redirect canonical source_url + non-standard redirect path fallbacks for rdap-domain/rdap-ip
+    const ipRedirectFetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://rdap.org/ip/1.1.1.1') {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.arin.net/registry/ip/1.1.1.1' }
+        });
+      }
+      if (u === 'https://rdap.arin.net/registry/ip/1.1.1.1') {
+        return new Response(
+          JSON.stringify({ handle: 'NET-1-1-1-0-1', name: 'APNIC-LABS', ipVersion: 'v4' }),
+          { status: 200, headers: { 'content-type': 'application/rdap+json' } }
+        );
+      }
+      throw new Error(`unexpected URL ${u}`);
+    };
+    const ipRes = await quoteAndRedeem(route, registry, 'rdap-ip', { ip: '1.1.1.1' }, ipRedirectFetch);
+    assert.equal(ipRes.body.found, true);
+    assert.equal(
+      ipRes.body.source_url,
+      'https://rdap.arin.net/registry/ip/1.1.1.1',
+      'rdap-ip source_url must reflect post-redirect canonical URL'
+    );
+
+    const nonStandardDomain404 = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://rdap.org/')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.registry.example/lookup?q=missing.example' }
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const dom404 = await quoteAndRedeem(route, registry, 'rdap-domain', { domain: 'missing.example' }, nonStandardDomain404);
+    assert.equal(dom404.body.found, false);
+    assert.equal(dom404.body.domain, 'missing.example');
+
+    const nonStandardDomainNoLdh = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://rdap.org/')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.registry.example/lookup?q=minimal.example' }
+        });
+      }
+      return new Response(JSON.stringify({ handle: 'MIN-1' }), { status: 200 });
+    };
+    const domMin = await quoteAndRedeem(route, registry, 'rdap-domain', { domain: 'minimal.example' }, nonStandardDomainNoLdh);
+    assert.equal(domMin.body.found, true);
+    assert.equal(domMin.body.domain, 'minimal.example');
+    assert.equal(domMin.body.source_url, 'https://rdap.registry.example/lookup?q=minimal.example');
+
+    const nonStandardIp404 = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://rdap.org/')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.registry.example/lookup?q=93.184.216.34' }
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const ip404 = await quoteAndRedeem(route, registry, 'rdap-ip', { ip: '93.184.216.34' }, nonStandardIp404);
+    assert.equal(ip404.body.found, false);
+    assert.equal(ip404.body.ip, '93.184.216.34');
 
     // Direct safeFetch test verifying Authorization, Cookie, and Proxy-Authorization stripping across origins
     const directCalls = [];

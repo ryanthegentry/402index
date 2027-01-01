@@ -717,11 +717,11 @@ export function registerWeatherSecurityDomainWrappers(
         headers: { Accept: 'application/rdap+json, application/json' }
       };
     },
-    parseResponse(res, bodyText) {
+    parseResponse(res, bodyText, params) {
       if (res.status === 404) {
         return {
           found: false,
-          domain: extractPathSegmentAfter(res.url, '/domain/'),
+          domain: extractPathSegmentAfter(res.url, '/domain/') ?? params?.domain ?? null,
           status_code: 404
         };
       }
@@ -778,7 +778,7 @@ export function registerWeatherSecurityDomainWrappers(
             ? data.ldhName.toLowerCase()
             : typeof data.unicodeName === 'string'
               ? data.unicodeName
-              : extractPathSegmentAfter(res.url, '/domain/'),
+              : (extractPathSegmentAfter(res.url, '/domain/') ?? params?.domain ?? null),
         handle: typeof data.handle === 'string' ? data.handle : null,
         status: Array.isArray(data.status)
           ? data.status.filter((s): s is string => typeof s === 'string')
@@ -845,11 +845,11 @@ export function registerWeatherSecurityDomainWrappers(
         headers: { Accept: 'application/rdap+json, application/json' }
       };
     },
-    parseResponse(res, bodyText) {
+    parseResponse(res, bodyText, params) {
       if (res.status === 404) {
         return {
           found: false,
-          ip: extractPathSegmentAfter(res.url, '/ip/'),
+          ip: extractPathSegmentAfter(res.url, '/ip/') ?? params?.ip ?? null,
           status_code: 404
         };
       }

@@ -489,7 +489,7 @@ describe('OpenAPI runtime schema parity', () => {
     }
   })
 
-  it('GET /api/v1/services/:id returns exact 39-key OpenAPI parity, computed supply_tier/capabilities/related_protocols, and zero PII/internal columns (#587)', async () => {
+  it('GET /api/v1/services/:id returns exact 40-key OpenAPI parity, computed supply_tier/capabilities/related_protocols, and zero PII/internal columns (#587, #594)', async () => {
     const EXCLUDED_KEYS = [
       'contact_email',
       'approval_reason',
@@ -692,7 +692,7 @@ describe('OpenAPI runtime schema parity', () => {
       const serviceProps = spec.components.schemas.Service.properties
       const extraProps = detailSchema.allOf[1].properties
       const declaredDetailKeys = [...new Set([...Object.keys(serviceProps), ...Object.keys(extraProps)])].sort()
-      assert.equal(declaredDetailKeys.length, 39, `Expected 39 OpenAPI detail keys, got ${declaredDetailKeys.length}`)
+      assert.equal(declaredDetailKeys.length, 40, `Expected 40 OpenAPI detail keys, got ${declaredDetailKeys.length}`)
 
       const expectations = [
         ['detail-standard', 'verified'],
@@ -711,7 +711,7 @@ describe('OpenAPI runtime schema parity', () => {
         assert.deepEqual(
           sortedKeys(body),
           declaredDetailKeys,
-          `GET /api/v1/services/${id} runtime keys drifted from 39-key OpenAPI schema`
+          `GET /api/v1/services/${id} runtime keys drifted from 40-key OpenAPI schema`
         )
         assert.equal(body.supply_tier, expectedTier, `${id} supply_tier mismatch`)
         assert.ok(Array.isArray(body.capabilities), `${id} capabilities must be array`)

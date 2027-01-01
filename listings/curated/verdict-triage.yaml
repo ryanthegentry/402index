@@ -13,7 +13,7 @@ payment_network: Lightning
 category: ai-security
 capabilities:
   - ai-security
-probe_body: "{}"
+probe_body: "{\"message\":\"Hello, checking service availability.\"}"
 input_schema:
   type: object
   properties:

@@ -13,7 +13,7 @@ payment_network: Lightning
 category: media-gen
 capabilities:
   - media-gen
-probe_body: "{}"
+probe_body: "{\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=\"}"
 input_schema:
   type: object
   properties:

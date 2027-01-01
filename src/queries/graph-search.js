@@ -70,6 +70,7 @@ function getHydrationColumns(database) {
   const extra = []
   if (cols.has('supply_tier')) extra.push('supply_tier')
   if (cols.has('resale_tier')) extra.push('resale_tier')
+  if (cols.has('mpp_intent')) extra.push('mpp_intent')
   if (cols.has('wrapper_slug')) extra.push('wrapper_slug')
   if (cols.has('status')) extra.push('status')
   if (cols.has('input_schema')) extra.push('input_schema')
@@ -621,6 +622,7 @@ function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities,
     price_sats: row.price_sats ?? null,
     payment_asset: row.payment_asset ?? null,
     payment_network: row.payment_network ?? null,
+    mpp_intent: row.mpp_intent ?? null,
     latency_p50_ms: row.latency_p50_ms ?? null,
     reliability_score: row.reliability_score ?? null,
     featured: row.featured === 1,
@@ -657,6 +659,7 @@ function formatFallbackCandidate(row, { authorityScore, outcomes, capabilities, 
     price_sats: row.price_sats ?? null,
     payment_asset: row.payment_asset ?? null,
     payment_network: row.payment_network ?? null,
+    mpp_intent: row.mpp_intent ?? null,
     latency_p50_ms: row.latency_p50_ms ?? null,
     reliability_score: row.reliability_score ?? null,
     lnget_compatible: row.lnget_compatible == null ? null : row.lnget_compatible === 1,

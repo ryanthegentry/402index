@@ -1,7 +1,7 @@
 import type { Route, RouteQuote, UpstreamRequest } from './index.js';
 import { buildRedeemQuoteHeaders, mergePaymentRedeemHeaders } from './index.js';
 import { fetchWithSafeRedirects, probeDirect402 } from './safe-direct-fetch.js';
-import type { Candidate } from '../quote.js';
+import { isWaveASettleableCandidate, type Candidate } from '../quote.js';
 import { parseMppChallenges } from '../challenge.js';
 import type { ResolveDnsFn } from '../vendors/safe-fetch.js';
 
@@ -12,6 +12,9 @@ export interface DirectMppRouteOptions {
 function supportsMppOrDual(candidate: Candidate): boolean {
   const tier = candidate.resaleTier?.toLowerCase();
   if (tier === 'zero_cogs_public' || tier === 'commercial_wholesale') {
+    return false;
+  }
+  if (!isWaveASettleableCandidate(candidate)) {
     return false;
   }
   if (Array.isArray(candidate.rails) && candidate.rails.length > 0) {
