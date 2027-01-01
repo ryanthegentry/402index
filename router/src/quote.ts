@@ -1,6 +1,7 @@
 import type { Database } from 'better-sqlite3';
 import { assertSafeUpstreamUrl } from './request-builder.js';
 import { cancelBodyQuietly, fetchWithSafeRedirects } from './routes/safe-direct-fetch.js';
+import { normalizePrivacyTier, type PrivacyTier } from './vendors/registry.js';
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { formatSqliteUtc } from './db.js';
 
@@ -61,6 +62,7 @@ export interface Candidate {
   capabilities?: string[];
   supplyTier?: string | null;
   resaleTier?: string | null;
+  privacyTier?: PrivacyTier | null;
   wrapperSlug?: string | null;
   inputSchema?: Record<string, unknown> | null;
   fallbacks?: Candidate[];
@@ -79,6 +81,7 @@ interface LiveServiceRow {
   capabilities?: string | null;
   supply_tier?: string | null;
   resale_tier?: string | null;
+  privacy_tier?: string | null;
   wrapper_slug?: string | null;
   input_schema?: unknown;
 }
@@ -92,6 +95,7 @@ interface V2CandidateRow {
   capabilities?: unknown;
   supply_tier?: string | null;
   resale_tier?: string | null;
+  privacy_tier?: string | null;
   wrapper_slug?: string | null;
   input_schema?: unknown;
   health_status?: string;
@@ -533,6 +537,7 @@ function buildV2Candidate(
     deliveryVerified,
     capabilities: normalizeCandidateCapabilities(row.capabilities),
     supplyTier: normalizeSupplyTier(row.supply_tier),
+    privacyTier: normalizePrivacyTier(row.privacy_tier),
     inputSchema: parseCandidateInputSchema(row.input_schema),
     ...(resaleTier ? { resaleTier } : {}),
     ...(wrapperSlug ? { wrapperSlug } : {})
@@ -750,6 +755,7 @@ async function fetchCandidatesLegacy(
       belowCatalogFloor: priceSats < opts.minSats,
       capabilities: normalizeCandidateCapabilities(row.capabilities),
       supplyTier: normalizeSupplyTier(row.supply_tier),
+      privacyTier: normalizePrivacyTier(row.privacy_tier),
       inputSchema: parseCandidateInputSchema(row.input_schema),
       ...(normalizeSupplyTier(row.resale_tier) ? { resaleTier: normalizeSupplyTier(row.resale_tier) } : {}),
       ...(typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0

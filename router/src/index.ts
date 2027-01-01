@@ -242,9 +242,9 @@ export function createRouterApp(
 
   const vendorRegistry =
     overrides.vendorRegistry ??
-    createDefaultZeroCogsRegistry({
-      openMeteoCommercialApiKey: config.openMeteoCommercialApiKey
-    });
+    createDefaultZeroCogsRegistry(
+      config.zeroCogsKeys ?? { openMeteoCommercialApiKey: config.openMeteoCommercialApiKey }
+    );
 
   const stripePlans = createStripePlansService(routerDb, {
     config,
@@ -274,6 +274,7 @@ export function createRouterApp(
       vendorRegistry,
       vendorKeys: config.vendorKeys,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
+      zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs
@@ -291,6 +292,7 @@ export function createRouterApp(
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
+      zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       nowMs: overrides.nowMs

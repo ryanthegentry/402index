@@ -63,6 +63,17 @@ const SECRET_ENV_KEYS = [
   'PRIVY_APP_SECRET',
   'PRIVY_AUTHORIZATION_KEY',
   'OPEN_METEO_COMMERCIAL_API_KEY',
+  'DATA_GOV_API_KEY',
+  'USPTO_API_KEY',
+  'EPO_CONSUMER_KEY',
+  'EPO_CONSUMER_SECRET',
+  'SAM_GOV_API_KEY',
+  'UK_COMPANIES_HOUSE_KEY',
+  'NVD_API_KEY',
+  'BLS_API_KEY',
+  'EIA_API_KEY',
+  'WTO_API_KEY',
+  'GITHUB_ADVISORY_TOKEN',
   'TRIAL_DEDUP_PEPPER'
 ] as const;
 
@@ -383,6 +394,41 @@ function addPrivyRedactionTokens(
   }
 }
 
+function addZeroCogsBasicAuthRedactionTokens(
+  source: Record<string, string | undefined>,
+  secretValues: Set<string>
+): void {
+  const rawUk = source.UK_COMPANIES_HOUSE_KEY;
+  if (typeof rawUk === 'string' && rawUk.trim().length > 0) {
+    const ukKey = rawUk.trim();
+    addSecretToken(secretValues, Buffer.from(`${ukKey}:`, 'utf8').toString('base64'), 4);
+    if (rawUk !== ukKey) {
+      addSecretToken(secretValues, Buffer.from(`${rawUk}:`, 'utf8').toString('base64'), 4);
+    }
+  }
+
+  const rawEpoKey = source.EPO_CONSUMER_KEY;
+  const rawEpoSecret = source.EPO_CONSUMER_SECRET;
+  if (typeof rawEpoKey === 'string' && typeof rawEpoSecret === 'string') {
+    const epoKey = rawEpoKey.trim();
+    const epoSecret = rawEpoSecret.trim();
+    if (epoKey.length > 0 && epoSecret.length > 0) {
+      addSecretToken(
+        secretValues,
+        Buffer.from(`${epoKey}:${epoSecret}`, 'utf8').toString('base64'),
+        4
+      );
+      if (rawEpoKey !== epoKey || rawEpoSecret !== epoSecret) {
+        addSecretToken(
+          secretValues,
+          Buffer.from(`${rawEpoKey}:${rawEpoSecret}`, 'utf8').toString('base64'),
+          4
+        );
+      }
+    }
+  }
+}
+
 export function sanitizeBackupText(
   input: unknown,
   env: Record<string, string | undefined> = {},
@@ -408,6 +454,7 @@ export function sanitizeBackupText(
   addRedisUrlRedactionTokens(source.REDIS_URL, secretValues);
   addPemRedactionTokens(source.ROUTER_RECEIPT_SIGNING_KEY, secretValues);
   addPrivyRedactionTokens(source, secretValues);
+  addZeroCogsBasicAuthRedactionTokens(source, secretValues);
 
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length);
   for (const secret of sortedSecrets) {
@@ -422,7 +469,7 @@ export function sanitizeBackupText(
   // Redact Authorization headers, API-key headers, Privy authorization signatures, and AWS4-HMAC-SHA256 signatures
   text = text.replace(/(authorization\s*[:=]\s*)([^\r\n;]+)/gi, '$1[REDACTED]');
   text = text.replace(
-    /(["']?(?:x-api-key|api-?key|x-auth-token|x-access-token|x-vendor-key|x-secret-key)["']?\s*[:=]\s*["']?)([^\r\n;,}"']+)/gi,
+    /(["']?(?:x-api-key|api[-_]?key|ocp-apim-subscription-key|registrationkey|x-auth-token|x-access-token|x-vendor-key|x-secret-key)["']?\s*[:=]\s*["']?)([^\r\n;,}&"']+)/gi,
     '$1[REDACTED]'
   );
   text = text.replace(
@@ -483,7 +530,19 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     PRIVY_APP_ID: config.privy.appId,
     PRIVY_APP_SECRET: config.privy.appSecret,
     PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey,
-    OPEN_METEO_COMMERCIAL_API_KEY: config.openMeteoCommercialApiKey,
+    OPEN_METEO_COMMERCIAL_API_KEY:
+      config.zeroCogsKeys?.openMeteoCommercialApiKey || config.openMeteoCommercialApiKey,
+    DATA_GOV_API_KEY: config.zeroCogsKeys?.dataGovApiKey ?? '',
+    USPTO_API_KEY: config.zeroCogsKeys?.usptoApiKey ?? '',
+    EPO_CONSUMER_KEY: config.zeroCogsKeys?.epoConsumerKey ?? '',
+    EPO_CONSUMER_SECRET: config.zeroCogsKeys?.epoConsumerSecret ?? '',
+    SAM_GOV_API_KEY: config.zeroCogsKeys?.samGovApiKey ?? '',
+    UK_COMPANIES_HOUSE_KEY: config.zeroCogsKeys?.ukCompaniesHouseKey ?? '',
+    NVD_API_KEY: config.zeroCogsKeys?.nvdApiKey ?? '',
+    BLS_API_KEY: config.zeroCogsKeys?.blsApiKey ?? '',
+    EIA_API_KEY: config.zeroCogsKeys?.eiaApiKey ?? '',
+    WTO_API_KEY: config.zeroCogsKeys?.wtoApiKey ?? '',
+    GITHUB_ADVISORY_TOKEN: config.zeroCogsKeys?.githubAdvisoryToken ?? '',
     TRIAL_DEDUP_PEPPER: config.trialDedupPepper,
     ...vendorKeyEntries
   };

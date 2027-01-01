@@ -58,6 +58,22 @@ export interface PrivyConfig {
   timeoutMs: number;
 }
 
+export interface RouterZeroCogsKeys {
+  openMeteoCommercialApiKey: string;
+  dataGovApiKey: string;
+  usptoApiKey: string;
+  epoConsumerKey: string;
+  epoConsumerSecret: string;
+  samGovApiKey: string;
+  ukCompaniesHouseKey: string;
+  nvdApiKey: string;
+  blsApiKey: string;
+  eiaApiKey: string;
+  wtoApiKey: string;
+  githubAdvisoryToken: string;
+  unpaywallEmail: string;
+}
+
 export interface RouterConfig {
   port: number;
   dataDir: string;
@@ -109,6 +125,8 @@ export interface RouterConfig {
   redisUrl: string;
   // Optional commercial Open-Meteo API key (omits Open-Meteo wrappers when empty)
   openMeteoCommercialApiKey: string;
+  // Optional Wave 1C/3B $0-COGS API keys & contact email (all default to ''; never required at boot)
+  zeroCogsKeys: RouterZeroCogsKeys;
   // Per-job absorbed USD COGS loss ceiling across failover hops (default 1.0, range 0..2000)
   maxFailoverLossUsd: number;
   // Rolling-24h per-principal refund-abuse count cap (default 10)
@@ -490,6 +508,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     86_400_000
   );
   const openMeteoCommercialApiKey = (env.OPEN_METEO_COMMERCIAL_API_KEY ?? '').trim();
+  const zeroCogsKeys: RouterZeroCogsKeys = {
+    openMeteoCommercialApiKey,
+    dataGovApiKey: (env.DATA_GOV_API_KEY ?? '').trim(),
+    usptoApiKey: (env.USPTO_API_KEY ?? '').trim(),
+    epoConsumerKey: (env.EPO_CONSUMER_KEY ?? '').trim(),
+    epoConsumerSecret: (env.EPO_CONSUMER_SECRET ?? '').trim(),
+    samGovApiKey: (env.SAM_GOV_API_KEY ?? '').trim(),
+    ukCompaniesHouseKey: (env.UK_COMPANIES_HOUSE_KEY ?? '').trim(),
+    nvdApiKey: (env.NVD_API_KEY ?? '').trim(),
+    blsApiKey: (env.BLS_API_KEY ?? '').trim(),
+    eiaApiKey: (env.EIA_API_KEY ?? '').trim(),
+    wtoApiKey: (env.WTO_API_KEY ?? '').trim(),
+    githubAdvisoryToken: (env.GITHUB_ADVISORY_TOKEN ?? '').trim(),
+    unpaywallEmail: (env.UNPAYWALL_EMAIL ?? '').trim()
+  };
   const maxFailoverLossUsd = parseNonNegativeUsdRange(
     env.ROUTER_MAX_FAILOVER_LOSS_USD,
     'ROUTER_MAX_FAILOVER_LOSS_USD',
@@ -551,6 +584,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     indexApiBase: parseIndexApiBase(env.ROUTER_INDEX_API_BASE),
     redisUrl: parseRedisUrl(env.REDIS_URL),
     openMeteoCommercialApiKey,
+    zeroCogsKeys,
     maxFailoverLossUsd,
     maxDailyRefundCount: parseStrictPositiveInt(
       env.ROUTER_MAX_DAILY_REFUND_COUNT,

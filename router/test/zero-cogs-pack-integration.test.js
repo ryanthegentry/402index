@@ -32,6 +32,7 @@ const ALLOWED_CATALOG_KEYS = [
   'input_schema',
   'name',
   'price_usd',
+  'privacy_tier',
   'provider',
   'resale_tier',
   'slug'
@@ -71,8 +72,8 @@ function rawHttpGet(port, path, headers = {}) {
 // 1. Unified Zero-COGS Pack Integrity & Zero-Network Boot
 // =========================================================================
 
-describe('1. Unified zero-cogs pack integrity (44 default / 47 with Open-Meteo commercial key across Waves 1A-1D)', () => {
-  test('createDefaultZeroCogsRegistry registers 44 default wrappers (11+15+8+10) and 47 with Open-Meteo key with zero network calls', (t) => {
+describe('1. Unified zero-cogs pack integrity (76 default / 79 with Open-Meteo commercial key across Waves 1A-1D + 3B)', () => {
+  test('createDefaultZeroCogsRegistry registers 76 default wrappers (44 Wave 1 + 32 Wave 3B) and 79 with Open-Meteo key with zero network calls', (t) => {
     const origFetch = globalThis.fetch;
     globalThis.fetch = async () => {
       throw new Error('Zero network I/O permitted during createDefaultZeroCogsRegistry or serialization');
@@ -88,7 +89,7 @@ describe('1. Unified zero-cogs pack integrity (44 default / 47 with Open-Meteo c
 
     const registry = createDefaultZeroCogsRegistry();
     const list = registry.list();
-    assert.equal(list.length, 44);
+    assert.equal(list.length, 76);
 
     // Verify per-wave counts add up cleanly (11 + 15 + 8 + 10 = 44 default; +3 Open-Meteo = 47 with commercial key)
     const w1a = createVendorRegistry();
@@ -123,12 +124,12 @@ describe('1. Unified zero-cogs pack integrity (44 default / 47 with Open-Meteo c
 
     const catalog = serializeZeroCogsCatalog(registry);
     assert.equal(catalog.ok, true);
-    assert.equal(catalog.count, 44);
-    assert.equal(catalog.wrappers.length, 44);
+    assert.equal(catalog.count, 76);
+    assert.equal(catalog.wrappers.length, 76);
     assert.deepEqual(catalog.capabilities, [...catalog.capabilities].sort());
   });
 
-  test('serializeZeroCogsCatalog strictly allowlists 8 public fields and falls back on custom registries', () => {
+  test('serializeZeroCogsCatalog strictly allowlists 9 public fields and falls back on custom registries', () => {
     const custom = createVendorRegistry();
     custom.register({
       slug: 'custom-minimal',
@@ -153,6 +154,7 @@ describe('1. Unified zero-cogs pack integrity (44 default / 47 with Open-Meteo c
     assert.equal(item.provider, 'api.example.org');
     assert.equal(item.description, '');
     assert.equal(item.price_usd, 0.02);
+    assert.equal(item.privacy_tier, null);
     assert.equal(item.resale_tier, 'zero_cogs_public');
   });
 
@@ -219,8 +221,8 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     assert.equal(rAll.headers['x-content-type-options'], 'nosniff');
     assert.equal(rAll.headers['cache-control'], 'no-store');
     assert.equal(rAll.json.ok, true);
-    assert.equal(rAll.json.count, 44);
-    assert.equal(rAll.json.wrappers.length, 44);
+    assert.equal(rAll.json.count, 76);
+    assert.equal(rAll.json.wrappers.length, 76);
     assert.deepEqual(rAll.json.capabilities, [...rAll.json.capabilities].sort());
     for (const w of rAll.json.wrappers) {
       assert.deepEqual(Object.keys(w).sort(), ALLOWED_CATALOG_KEYS);
@@ -233,7 +235,7 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
     assert.equal(rFact.status, 200);
     assert.equal(rFact.headers['x-content-type-options'], 'nosniff');
-    assert.equal(rFact.json.count, 6);
+    assert.equal(rFact.json.count, 13);
     assert.deepEqual(rFact.json.capabilities, ['fact-verification']);
     assert.ok(rFact.json.wrappers.every((w) => w.capability === 'fact-verification'));
 
@@ -304,7 +306,7 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
     assert.equal(allowed.status, 200);
     assert.equal(allowed.headers['cache-control'], 'no-store');
-    assert.equal(allowed.json.count, 44);
+    assert.equal(allowed.json.count, 76);
   });
 
   test('createRouterApp() with ROUTER_ROUTE_ORDER=saas-reseller auto-wires default 47-wrapper registry end-to-end', async (t) => {
