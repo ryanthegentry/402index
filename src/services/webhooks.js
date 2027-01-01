@@ -1,5 +1,6 @@
 import crypto from 'crypto'
 import { constantTimeEqual } from '../util/constant-time.js'
+import { sanitizePublicService } from '../queries/service-params.js'
 
 const VALID_EVENTS = new Set(['service.new', 'service.health_changed', 'service.down'])
 const VALID_PROTOCOLS = new Set(['L402', 'x402', 'MPP'])
@@ -107,7 +108,7 @@ export function getWebhook(db, id, secret) {
 export function buildWebhookPayload(event, service) {
   return {
     event,
-    service,
+    service: sanitizePublicService(service, { extraFields: ['status', 'old_status'] }),
     timestamp: new Date().toISOString(),
   }
 }
@@ -129,7 +130,7 @@ export async function deliverWebhooks(db, event, service) {
       const subscribedEvents = wh.events.split(',').map(e => e.trim())
       if (!subscribedEvents.includes(event)) return false
       // Check protocol filter
-      if (wh.protocol_filter && service.protocol !== wh.protocol_filter) return false
+      if (wh.protocol_filter && service?.protocol !== wh.protocol_filter) return false
       return true
     })
 
@@ -145,18 +146,23 @@ export async function deliverWebhooks(db, event, service) {
         const controller = new AbortController()
         const timeout = setTimeout(() => controller.abort(), 5000)
 
-        const res = await fetch(wh.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-402Index-Signature': `sha256=${hmac}`,
-            'X-402Index-Event': event,
-          },
-          body,
-          signal: controller.signal,
-        })
+        let res
+        try {
+          res = await fetch(wh.url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-402Index-Signature': `sha256=${hmac}`,
+              'X-402Index-Event': event,
+            },
+            body,
+            signal: controller.signal,
+          })
+        } finally {
+          clearTimeout(timeout)
+        }
 
-        clearTimeout(timeout)
+        res?.body?.cancel?.()?.catch?.(() => {})
 
         if (res.ok) {
           db.prepare(
