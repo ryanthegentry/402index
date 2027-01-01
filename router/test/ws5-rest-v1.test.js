@@ -921,7 +921,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     const d1Body = await d1.json();
     assert.equal(d1Body.ok, true);
     assert.equal(d1Body.degraded, false);
-    assert.equal(d1Body.canonical_routes.length, 5);
+    assert.equal(d1Body.canonical_routes.length, 6);
     assert.ok(d1Body.services.some((s) => s.id === 'svc-up-1'));
     assert.ok(d1Body.services.some((s) => s.id === 'mempool-fees'));
 

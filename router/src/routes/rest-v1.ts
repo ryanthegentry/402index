@@ -8,22 +8,25 @@ import { StripeBillingError, type StripePlansService } from '../billing/stripe-p
 import { AccountsError, type AccountsService } from '../accounts.js';
 import type { ReceiptStore } from '../receipts.js';
 import { canonicalJson } from '../receipts.js';
-import { resolveToken, type AuthPrincipal } from '../auth.js';
+import { authContext, resolveToken, type AuthPrincipal } from '../auth.js';
 import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
 import { microsToUsd } from '../spend-caps.js';
 import { resolveApiBases, toCapabilitySlug } from '../quote.js';
 import {
+  isPrivacyTierAllowed,
   normalizePrivacyTier,
   type PrivacyTier,
   type VendorRegistry
 } from '../vendors/registry.js';
 import { serializeZeroCogsCatalog } from '../vendors/zero-cogs/index.js';
+import { serializeWholesaleCatalog } from '../vendors/paid-green/index.js';
 import { createSaasResellerRoute } from './saas-reseller.js';
 import type { Route } from './index.js';
 import {
   attributionContext,
   checkCandidateCaveats,
   executeDirectLedgerCall,
+  isZeroPiiAccount,
   quoteDirectCandidates,
   type AttributionInfo,
   type InvokeDeps
@@ -457,6 +460,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     createSaasResellerRoute({
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
+      privacyTenantSalt: config.privacyTenantSalt,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: invokeDeps.fetchImpl,
@@ -968,6 +972,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       canonicalSlug = 'web-search';
     } else if (lowerCap === 'web-scrape' && paramsVal && typeof paramsVal.url === 'string') {
       canonicalSlug = 'web-scrape';
+    } else if (lowerCap === 'doc-parse' && paramsVal && typeof paramsVal.document_url === 'string') {
+      canonicalSlug = 'doc-parse';
     }
 
     let canonicalPlan: CanonicalRoutePlan | null = null;
@@ -1040,55 +1046,58 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     try {
-      const execResult = await attributionContext.run(ctx.attribution, async () => {
-        if (canonicalPlan && canonicalBody) {
-          return executeDirectLedgerCall(invokeDeps, {
-            capability: canonicalPlan.capability,
-            params: canonicalBody,
-            maxPriceUsd: canonicalPlan.maxPriceUsd,
-            auth: ctx.auth,
-            candidatesOverride: canonicalPlan.candidatesOverride,
-            resolveCandidateRequest: canonicalPlan.resolveCandidateRequest,
-            reserveFloorMicros: canonicalPlan.reserveFloorMicros,
-            extraRoutes,
-            attribution: ctx.attribution
-          });
-        }
-        // Direct wrapper slug lookup on in-process $0-COGS registry, else live discovery
-        const directSpec = vendorRegistry.get(capability);
-        const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
-
-        const res1 = await executeDirectLedgerCall(invokeDeps, {
-          capability,
-          ...(inputVal !== undefined ? { input: inputVal } : {}),
-          ...(paramsVal !== undefined ? { params: paramsVal } : {}),
-          maxPriceUsd,
-          auth: ctx.auth,
-          candidatesOverride,
-          extraRoutes,
-          attribution: ctx.attribution
-        });
-        if (
-          !res1.ok &&
-          res1.code === 'NO_CANDIDATES' &&
-          !candidatesOverride
-        ) {
-          const localSpecs = vendorRegistry.findByCapability(capability);
-          if (localSpecs.length > 0) {
+      const execResult = await authContext.run(ctx.auth, () =>
+        attributionContext.run(ctx.attribution, async () => {
+          if (canonicalPlan && canonicalBody) {
             return executeDirectLedgerCall(invokeDeps, {
-              capability,
-              ...(inputVal !== undefined ? { input: inputVal } : {}),
-              ...(paramsVal !== undefined ? { params: paramsVal } : {}),
-              maxPriceUsd,
+              capability: canonicalPlan.capability,
+              params: canonicalBody,
+              maxPriceUsd: canonicalPlan.maxPriceUsd,
               auth: ctx.auth,
-              candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
+              candidatesOverride: canonicalPlan.candidatesOverride,
+              resolveCandidateRequest: canonicalPlan.resolveCandidateRequest,
+              reserveFloorMicros: canonicalPlan.reserveFloorMicros,
+              maxFailoverHops: canonicalPlan.maxFailoverHops,
               extraRoutes,
               attribution: ctx.attribution
             });
           }
-        }
-        return res1;
-      });
+          // Direct wrapper slug lookup on in-process registry, else live discovery
+          const directSpec = vendorRegistry.get(capability);
+          const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+
+          const res1 = await executeDirectLedgerCall(invokeDeps, {
+            capability,
+            ...(inputVal !== undefined ? { input: inputVal } : {}),
+            ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+            maxPriceUsd,
+            auth: ctx.auth,
+            candidatesOverride,
+            extraRoutes,
+            attribution: ctx.attribution
+          });
+          if (
+            !res1.ok &&
+            res1.code === 'NO_CANDIDATES' &&
+            !candidatesOverride
+          ) {
+            const localSpecs = vendorRegistry.findByCapability(capability);
+            if (localSpecs.length > 0) {
+              return executeDirectLedgerCall(invokeDeps, {
+                capability,
+                ...(inputVal !== undefined ? { input: inputVal } : {}),
+                ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+                maxPriceUsd,
+                auth: ctx.auth,
+                candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
+                extraRoutes,
+                attribution: ctx.attribution
+              });
+            }
+          }
+          return res1;
+        })
+      );
 
       recordAppAttribution(db, {
         accountId: ctx.accountId,
@@ -1243,18 +1252,21 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     try {
-      const execResult = await attributionContext.run(ctx.attribution, () =>
-        executeDirectLedgerCall(invokeDeps, {
-          capability: plan.capability,
-          params: isPlainObject(req.body) ? req.body : {},
-          maxPriceUsd: plan.maxPriceUsd,
-          auth: ctx.auth,
-          candidatesOverride: plan.candidatesOverride,
-          resolveCandidateRequest: plan.resolveCandidateRequest,
-          extraRoutes,
-          reserveFloorMicros: plan.reserveFloorMicros,
-          attribution: ctx.attribution
-        })
+      const execResult = await authContext.run(ctx.auth, () =>
+        attributionContext.run(ctx.attribution, () =>
+          executeDirectLedgerCall(invokeDeps, {
+            capability: plan.capability,
+            params: isPlainObject(req.body) ? req.body : {},
+            maxPriceUsd: plan.maxPriceUsd,
+            auth: ctx.auth,
+            candidatesOverride: plan.candidatesOverride,
+            resolveCandidateRequest: plan.resolveCandidateRequest,
+            extraRoutes,
+            reserveFloorMicros: plan.reserveFloorMicros,
+            maxFailoverHops: plan.maxFailoverHops,
+            attribution: ctx.attribution
+          })
+        )
       );
 
       recordAppAttribution(db, {
@@ -1424,7 +1436,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
     const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
 
-    // 2. Local $0-COGS catalog (scored and kept separate from directory results for non-starving blend)
+    // 2. Local $0-COGS + active commercial wholesale catalog (scored and kept separate from directory results)
     type RestDiscoverService = {
       id: string;
       name: string;
@@ -1436,17 +1448,26 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       resale_tier: string | null;
       privacy_tier: PrivacyTier | null;
       price_usd: number | null;
-      source: 'zero-cogs' | 'directory';
+      source: 'zero-cogs' | 'wholesale' | 'directory';
     };
 
+    const zeroPii = isZeroPiiAccount(db, ctx.accountId);
     const localCatalog = serializeZeroCogsCatalog(vendorRegistry);
+    const wholesaleCatalog = serializeWholesaleCatalog(vendorRegistry, config.vendorKeys, {
+      spreadBps: config.spreadBps
+    });
+    const combinedLocal = [
+      ...localCatalog.wrappers.map((w) => ({ w, source: 'zero-cogs' as const })),
+      ...wholesaleCatalog.wrappers.map((w) => ({ w, source: 'wholesale' as const }))
+    ];
     const scoredLocalServices: { item: RestDiscoverService; score: number; idx: number }[] = [];
     const localIds = new Set<string>();
 
-    for (let idx = 0; idx < localCatalog.wrappers.length; idx++) {
-      const w = localCatalog.wrappers[idx];
+    for (let idx = 0; idx < combinedLocal.length; idx++) {
+      const { w, source } = combinedLocal[idx];
       const caps = [w.capability];
       if (!checkCandidateCaveats(ctx.auth, caps, 'tier1_curated').ok) continue;
+      if (!isPrivacyTierAllowed(zeroPii, w.privacy_tier)) continue;
       if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
       if (protocolFilter && protocolFilter !== 'reseller') continue;
       if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
@@ -1470,7 +1491,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           resale_tier: w.resale_tier,
           privacy_tier: w.privacy_tier,
           price_usd: w.price_usd,
-          source: 'zero-cogs'
+          source
         },
         score,
         idx
@@ -1505,7 +1526,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
               ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
               : [];
             const supplyTier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
+            const privacyTier = normalizePrivacyTier(row.privacy_tier);
             if (!checkCandidateCaveats(ctx.auth, caps, supplyTier).ok) continue;
+            if (!isPrivacyTierAllowed(zeroPii, privacyTier)) continue;
             if (capabilityFilter && !caps.includes(capabilityFilter)) continue;
             const proto = typeof row.protocol === 'string' ? row.protocol : 'unknown';
             const rails = Array.isArray(row.rails)
@@ -1631,6 +1654,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         canonicalSlug = 'web-search';
       } else if (lowerCap === 'web-scrape' && paramsVal && typeof paramsVal.url === 'string') {
         canonicalSlug = 'web-scrape';
+      } else if (lowerCap === 'doc-parse' && paramsVal && typeof paramsVal.document_url === 'string') {
+        canonicalSlug = 'doc-parse';
       }
 
       let quoteRes;
@@ -1668,41 +1693,46 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           });
           return;
         }
-        quoteRes = await quoteDirectCandidates(invokeDeps, {
-          capability: plan.capability,
-          params: canonicalBody,
-          maxPriceUsd: plan.maxPriceUsd,
-          auth: ctx.auth,
-          candidatesOverride: plan.candidatesOverride,
-          resolveCandidateRequest: plan.resolveCandidateRequest,
-          extraRoutes
-        });
+        quoteRes = await authContext.run(ctx.auth, () =>
+          quoteDirectCandidates(invokeDeps, {
+            capability: plan.capability,
+            params: canonicalBody,
+            maxPriceUsd: plan.maxPriceUsd,
+            auth: ctx.auth,
+            candidatesOverride: plan.candidatesOverride,
+            resolveCandidateRequest: plan.resolveCandidateRequest,
+            extraRoutes
+          })
+        );
       } else {
         const directSpec = vendorRegistry.get(capability);
         const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
-        quoteRes = await quoteDirectCandidates(invokeDeps, {
-          capability,
-          ...(inputVal !== undefined ? { input: inputVal } : {}),
-          ...(paramsVal !== undefined ? { params: paramsVal } : {}),
-          maxPriceUsd,
-          auth: ctx.auth,
-          candidatesOverride,
-          extraRoutes
-        });
-        if (!quoteRes.ok && quoteRes.code === 'NO_CANDIDATES' && !candidatesOverride) {
-          const localSpecs = vendorRegistry.findByCapability(capability);
-          if (localSpecs.length > 0) {
-            quoteRes = await quoteDirectCandidates(invokeDeps, {
-              capability,
-              ...(inputVal !== undefined ? { input: inputVal } : {}),
-              ...(paramsVal !== undefined ? { params: paramsVal } : {}),
-              maxPriceUsd,
-              auth: ctx.auth,
-              candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
-              extraRoutes
-            });
+        quoteRes = await authContext.run(ctx.auth, async () => {
+          const q1 = await quoteDirectCandidates(invokeDeps, {
+            capability,
+            ...(inputVal !== undefined ? { input: inputVal } : {}),
+            ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+            maxPriceUsd,
+            auth: ctx.auth,
+            candidatesOverride,
+            extraRoutes
+          });
+          if (!q1.ok && q1.code === 'NO_CANDIDATES' && !candidatesOverride) {
+            const localSpecs = vendorRegistry.findByCapability(capability);
+            if (localSpecs.length > 0) {
+              return quoteDirectCandidates(invokeDeps, {
+                capability,
+                ...(inputVal !== undefined ? { input: inputVal } : {}),
+                ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+                maxPriceUsd,
+                auth: ctx.auth,
+                candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
+                extraRoutes
+              });
+            }
           }
-        }
+          return q1;
+        });
       }
 
       recordAppAttribution(db, {

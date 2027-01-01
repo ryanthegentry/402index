@@ -49,6 +49,7 @@ export interface SafeFetchOptions {
   maxBytes?: number;
   maxRedirects?: number;
   allowCrossOriginRedirects?: boolean;
+  allowPrivateBaseUrl?: boolean;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   signal?: AbortSignal;
@@ -196,6 +197,148 @@ export function isPrivateIp(ip: string | null | undefined): boolean {
   return false;
 }
 
+const METADATA_HOSTNAMES = new Set(['metadata.google.internal', 'metadata.goog']);
+
+/**
+ * Narrow IP classifier for per-wrapper internal-origin opt-in (`allowPrivateBaseUrl: true`).
+ * Allows private RFC1918 / ULA / CGNAT / loopback mesh addresses while strictly blocking
+ * link-local/cloud-metadata, unspecified, multicast, reserved, and malformed IPs.
+ */
+export function isLinkLocalOrMetadataIp(ip: string | null | undefined): boolean {
+  if (!ip || typeof ip !== 'string') return true;
+  const trimmed = ip.trim().replace(/^\[|\]$/g, '');
+  if (!trimmed) return true;
+
+  if (isIPv6(trimmed) || trimmed.includes(':')) {
+    const segs = parseIpv6Segments(trimmed);
+    if (!segs) return true;
+    const [s0, s1, s2, s3, s4, s5, s6, s7] = segs;
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96) -> delegate to IPv4 check
+    if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+      const v4 = `${(s6 >> 8) & 0xff}.${s6 & 0xff}.${(s7 >> 8) & 0xff}.${s7 & 0xff}`;
+      return isLinkLocalOrMetadataIp(v4);
+    }
+
+    // Unspecified (::)
+    if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && s7 === 0) {
+      return true;
+    }
+
+    // Link-local fe80::/10
+    if ((s0 & 0xffc0) === 0xfe80) return true;
+
+    // Multicast ff00::/8
+    if ((s0 & 0xff00) === 0xff00) return true;
+
+    return false;
+  }
+
+  const parts = trimmed.split('.');
+  if (parts.length !== 4) return true;
+  const octets: number[] = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return true;
+    const n = Number(p);
+    if (n < 0 || n > 255) return true;
+    octets.push(n);
+  }
+
+  const [a, b] = octets;
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 0) return true;                // 0.0.0.0/8 unspecified
+  if (a >= 224) return true;               // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+
+  return false;
+}
+
+/**
+ * Validates an internal-origin base URL (e.g. `http://docling.railway.internal:5001`)
+ * when a wrapper explicitly sets `allowPrivateBaseUrl: true`.
+ */
+export function validateInternalBaseUrl(rawUrl: string): URL {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new VendorError('SSRF_BLOCKED', 'Internal upstream base URL must be a non-empty string');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new VendorError('SSRF_BLOCKED', 'Invalid internal upstream base URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new VendorError('SSRF_BLOCKED', 'Internal upstream base URL must use http: or https: scheme');
+  }
+  if (parsed.username || parsed.password) {
+    throw new VendorError('SSRF_BLOCKED', 'Internal upstream base URL must not contain userinfo');
+  }
+  const host = parsed.hostname.trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!host || METADATA_HOSTNAMES.has(host)) {
+    throw new VendorError('SSRF_BLOCKED', 'Internal upstream base URL hostname is blocked');
+  }
+  if (isIPv4(host) || isIPv6(host) || host.includes(':')) {
+    if (isLinkLocalOrMetadataIp(host)) {
+      throw new VendorError('SSRF_BLOCKED', 'Internal upstream base URL targets link-local or metadata IP');
+    }
+  }
+  return parsed;
+}
+
+/**
+ * Validates a caller-supplied public URL (`document_url`, `image_url`, `audio_url`, `url`)
+ * before forwarding to any upstream service. Strictly HTTPS-only, no userinfo, non-blocked
+ * hostname, and live DNS resolution rejecting all private/reserved IPs.
+ */
+export async function validatePublicCallerUrl(
+  rawUrl: string,
+  opts?: { resolveDns?: ResolveDnsFn }
+): Promise<URL> {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim() || /[\r\n\u0000-\u001F\u007F]/.test(rawUrl)) {
+    throw new VendorError('SSRF_BLOCKED', 'Caller URL must be a valid HTTPS URL');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new VendorError('SSRF_BLOCKED', 'Invalid caller URL');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new VendorError('SSRF_BLOCKED', 'Caller URL must use https: scheme');
+  }
+  if (parsed.username || parsed.password) {
+    throw new VendorError('SSRF_BLOCKED', 'Caller URL must not contain userinfo');
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (!host || isBlockedHostname(host)) {
+    throw new VendorError('SSRF_BLOCKED', 'Caller URL hostname is blocked');
+  }
+  if (isIPv4(host) || isIPv6(host)) {
+    if (isPrivateIp(host)) {
+      throw new VendorError('SSRF_BLOCKED', 'Caller URL targets private or reserved IP');
+    }
+    return parsed;
+  }
+
+  const resolveDns = opts?.resolveDns ?? defaultResolveDns;
+  let records: DnsLookupEntry[];
+  try {
+    const resolved = await resolveDns(host);
+    records = Array.isArray(resolved) ? resolved : [];
+  } catch {
+    throw new VendorError('SSRF_BLOCKED', 'Caller URL DNS resolution failed');
+  }
+  if (records.length === 0) {
+    throw new VendorError('SSRF_BLOCKED', 'Caller URL DNS resolution returned no addresses');
+  }
+  for (const rec of records) {
+    const address = typeof rec === 'string' ? rec : rec?.address;
+    if (!address || isPrivateIp(address)) {
+      throw new VendorError('SSRF_BLOCKED', 'Caller URL hostname resolved to a private or reserved IP');
+    }
+  }
+  return parsed;
+}
+
 export function isBlockedHostname(hostname: string): boolean {
   if (typeof hostname !== 'string') return true;
   const cleaned = hostname.trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
@@ -252,15 +395,17 @@ const defaultResolveDns: ResolveDnsFn = async (hostname: string) => {
 export async function validateUpstreamUrl(
   rawUrl: string,
   baseUrl: string | URL | readonly (string | URL)[],
-  opts?: { resolveDns?: ResolveDnsFn; allowCrossOrigin?: boolean }
+  opts?: { resolveDns?: ResolveDnsFn; allowCrossOrigin?: boolean; allowPrivateBaseUrl?: boolean }
 ): Promise<URL> {
+  const allowPrivate = opts?.allowPrivateBaseUrl === true;
   const baseList = Array.isArray(baseUrl) ? baseUrl : [baseUrl];
   if (baseList.length === 0) {
     throw new VendorError('SSRF_BLOCKED', 'Upstream base URL allowlist must not be empty');
   }
   const allowedOrigins = new Set<string>();
   for (const entry of baseList) {
-    const validatedBase = entry instanceof URL ? validateBaseUrl(entry.toString()) : validateBaseUrl(entry);
+    const str = entry instanceof URL ? entry.toString() : entry;
+    const validatedBase = allowPrivate ? validateInternalBaseUrl(str) : validateBaseUrl(str);
     allowedOrigins.add(validatedBase.origin);
   }
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
@@ -272,7 +417,14 @@ export async function validateUpstreamUrl(
   } catch {
     throw new VendorError('SSRF_BLOCKED', 'Invalid upstream request URL');
   }
-  if (parsed.protocol !== 'https:') {
+  if (allowPrivate) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new VendorError('SSRF_BLOCKED', 'Internal upstream request URL must use http: or https: scheme');
+    }
+    if (opts?.allowCrossOrigin === true) {
+      throw new VendorError('SSRF_BLOCKED', 'Cross-origin requests are forbidden when allowPrivateBaseUrl is enabled');
+    }
+  } else if (parsed.protocol !== 'https:') {
     throw new VendorError('SSRF_BLOCKED', 'Upstream request URL must use https: scheme');
   }
   if (parsed.username || parsed.password) {
@@ -282,13 +434,16 @@ export async function validateUpstreamUrl(
     throw new VendorError('SSRF_BLOCKED', 'Upstream request URL origin does not match registered base URL');
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
-  if (!host || isBlockedHostname(host)) {
+  const lowerHost = host.toLowerCase().replace(/\.+$/, '');
+  if (!host || (allowPrivate ? METADATA_HOSTNAMES.has(lowerHost) : isBlockedHostname(host))) {
     throw new VendorError('SSRF_BLOCKED', 'Upstream request hostname is blocked');
   }
 
-  // Literal IP already validated by isBlockedHostname -> isPrivateIp
-  if (isIPv4(host) || isIPv6(host)) {
-    if (isPrivateIp(host)) {
+  const checkIp = allowPrivate ? isLinkLocalOrMetadataIp : isPrivateIp;
+
+  // Literal IP already validated by isBlockedHostname/isLinkLocalOrMetadataIp
+  if (isIPv4(host) || isIPv6(host) || host.includes(':')) {
+    if (checkIp(host)) {
       throw new VendorError('SSRF_BLOCKED', 'Upstream request targets private or reserved IP');
     }
     return parsed;
@@ -309,8 +464,8 @@ export async function validateUpstreamUrl(
 
   for (const rec of records) {
     const address = typeof rec === 'string' ? rec : rec?.address;
-    if (!address || isPrivateIp(address)) {
-      throw new VendorError('SSRF_BLOCKED', 'Upstream hostname resolved to a private or reserved IP');
+    if (!address || checkIp(address)) {
+      throw new VendorError('SSRF_BLOCKED', 'Upstream hostname resolved to a blocked IP');
     }
   }
 
@@ -500,7 +655,9 @@ async function readBodyWithCapAndSignal(
  * SSRF-hardened, timeout-bounded, streaming-byte-capped fetch for public API wrappers.
  */
 export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<SafeFetchResponse> {
-  const base = opts.baseUrl instanceof URL ? validateBaseUrl(opts.baseUrl.toString()) : validateBaseUrl(opts.baseUrl);
+  const allowPrivateBaseUrl = opts.allowPrivateBaseUrl === true;
+  const baseStr = opts.baseUrl instanceof URL ? opts.baseUrl.toString() : opts.baseUrl;
+  const base = allowPrivateBaseUrl ? validateInternalBaseUrl(baseStr) : validateBaseUrl(baseStr);
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs =
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
@@ -510,10 +667,9 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
     typeof opts.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
       ? Math.floor(opts.maxBytes)
       : DEFAULT_MAX_BYTES;
-  const maxRedirects = Math.min(
-    Math.max(0, Math.floor(opts.maxRedirects ?? 0)),
-    MAX_ALLOWED_REDIRECTS
-  );
+  const maxRedirects = allowPrivateBaseUrl
+    ? 0
+    : Math.min(Math.max(0, Math.floor(opts.maxRedirects ?? 0)), MAX_ALLOWED_REDIRECTS);
   const userAgent = opts.userAgent ?? DEFAULT_USER_AGENT;
 
   const controller = new AbortController();
@@ -544,7 +700,8 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
     for (let hop = 0; ; hop++) {
       const validated = await validateUpstreamUrl(currentUrl, base, {
         resolveDns: opts.resolveDns,
-        allowCrossOrigin: hop >= 1 && opts.allowCrossOriginRedirects === true
+        allowCrossOrigin: !allowPrivateBaseUrl && hop >= 1 && opts.allowCrossOriginRedirects === true,
+        allowPrivateBaseUrl
       });
 
       if (controller.signal.aborted) {

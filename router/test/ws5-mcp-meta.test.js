@@ -293,7 +293,7 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     );
 
     // Canonical route catalog exports input_schema on every entry
-    assert.equal(CANONICAL_ROUTE_CATALOG.length, 5);
+    assert.equal(CANONICAL_ROUTE_CATALOG.length, 6);
     for (const entry of CANONICAL_ROUTE_CATALOG) {
       assert.ok(entry.input_schema && entry.input_schema.type === 'object', `${entry.slug} must export input_schema`);
     }
@@ -509,10 +509,10 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     assert.ok(!ids2.includes('svc-demo'));
     assert.ok(!ids2.includes('svc-expensive-curated'), 'maxUsdPerRun=0.05 caveat must still exclude $0.50');
 
-    // 3. No capability filter surfaces all 5 canonical routes + $0-COGS wrappers
+    // 3. No capability filter surfaces all 6 canonical routes + $0-COGS wrappers
     const rAll = await mcp2026CallTool(router.baseUrl, 'discover', { limit: 20 }, { token: user.token });
     const scAll = rAll.body.result.structuredContent;
-    assert.equal(scAll.canonical_routes.length, 5);
+    assert.equal(scAll.canonical_routes.length, 6);
     assert.ok(scAll.services.some((s) => s.source === 'zero-cogs'));
     assert.ok(scAll.services.some((s) => s.id === 'svc-dir-verified'));
     assert.ok(!scAll.services.some((s) => s.id === 'svc-dir-standard'));

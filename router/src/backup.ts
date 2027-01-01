@@ -74,7 +74,8 @@ const SECRET_ENV_KEYS = [
   'EIA_API_KEY',
   'WTO_API_KEY',
   'GITHUB_ADVISORY_TOKEN',
-  'TRIAL_DEDUP_PEPPER'
+  'TRIAL_DEDUP_PEPPER',
+  'PRIVACY_TENANT_SALT'
 ] as const;
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -448,6 +449,18 @@ export function sanitizeBackupText(
     if (!VENDOR_KEY_ENV_RE.test(key)) continue;
     if (typeof val === 'string' && val.trim().length > 0) {
       addSecretToken(secretValues, val, 1);
+      const trimmed = val.trim();
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+        const left = trimmed.slice(0, colonIdx);
+        const right = trimmed.slice(colonIdx + 1);
+        addSecretToken(secretValues, left, 4);
+        addSecretToken(secretValues, right, 4);
+        addSecretToken(secretValues, Buffer.from(trimmed, 'utf8').toString('base64'), 4);
+        if (val !== trimmed) {
+          addSecretToken(secretValues, Buffer.from(val, 'utf8').toString('base64'), 4);
+        }
+      }
     }
   }
   addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues);
@@ -478,9 +491,9 @@ export function sanitizeBackupText(
   );
   text = text.replace(/(AWS4-HMAC-SHA256\s+)[^\r\n]+/gi, '$1[REDACTED]');
 
-  // Redact AWS/S3 pre-signed URL query params (X-Amz-*, Signature, AWSAccessKeyId)
+  // Redact AWS/S3 pre-signed URL query params (X-Amz-*, Signature, AWSAccessKeyId) and vendor query tokens
   text = text.replace(
-    /([?&](?:X-Amz-[A-Za-z0-9-]+|Signature|AWSAccessKeyId)=)([^&\s'"`<>]+)/gi,
+    /([?&](?:X-Amz-[A-Za-z0-9-]+|Signature|AWSAccessKeyId|access_token|token)=)([^&\s'"`<>]+)/gi,
     '$1[REDACTED]'
   );
 
@@ -544,6 +557,7 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     WTO_API_KEY: config.zeroCogsKeys?.wtoApiKey ?? '',
     GITHUB_ADVISORY_TOKEN: config.zeroCogsKeys?.githubAdvisoryToken ?? '',
     TRIAL_DEDUP_PEPPER: config.trialDedupPepper,
+    PRIVACY_TENANT_SALT: config.privacyTenantSalt,
     ...vendorKeyEntries
   };
 }

@@ -4,6 +4,7 @@ import {
   MAX_ALLOWED_REDIRECTS,
   VendorError,
   validateBaseUrl,
+  validateInternalBaseUrl,
   type VendorErrorCode
 } from './safe-fetch.js';
 
@@ -51,6 +52,7 @@ const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE']);
 export const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
 const RFC7230_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const QUERY_PARAM_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
 const FORBIDDEN_WHOLESALE_HEADERS = new Set([
   'connection',
@@ -78,6 +80,20 @@ export function normalizePrivacyTier(raw: unknown): PrivacyTier | null {
   return PRIVACY_TIER_SET.has(trimmed) ? (trimmed as PrivacyTier) : null;
 }
 
+/**
+ * Enforces runtime privacy_tier isolation for zero-PII accounts (`stripe_customer_id IS NULL`).
+ * Zero-PII accounts block `'yellow'` and `'red'` candidates while permitting `'green'` and untagged `null`.
+ * Accounts with a non-empty `stripe_customer_id` permit all tiers.
+ */
+export function isPrivacyTierAllowed(
+  isZeroPiiAccount: boolean,
+  candidatePrivacyTier: PrivacyTier | string | null | undefined
+): boolean {
+  if (!isZeroPiiAccount) return true;
+  const normalized = normalizePrivacyTier(candidatePrivacyTier);
+  return normalized !== 'yellow' && normalized !== 'red';
+}
+
 export interface OAuth2ClientCredentialsConfig {
   tokenUrl: string;
   clientId: string;
@@ -85,10 +101,40 @@ export interface OAuth2ClientCredentialsConfig {
   safetyMarginMs?: number;
 }
 
-export interface WholesaleAuthConfig {
-  envVar: string;
-  headerName: string;
-  scheme?: string;
+export type WholesaleAuthConfig =
+  | { mode?: 'header'; envVar: string; headerName: string; scheme?: string }
+  | { mode: 'basic_pair'; envVar: string }
+  | { mode: 'split_headers'; envVar: string; headerNames: readonly [string, string] }
+  | { mode: 'query_param'; envVar: string; paramName: string }
+  | { mode: 'goplus_token'; envVar: string; tokenUrl: string; safetyMarginMs?: number };
+
+export function splitPairSecret(raw: string | undefined): [string, string] | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  const idx = trimmed.indexOf(':');
+  if (idx <= 0 || idx >= trimmed.length - 1) return null;
+  const left = trimmed.slice(0, idx);
+  const right = trimmed.slice(idx + 1);
+  if (left.trim().length === 0 || right.trim().length === 0) return null;
+  return [left, right];
+}
+
+export function isWholesaleKeyValidForAuth(
+  auth: WholesaleAuthConfig,
+  rawKey: string | undefined
+): boolean {
+  if (typeof rawKey !== 'string') return false;
+  const trimmed = rawKey.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return false;
+  const mode = auth.mode ?? 'header';
+  if (mode === 'basic_pair' || mode === 'split_headers') {
+    return splitPairSecret(trimmed) !== null;
+  }
+  if (mode === 'goplus_token' && trimmed.includes(':')) {
+    return splitPairSecret(trimmed) !== null;
+  }
+  return true;
 }
 
 export function vendorKeyEnvName(slug: string): string {
@@ -127,6 +173,18 @@ export interface ParsedUpstreamResponseMeta {
   bodyBytes?: Buffer;
 }
 
+export interface PrepareFetchContext {
+  tenantHmac?: string;
+}
+
+export interface AsyncPollConfig {
+  extractJobId: (response: ParsedUpstreamResponseMeta, bodyText: string) => string;
+  buildPollPath: (jobId: string) => string;
+  isComplete: (response: ParsedUpstreamResponseMeta, bodyText: string) => boolean;
+  pollIntervalMs?: number;
+  maxPolls?: number;
+}
+
 export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown> {
   ttlMs: number;
   parseDataset: (response: ParsedUpstreamResponseMeta, bodyText: string) => unknown;
@@ -141,6 +199,8 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   capability: CanonicalCapability;
   upstreamBaseUrl: string;
   allowedBaseUrls?: readonly string[];
+  allowPrivateBaseUrl?: boolean;
+  callerUrlFields?: readonly string[];
   httpMethod: 'GET' | 'POST' | 'PUT' | 'DELETE';
   paramsSchema: z.ZodType<TParams>;
   inputSchema: Record<string, unknown>;
@@ -151,6 +211,7 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   binaryResponse?: boolean;
   oauth2ClientCredentials?: OAuth2ClientCredentialsConfig;
   wholesaleAuth?: WholesaleAuthConfig;
+  asyncPoll?: AsyncPollConfig;
   rateLimit: WrapperRateLimitConfig;
   cacheTtlMs?: number;
   maxBytes?: number;
@@ -159,7 +220,11 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   acceptedStatuses?: number[];
   timeoutMs?: number;
   buildRequest: (params: TParams) => BuiltUpstreamRequest;
-  prepareFetch?: (req: BuiltUpstreamRequest, params?: TParams) => BuiltUpstreamRequest;
+  prepareFetch?: (
+    req: BuiltUpstreamRequest,
+    params?: TParams,
+    ctx?: PrepareFetchContext
+  ) => BuiltUpstreamRequest;
   parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string, params?: TParams) => TCached;
   postProcess?: (cached: TCached, params: TParams) => TResult;
   datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
@@ -281,29 +346,151 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
         `Wrapper "${s.slug}": wholesaleAuth.envVar must match /^VENDOR_KEY_[A-Z0-9_]+$/`
       );
     }
-    if (
-      typeof wa.headerName !== 'string' ||
-      !RFC7230_HEADER_TOKEN_RE.test(wa.headerName) ||
-      FORBIDDEN_WHOLESALE_HEADERS.has(wa.headerName.toLowerCase())
-    ) {
+    const authMode = wa.mode === undefined ? 'header' : wa.mode;
+    if (authMode === 'header') {
+      if (
+        typeof wa.headerName !== 'string' ||
+        !RFC7230_HEADER_TOKEN_RE.test(wa.headerName) ||
+        FORBIDDEN_WHOLESALE_HEADERS.has(wa.headerName.toLowerCase())
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.headerName must be a valid non-hop-by-hop HTTP header token`
+        );
+      }
+      if (
+        wa.scheme !== undefined &&
+        (typeof wa.scheme !== 'string' || wa.scheme.trim().length === 0 || CONTROL_CHAR_RE.test(wa.scheme))
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.scheme must be a non-empty string without control chars`
+        );
+      }
+    } else if (authMode === 'basic_pair') {
+      // No additional required fields
+    } else if (authMode === 'split_headers') {
+      if (
+        !Array.isArray(wa.headerNames) ||
+        wa.headerNames.length !== 2 ||
+        !wa.headerNames.every(
+          (h) =>
+            typeof h === 'string' &&
+            RFC7230_HEADER_TOKEN_RE.test(h) &&
+            !FORBIDDEN_WHOLESALE_HEADERS.has(h.toLowerCase())
+        ) ||
+        wa.headerNames[0].toLowerCase() === wa.headerNames[1].toLowerCase()
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.headerNames must be 2 distinct valid non-hop-by-hop HTTP header tokens`
+        );
+      }
+    } else if (authMode === 'query_param') {
+      if (typeof wa.paramName !== 'string' || !QUERY_PARAM_NAME_RE.test(wa.paramName)) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.paramName must match /^[A-Za-z0-9_.-]{1,64}$/`
+        );
+      }
+    } else if (authMode === 'goplus_token') {
+      validateBaseUrl(String(wa.tokenUrl ?? ''));
+      if (
+        wa.safetyMarginMs !== undefined &&
+        (typeof wa.safetyMarginMs !== 'number' || !Number.isFinite(wa.safetyMarginMs) || wa.safetyMarginMs < 0)
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.safetyMarginMs must be a non-negative finite number`
+        );
+      }
+    } else {
       throw new VendorError(
         'VALIDATION_ERROR',
-        `Wrapper "${s.slug}": wholesaleAuth.headerName must be a valid non-hop-by-hop HTTP header token`
-      );
-    }
-    if (
-      wa.scheme !== undefined &&
-      (typeof wa.scheme !== 'string' || wa.scheme.trim().length === 0 || CONTROL_CHAR_RE.test(wa.scheme))
-    ) {
-      throw new VendorError(
-        'VALIDATION_ERROR',
-        `Wrapper "${s.slug}": wholesaleAuth.scheme must be a non-empty string without control chars`
+        `Wrapper "${s.slug}": unsupported wholesaleAuth.mode "${String(authMode)}"`
       );
     }
   }
 
-  // Validates https:, no userinfo, non-empty non-local/internal host, no private/reserved IP literals
-  validateBaseUrl(String(s.upstreamBaseUrl ?? ''));
+  if (s.allowPrivateBaseUrl !== undefined && typeof s.allowPrivateBaseUrl !== 'boolean') {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${s.slug}": allowPrivateBaseUrl must be a boolean`
+    );
+  }
+
+  if (s.allowPrivateBaseUrl === true) {
+    if (s.maxRedirects !== 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": allowPrivateBaseUrl requires maxRedirects === 0`
+      );
+    }
+    if (s.allowCrossOriginRedirects === true) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": allowPrivateBaseUrl forbids allowCrossOriginRedirects`
+      );
+    }
+    if (s.allowedBaseUrls !== undefined) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": allowPrivateBaseUrl requires allowedBaseUrls to be undefined`
+      );
+    }
+    validateInternalBaseUrl(String(s.upstreamBaseUrl ?? ''));
+  } else {
+    // Validates https:, no userinfo, non-empty non-local/internal host, no private/reserved IP literals
+    validateBaseUrl(String(s.upstreamBaseUrl ?? ''));
+  }
+
+  if (s.callerUrlFields !== undefined) {
+    if (
+      !Array.isArray(s.callerUrlFields) ||
+      s.callerUrlFields.length === 0 ||
+      !s.callerUrlFields.every((f) => typeof f === 'string' && f.trim().length > 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlFields must be a non-empty array of non-empty field names`
+      );
+    }
+  }
+
+  if (s.asyncPoll !== undefined) {
+    if (!isPlainObject(s.asyncPoll)) {
+      throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": asyncPoll must be a plain object`);
+    }
+    const ap = s.asyncPoll as Record<string, unknown>;
+    if (
+      typeof ap.extractJobId !== 'function' ||
+      typeof ap.buildPollPath !== 'function' ||
+      typeof ap.isComplete !== 'function'
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": asyncPoll requires extractJobId, buildPollPath, and isComplete functions`
+      );
+    }
+    if (
+      ap.pollIntervalMs !== undefined &&
+      (typeof ap.pollIntervalMs !== 'number' || !Number.isFinite(ap.pollIntervalMs) || ap.pollIntervalMs <= 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": asyncPoll.pollIntervalMs must be a positive finite number`
+      );
+    }
+    if (
+      ap.maxPolls !== undefined &&
+      (typeof ap.maxPolls !== 'number' || !Number.isInteger(ap.maxPolls) || ap.maxPolls < 1 || ap.maxPolls > 30)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": asyncPoll.maxPolls must be an integer in [1, 30]`
+      );
+    }
+  }
 
   if (s.allowedBaseUrls !== undefined) {
     if (!Array.isArray(s.allowedBaseUrls) || s.allowedBaseUrls.length === 0) {
@@ -536,7 +723,11 @@ export function createVendorRegistry(): VendorRegistry {
       if (specs.has(spec.slug)) {
         throw new VendorError('VALIDATION_ERROR', `Duplicate wrapper slug "${spec.slug}"`);
       }
-      specs.set(spec.slug, spec as VendorWrapperSpec);
+      const storedSpec =
+        spec.resaleTier === 'zero_cogs_public'
+          ? ({ ...spec, privacyTier: spec.privacyTier ?? 'green' } as VendorWrapperSpec)
+          : (spec as VendorWrapperSpec);
+      specs.set(spec.slug, storedSpec);
     },
 
     get(slug: string): VendorWrapperSpec | undefined {

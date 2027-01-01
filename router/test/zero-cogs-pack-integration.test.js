@@ -154,7 +154,7 @@ describe('1. Unified zero-cogs pack integrity (76 default / 79 with Open-Meteo c
     assert.equal(item.provider, 'api.example.org');
     assert.equal(item.description, '');
     assert.equal(item.price_usd, 0.02);
-    assert.equal(item.privacy_tier, null);
+    assert.equal(item.privacy_tier, 'green');
     assert.equal(item.resale_tier, 'zero_cogs_public');
   });
 
