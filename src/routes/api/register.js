@@ -21,21 +21,12 @@ import { emit } from '../../services/events.js'
 import { discoverProbeConfig } from '../../services/wellknown-discovery.js'
 import { generateEmbedding } from '../../services/embeddings.js'
 import { registerUpsert } from '../../services/service-registration.js'
-import { PUBLIC_DETAIL_COLUMNS } from './services.js'
+import { sanitizePublicService } from '../../queries/service-params.js'
 
 const router = Router()
 
-const REGISTER_PUBLIC_FIELDS = [...PUBLIC_DETAIL_COLUMNS.split(', '), 'status']
-
 function sanitizeRegisteredService(row) {
-  if (!row || typeof row !== 'object') return row
-  const sanitized = {}
-  for (const key of REGISTER_PUBLIC_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(row, key)) {
-      sanitized[key] = row[key]
-    }
-  }
-  return sanitized
+  return sanitizePublicService(row, { extraFields: ['status'] })
 }
 
 function parseSubmittedPriceUsd(raw) {

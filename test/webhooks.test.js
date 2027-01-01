@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import crypto from 'crypto'
 import { readFileSync } from 'node:fs'
 import Database from 'better-sqlite3'
-import { registerWebhook, deleteWebhook, getWebhook, buildWebhookPayload, verifySecret, createWebhooksTable } from '../src/services/webhooks.js'
+import { registerWebhook, deleteWebhook, getWebhook, buildWebhookPayload, deliverWebhooks, verifySecret, createWebhooksTable } from '../src/services/webhooks.js'
 
 function createTestDb() {
   const db = new Database(':memory:')
@@ -267,5 +267,272 @@ describe('verifySecret timing-leak migration (#156)', () => {
       () => deleteWebhook(db, id, 'wrong'),
       /Unauthorized: secret mismatch/
     )
+  })
+})
+
+// ─── Webhook payload sanitization & delivery hardening (#631) ──────────
+
+describe('webhook payload sanitization & delivery hardening (#631)', () => {
+  const INTERNAL_COLUMNS = [
+    'contact_email',
+    'approval_reason',
+    'provider_deleted',
+    'deleted_at',
+    'janitor_flagged_template',
+    'probe_body',
+    'source_id',
+    'upstream_missing_since',
+    'bazaar_seen_pass',
+    'is_template',
+    'is_demo',
+    'consecutive_failures',
+    'consecutive_latency_spikes',
+    'last_seen_healthy',
+    'hostname',
+    'retired_at',
+    'retired_batch',
+    'updated_at',
+  ]
+
+  function makeFullServiceRow() {
+    return {
+      id: 'svc-631-1',
+      name: 'Sanitized Service',
+      description: null,
+      url: 'https://api.example.com/v1/paid',
+      protocol: 'L402',
+      price_sats: 100,
+      price_usd: 0.05,
+      payment_asset: 'BTC',
+      payment_network: 'Lightning',
+      category: 'ai/text',
+      provider: 'Example Provider',
+      source: 'self-registered',
+      featured: 0,
+      health_status: 'healthy',
+      probe_status: 'probeable',
+      uptime_30d: 99.9,
+      latency_p50_ms: 42,
+      last_checked: '2026-01-01 00:00:00',
+      registered_at: '2026-01-01 00:00:00',
+      http_method: 'GET',
+      reliability_score: 95,
+      x402_payment_valid: null,
+      domain_verified: 1,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+      l402_compliant: 1,
+      l402_degrade_reason: null,
+      l402_format: 'v2_tlv',
+      lnget_compatible: 1,
+      input_schema: null,
+      output_schema: null,
+      verified: 1,
+      resale_tier: 'direct',
+      mpp_intent: null,
+      privacy_tier: null,
+      status: 'active',
+      // Deliberately omit agent_spec_url and old_status to verify absent keys are omitted
+      // Internal & PII columns that must be stripped:
+      contact_email: 'founder@private-example.com',
+      approval_reason: 'domain-verified',
+      provider_deleted: 0,
+      deleted_at: null,
+      janitor_flagged_template: 0,
+      probe_body: '{"secret":"probe"}',
+      source_id: 'internal-src-999',
+      upstream_missing_since: '2026-01-02 00:00:00',
+      bazaar_seen_pass: 42,
+      is_template: 0,
+      is_demo: 0,
+      consecutive_failures: 3,
+      consecutive_latency_spikes: 1,
+      last_seen_healthy: '2026-01-01 00:00:00',
+      hostname: 'api.example.com',
+      retired_at: null,
+      retired_batch: 'batch-001',
+      updated_at: '2026-01-01 01:00:00',
+    }
+  }
+
+  it('buildWebhookPayload(service.new) strips PII/internal columns, keeps public fields + own nulls + status, omits absent keys, excludes prototype props, handles edge inputs, and never mutates input', () => {
+    const fullRow = makeFullServiceRow()
+    const snapshot = { ...fullRow }
+
+    const payload = buildWebhookPayload('service.new', fullRow)
+    assert.equal(payload.event, 'service.new')
+    assert.ok(payload.timestamp)
+    assert.notEqual(payload.service, fullRow)
+
+    // Internal and PII keys must not be present
+    for (const key of INTERNAL_COLUMNS) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(payload.service, key),
+        false,
+        `payload.service must not include ${key}`
+      )
+    }
+
+    // Present public fields + own nulls + status must be preserved
+    assert.equal(payload.service.id, 'svc-631-1')
+    assert.equal(payload.service.name, 'Sanitized Service')
+    assert.equal(payload.service.url, 'https://api.example.com/v1/paid')
+    assert.equal(payload.service.protocol, 'L402')
+    assert.equal(payload.service.status, 'active')
+    assert.equal(payload.service.domain_verified, 1)
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'description'), true)
+    assert.equal(payload.service.description, null)
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'privacy_tier'), true)
+    assert.equal(payload.service.privacy_tier, null)
+
+    // Absent keys must not be synthesized
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'agent_spec_url'), false)
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'old_status'), false)
+
+    // Input must remain unmutated
+    assert.deepEqual(fullRow, snapshot)
+
+    // Inherited prototype properties must not be copied
+    const proto = { id: 'inherited-id', name: 'Inherited', status: 'pending', contact_email: 'leak@example.com' }
+    const inheritedRow = Object.create(proto)
+    inheritedRow.url = 'https://own-only.example.com'
+    const inheritedPayload = buildWebhookPayload('service.new', inheritedRow)
+    assert.deepEqual(Object.keys(inheritedPayload.service), ['url'])
+    assert.equal(inheritedPayload.service.url, 'https://own-only.example.com')
+
+    // Null, undefined, primitive, and array inputs handled safely
+    assert.equal(buildWebhookPayload('service.new', null).service, null)
+    assert.equal(buildWebhookPayload('service.new', undefined).service, undefined)
+    assert.equal(buildWebhookPayload('service.new', 'not-an-object').service, null)
+    assert.equal(buildWebhookPayload('service.new', 42).service, null)
+    assert.equal(buildWebhookPayload('service.new', true).service, null)
+    assert.equal(buildWebhookPayload('service.new', ['a', 'b']).service, null)
+  })
+
+  it('buildWebhookPayload(service.health_changed) preserves public/event fields including old_status and strips contact_email', () => {
+    const input = {
+      id: 'svc-hc-1',
+      name: 'Health Service',
+      url: 'https://hc.example.com/api',
+      protocol: 'x402',
+      category: 'data',
+      health_status: 'down',
+      old_status: 'healthy',
+      contact_email: 'ops@private-example.com',
+    }
+    const payload = buildWebhookPayload('service.health_changed', input)
+    assert.deepEqual(
+      Object.keys(payload.service).sort(),
+      ['category', 'health_status', 'id', 'name', 'old_status', 'protocol', 'url']
+    )
+    assert.equal(payload.service.old_status, 'healthy')
+    assert.equal(payload.service.health_status, 'down')
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'contact_email'), false)
+    assert.equal(input.contact_email, 'ops@private-example.com')
+  })
+
+  it('deliverWebhooks against real :memory: SQLite POSTs only sanitized payload, cancels unread response body, handles null service with protocol_filter, and clears abort timer on fetch failure', async () => {
+    const db = createTestDb()
+    registerWebhook(db, {
+      url: 'https://hooks.example.com/l402',
+      secret: 'test-webhook-secret-1',
+      events: 'service.new',
+      protocol_filter: 'L402',
+    })
+    registerWebhook(db, {
+      url: 'https://hooks.example.com/all',
+      secret: 'test-webhook-secret-2',
+      events: 'service.new',
+    })
+
+    const origFetch = globalThis.fetch
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+
+    try {
+      // 1. Delivery with full service row sends sanitized JSON and cancels unread response body
+      const deliveries = []
+      let cancelCalls = 0
+      globalThis.fetch = async (url, init) => {
+        deliveries.push({ url, body: JSON.parse(init.body) })
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            cancel: () => {
+              cancelCalls++
+              return Promise.resolve()
+            },
+          },
+        }
+      }
+
+      const fullRow = makeFullServiceRow()
+      await deliverWebhooks(db, 'service.new', fullRow)
+
+      assert.equal(deliveries.length, 2)
+      assert.equal(cancelCalls, 2, 'unread response bodies must be cancelled')
+      for (const d of deliveries) {
+        assert.equal(d.body.event, 'service.new')
+        assert.equal(d.body.service.id, fullRow.id)
+        assert.equal(d.body.service.status, 'active')
+        for (const key of INTERNAL_COLUMNS) {
+          assert.equal(
+            Object.prototype.hasOwnProperty.call(d.body.service, key),
+            false,
+            `delivered webhook to ${d.url} must not contain ${key}`
+          )
+        }
+      }
+      assert.equal(fullRow.contact_email, 'founder@private-example.com')
+
+      // 2. deliverWebhooks(db, 'service.new', null) does not throw with active protocol_filter webhook
+      deliveries.length = 0
+      await assert.doesNotReject(() => deliverWebhooks(db, 'service.new', null))
+      assert.equal(deliveries.length, 1, 'protocol_filter webhook must be skipped when service is null')
+      assert.equal(deliveries[0].url, 'https://hooks.example.com/all')
+      assert.equal(deliveries[0].body.service, null)
+
+      // 3. Rejecting fetch() clears abort timer cleanly in finally
+      const createdTimers = []
+      const clearedTimers = []
+      globalThis.setTimeout = (...args) => {
+        const id = origSetTimeout(...args)
+        createdTimers.push(id)
+        return id
+      }
+      globalThis.clearTimeout = (id) => {
+        clearedTimers.push(id)
+        return origClearTimeout(id)
+      }
+      globalThis.fetch = async () => {
+        throw new Error('simulated network failure')
+      }
+
+      await deliverWebhooks(db, 'service.new', fullRow)
+      assert.equal(createdTimers.length, 2, 'should create one abort timer per matching webhook')
+      for (const timerId of createdTimers) {
+        assert.ok(clearedTimers.includes(timerId), 'abort timer must be cleared in finally when fetch rejects')
+      }
+      const rows = db.prepare('SELECT failure_count FROM webhooks').all()
+      assert.deepEqual(rows.map(r => r.failure_count), [1, 1])
+    } finally {
+      globalThis.fetch = origFetch
+      globalThis.setTimeout = origSetTimeout
+      globalThis.clearTimeout = origClearTimeout
+      db.close()
+    }
+  })
+
+  it('structural: src/services/webhooks.js does not import db.js and uses service-params.js', async () => {
+    const src = readFileSync(new URL('../src/services/webhooks.js', import.meta.url), 'utf8')
+    assert.equal(/\bfrom\s+['"][^'"]*db\.js['"]/.test(src), false, 'webhooks.js must not import db.js')
+    assert.ok(src.includes("from '../queries/service-params.js'"), 'webhooks.js must import sanitizePublicService from ../queries/service-params.js')
+
+    const paramsMod = await import('../src/queries/service-params.js')
+    assert.equal(typeof paramsMod.sanitizePublicService, 'function')
+    assert.equal(paramsMod.API_COLUMN_LIST.length, 29)
+    assert.equal(paramsMod.PUBLIC_DETAIL_EXTRA_COLUMN_LIST.length, 7)
+    assert.equal(paramsMod.PUBLIC_DETAIL_COLUMN_LIST.length, 36)
   })
 })

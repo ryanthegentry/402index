@@ -12,6 +12,7 @@ import {
   privacyTierAllowedValues,
 } from './graph-search.js'
 import {
+  API_COLUMNS,
   VALID_SOURCE,
   SORT_COLUMNS,
   DEFAULT_SORT_ORDER,
@@ -37,6 +38,7 @@ import {
 } from './vec-cache.js'
 
 export {
+  API_COLUMNS,
   VALID_SOURCE,
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
@@ -65,7 +67,6 @@ export function resolveMatchingSources(db, source) {
   return db.prepare(RESOLVE_MATCHING_SOURCES_SQL).pluck().all({ source })
 }
 
-export const API_COLUMNS = 'id, name, description, url, protocol, price_sats, price_usd, payment_asset, payment_network, category, provider, source, featured, health_status, probe_status, uptime_30d, latency_p50_ms, last_checked, registered_at, http_method, reliability_score, x402_payment_valid, domain_verified, x402_facilitator_reachable, x402_asset_known, l402_compliant, l402_degrade_reason, l402_format, lnget_compatible'
 export const PAGE_COLUMNS = 'id, name, url, protocol, price_sats, price_usd, payment_asset, payment_network, category, provider, source, featured, health_status, probe_status, latency_p50_ms, reliability_score, x402_payment_valid, domain_verified'
 
 const DEFAULT_ORDER = `ORDER BY

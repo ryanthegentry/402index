@@ -15,13 +15,14 @@ import {
   pickPublicServiceFilters,
 } from '../../queries/services.js'
 import {
+  PUBLIC_DETAIL_COLUMNS,
   SORT_COLUMNS,
   asciiLower,
   classifyQueryShape,
   resolveMaxServicesOffset,
 } from '../../queries/service-params.js'
 
-export { resolveMaxServicesOffset }
+export { resolveMaxServicesOffset, PUBLIC_DETAIL_COLUMNS }
 import { isGraphSearchEnabled, computeSupplyTier } from '../../graph/sync.js'
 import {
   MAX_SERVICES_SEARCH_CACHE_QUERY_LENGTH,
@@ -44,9 +45,6 @@ import { isHostQuarantined } from '../../services/visibility.js'
 import { extractHostname } from '../../services/url-normalize.js'
 
 const router = Router()
-
-const PUBLIC_DETAIL_EXTRA_COLUMNS = 'input_schema, output_schema, agent_spec_url, verified, resale_tier, mpp_intent, privacy_tier'
-export const PUBLIC_DETAIL_COLUMNS = `${API_COLUMNS}, ${PUBLIC_DETAIL_EXTRA_COLUMNS}`
 
 const SORTED_SUPPORTED_SERVICE_QUERY_PARAMS = [...SUPPORTED_SERVICE_QUERY_PARAMS].sort()
 const MAX_HYBRID_SEARCH_OFFSET = 1_000

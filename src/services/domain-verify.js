@@ -5,6 +5,7 @@ import { notifyVecWorkerDeleteBatch } from './vec-worker.js'
 import { generateEmbedding } from './embeddings.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
 import { MAX_PRICE_USD } from './detect-protocol.js'
+import { PUBLIC_DETAIL_COLUMNS } from '../queries/service-params.js'
 
 const TOKEN_BYTES = 32
 const CLAIM_EXPIRY_HOURS = 72
@@ -592,7 +593,7 @@ export function editService(serviceId, { domain, verification_token, ...updates 
     .run({ ...fieldsToUpdate, id: serviceId })
 
   // Return updated service
-  const updated = db.prepare('SELECT * FROM services WHERE id = ?').get(serviceId)
+  const updated = db.prepare(`SELECT ${PUBLIC_DETAIL_COLUMNS}, status FROM services WHERE id = ?`).get(serviceId)
 
   return { status: 200, data: updated }
 }
