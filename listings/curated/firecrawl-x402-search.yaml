@@ -1,0 +1,33 @@
+slug: firecrawl-x402-search
+name: Firecrawl Web Search (x402)
+description: Web search with optional clean markdown scraping of matching results via native Firecrawl x402.
+url: https://api.firecrawl.dev/v1/x402/search
+protocol: x402
+http_method: POST
+provider: Firecrawl
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: web-search
+capabilities:
+  - web-search
+probe_body: '{"query":"bitcoin"}'
+input_schema:
+  type: object
+  properties:
+    query:
+      type: string
+    limit:
+      type: integer
+  required:
+    - query
+fallback_for:
+  - target: exa
+    capability: web-search
+    priority: 70
+  - target: tavily-search
+    capability: web-search
+    priority: 40

@@ -90,6 +90,22 @@ describe('SKILL.md v2 structure & 3-way parity', () => {
     assert.ok(stagedBuf.equals(cliBuf), 'packages/cli/SKILL.md must be byte-for-byte identical to docs/SKILL.v2.md')
   })
 
+  it('documents account_status (not account_and_receipts) and publish-cli.yml checks docs/SKILL.v2.md parity', () => {
+    assert.ok(skill.includes('`account_status`'), 'docs/SKILL.v2.md must document `account_status`')
+    assert.equal(skill.includes('account_and_receipts'), false, 'docs/SKILL.v2.md must not reference account_and_receipts')
+
+    const publishCliPath = join(ROOT, '.github', 'workflows', 'publish-cli.yml')
+    const workflow = readFileSync(publishCliPath, 'utf8')
+    assert.ok(
+      workflow.includes('cmp -s docs/SKILL.v2.md skills/402index/SKILL.md'),
+      'publish-cli.yml must compare docs/SKILL.v2.md against skills/402index/SKILL.md'
+    )
+    assert.ok(
+      workflow.includes('cmp -s docs/SKILL.v2.md packages/cli/SKILL.md'),
+      'publish-cli.yml must compare docs/SKILL.v2.md against packages/cli/SKILL.md'
+    )
+  })
+
   it('validates .claude-plugin/marketplace.json referencing ./skills/402index', () => {
     assert.ok(existsSync(MARKETPLACE_PATH), '.claude-plugin/marketplace.json must exist')
     const manifest = JSON.parse(readFileSync(MARKETPLACE_PATH, 'utf8'))

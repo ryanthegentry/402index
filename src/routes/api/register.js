@@ -6,14 +6,55 @@ import db, { unsuppressBazaarUrl } from '../../db.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { normalizeUrl, extractHostname } from '../../services/url-normalize.js'
 import { probeEndpoint } from '../../services/probe-endpoint.js'
-import { extractMppPaymentDetails, getPrimaryDetection } from '../../services/detect-protocol.js'
+import { extractMppPaymentDetails, getPrimaryDetection, MAX_PRICE_USD, MAX_MPP_DECIMALS } from '../../services/detect-protocol.js'
+import {
+  validatePaymentRequirements,
+  isLightningEntry,
+  isNanoEntry,
+  isXrplEntry,
+  isCardanoEntry,
+  isKnownUSDC,
+} from '../../services/x402-utils.js'
+import { mapNetworkToPaymentNetwork } from '../../aggregators/bazaar-utils.js'
 import { DEPRECATED_ENV_SECRET, DEPRECATED_HEADER, DEPRECATED_PROVIDER } from '../../services/partner-gateway-aliases.js'
 import { emit } from '../../services/events.js'
 import { discoverProbeConfig } from '../../services/wellknown-discovery.js'
 import { generateEmbedding } from '../../services/embeddings.js'
 import { registerUpsert } from '../../services/service-registration.js'
+import { PUBLIC_DETAIL_COLUMNS } from './services.js'
 
 const router = Router()
+
+const REGISTER_PUBLIC_FIELDS = [...PUBLIC_DETAIL_COLUMNS.split(', '), 'status']
+
+function sanitizeRegisteredService(row) {
+  if (!row || typeof row !== 'object') return row
+  const sanitized = {}
+  for (const key of REGISTER_PUBLIC_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(row, key)) {
+      sanitized[key] = row[key]
+    }
+  }
+  return sanitized
+}
+
+function parseSubmittedPriceUsd(raw) {
+  if (raw === undefined || raw === null) {
+    return { valid: true, value: null }
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '') return { valid: true, value: null }
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed) || parsed < 0) return { valid: false, value: null }
+    return { valid: true, value: parsed }
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return { valid: false, value: null }
+    return { valid: true, value: raw }
+  }
+  return { valid: false, value: null }
+}
 
 // ─── Per-domain probe serialization & request budget ────────────────────────
 // Prevents rapid-fire registration probes from DDoS'ing target servers.
@@ -189,46 +230,216 @@ const REQUIRED_FIELDS = ['url', 'name', 'protocol']
 const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE'])
 const MAX_LENGTHS = { name: 200, description: 2000, url: 2000, provider: 200, category: 100, payment_asset: 50, payment_network: 50, contact_email: 254, http_method: 10, probe_body: 4000 }
 
+const X402_XRPL_USD_STABLECOINS = {
+  '524C555344000000000000000000000000000000:rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De': 'RLUSD',
+  '5553444300000000000000000000000000000000:rGm7WCVp9gb4jZHWTEtGUr4dd74z2XuWhE': 'USDC',
+}
+
+const X402_CARDANO_USD_STABLECOINS = {
+  'c48cbb3d5e57ed56e276bc45f99ab39abe94e6cd7ac39fb402da47ad.0014df105553444d': 'USDM',
+  '1f3aec8bfe7ea4fe14c5f121e2a92e301afe414147860d557cac7e34.5553444378': 'USDCx',
+}
+
+const USD_STABLECOIN_TICKERS = new Set([
+  'usd', 'usdc', 'usdt', 'usdc.e', 'ousd', 'pathusd', 'rlusd', 'usdm', 'usdcx',
+])
+
+function parseAcceptRawAmount(accept) {
+  for (const candidate of [accept.amount, accept.maxAmountRequired]) {
+    if (candidate === undefined || candidate === null) continue
+    if (typeof candidate === 'number') {
+      if (Number.isFinite(candidate) && candidate >= 0) return candidate
+      continue
+    }
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim()
+      if (trimmed === '') continue
+      const num = Number(trimmed)
+      if (Number.isFinite(num) && num >= 0) return num
+    }
+  }
+  return null
+}
+
+function resolveX402UsdDecimals(accept, defaultDecimals = 6) {
+  const explicit = accept.extra?.decimals ?? accept.decimals
+  return Number.isInteger(explicit) && explicit >= 0 && explicit <= MAX_MPP_DECIMALS
+    ? explicit
+    : defaultDecimals
+}
+
+function computeCappedUsd(rawAmount, decimals) {
+  if (rawAmount == null) return null
+  const priceUsd = rawAmount / Math.pow(10, decimals)
+  return (Number.isFinite(priceUsd) && priceUsd >= 0 && priceUsd <= MAX_PRICE_USD) ? priceUsd : null
+}
+
+function classifyX402Accept(accept) {
+  if (isLightningEntry(accept)) {
+    if (!accept.extra?.invoice) return null
+    try {
+      const decoded = decodeBolt11(accept.extra.invoice)
+      const amountSection = decoded.sections?.find(s => s.name === 'amount')
+      const priceSats = amountSection ? Math.floor(Number(amountSection.value) / 1000) : null
+      const btcRate = getCachedBtcUsdRate()
+      let priceUsd = priceSats && btcRate ? Number(((priceSats / 1e8) * btcRate).toFixed(6)) : null
+      if (priceUsd != null && (!Number.isFinite(priceUsd) || priceUsd < 0 || priceUsd > MAX_PRICE_USD)) {
+        priceUsd = null
+      }
+      return {
+        price_sats: priceSats,
+        price_usd: priceUsd,
+        payment_asset: 'BTC',
+        payment_network: (accept.network ? mapNetworkToPaymentNetwork(accept.network) : null) || accept.network || null,
+        decimals: null,
+        usdPegged: false,
+        rawAmount: null,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  const rawAmount = parseAcceptRawAmount(accept)
+
+  if (isNanoEntry(accept)) {
+    return {
+      price_sats: null,
+      price_usd: null,
+      payment_asset: 'XNO',
+      payment_network: mapNetworkToPaymentNetwork(accept.network || 'nano:mainnet'),
+      decimals: 30,
+      usdPegged: false,
+      rawAmount,
+    }
+  }
+
+  if (isXrplEntry(accept)) {
+    const network = mapNetworkToPaymentNetwork(accept.network || 'xrpl:0')
+    const assetUpper = typeof accept.asset === 'string' ? accept.asset.toUpperCase() : ''
+    if (assetUpper === 'XRP') {
+      return {
+        price_sats: null,
+        price_usd: null,
+        payment_asset: 'XRP',
+        payment_network: network,
+        decimals: null,
+        usdPegged: false,
+        rawAmount,
+      }
+    }
+    const xrplStable = X402_XRPL_USD_STABLECOINS[`${assetUpper}:${accept.extra?.issuer || ''}`] || null
+    if (xrplStable) {
+      const decimals = resolveX402UsdDecimals(accept, 6)
+      return {
+        price_sats: null,
+        price_usd: computeCappedUsd(rawAmount, decimals),
+        payment_asset: xrplStable,
+        payment_network: network,
+        decimals,
+        usdPegged: true,
+        rawAmount,
+      }
+    }
+    return {
+      price_sats: null,
+      price_usd: null,
+      payment_asset: null,
+      payment_network: network,
+      decimals: null,
+      usdPegged: false,
+      rawAmount,
+    }
+  }
+
+  if (isCardanoEntry(accept)) {
+    const network = mapNetworkToPaymentNetwork(accept.network || 'cardano:mainnet')
+    const assetLower = typeof accept.asset === 'string' ? accept.asset.toLowerCase() : ''
+    if (assetLower === 'lovelace' || assetLower === 'ada') {
+      return {
+        price_sats: null,
+        price_usd: null,
+        payment_asset: 'ADA',
+        payment_network: network,
+        decimals: null,
+        usdPegged: false,
+        rawAmount,
+      }
+    }
+    const cardanoStable = X402_CARDANO_USD_STABLECOINS[assetLower] || null
+    if (cardanoStable) {
+      const decimals = resolveX402UsdDecimals(accept, 6)
+      return {
+        price_sats: null,
+        price_usd: computeCappedUsd(rawAmount, decimals),
+        payment_asset: cardanoStable,
+        payment_network: network,
+        decimals,
+        usdPegged: true,
+        rawAmount,
+      }
+    }
+    return {
+      price_sats: null,
+      price_usd: null,
+      payment_asset: null,
+      payment_network: network,
+      decimals: null,
+      usdPegged: false,
+      rawAmount,
+    }
+  }
+
+  const mappedNetwork = accept.network ? mapNetworkToPaymentNetwork(accept.network) : null
+  const usdcCheck = isKnownUSDC(accept.asset)
+  if (usdcCheck.known) {
+    const decimals = resolveX402UsdDecimals(accept, 6)
+    return {
+      price_sats: null,
+      price_usd: computeCappedUsd(rawAmount, decimals),
+      payment_asset: 'USDC',
+      payment_network: mappedNetwork || usdcCheck.chain,
+      decimals,
+      usdPegged: true,
+      rawAmount,
+    }
+  }
+
+  return {
+    price_sats: null,
+    price_usd: null,
+    payment_asset: null,
+    payment_network: mappedNetwork || null,
+    decimals: null,
+    usdPegged: false,
+    rawAmount,
+  }
+}
+
 /**
- * Extract pricing from a bonus protocol detection.
- * Returns { price_sats, price_usd, payment_asset, payment_network }.
- * Never throws — returns all nulls on error.
+ * Extract pricing from a protocol detection.
+ * Returns { price_sats, price_usd, payment_asset, payment_network, decimals, usdPegged, rawAmount }.
+ * Never throws — returns all nulls (usdPegged: false) on error.
  */
 function extractBonusPricing(detection) {
-  const nullPricing = { price_sats: null, price_usd: null, payment_asset: null, payment_network: null }
+  const nullPricing = {
+    price_sats: null,
+    price_usd: null,
+    payment_asset: null,
+    payment_network: null,
+    decimals: null,
+    usdPegged: false,
+    rawAmount: null,
+  }
   try {
-    if (detection.protocol === 'x402' && detection.details?.accepts?.[0]) {
-      const accept = detection.details.accepts[0]
-      // Lightning x402: extract pricing from BOLT11 invoice
-      if (accept.extra?.paymentMethod === 'lightning' && accept.extra?.invoice) {
-        try {
-          const decoded = decodeBolt11(accept.extra.invoice)
-          const amountSection = decoded.sections?.find(s => s.name === 'amount')
-          const priceSats = amountSection ? Math.floor(Number(amountSection.value) / 1000) : null
-          const btcRate = getCachedBtcUsdRate()
-          const priceUsd = priceSats && btcRate ? Number(((priceSats / 1e8) * btcRate).toFixed(6)) : null
-          return {
-            price_sats: priceSats,
-            price_usd: priceUsd,
-            payment_asset: 'BTC',
-            payment_network: accept.network || null,
-          }
-        } catch {
-          return nullPricing
-        }
-      }
-      // Map known asset addresses to symbols
-      const asset = accept.asset || null
-      const network = accept.network || null
-      let priceUsd = null
-      if (accept.maxAmountRequired != null || accept.amount != null) {
-        const rawAmount = accept.maxAmountRequired ?? accept.amount
-        // Default to 6 decimals (USDC)
-        const decimals = accept.decimals ?? 6
-        priceUsd = Number(rawAmount) / Math.pow(10, decimals)
-        if (!Number.isFinite(priceUsd)) priceUsd = null
-      }
-      return { price_sats: null, price_usd: priceUsd, payment_asset: asset, payment_network: network }
+    if (detection.protocol === 'x402' && Array.isArray(detection.details?.accepts) && detection.details.accepts.length > 0) {
+      const validation = validatePaymentRequirements(detection.details.accepts)
+      const validAccepts = detection.details.accepts.filter((_, i) => validation.entries[i]?.valid === true)
+      if (validAccepts.length === 0) return nullPricing
+
+      const classified = validAccepts.map(classifyX402Accept).filter(Boolean)
+      if (classified.length === 0) return nullPricing
+      return classified.find(c => c.usdPegged === true) || classified[0]
     }
 
     if (detection.protocol === 'L402' && detection.details?.invoice) {
@@ -236,7 +447,7 @@ function extractBonusPricing(detection) {
         const decoded = decodeBolt11(detection.details.invoice)
         const amountSection = decoded.sections?.find(s => s.name === 'amount')
         const priceSats = amountSection ? Math.floor(Number(amountSection.value) / 1000) : null
-        return { price_sats: priceSats, price_usd: null, payment_asset: null, payment_network: null }
+        return { ...nullPricing, price_sats: priceSats }
       } catch {
         return nullPricing
       }
@@ -249,6 +460,9 @@ function extractBonusPricing(detection) {
         price_usd: parsed.price_usd,
         payment_asset: parsed.payment_asset,
         payment_network: parsed.payment_network,
+        decimals: parsed.decimals,
+        usdPegged: parsed.usdPegged,
+        rawAmount: parsed.rawAmount,
       }
     }
   } catch {
@@ -440,6 +654,13 @@ router.post('/register', async (req, res) => {
       })
     }
 
+    // Validate price_usd upfront (before probing)
+    const parsedPriceUsd = parseSubmittedPriceUsd(body.price_usd)
+    if (!parsedPriceUsd.valid) {
+      return res.status(400).json({ error: 'price_usd must be a non-negative finite number' })
+    }
+    const submittedPriceUsd = parsedPriceUsd.value
+
     // Validate probe_body (optional, must be valid JSON)
     let probeBody = '{}'
     if (body.probe_body != null) {
@@ -553,12 +774,12 @@ router.post('/register', async (req, res) => {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           randomUUID(), url, protocol,
-          body.name || null, body.provider || null, body.contact_email || null,
+          body.name || null, body.provider || null, null,
           httpMethod, probeBody !== '{}' ? probeBody : null,
           probe.error || 'Probe failed',
           probe.httpStatus || null, probe.error || null,
           probe.suggestedProtocol || null,
-          req.ip || req.connection?.remoteAddress || null
+          null
         )
       } catch (logErr) {
         console.warn('[register] Failed to log registration attempt:', logErr.message)
@@ -607,9 +828,63 @@ router.post('/register', async (req, res) => {
     }
 
     const primaryDetection = getPrimaryDetection(probe.detections || [], protocol)
-    const primaryMppPricing = protocol === 'MPP' && primaryDetection.valid
+    const primaryPricing = (protocol === 'MPP' || protocol === 'x402') && primaryDetection.valid
       ? extractBonusPricing(primaryDetection)
-      : { price_sats: null, price_usd: null, payment_asset: null, payment_network: null }
+      : {
+          price_sats: null,
+          price_usd: null,
+          payment_asset: null,
+          payment_network: null,
+          decimals: null,
+          usdPegged: false,
+          rawAmount: null,
+        }
+
+    let resolvedPriceUsd = submittedPriceUsd
+    if (primaryPricing.usdPegged && primaryPricing.price_usd != null && primaryPricing.price_usd > 0) {
+      const probedUsd = primaryPricing.price_usd
+      const decimals = primaryPricing.decimals
+      const expectedAtomic = Number.isInteger(decimals) && decimals > 0
+        ? probedUsd * Math.pow(10, decimals)
+        : null
+      const matchesAtomic = expectedAtomic != null &&
+        submittedPriceUsd != null &&
+        Math.abs(submittedPriceUsd - expectedAtomic) <= expectedAtomic * 0.01
+      const exceeds100x = submittedPriceUsd != null && submittedPriceUsd >= probedUsd * 100
+      if (submittedPriceUsd == null || matchesAtomic || exceeds100x) {
+        resolvedPriceUsd = probedUsd
+      }
+    } else if (!primaryPricing.usdPegged) {
+      if (
+        submittedPriceUsd != null &&
+        primaryPricing.rawAmount != null &&
+        primaryPricing.rawAmount >= 100 &&
+        Math.abs(submittedPriceUsd - primaryPricing.rawAmount) <= primaryPricing.rawAmount * 0.01
+      ) {
+        resolvedPriceUsd = null
+      } else if (resolvedPriceUsd == null) {
+        resolvedPriceUsd = primaryPricing.price_usd
+      }
+    } else if (resolvedPriceUsd == null) {
+      resolvedPriceUsd = primaryPricing.price_usd
+    }
+
+    if (resolvedPriceUsd != null && resolvedPriceUsd > MAX_PRICE_USD) {
+      if (submittedPriceUsd != null) {
+        return res.status(400).json({ error: `price_usd must not exceed ${MAX_PRICE_USD}` })
+      }
+      resolvedPriceUsd = null
+    }
+
+    const bodyAssetLower = typeof body.payment_asset === 'string'
+      ? body.payment_asset.trim().toLowerCase()
+      : ''
+    const conflictingUsdAsset = !primaryPricing.usdPegged &&
+      Boolean(primaryPricing.payment_asset) &&
+      USD_STABLECOIN_TICKERS.has(bodyAssetLower)
+    const resolvedPaymentAsset = conflictingUsdAsset
+      ? primaryPricing.payment_asset
+      : (body.payment_asset || primaryPricing.payment_asset)
 
     // Insert with status='pending' for admin review
     const params = {
@@ -618,10 +893,10 @@ router.post('/register', async (req, res) => {
       description: body.description || null,
       url,
       protocol,
-      price_sats: body.price_sats != null ? Number(body.price_sats) : primaryMppPricing.price_sats,
-      price_usd: body.price_usd != null ? Number(body.price_usd) : primaryMppPricing.price_usd,
-      payment_asset: body.payment_asset || primaryMppPricing.payment_asset,
-      payment_network: body.payment_network || primaryMppPricing.payment_network,
+      price_sats: body.price_sats != null ? Number(body.price_sats) : primaryPricing.price_sats,
+      price_usd: resolvedPriceUsd,
+      payment_asset: resolvedPaymentAsset,
+      payment_network: body.payment_network || primaryPricing.payment_network,
       category: body.category || 'uncategorized',
       provider: body.provider || null,
       contact_email: body.contact_email || null,
@@ -826,8 +1101,8 @@ router.post('/register', async (req, res) => {
 
     const responseBody = {
       message,
-      service,
-      also_registered: alsoRegistered,
+      service: sanitizeRegisteredService(service),
+      also_registered: alsoRegistered.map(sanitizeRegisteredService),
       verification: {
         protocol,
         httpStatus: probe.httpStatus,

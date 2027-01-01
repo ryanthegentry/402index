@@ -32,6 +32,7 @@ const ALLOWED_CATALOG_KEYS = [
   'input_schema',
   'name',
   'price_usd',
+  'privacy_tier',
   'provider',
   'resale_tier',
   'slug'
@@ -68,11 +69,11 @@ function rawHttpGet(port, path, headers = {}) {
 }
 
 // =========================================================================
-// 1. Unified 47-Wrapper Pack Integrity & Zero-Network Boot
+// 1. Unified Zero-COGS Pack Integrity & Zero-Network Boot
 // =========================================================================
 
-describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)', () => {
-  test('createDefaultZeroCogsRegistry registers all 47 wrappers (11+15+11+10) with zero network calls', (t) => {
+describe('1. Unified zero-cogs pack integrity (76 default / 79 with Open-Meteo commercial key across Waves 1A-1D + 3B)', () => {
+  test('createDefaultZeroCogsRegistry registers 76 default wrappers (44 Wave 1 + 32 Wave 3B) and 79 with Open-Meteo key with zero network calls', (t) => {
     const origFetch = globalThis.fetch;
     globalThis.fetch = async () => {
       throw new Error('Zero network I/O permitted during createDefaultZeroCogsRegistry or serialization');
@@ -88,20 +89,23 @@ describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)',
 
     const registry = createDefaultZeroCogsRegistry();
     const list = registry.list();
-    assert.equal(list.length, 47);
+    assert.equal(list.length, 76);
 
-    // Verify per-wave counts add up cleanly (11 + 15 + 11 + 10 = 47)
+    // Verify per-wave counts add up cleanly (11 + 15 + 8 + 10 = 44 default; +3 Open-Meteo = 47 with commercial key)
     const w1a = createVendorRegistry();
     registerComplianceFinanceWrappers(w1a);
     const w1b = createVendorRegistry();
     registerCryptoMarketWrappers(w1b);
     const w1c = createVendorRegistry();
     registerWeatherSecurityDomainWrappers(w1c);
+    const w1cCommercial = createVendorRegistry();
+    registerWeatherSecurityDomainWrappers(w1cCommercial, { openMeteoCommercialApiKey: 'test-commercial-key' });
     const w1d = createVendorRegistry();
     registerAcademicHealthWrappers(w1d);
     assert.equal(w1a.list().length, 11);
     assert.equal(w1b.list().length, 15);
-    assert.equal(w1c.list().length, 11);
+    assert.equal(w1c.list().length, 8);
+    assert.equal(w1cCommercial.list().length, 11);
     assert.equal(w1d.list().length, 10);
 
     const slugs = new Set();
@@ -120,12 +124,12 @@ describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)',
 
     const catalog = serializeZeroCogsCatalog(registry);
     assert.equal(catalog.ok, true);
-    assert.equal(catalog.count, 47);
-    assert.equal(catalog.wrappers.length, 47);
+    assert.equal(catalog.count, 76);
+    assert.equal(catalog.wrappers.length, 76);
     assert.deepEqual(catalog.capabilities, [...catalog.capabilities].sort());
   });
 
-  test('serializeZeroCogsCatalog strictly allowlists 8 public fields and falls back on custom registries', () => {
+  test('serializeZeroCogsCatalog strictly allowlists 9 public fields and falls back on custom registries', () => {
     const custom = createVendorRegistry();
     custom.register({
       slug: 'custom-minimal',
@@ -150,12 +154,13 @@ describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)',
     assert.equal(item.provider, 'api.example.org');
     assert.equal(item.description, '');
     assert.equal(item.price_usd, 0.02);
+    assert.equal(item.privacy_tier, 'green');
     assert.equal(item.resale_tier, 'zero_cogs_public');
   });
 
-  test('buildRoutes(["saas-reseller"]) without vendorRegistry stays empty and default routeOrder stays unchanged', () => {
+  test('buildRoutes(["saas-reseller"]) without vendorRegistry stays empty and default routeOrder includes all 5 rails', () => {
     const cfg = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
-    assert.deepEqual(cfg.routeOrder, ['direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
 
     const [reseller] = buildRoutes(['saas-reseller']);
     assert.equal(
@@ -185,9 +190,12 @@ describe('1. Unified zero-cogs pack integrity (47 wrappers across Waves 1A-1D)',
 describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting & host-header enforcement', () => {
   test('serves 47 allowlisted wrappers, supports ?capability filter, rejects bad queries, and enforces bounded per-IP rate limiting', async (t) => {
     let fakeNow = 1_700_000_000_000;
+    const internalSecret = 'test-catalog-internal-secret';
+    const authHeader = { Authorization: `Bearer ${internalSecret}` };
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'router-catalog-http-')),
-      ROUTER_STATE_KEY: STATE_KEY
+      ROUTER_STATE_KEY: STATE_KEY,
+      ROUTER_INTERNAL_SECRET: internalSecret
     });
 
     const { app, shutdown } = createRouterApp(cfg, {
@@ -204,14 +212,17 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
     const { port } = server.address();
 
-    // 1. Unfiltered 200 catalog
-    const rAll = await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '198.51.100.1' });
+    // 1. Unfiltered 200 catalog (authenticated)
+    const rAll = await rawHttpGet(port, '/zero-cogs/catalog', {
+      'x-forwarded-for': '198.51.100.1',
+      ...authHeader
+    });
     assert.equal(rAll.status, 200);
     assert.equal(rAll.headers['x-content-type-options'], 'nosniff');
-    assert.equal(rAll.headers['cache-control'], 'public, max-age=300');
+    assert.equal(rAll.headers['cache-control'], 'no-store');
     assert.equal(rAll.json.ok, true);
-    assert.equal(rAll.json.count, 47);
-    assert.equal(rAll.json.wrappers.length, 47);
+    assert.equal(rAll.json.count, 76);
+    assert.equal(rAll.json.wrappers.length, 76);
     assert.deepEqual(rAll.json.capabilities, [...rAll.json.capabilities].sort());
     for (const w of rAll.json.wrappers) {
       assert.deepEqual(Object.keys(w).sort(), ALLOWED_CATALOG_KEYS);
@@ -219,11 +230,12 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
 
     // 2. Filtered by canonical capability (?capability=fact-verification)
     const rFact = await rawHttpGet(port, '/zero-cogs/catalog?capability=fact-verification', {
-      'x-forwarded-for': '198.51.100.1'
+      'x-forwarded-for': '198.51.100.1',
+      ...authHeader
     });
     assert.equal(rFact.status, 200);
     assert.equal(rFact.headers['x-content-type-options'], 'nosniff');
-    assert.equal(rFact.json.count, 6);
+    assert.equal(rFact.json.count, 13);
     assert.deepEqual(rFact.json.capabilities, ['fact-verification']);
     assert.ok(rFact.json.wrappers.every((w) => w.capability === 'fact-verification'));
 
@@ -236,7 +248,10 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
       '/zero-cogs/catalog?capability[0]=fact-verification',
       '/zero-cogs/catalog?capability=fact-verification&capability=data-api'
     ]) {
-      const rBad = await rawHttpGet(port, badPath, { 'x-forwarded-for': '198.51.100.2' });
+      const rBad = await rawHttpGet(port, badPath, {
+        'x-forwarded-for': '198.51.100.2',
+        ...authHeader
+      });
       assert.equal(rBad.status, 400, `Expected 400 for ${badPath}, got ${rBad.status}`);
       assert.equal(rBad.headers['x-content-type-options'], 'nosniff');
       assert.equal(rBad.headers['cache-control'], 'no-store');
@@ -246,25 +261,27 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
 
     // 4. Per-IP rate limit -> 429 + Retry-After + Cache-Control: no-store
     const ip = '203.0.113.10';
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip })).status, 200);
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip })).status, 200);
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip })).status, 200);
-    const r429 = await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip });
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader })).status, 200);
+    const r429 = await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': ip, ...authHeader });
     assert.equal(r429.status, 429);
     assert.equal(r429.headers['x-content-type-options'], 'nosniff');
     assert.equal(r429.headers['cache-control'], 'no-store');
     assert.ok(Number(r429.headers['retry-after']) >= 1);
 
     // 5. maxBuckets=2 eviction does not fail and allows new IPs cleanly
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.11' })).status, 200);
-    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.12' })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.11', ...authHeader })).status, 200);
+    assert.equal((await rawHttpGet(port, '/zero-cogs/catalog', { 'x-forwarded-for': '203.0.113.12', ...authHeader })).status, 200);
   });
 
   test('enforces ROUTER_ALLOWED_HOSTS on GET /zero-cogs/catalog (mounted on mcpApp)', async (t) => {
+    const internalSecret = 'test-catalog-hosts-secret';
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'router-catalog-hosts-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      ROUTER_ALLOWED_HOSTS: 'router.example.com'
+      ROUTER_ALLOWED_HOSTS: 'router.example.com',
+      ROUTER_INTERNAL_SECRET: internalSecret
     });
 
     const { app, shutdown } = createRouterApp(cfg);
@@ -280,9 +297,16 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     const blocked = await rawHttpGet(port, '/zero-cogs/catalog', { Host: 'evil.example.net' });
     assert.equal(blocked.status, 403);
 
-    const allowed = await rawHttpGet(port, '/zero-cogs/catalog', { Host: 'router.example.com' });
+    const unauthAllowedHost = await rawHttpGet(port, '/zero-cogs/catalog', { Host: 'router.example.com' });
+    assert.equal(unauthAllowedHost.status, 401);
+
+    const allowed = await rawHttpGet(port, '/zero-cogs/catalog', {
+      Host: 'router.example.com',
+      Authorization: `Bearer ${internalSecret}`
+    });
     assert.equal(allowed.status, 200);
-    assert.equal(allowed.json.count, 47);
+    assert.equal(allowed.headers['cache-control'], 'no-store');
+    assert.equal(allowed.json.count, 76);
   });
 
   test('createRouterApp() with ROUTER_ROUTE_ORDER=saas-reseller auto-wires default 47-wrapper registry end-to-end', async (t) => {
@@ -341,13 +365,18 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
 
     // Notice: overrides.vendorRegistry is intentionally OMITTED!
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing: fakeBilling(),
+    const { app, shutdown, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:default-reseller'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));

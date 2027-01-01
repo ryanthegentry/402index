@@ -48,8 +48,8 @@ const CONSOLE_EXTRA_CSS = `
   .console-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
   .console-field { display: flex; flex-direction: column; gap: 4px; }
   .console-field label { font-size: 12px; color: var(--text-muted); }
-  .console-field input, .console-field textarea { background: var(--bg); border: 1px solid var(--border); color: var(--text-bright); padding: 8px 10px; border-radius: 4px; font-size: 13px; font-family: var(--mono); width: 100%; }
-  .console-field input:focus, .console-field textarea:focus { outline: none; border-color: var(--accent); }
+  .console-field input, .console-field textarea, .console-field select { background: var(--bg); border: 1px solid var(--border); color: var(--text-bright); padding: 8px 10px; border-radius: 4px; font-size: 13px; font-family: var(--mono); width: 100%; }
+  .console-field input:focus, .console-field textarea:focus, .console-field select:focus { outline: none; border-color: var(--accent); }
   .console-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; background: var(--accent); color: #ffffff; border: none; border-radius: 5px; padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
   .console-btn:hover { opacity: 0.92; text-decoration: none; }
   .console-btn-secondary { background: var(--bg); color: var(--text-bright); border: 1px solid var(--border); }
@@ -122,7 +122,7 @@ export function consoleUnavailablePage({ title = 'Console Unavailable', message 
   )
 }
 
-export function consoleLoginPage({ githubEnabled = false, magicEnabled = false, error = null, notice = null, next = null } = {}) {
+export function consoleLoginPage({ githubEnabled = false, error = null, notice = null, next = null, csrfToken = '' } = {}) {
   const nextQuery = next && next !== '/console' ? `?next=${encodeURIComponent(next)}` : ''
   const githubHref = `/console/auth/github${nextQuery}`
   const errorBlock = error
@@ -133,54 +133,59 @@ export function consoleLoginPage({ githubEnabled = false, magicEnabled = false, 
     : ''
 
   const githubBlock = githubEnabled
-    ? `<a href="${escConsoleHtml(githubHref)}" class="console-btn console-btn-github">Sign in with GitHub</a>`
-    : `<p class="console-sub">GitHub sign-in is currently unavailable.</p>`
-
-  const magicBlock = magicEnabled
-    ? `<form method="POST" action="/console/auth/magic" class="console-form">
-        ${next && next !== '/console' ? `<input type="hidden" name="next" value="${escConsoleHtml(next)}">` : ''}
-        <div class="console-field">
-          <label for="magic-email">Email address</label>
-          <input id="magic-email" type="email" name="email" placeholder="dev@example.com" required autocomplete="email">
-        </div>
-        <button type="submit" class="console-btn">Send sign-in link</button>
-      </form>`
-    : `<p class="console-sub">Email magic-link sign-in is currently unavailable.</p>`
+    ? `<a href="${escConsoleHtml(githubHref)}" class="console-btn console-btn-github">Claim $1.00 Free Trial with GitHub</a>
+       <p class="console-sub" style="margin-top:8px;">Ephemeral eligibility check only (<code>read:user</code> scope, no email). GitHub identity is never stored — issues a one-time <code>402a_</code> account token and API key.</p>`
+    : `<p class="console-sub">GitHub free-trial verification is currently unavailable.</p>`
 
   return consoleShell(
     'Developer Console Sign In',
     `<div class="console-login-box">
       <div class="console-card">
         <h1 style="font-size:22px;color:var(--text-bright);margin-bottom:6px;">402index Developer Console</h1>
-        <p class="console-sub" style="margin-bottom:20px;">Manage your reseller balance, delegated agent API keys, CLI sessions, and delivery receipts.</p>
+        <p class="console-sub" style="margin-bottom:20px;">Zero-PII account access. Paste your <code>402a_</code> account token, create an anonymous account, or claim a one-time $1.00 GitHub trial.</p>
         ${errorBlock}
         ${noticeBlock}
-        ${githubBlock}
-        <div class="console-divider">or sign in with email</div>
-        ${magicBlock}
-      </div>
-    </div>`
-  )
-}
-
-export function consoleMagicConfirmPage({ token, next = null, error = null } = {}) {
-  const errorBlock = error
-    ? `<div class="console-alert console-alert-error">${escConsoleHtml(error)}</div>`
-    : ''
-
-  return consoleShell(
-    'Confirm Sign In',
-    `<div class="console-login-box">
-      <div class="console-card">
-        <h1 style="font-size:22px;color:var(--text-bright);margin-bottom:8px;">Confirm your sign-in</h1>
-        <p class="console-sub" style="margin-bottom:18px;">Click below to complete sign-in to the 402index Developer Console. Links are single-use and confirmed only when you submit.</p>
-        ${errorBlock}
-        <form method="POST" action="/console/auth/magic/verify" class="console-form">
-          <input type="hidden" name="token" value="${escConsoleHtml(token)}">
+        <form method="POST" action="/console/auth/token" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
           ${next && next !== '/console' ? `<input type="hidden" name="next" value="${escConsoleHtml(next)}">` : ''}
-          <button type="submit" class="console-btn">Complete Sign In</button>
+          <div class="console-field">
+            <label for="account-token">Account Token (<code>402a_...</code>)</label>
+            <input id="account-token" type="password" name="account_token" placeholder="402a_..." required autocomplete="off" spellcheck="false">
+          </div>
+          <button type="submit" class="console-btn">Sign in with Account Token</button>
         </form>
-        <p class="console-sub" style="margin-top:14px;"><a href="/console">Back to sign in</a></p>
+        <div class="console-divider">or create a new account</div>
+        <form method="POST" action="/console/accounts/create" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <button type="submit" class="console-btn console-btn-secondary">Create Anonymous Account</button>
+        </form>
+        <div class="console-alert console-alert-token" style="margin-top:12px;margin-bottom:0;">
+          <strong>Save your <code>402a_</code> token:</strong> No email or personal data is collected. Lost unpaid <code>402a_</code> account tokens are non-recoverable.
+        </div>
+        <div class="console-divider">or start with a $1.00 free trial</div>
+        ${githubBlock}
+        <div class="console-divider">or redeem $5.00 closed-beta credit</div>
+        <form method="POST" action="/console/beta/redeem" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <div class="console-field">
+            <label for="beta-invite-code">Closed-Beta Invite Code (<code>beta_...</code>)</label>
+            <input id="beta-invite-code" type="text" name="code" placeholder="beta_..." required autocomplete="off" spellcheck="false">
+          </div>
+          <button type="submit" class="console-btn console-btn-secondary">Redeem $5 Invite Code</button>
+        </form>
+        <div class="console-divider">or claim $5.00 verified-provider credit</div>
+        <form method="POST" action="/console/beta/claim-provider-credit" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <div class="console-field">
+            <label for="beta-provider-domain">Verified Domain</label>
+            <input id="beta-provider-domain" type="text" name="domain" placeholder="api.example.com" required autocomplete="off" spellcheck="false">
+          </div>
+          <div class="console-field">
+            <label for="beta-provider-token">Domain Verification Token</label>
+            <input id="beta-provider-token" type="password" name="verification_token" placeholder="Verification token" required autocomplete="off" spellcheck="false">
+          </div>
+          <button type="submit" class="console-btn console-btn-secondary">Claim $5 Provider Credit</button>
+        </form>
       </div>
     </div>`
   )
@@ -196,30 +201,38 @@ function formatIsoTimestamp(ms) {
   }
 }
 
-function renderTrialAndWaitlistBlock({ account, trial, billing, liveBillingEnabled, csrfToken }) {
+function renderTrialAndBillingBlock({ trial, billing, liveBillingEnabled, csrfToken }) {
   const parts = []
-  const isTrialGranted = trial?.granted === true || account?.trial_granted_at_ms != null
-  const grantMethod = trial?.grant_method || account?.trial_grant_method || null
+  const isTrialGranted = trial?.granted === true
+  const grantMethod = trial?.grant_method || null
 
   if (isTrialGranted) {
-    const methodSuffix = grantMethod ? ` via ${escConsoleHtml(grantMethod)}` : ''
-    parts.push(
-      `<div style="margin-top:12px;">
-        <span class="console-pill console-pill-ok">Free Trial Active</span>
-        <span class="console-sub" style="margin-left:6px;">$1.00 split grant ($0.25 Paid Trial + $0.75 Zero-COGS Trial${methodSuffix}).</span>
-      </div>`
-    )
+    const isBetaGrant = grantMethod === 'beta_invite' || grantMethod === 'provider_domain'
+    if (isBetaGrant) {
+      const methodSuffix = grantMethod ? ` via ${escConsoleHtml(grantMethod)}` : ''
+      const maxCallText = trial?.max_price_micros ? formatMicrosUsd(trial.max_price_micros) : '$0.25'
+      const excludedSuffix = trial?.excluded_host
+        ? ` · excluded host: <code>${escConsoleHtml(trial.excluded_host)}</code>`
+        : ''
+      parts.push(
+        `<div style="margin-top:12px;">
+          <span class="console-pill console-pill-ok">Closed-Beta Credit Active</span>
+          <span class="console-sub" style="margin-left:6px;">$5.00 closed-beta grant (up to ${escConsoleHtml(maxCallText)}/call${methodSuffix}${excludedSuffix}).</span>
+        </div>`
+      )
+    } else {
+      const methodSuffix = grantMethod ? ` via ${escConsoleHtml(grantMethod)}` : ''
+      parts.push(
+        `<div style="margin-top:12px;">
+          <span class="console-pill console-pill-ok">Free Trial Active</span>
+          <span class="console-sub" style="margin-left:6px;">$1.00 split grant ($0.25 Paid Trial + $0.75 Zero-COGS Trial${methodSuffix}).</span>
+        </div>`
+      )
+    }
   } else {
-    const reasonHtml = trial?.ineligible_reason
-      ? `<p class="console-sub" style="margin-top:6px;">${escConsoleHtml(trial.ineligible_reason)}</p>`
-      : `<p class="console-sub" style="margin-top:6px;">Eligible GitHub accounts (30+ days old with public activity) receive $1.00 in free split trial credit ($0.25 Paid Trial + $0.75 Zero-COGS Trial).</p>`
     parts.push(
       `<div style="margin-top:12px;">
-        ${reasonHtml}
-        <form method="POST" action="/console/trial/claim" style="margin-top:8px;">
-          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
-          <button type="submit" class="console-btn console-btn-secondary">Claim $1.00 Free Trial</button>
-        </form>
+        <p class="console-sub" style="margin-top:6px;">No free trial grant on this account. Eligible GitHub users (30+ days old with public activity) can claim a one-time $1.00 split trial from the sign-in page.</p>
       </div>`
     )
   }
@@ -232,30 +245,42 @@ function renderTrialAndWaitlistBlock({ account, trial, billing, liveBillingEnabl
     )
   }
 
-  if (!liveBillingEnabled) {
-    const isWaitlisted =
-      account?.waitlist_status === 'waitlisted' || trial?.waitlist_status === 'waitlisted'
-    const waitlistedAtMs = account?.waitlisted_at_ms ?? trial?.waitlisted_at_ms ?? null
-    const ts = formatIsoTimestamp(waitlistedAtMs)
-    if (isWaitlisted) {
-      parts.push(
-        `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
-          <span class="console-pill console-pill-ok">Live USD Beta Waitlist Confirmed</span>
-          ${ts ? `<p class="console-sub" style="margin-top:6px;">Joined ${escConsoleHtml(ts)}. We will email you when self-serve USD top-ups open.</p>` : ''}
-        </div>`
-      )
-    } else {
-      parts.push(
-        `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
-          <p class="console-sub" style="margin-bottom:8px;">Self-serve USD credit top-ups and plans are currently in closed beta.</p>
-          <form method="POST" action="/console/waitlist/join">
+  const zapriteEnabled = billing?.zaprite_topup_enabled === true
+  const zapritePacks = Array.isArray(billing?.zaprite_credit_packs) ? billing.zaprite_credit_packs : []
+
+  if (zapriteEnabled) {
+    const remainingDailyMicros = billing?.remaining_daily_cap_micros ?? 2_000_000_000
+    const packForms = zapritePacks.map((pack) => {
+      const label = pack?.priceUsd != null ? `Top Up $${pack.priceUsd}` : escConsoleHtml(pack?.name || pack?.id || 'Top Up')
+      return `<form method="POST" action="/console/billing/zaprite/checkout" style="display:inline;">
             <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
-            <button type="submit" class="console-btn">Join Live USD Beta</button>
-          </form>
-        </div>`
-      )
-    }
-  } else {
+            <input type="hidden" name="pack_id" value="${escConsoleHtml(pack.id)}">
+            <button type="submit" class="console-btn">${escConsoleHtml(label)}</button>
+          </form>`
+    }).join('\n          ')
+
+    parts.push(
+      `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+        <h3>Bitcoin / Lightning / Stablecoin Top-Up (Zero-PII via Zaprite)</h3>
+        <p class="console-sub">Fund your closed-loop prepaid USD API balance with zero personal data. Capped at $2,000/day and $2,000 stored balance.</p>
+        <div class="console-kv" style="margin-top:8px;">
+          <span class="console-kv-label">Remaining 24h Closed-Loop Cap ($2,000/day)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(remainingDailyMicros))}</span>
+        </div>
+        <div class="console-actions-row">
+          ${packForms}
+        </div>
+      </div>`
+    )
+  }
+
+  if (!liveBillingEnabled && !zapriteEnabled) {
+    parts.push(
+      `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+        <p class="console-sub">Self-serve USD credit top-ups and plans are currently closed on this deployment.</p>
+      </div>`
+    )
+  } else if (liveBillingEnabled) {
     const sub = billing?.subscription || null
     const remainingDailyMicros = billing?.remaining_daily_cap_micros ?? 2_000_000_000
     const subSummary = sub
@@ -344,9 +369,12 @@ export function consoleDashboardPage({
   keys = [],
   history = [],
   csrfToken,
+  createdAccountToken = null,
   mintedToken = null,
   mintedVkId = null,
+  rotatedFromVkId = null,
   attenuatedToken = null,
+  nextLink = null,
   notice = null,
   error = null,
 }) {
@@ -362,22 +390,48 @@ export function consoleDashboardPage({
     ? `<div class="console-alert console-alert-notice">${escConsoleHtml(notice)}</div>`
     : ''
 
-  const tokenRevealBlock = mintedToken
-    ? `<div class="console-alert console-alert-token">
-        <strong>New API Key Created (${escConsoleHtml(mintedVkId || '')}) — Shown Once</strong>
+  const revealBlocks = []
+  if (createdAccountToken) {
+    revealBlocks.push(
+      `<div class="console-alert console-alert-token">
+        <strong>Your Account Token (<code>402a_</code>) — Shown Once</strong>
+        <p style="margin-top:4px;">Save this account token now. It is stored only as a one-way SHA-256 hash and will never be shown again. Lost unpaid <code>402a_</code> tokens are non-recoverable.</p>
+        <pre class="console-token-box">${escConsoleHtml(createdAccountToken)}</pre>
+      </div>`
+    )
+  }
+  if (mintedToken) {
+    const keyHeading = rotatedFromVkId
+      ? `API Key Rotated (${escConsoleHtml(rotatedFromVkId)} &rarr; ${escConsoleHtml(mintedVkId || '')}) — Shown Once`
+      : `New API Key Created (${escConsoleHtml(mintedVkId || '')}) — Shown Once`
+    revealBlocks.push(
+      `<div class="console-alert console-alert-token">
+        <strong>${keyHeading}</strong>
         <p style="margin-top:4px;">Copy this delegated token now. It is never stored in recoverable form and will not be shown again.</p>
         <pre class="console-token-box">${escConsoleHtml(mintedToken)}</pre>
       </div>`
-    : attenuatedToken
-      ? `<div class="console-alert console-alert-token">
-          <strong>Attenuated API Key Created — Shown Once</strong>
-          <p style="margin-top:4px;">Copy this narrowed token now. It shares its parent verification key for revocation and enforces stricter caveats.</p>
-          <pre class="console-token-box">${escConsoleHtml(attenuatedToken)}</pre>
-        </div>`
-      : ''
+    )
+  }
+  if (attenuatedToken) {
+    revealBlocks.push(
+      `<div class="console-alert console-alert-token">
+        <strong>Attenuated API Key Created — Shown Once</strong>
+        <p style="margin-top:4px;">Copy this narrowed token now. It shares its parent verification key for revocation and enforces stricter caveats.</p>
+        <pre class="console-token-box">${escConsoleHtml(attenuatedToken)}</pre>
+      </div>`
+    )
+  }
+  if (nextLink) {
+    revealBlocks.push(
+      `<div class="console-alert console-alert-notice">
+        After saving your credentials above, <a href="${escConsoleHtml(nextLink)}">continue to your requested page</a>.
+      </div>`
+    )
+  }
+  const tokenRevealBlock = revealBlocks.join('\n')
 
   const keysRows = keys.length === 0
-    ? `<tr><td colspan="6" style="color:var(--text-muted);">No API keys yet. Mint one below to authenticate your MCP client or agent.</td></tr>`
+    ? `<tr><td colspan="7" style="color:var(--text-muted);">No API keys yet. Mint one below to authenticate your MCP client or agent.</td></tr>`
     : keys.map((k) => {
         const statusHtml = k.revoked_at
           ? `<span class="console-pill console-pill-revoked">Revoked</span>`
@@ -393,9 +447,15 @@ export function consoleDashboardPage({
         if (Array.isArray(k.allowed_tiers) && k.allowed_tiers.length > 0) {
           scopeParts.push(`tiers:${k.allowed_tiers.join(',')}`)
         }
+        const privacyLabel = k.privacy_tier || 'Unrestricted'
         const actionCell = k.revoked_at
           ? `<span style="color:var(--text-muted);">—</span>`
-          : `<form method="POST" action="/console/keys/revoke" style="display:inline;">
+          : `<form method="POST" action="/console/keys/rotate" style="display:inline;margin-right:6px;">
+              <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+              <input type="hidden" name="vk_id" value="${escConsoleHtml(k.vk_id)}">
+              <button type="submit" class="console-btn console-btn-secondary" style="padding:5px 10px;font-size:12px;">Rotate</button>
+            </form>
+            <form method="POST" action="/console/keys/revoke" style="display:inline;">
               <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
               <input type="hidden" name="vk_id" value="${escConsoleHtml(k.vk_id)}">
               <button type="submit" class="console-btn console-btn-danger">Revoke</button>
@@ -403,6 +463,7 @@ export function consoleDashboardPage({
         return `<tr>
           <td>${escConsoleHtml(k.vk_id)}</td>
           <td>${statusHtml}</td>
+          <td>${escConsoleHtml(privacyLabel)}</td>
           <td>${escConsoleHtml(limitsParts.length > 0 ? limitsParts.join(' · ') : 'Unbounded')}</td>
           <td>${escConsoleHtml(scopeParts.length > 0 ? scopeParts.join(' · ') : 'All')}</td>
           <td>${escConsoleHtml(k.created_at || '')}</td>
@@ -437,7 +498,7 @@ export function consoleDashboardPage({
     `<div class="console-head">
       <div>
         <h1>Developer Console</h1>
-        <p class="console-sub">Signed in as <strong>${escConsoleHtml(account.email)}</strong>${account.github_login ? ` (GitHub: @${escConsoleHtml(account.github_login)})` : ''}</p>
+        <p class="console-sub">Account <strong>${escConsoleHtml(account.account_id)}</strong></p>
       </div>
       <div class="console-actions-row" style="margin-top:0;">
         <a href="/console/device" class="console-btn console-btn-secondary">Approve CLI Device</a>
@@ -461,13 +522,14 @@ export function consoleDashboardPage({
           <span class="console-kv-val">${escConsoleHtml(account.account_id)}</span>
         </div>
         <div class="console-kv">
-          <span class="console-kv-label">Email</span>
-          <span class="console-kv-val">${escConsoleHtml(account.email)}</span>
+          <span class="console-kv-label">Privacy Model</span>
+          <span class="console-kv-val">Zero-PII (token-only)</span>
         </div>
-        <div class="console-kv">
-          <span class="console-kv-label">GitHub</span>
-          <span class="console-kv-val">${account.github_login ? `@${escConsoleHtml(account.github_login)}` : 'Not linked'}</span>
-        </div>
+        ${trial?.excluded_host ? `<div class="console-kv">
+          <span class="console-kv-label">Excluded Host</span>
+          <span class="console-kv-val">${escConsoleHtml(trial.excluded_host)}</span>
+        </div>` : ''}
+        <p class="console-sub" style="margin-top:12px;">Keep your <code>402a_</code> account token saved safely. Lost unpaid <code>402a_</code> tokens are non-recoverable.</p>
       </section>
 
       <section class="console-card">
@@ -481,6 +543,10 @@ export function consoleDashboardPage({
           <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.paid_micros ?? 0))}</span>
         </div>
         <div class="console-kv">
+          <span class="console-kv-label">Closed-Beta Credit (&le; $0.25/call)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.beta_paid_micros ?? 0))}</span>
+        </div>
+        <div class="console-kv">
           <span class="console-kv-label">Paid Trial (curated non-LLM &le; $0.05/call)</span>
           <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.trial_paid_micros ?? 0))}</span>
         </div>
@@ -488,7 +554,7 @@ export function consoleDashboardPage({
           <span class="console-kv-label">Zero-COGS Trial (Track 1 public wrappers)</span>
           <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.trial_zero_cogs_micros ?? 0))}</span>
         </div>
-        ${renderTrialAndWaitlistBlock({ account, trial, billing, liveBillingEnabled, csrfToken })}
+        ${renderTrialAndBillingBlock({ trial, billing, liveBillingEnabled, csrfToken })}
       </section>
     </div>
 
@@ -500,6 +566,7 @@ export function consoleDashboardPage({
             <tr>
               <th>Key ID</th>
               <th>Status</th>
+              <th>Privacy</th>
               <th>Limits</th>
               <th>Scope</th>
               <th>Created</th>
@@ -540,6 +607,14 @@ export function consoleDashboardPage({
             <label for="mint-tiers">Allowed Tiers (comma-separated, blank = all)</label>
             <input id="mint-tiers" type="text" name="allowed_tiers" placeholder="tier1_curated">
           </div>
+          <div class="console-field">
+            <label for="mint-privacy-tier">Privacy Tier Ceiling</label>
+            <select id="mint-privacy-tier" name="privacy_tier">
+              <option value="green" selected>green (Zero-PII only)</option>
+              <option value="yellow">yellow (green + yellow)</option>
+              <option value="">Unrestricted</option>
+            </select>
+          </div>
           <div>
             <button type="submit" class="console-btn">Mint Delegated Key</button>
           </div>
@@ -571,6 +646,14 @@ export function consoleDashboardPage({
           <div class="console-field">
             <label for="atten-caps">Subset Capabilities (comma-separated)</label>
             <input id="atten-caps" type="text" name="allowed_capabilities" placeholder="weather-forecast">
+          </div>
+          <div class="console-field">
+            <label for="atten-privacy-tier">Narrower Privacy Tier</label>
+            <select id="atten-privacy-tier" name="privacy_tier">
+              <option value="" selected>Unchanged</option>
+              <option value="green">green (Zero-PII only)</option>
+              <option value="yellow">yellow (green + yellow)</option>
+            </select>
           </div>
           <div>
             <button type="submit" class="console-btn console-btn-secondary">Attenuate Key</button>
@@ -622,7 +705,7 @@ export function consoleDevicePage({
   if (device && device.status === 'pending') {
     bodySection = `
       <div class="console-code-display">${escConsoleHtml(device.user_code)}</div>
-      <p class="console-sub" style="margin-bottom:16px;">A CLI session is requesting a delegated API key for <strong>${escConsoleHtml(account.email)}</strong>. Optional limits below will be enforced on the minted key.</p>
+      <p class="console-sub" style="margin-bottom:16px;">A CLI session is requesting a delegated API key for <strong>${escConsoleHtml(account.account_id)}</strong>. Optional limits below will be enforced on the minted key.</p>
       <form method="POST" action="/console/device/approve" class="console-form">
         <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
         <input type="hidden" name="user_code" value="${escConsoleHtml(device.user_code)}">
@@ -639,6 +722,14 @@ export function consoleDevicePage({
         <div class="console-field">
           <label for="dev-caps">Allowed Capabilities (optional, blank = all)</label>
           <input id="dev-caps" type="text" name="allowed_capabilities" placeholder="">
+        </div>
+        <div class="console-field">
+          <label for="dev-privacy-tier">Privacy Tier Ceiling</label>
+          <select id="dev-privacy-tier" name="privacy_tier">
+            <option value="green" selected>green (Zero-PII only)</option>
+            <option value="yellow">yellow (green + yellow)</option>
+            <option value="">Unrestricted</option>
+          </select>
         </div>
         <div class="console-actions-row">
           <button type="submit" class="console-btn">Approve Device</button>
@@ -671,7 +762,7 @@ export function consoleDevicePage({
     `<div class="console-login-box">
       <div class="console-card">
         <h1 style="font-size:22px;color:var(--text-bright);margin-bottom:6px;">Authorize CLI Device</h1>
-        <p class="console-sub" style="margin-bottom:16px;">Signed in as <strong>${escConsoleHtml(account.email)}</strong></p>
+        <p class="console-sub" style="margin-bottom:16px;">Account <strong>${escConsoleHtml(account.account_id)}</strong></p>
         ${errorBlock}
         ${noticeBlock}
         ${bodySection}

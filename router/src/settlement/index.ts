@@ -2,9 +2,14 @@ import { decode as decodeBolt11 } from 'light-bolt11-decoder';
 import { createGolemSettlement } from './golem.js';
 import { createGolemHttpSettlement } from './golem-http.js';
 import { createMockSettlement } from './mock.js';
-import { createMppTempoSettlement, type TempoClientInput } from './mpp-tempo.js';
+import {
+  createMppTempoSettlement,
+  TEMPO_NETWORK,
+  TEMPO_USDC_E_ADDRESS,
+  type TempoClientInput
+} from './mpp-tempo.js';
 import type { SignerProvider } from './signer.js';
-import { createX402Settlement, createX402Stub } from './x402.js';
+import { BASE_NETWORK, BASE_USDC_ADDRESS, createX402Settlement, createX402Stub } from './x402.js';
 import { createWholesaleResellerSettlement, createZeroCogsSettlement } from './zero-cogs.js';
 
 // Rail-agnostic settlement. The adapter answers "how do I pay this"; the
@@ -58,7 +63,13 @@ export interface SettlementAdapter {
 }
 
 export class SettlementError extends Error {
-  code: 'PAY_FAILED' | 'PREIMAGE_UNAVAILABLE' | 'BELOW_MIN' | 'OVER_MAX' | 'RAIL_UNAVAILABLE';
+  code:
+    | 'PAY_FAILED'
+    | 'PREIMAGE_UNAVAILABLE'
+    | 'SETTLEMENT_UNCERTAIN'
+    | 'BELOW_MIN'
+    | 'OVER_MAX'
+    | 'RAIL_UNAVAILABLE';
   constructor(code: SettlementError['code'], message: string) {
     super(message);
     this.name = 'SettlementError';
@@ -177,6 +188,59 @@ export function buildRegistry(config: {
     registry.register(createWholesaleResellerSettlement());
   }
   return registry;
+}
+
+export function hasSettleableAdapterForRail(registry: AdapterRegistry, rail: Rail): boolean {
+  let network: string;
+  let asset: string;
+  if (rail === 'x402') {
+    network = BASE_NETWORK;
+    asset = BASE_USDC_ADDRESS;
+  } else if (rail === 'mpp') {
+    network = TEMPO_NETWORK;
+    asset = TEMPO_USDC_E_ADDRESS;
+  } else if (rail === 'l402') {
+    network = 'lightning';
+    asset = 'BTC';
+  } else {
+    network = 'zero-cogs';
+    asset = 'USD';
+  }
+  const probeReq: PaymentRequest = {
+    rail,
+    network,
+    asset,
+    amount: '1',
+    amountSats: null,
+    amountUsd: null,
+    payTo: null,
+    credential: '',
+    raw: '',
+    expiresAt: null
+  };
+  const adapter = registry.select(probeReq);
+  if (!adapter) return false;
+  return adapter.movesRealFunds || rail === 'reseller' || adapter.name === 'mock';
+}
+
+export function filterSettleableRouteNames(routeNames: string[], registry: AdapterRegistry): string[] {
+  const canX402 = hasSettleableAdapterForRail(registry, 'x402');
+  const canMpp = hasSettleableAdapterForRail(registry, 'mpp');
+  return routeNames.filter((name) => {
+    if (name === 'direct-x402' && !canX402) return false;
+    if (name === 'direct-mpp' && !canMpp) return false;
+    return true;
+  });
+}
+
+export function filterSettleableRoutes<T extends { name: string }>(routes: T[], registry: AdapterRegistry): T[] {
+  const canX402 = hasSettleableAdapterForRail(registry, 'x402');
+  const canMpp = hasSettleableAdapterForRail(registry, 'mpp');
+  return routes.filter((r) => {
+    if (r.name === 'direct-x402' && !canX402) return false;
+    if (r.name === 'direct-mpp' && !canMpp) return false;
+    return true;
+  });
 }
 
 /** @deprecated PoC-era single-adapter selection; kept for existing tests. */

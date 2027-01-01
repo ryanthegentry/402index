@@ -30,10 +30,10 @@ fallback_for:
     priority: 50
   - target: parallel
     capability: web-search
-    priority: 40
+    priority: 45
   - target: brave-search
     capability: web-search
-    priority: 40
+    priority: 45
   - target: tavily-search
     capability: web-search
     priority: 20

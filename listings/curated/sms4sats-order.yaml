@@ -10,10 +10,11 @@ resale_tier: open_l402
 probe_status: probeable
 payment_asset: BTC
 payment_network: Lightning
+privacy_tier: red
 category: sms-phone
 capabilities:
   - sms-phone
-probe_body: "{}"
+probe_body: "{\"country\":\"US\",\"service\":\"telegram\"}"
 input_schema:
   type: object
   properties:

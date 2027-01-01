@@ -46,6 +46,7 @@ export function apiDocsPage() {
               <tr><td>search</td><td>string</td><td>Alias for <code>q</code> (<code>q</code> takes precedence when both are provided)</td></tr>
               <tr><td>max_price_usd</td><td>number</td><td>Maximum price in USD</td></tr>
               <tr><td>payment_asset</td><td>string</td><td>Filter by payment asset (e.g. <code>BTC</code>, <code>USDC</code>)</td></tr>
+              <tr><td>privacy_tier</td><td>string</td><td>Monotonic privacy tier ceiling filter: <code>green</code> (green only), <code>yellow</code> (green + yellow), or <code>red</code> (green + yellow + red). Always excludes unclassified <code>null</code> rows.</td></tr>
               <tr><td>payment_valid</td><td>boolean</td><td>Filter by verified paywall validity (<code>true</code>/<code>false</code>): x402 with valid payment requirements, or healthy L402/MPP paywalls</td></tr>
               <tr><td>verified</td><td>boolean</td><td>Only services whose 402 header parsed (not proof a payment settles). x402: valid payment headers. L402/MPP: healthy endpoint. Domain-verified services ranked first. Recommended for agents. Example: <code>?verified=true</code></td></tr>
               <tr><td>l402_compliant</td><td>boolean</td><td>Filter L402 endpoints by spec-compliant macaroon format: <code>true</code> (<code>v2_tlv</code>/<code>v1_binary</code>) or <code>false</code> (<code>v0_text</code>/<code>json</code>/<code>unknown</code>)</td></tr>
@@ -54,8 +55,8 @@ export function apiDocsPage() {
               <tr><td>exclude_templates</td><td>boolean</td><td>Exclude template, demo, and template-cluster endpoints: <code>true</code></td></tr>
               <tr><td>quarantined</td><td>boolean</td><td>Include services on quarantined hosts: <code>true</code></td></tr>
               <tr><td>l402</td><td>string</td><td>Set to <code>require</code> to immediately request an L402 payment challenge instead of using the free tier</td></tr>
-              <tr><td>sort</td><td>string</td><td>Sort by: <code>name</code>, <code>price</code>, <code>latency</code>, <code>uptime</code>, <code>reliability</code>, <code>registered_at</code></td></tr>
-              <tr><td>order</td><td>string</td><td>Sort order: <code>asc</code> or <code>desc</code></td></tr>
+              <tr><td>sort</td><td>string</td><td>Sort by: <code>name</code>, <code>price</code>, <code>latency</code>, <code>uptime</code>, <code>reliability</code>, <code>registered_at</code>. Default direction is <code>desc</code> for <code>reliability</code>, <code>uptime</code>, <code>registered_at</code> and <code>asc</code> for <code>name</code>, <code>price</code>, <code>latency</code>. NULL values always sort last (<code>NULLS LAST</code>), with deterministic <code>id ASC</code> tiebreaking.</td></tr>
+              <tr><td>order</td><td>string</td><td>Sort direction override: <code>asc</code> or <code>desc</code> (omitted or invalid values fall back to the sort column default; NULLs always sort last)</td></tr>
               <tr><td>cursor</td><td>string</td><td>Opaque keyset pagination cursor (ordered by <code>id ASC</code>). Pass <code>?cursor=</code> on page 1 and follow <code>next_cursor</code> until <code>null</code> (<code>total</code> is <code>null</code> in cursor mode). Cannot be combined with <code>offset &gt; 0</code>, <code>q</code>/<code>search</code>, or explicit <code>sort</code>/<code>order</code>.</td></tr>
               <tr><td>limit</td><td>integer</td><td>Results per page (default 50, max 200)</td></tr>
               <tr><td>offset</td><td>integer</td><td>Pagination offset (max 10,000; max 1,000 for hybrid <code>?q=</code>/<code>?search=</code> without explicit <code>?sort=</code>). For deep traversal, use <code>?cursor=</code> or <code>/api/v1/catalog.jsonl.gz</code>.</td></tr>
@@ -132,7 +133,7 @@ export function apiDocsPage() {
             <span class="endpoint-method" style="color:#f0a500;background:rgba(240,165,0,0.1)">POST</span>
             <span class="endpoint-path">/api/v1/register</span>
           </div>
-          <p>Register a paid API endpoint (L402, x402, or MPP). The URL is probed to verify protocol compliance. Registrations are reviewed before appearing in the directory. Rate limited to 10 registrations per hour per IP.</p>
+          <p>Register a paid API endpoint (L402, x402, or MPP). The URL is probed to verify protocol compliance. Registrations are reviewed before appearing in the directory. Rate limited to 50 registrations per hour per IP.</p>
           <table class="params-table">
             <thead>
               <tr><th scope="col">Parameter</th><th scope="col">Type</th><th scope="col">Description</th></tr>
@@ -170,7 +171,7 @@ export function apiDocsPage() {
               <tr><td><code>201</code></td><td>Registered and pending review. Returns the service record (with <code>status: "pending"</code>), verification details, and <code>also_registered</code> (array of bonus listings auto-created when dual-protocol support is detected). Re-registering an existing URL+protocol updates the record.</td></tr>
               <tr><td><code>400</code></td><td>Missing required fields, invalid protocol, invalid URL, or field exceeds max length.</td></tr>
               <tr><td><code>422</code></td><td>Protocol verification failed. The response includes a diagnostic <code>probe</code> object with <code>httpStatus</code>, <code>headersPresent</code>, <code>bodySnippet</code>, and <code>detectedProtocols</code>. If a different protocol was detected than requested, a top-level <code>suggestedProtocol</code> field is included.</td></tr>
-              <tr><td><code>429</code></td><td>Rate limit exceeded (10 registrations per hour per IP).</td></tr>
+              <tr><td><code>429</code></td><td>Rate limit exceeded (50 registrations per hour per IP).</td></tr>
             </tbody>
           </table>
           <div class="info-callout" style="margin-top:16px">
@@ -299,6 +300,7 @@ export function apiDocsPage() {
               category: 'real-time-data/weather',
               capabilities: ['real-time-data'],
               supply_tier: 'tier1_curated',
+              privacy_tier: 'green',
               provider: 'Example Corp',
               source: 'exclusive',
               featured: 1,

@@ -1,0 +1,27 @@
+slug: financial-datasets-company-facts
+name: Financial Datasets Company Facts
+description: Structured public company profile facts including CIK, sector, market cap, employee count, and exchange metadata over x402.
+url: https://api.financialdatasets.ai/company/facts
+protocol: x402
+http_method: GET
+provider: Financial Datasets
+supply_tier: tier1_curated
+resale_tier: commercial_self_serve
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: financial-filings
+capabilities:
+  - financial-filings
+  - enrichment
+input_schema:
+  type: object
+  properties:
+    ticker:
+      type: string
+  required:
+    - ticker
+  queryParams:
+    ticker: AAPL

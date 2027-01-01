@@ -11,6 +11,7 @@ probe_status: probeable
 price_usd: 0.54
 payment_asset: USDC
 payment_network: Tempo
+privacy_tier: red
 category: sms-phone
 capabilities:
   - sms-phone

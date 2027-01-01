@@ -17,12 +17,14 @@ export interface ValidateResponseBodyOptions {
   contentType?: string | null;
   expectJson?: boolean;
   allowHtml?: boolean;
+  skipSoftErrorCheck?: boolean;
 }
 
 export interface ReadAndValidateResponseOptions {
   expectJson?: boolean;
   maxBytes?: number;
   allowHtml?: boolean;
+  skipSoftErrorCheck?: boolean;
 }
 
 export type BodyValidationResult =
@@ -266,14 +268,16 @@ export function validateResponseBody(
   }
 
   if (parsedJson !== undefined) {
-    const check = detectJsonSoftError(parsedJson);
-    if (check.isSoftError) {
-      return {
-        ok: false,
-        code: 'upstream_soft_error',
-        reason: 'upstream_soft_error',
-        isClientInputError: check.isClientInputError
-      };
+    if (opts?.skipSoftErrorCheck !== true) {
+      const check = detectJsonSoftError(parsedJson);
+      if (check.isSoftError) {
+        return {
+          ok: false,
+          code: 'upstream_soft_error',
+          reason: 'upstream_soft_error',
+          isClientInputError: check.isClientInputError
+        };
+      }
     }
     return { ok: true, parsedJson };
   }
@@ -383,7 +387,8 @@ export async function readAndValidateResponse(
   const bodyCheck = validateResponseBody(text, {
     contentType: rawContentType,
     expectJson: opts?.expectJson,
-    allowHtml: opts?.allowHtml
+    allowHtml: opts?.allowHtml,
+    skipSoftErrorCheck: opts?.skipSoftErrorCheck
   });
 
   if (!bodyCheck.ok) {

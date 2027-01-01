@@ -1158,31 +1158,30 @@ describe('Admin Janitor HTTP API & OpenAPI parity', () => {
     assert.equal(rbBody.batch_id, approveBody.batch_id)
     assert.equal(appDb.prepare('SELECT status FROM services WHERE id = ?').get(svcId).status, 'pending')
 
-    // OpenAPI schema key parity check for all 4 endpoints + JanitorProposal
+    // Runtime key-shape parity check for all 4 janitor admin endpoints + public OpenAPI exclusion
     const specRes = await fetch(`${API}/api/v1/openapi.json`)
     assert.equal(specRes.status, 200)
     const spec = await specRes.json()
 
     const sortedKeys = (o) => Object.keys(o).sort()
-    const listSchema = spec.paths['/api/v1/admin/janitor/proposals']?.get?.responses?.['200']?.content?.['application/json']?.schema
-    assert.ok(listSchema, 'OpenAPI must document GET /api/v1/admin/janitor/proposals')
-    assert.deepEqual(sortedKeys(listBody), sortedKeys(listSchema.properties))
+    const EXPECTED_LIST_KEYS = ['limit', 'offset', 'proposals', 'total']
+    const EXPECTED_PROPOSAL_KEYS = ['action', 'batch_id', 'confidence', 'created_at', 'id', 'payload_json', 'reason', 'reviewed_at', 'service_id', 'status']
+    const EXPECTED_APPROVE_KEYS = ['action', 'batch_id', 'id', 'ok', 'service_id', 'status']
+    const EXPECTED_REJECT_KEYS = ['id', 'ok', 'status']
+    const EXPECTED_ROLLBACK_KEYS = ['batch_id', 'ok', 'restored', 'skipped_protected']
 
-    const propSchema = spec.components?.schemas?.JanitorProposal
-    assert.ok(propSchema, 'OpenAPI must declare JanitorProposal schema')
-    assert.deepEqual(sortedKeys(listBody.proposals[0]), sortedKeys(propSchema.properties))
+    assert.deepEqual(sortedKeys(listBody), EXPECTED_LIST_KEYS)
+    assert.deepEqual(sortedKeys(listBody.proposals[0]), EXPECTED_PROPOSAL_KEYS)
+    assert.deepEqual(sortedKeys(approveBody), EXPECTED_APPROVE_KEYS)
+    assert.deepEqual(sortedKeys(rejBody), EXPECTED_REJECT_KEYS)
+    assert.deepEqual(sortedKeys(rbBody), EXPECTED_ROLLBACK_KEYS)
 
-    const approveSchema = spec.paths['/api/v1/admin/janitor/proposals/{id}/approve']?.post?.responses?.['200']?.content?.['application/json']?.schema
-    assert.ok(approveSchema, 'OpenAPI must document POST /api/v1/admin/janitor/proposals/{id}/approve')
-    assert.deepEqual(sortedKeys(approveBody), sortedKeys(approveSchema.properties))
-
-    const rejectSchema = spec.paths['/api/v1/admin/janitor/proposals/{id}/reject']?.post?.responses?.['200']?.content?.['application/json']?.schema
-    assert.ok(rejectSchema, 'OpenAPI must document POST /api/v1/admin/janitor/proposals/{id}/reject')
-    assert.deepEqual(sortedKeys(rejBody), sortedKeys(rejectSchema.properties))
-
-    const rbSchema = spec.paths['/api/v1/admin/janitor/rollback/{batchId}']?.post?.responses?.['200']?.content?.['application/json']?.schema
-    assert.ok(rbSchema, 'OpenAPI must document POST /api/v1/admin/janitor/rollback/{batchId}')
-    assert.deepEqual(sortedKeys(rbBody), sortedKeys(rbSchema.properties))
+    // Public OpenAPI must not expose admin janitor endpoints or JanitorProposal schema
+    assert.equal(spec.paths['/api/v1/admin/janitor/proposals'], undefined)
+    assert.equal(spec.paths['/api/v1/admin/janitor/proposals/{id}/approve'], undefined)
+    assert.equal(spec.paths['/api/v1/admin/janitor/proposals/{id}/reject'], undefined)
+    assert.equal(spec.paths['/api/v1/admin/janitor/rollback/{batchId}'], undefined)
+    assert.equal(spec.components?.schemas?.JanitorProposal, undefined)
 
     // Clean up test rows from shared appDb
     appDb.prepare('DELETE FROM janitor_proposals WHERE service_id IN (?, ?)').run(svcId, protSvcId)

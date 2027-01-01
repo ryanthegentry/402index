@@ -26,11 +26,19 @@ function jsonRes(body, status = 200) {
   });
 }
 
+function defaultPaymentForProtocol(protocol) {
+  const p = String(protocol ?? 'L402').toLowerCase();
+  if (p === 'x402') return { asset: 'USDC', network: 'Base' };
+  if (p === 'mpp') return { asset: 'USDC', network: 'Tempo' };
+  return { asset: 'BTC', network: 'lightning' };
+}
+
 // Exact formatDiscoveryCandidate / CapabilityRoute shape emitted by src/queries/graph-search.js
 function makeRoute(overrides = {}) {
   const id = overrides.id ?? 'svc-1';
   const protocol = overrides.protocol ?? 'L402';
   const defaultRails = protocol === 'both' ? ['L402', 'x402'] : [protocol];
+  const defaultPayment = defaultPaymentForProtocol(protocol);
   return {
     id,
     name: overrides.name ?? `Service ${id}`,
@@ -46,8 +54,8 @@ function makeRoute(overrides = {}) {
     http_method: overrides.http_method !== undefined ? overrides.http_method : 'POST',
     price_usd: overrides.price_usd !== undefined ? overrides.price_usd : null,
     price_sats: overrides.price_sats !== undefined ? overrides.price_sats : 500,
-    payment_asset: overrides.payment_asset ?? 'BTC',
-    payment_network: overrides.payment_network ?? 'lightning',
+    payment_asset: overrides.payment_asset !== undefined ? overrides.payment_asset : defaultPayment.asset,
+    payment_network: overrides.payment_network !== undefined ? overrides.payment_network : defaultPayment.network,
     latency_p50_ms: overrides.latency_p50_ms !== undefined ? overrides.latency_p50_ms : 120,
     reliability_score: overrides.reliability_score !== undefined ? overrides.reliability_score : 95,
     featured: overrides.featured ?? false,
@@ -69,6 +77,7 @@ function makeFallback(overrides = {}) {
   const id = overrides.id ?? 'fb-1';
   const protocol = overrides.protocol ?? 'L402';
   const defaultRails = protocol === 'both' ? ['L402', 'x402'] : [protocol];
+  const defaultPayment = defaultPaymentForProtocol(protocol);
   const base = {
     id,
     name: overrides.name ?? `Fallback ${id}`,
@@ -81,8 +90,8 @@ function makeFallback(overrides = {}) {
     http_method: overrides.http_method !== undefined ? overrides.http_method : 'POST',
     price_usd: overrides.price_usd !== undefined ? overrides.price_usd : null,
     price_sats: overrides.price_sats !== undefined ? overrides.price_sats : 500,
-    payment_asset: overrides.payment_asset ?? 'BTC',
-    payment_network: overrides.payment_network ?? 'lightning',
+    payment_asset: overrides.payment_asset !== undefined ? overrides.payment_asset : defaultPayment.asset,
+    payment_network: overrides.payment_network !== undefined ? overrides.payment_network : defaultPayment.network,
     latency_p50_ms: overrides.latency_p50_ms !== undefined ? overrides.latency_p50_ms : 140,
     reliability_score: overrides.reliability_score !== undefined ? overrides.reliability_score : 90,
     lnget_compatible: overrides.lnget_compatible !== undefined ? overrides.lnget_compatible : true,

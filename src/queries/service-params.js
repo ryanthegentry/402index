@@ -27,6 +27,15 @@ export const SORT_COLUMNS = {
   registered_at: 'registered_at',
 }
 
+export const DEFAULT_SORT_ORDER = {
+  name: 'ASC',
+  price: 'ASC',
+  latency: 'ASC',
+  uptime: 'DESC',
+  reliability: 'DESC',
+  registered_at: 'DESC',
+}
+
 export const SUPPORTED_SERVICE_QUERY_PARAMS = new Set([
   'category',
   'cursor',
@@ -44,6 +53,7 @@ export const SUPPORTED_SERVICE_QUERY_PARAMS = new Set([
   'order',
   'payment_asset',
   'payment_valid',
+  'privacy_tier',
   'probe_status',
   'protocol',
   'q',

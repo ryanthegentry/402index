@@ -10,6 +10,7 @@ import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
 import { instrumentDatabase, runJob } from './util/diag.js'
 import { normalizeUrl } from './services/url-normalize.js'
+import { MAX_PRICE_USD } from './services/detect-protocol.js'
 import {
   notifyVecWorkerUpsert,
   notifyVecWorkerDelete,
@@ -1045,25 +1046,20 @@ for (const col of ['rotation_token TEXT', 'rotation_expires_at TEXT']) {
   }
 }
 
-/**
- * Sync domain_verified=1 onto active services whose hostname has a verified claim,
- * and restore healthy verified rows that Bazaar presence churn auto-retired.
- * Both statements are indexed via idx_services_hostname and idx_domain_claims_status.
- */
-export function syncVerifiedDomainFlags(database = db) {
-  if (!database?.open) return { flagged: 0, restored: 0 }
-  const flagged = database.prepare(`
+export const SYNC_VERIFIED_DOMAIN_SQL = Object.freeze({
+  verifiedDomains: "SELECT domain FROM domain_claims WHERE status = 'verified' ORDER BY domain ASC",
+  domainRowidChunk: 'SELECT rowid FROM services WHERE hostname = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?',
+  flagByRowid: `
     UPDATE services
     SET domain_verified = 1, updated_at = datetime('now')
-    WHERE (domain_verified = 0 OR domain_verified IS NULL)
+    WHERE rowid = ?
+      AND (domain_verified = 0 OR domain_verified IS NULL)
       AND (status = 'active' OR status IS NULL)
       AND (provider_deleted = 0 OR provider_deleted IS NULL)
-      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-  `).run().changes
-
-  // Unary + on health_status disqualifies low-selectivity idx_services_health so SQLite
-  // always probes via idx_services_hostname (the small verified domain_claims set).
-  const restored = database.prepare(`
+  `,
+  // Unary + on health_status disqualifies low-selectivity idx_services_health while preserving
+  // primary-key rowid seek semantics.
+  restoreByRowid: `
     UPDATE services
     SET status = 'active',
         domain_verified = 1,
@@ -1071,12 +1067,122 @@ export function syncVerifiedDomainFlags(database = db) {
         retired_at = NULL,
         upstream_missing_since = NULL,
         updated_at = datetime('now')
-    WHERE status = 'retired'
+    WHERE rowid = ?
+      AND status = 'retired'
       AND retired_batch LIKE 'auto-pass-%'
       AND +health_status = 'healthy'
       AND (provider_deleted = 0 OR provider_deleted IS NULL)
-      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-  `).run().changes
+  `,
+})
+
+function prepareVerifiedDomainSync(database) {
+  const verifiedDomainsStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.verifiedDomains)
+  const domainRowidChunkStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.domainRowidChunk)
+  const flagByRowidStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.flagByRowid)
+  const restoreByRowidStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.restoreByRowid)
+  const applyChunk = database.transaction((rowids) => {
+    let flagged = 0
+    let restored = 0
+    for (const rowid of rowids) {
+      flagged += flagByRowidStmt.run(rowid).changes
+      restored += restoreByRowidStmt.run(rowid).changes
+    }
+    return { flagged, restored }
+  })
+  return { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk }
+}
+
+/**
+ * Sync domain_verified=1 onto active services whose hostname has a verified claim,
+ * and restore healthy verified rows that Bazaar presence churn auto-retired.
+ * Iterates verified domains in bounded rowid chunks using COVERING INDEX idx_services_hostname
+ * and INTEGER PRIMARY KEY (rowid=?) updates.
+ */
+export function syncVerifiedDomainFlags(database = db, { chunkRows = 500 } = {}) {
+  if (!database?.open) return { flagged: 0, restored: 0 }
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 500
+  const { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk } = prepareVerifiedDomainSync(database)
+  const domains = verifiedDomainsStmt.pluck().all()
+  let flagged = 0
+  let restored = 0
+
+  for (const domain of domains) {
+    let lastRowid = 0
+    while (true) {
+      const rowids = domainRowidChunkStmt.pluck().all(domain, lastRowid, chunkSize)
+      if (rowids.length > 0) {
+        const res = applyChunk(rowids)
+        flagged += res.flagged
+        restored += res.restored
+        lastRowid = rowids[rowids.length - 1]
+      }
+      if (rowids.length < chunkSize) break
+    }
+  }
+
+  if (flagged > 0 || restored > 0) {
+    console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
+  }
+  return { flagged, restored }
+}
+
+/**
+ * Async yielding variant of syncVerifiedDomainFlags for deferred boot maintenance.
+ * Yields via `pause()` after every rowid chunk and between verified domains whenever more work
+ * remains, and exits cleanly without throwing if `shouldAbort()` trips or `database` closes.
+ */
+export async function syncVerifiedDomainFlagsAsync(
+  database = db,
+  {
+    chunkRows = 500,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { flagged: 0, restored: 0 }
+
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 500
+  let flagged = 0
+  let restored = 0
+
+  try {
+    const { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk } = prepareVerifiedDomainSync(database)
+    const domains = verifiedDomainsStmt.pluck().all()
+
+    for (let di = 0; di < domains.length; di++) {
+      if (stopped()) break
+      const domain = domains[di]
+      let lastRowid = 0
+
+      while (true) {
+        if (stopped()) break
+        const rowids = domainRowidChunkStmt.pluck().all(domain, lastRowid, chunkSize)
+        if (rowids.length > 0) {
+          const res = applyChunk(rowids)
+          flagged += res.flagged
+          restored += res.restored
+          lastRowid = rowids[rowids.length - 1]
+        }
+
+        const hasMoreChunksInDomain = rowids.length >= chunkSize
+        const hasMoreDomains = di + 1 < domains.length
+        if (hasMoreChunksInDomain) {
+          await pause()
+          if (stopped()) break
+          continue
+        }
+        if (hasMoreDomains) {
+          await pause()
+          if (stopped()) break
+        }
+        break
+      }
+    }
+  } catch (err) {
+    if (!database?.open) return { flagged, restored }
+    throw err
+  }
 
   if (flagged > 0 || restored > 0) {
     console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
@@ -1182,6 +1288,102 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_reg_attempts_date ON registration_attempts(attempted_at);
 `)
+
+/**
+ * Idempotently scrub historical PII columns (`registration_attempts.ip_address`,
+ * `registration_attempts.contact_email`, `protocol_changes.contact_email`) in
+ * bounded rowid chunks. Skips gracefully on minimal test fixtures missing those
+ * tables or columns.
+ */
+export function scrubHistoricalPii(database = db, { chunkRows = 5000 } = {}) {
+  const result = { registrationAttemptsScrubbed: 0, protocolChangesScrubbed: 0 }
+  if (!database?.open) return result
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 5000
+
+  try {
+    const hasRegTable = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registration_attempts'"
+    ).get())
+    if (hasRegTable) {
+      const regCols = new Set(database.prepare('PRAGMA table_info(registration_attempts)').all().map(c => c.name))
+      const setParts = []
+      const whereParts = []
+      if (regCols.has('ip_address')) {
+        setParts.push('ip_address = NULL')
+        whereParts.push('ip_address IS NOT NULL')
+      }
+      if (regCols.has('contact_email')) {
+        setParts.push('contact_email = NULL')
+        whereParts.push('contact_email IS NOT NULL')
+      }
+      if (setParts.length > 0) {
+        const whereSql = whereParts.join(' OR ')
+        const hasPending = Boolean(database.prepare(
+          `SELECT 1 FROM registration_attempts WHERE ${whereSql} LIMIT 1`
+        ).get())
+        if (hasPending) {
+          const stmt = database.prepare(`
+            UPDATE registration_attempts
+            SET ${setParts.join(', ')}
+            WHERE rowid IN (
+              SELECT rowid FROM registration_attempts
+              WHERE ${whereSql}
+              LIMIT ?
+            )
+          `)
+          while (database.open) {
+            const changes = stmt.run(chunkSize).changes
+            result.registrationAttemptsScrubbed += changes
+            if (changes < chunkSize) break
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (database?.open) console.warn(`[db] registration_attempts PII scrub note: ${err.message}`)
+  }
+
+  try {
+    const hasPcTable = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'protocol_changes'"
+    ).get())
+    if (hasPcTable) {
+      const pcCols = new Set(database.prepare('PRAGMA table_info(protocol_changes)').all().map(c => c.name))
+      if (pcCols.has('contact_email')) {
+        const hasPending = Boolean(database.prepare(
+          'SELECT 1 FROM protocol_changes WHERE contact_email IS NOT NULL LIMIT 1'
+        ).get())
+        if (hasPending) {
+          const stmt = database.prepare(`
+            UPDATE protocol_changes
+            SET contact_email = NULL
+            WHERE rowid IN (
+              SELECT rowid FROM protocol_changes
+              WHERE contact_email IS NOT NULL
+              LIMIT ?
+            )
+          `)
+          while (database.open) {
+            const changes = stmt.run(chunkSize).changes
+            result.protocolChangesScrubbed += changes
+            if (changes < chunkSize) break
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (database?.open) console.warn(`[db] protocol_changes PII scrub note: ${err.message}`)
+  }
+
+  if (result.registrationAttemptsScrubbed > 0 || result.protocolChangesScrubbed > 0) {
+    console.log(
+      `[db] Scrubbed historical PII: registration_attempts=${result.registrationAttemptsScrubbed}, protocol_changes=${result.protocolChangesScrubbed}`
+    )
+  }
+  return result
+}
+
+scrubHistoricalPii(db)
 
 // ─── Query Log ──────────────────────────────────────────────────────────────
 
@@ -1345,6 +1547,15 @@ export function ensureCuratedColumnsSchema(database = db) {
     database.exec('ALTER TABLE services ADD COLUMN resale_tier TEXT')
     console.log('[db] Added column: resale_tier')
   }
+  if (!cols.has('mpp_intent')) {
+    database.exec('ALTER TABLE services ADD COLUMN mpp_intent TEXT')
+    console.log('[db] Added column: mpp_intent')
+  }
+  if (!cols.has('privacy_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN privacy_tier TEXT')
+    console.log('[db] Added column: privacy_tier')
+  }
+  database.exec('CREATE INDEX IF NOT EXISTS idx_services_privacy_tier ON services (privacy_tier) WHERE privacy_tier IS NOT NULL')
   if (cols.has('source_id')) {
     database.exec("CREATE INDEX IF NOT EXISTS idx_services_curated_source_id ON services(source_id) WHERE source_id GLOB 'curated/*'")
   }
@@ -1563,6 +1774,237 @@ export function logDiskDiagnostics(database = db) {
 
 const SERVICES_ANALYZE_LAST_AT_KEY = 'services_analyze_last_at'
 const SERVICES_ANALYZE_INTERVAL_MS = 24 * 60 * 60 * 1000
+export const MPP_PRICE_CLEANUP_VERSION = '2'
+const MPP_PRICE_CLEANUP_KEY = 'mpp_price_cleanup_version'
+const MPP_PRICE_CLEANUP_REQUIRED_COLS = [
+  'id',
+  'protocol',
+  'source',
+  'price_usd',
+  'payment_asset',
+  'payment_network',
+  'supply_tier',
+  'updated_at',
+]
+const MPP_PRICE_CLEANUP_V1_MAX_RAW = MAX_PRICE_USD * 1e6
+const MPP_PRICE_CLEANUP_V1_CANDIDATES_SQL = `
+  SELECT id FROM services
+  WHERE protocol = 'MPP'
+    AND (
+      instr(',' || COALESCE(source, '') || ',', ',self-registered,') > 0
+      OR instr(',' || COALESCE(source, '') || ',', ',mppscan,') > 0
+    )
+    AND COALESCE(supply_tier, '') != 'tier1_curated'
+    AND (
+      payment_asset IN ('USDC', 'USDT', 'USDC.e', 'OUSD', 'pathUSD')
+      OR (payment_asset IS NULL AND payment_network = 'Tempo')
+    )
+    AND typeof(price_usd) IN ('integer', 'real')
+    AND price_usd >= 100
+    AND price_usd <= ${MPP_PRICE_CLEANUP_V1_MAX_RAW}
+    AND price_usd = CAST(price_usd AS INTEGER)
+    AND lower(COALESCE(payment_network, '')) NOT IN ('nano', 'kaspa', 'lightning')
+    AND lower(COALESCE(payment_network, '')) NOT LIKE 'nano:%'
+    AND lower(COALESCE(payment_network, '')) NOT LIKE 'kaspa:%'
+`
+const V2_NANO_USD_ASSETS = new Set(['usdc', 'usdt', 'usdc.e', 'ousd', 'pathusd', 'usd'])
+
+export function mppPriceCleanupNeeded(database = db) {
+  if (!database?.open) return false
+  try {
+    const hasSyncState = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'"
+    ).get())
+    if (!hasSyncState) return false
+
+    const hasServices = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'services'"
+    ).get())
+    if (!hasServices) return false
+
+    const colSet = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+    for (const col of MPP_PRICE_CLEANUP_REQUIRED_COLS) {
+      if (!colSet.has(col)) return false
+    }
+
+    const marker = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(MPP_PRICE_CLEANUP_KEY)
+    return (Number(marker?.value) || 0) < Number(MPP_PRICE_CLEANUP_VERSION)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * One-time versioned post-listen cleanup:
+ * - Phase v1 (prevVersion < 1 only): normalizes unscaled micro-USDC MPP rows
+ *   (self-registered / mppscan) via idx_services_protocol in bounded PK chunks,
+ *   then checkpoints marker '1' before Phase v2 so v1 never re-runs.
+ * - Phase v2 (prevVersion < 2): repairs Nano rail and astronomical/negative
+ *   price_usd rows across MPP and self-registered rows via rowid-paginated
+ *   idx_services_protocol and idx_services_source scans in bounded <= 500 chunks.
+ * Advances updated_at so incremental graph.sync picks up repaired rows.
+ * Never throws; honors shouldAbort() and database.open without advancing marker on abort.
+ */
+export async function runMppPriceCleanup(
+  database = db,
+  {
+    chunkRows = 500,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { updated: 0, skipped: true, aborted: true }
+  if (!mppPriceCleanupNeeded(database)) return { updated: 0, skipped: true, aborted: false }
+
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1
+    ? Math.min(500, Math.floor(chunkRows))
+    : 500
+
+  let updated = 0
+  try {
+    const marker = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(MPP_PRICE_CLEANUP_KEY)
+    const prevVersion = Number(marker?.value) || 0
+
+    const writeMarkerStmt = database.prepare(`
+      INSERT INTO sync_state (key, value, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `)
+
+    // Phase v1: ONLY when prevVersion < 1 (skipped on '1' -> '2' upgrades to prevent double-division)
+    if (prevVersion < 1) {
+      const ids = database.prepare(MPP_PRICE_CLEANUP_V1_CANDIDATES_SQL).pluck().all()
+      if (ids.length > 0) {
+        const updateV1Stmt = database.prepare(`
+          UPDATE services
+          SET price_usd = price_usd / 1000000.0,
+              updated_at = datetime('now')
+          WHERE id = ?
+            AND typeof(price_usd) IN ('integer', 'real')
+            AND price_usd >= 100
+            AND price_usd <= ${MPP_PRICE_CLEANUP_V1_MAX_RAW}
+            AND price_usd = CAST(price_usd AS INTEGER)
+        `)
+        const applyV1Chunk = database.transaction((chunk) => {
+          let count = 0
+          for (const id of chunk) {
+            count += updateV1Stmt.run(id).changes
+          }
+          return count
+        })
+
+        for (let i = 0; i < ids.length; i += chunkSize) {
+          if (stopped()) return { updated, skipped: false, aborted: true }
+          updated += applyV1Chunk(ids.slice(i, i + chunkSize))
+          if (i + chunkSize < ids.length) {
+            await pause()
+          }
+        }
+      }
+
+      if (stopped()) return { updated, skipped: false, aborted: true }
+
+      writeMarkerStmt.run(MPP_PRICE_CLEANUP_KEY, '1')
+      await pause()
+      if (stopped()) return { updated, skipped: false, aborted: true }
+    }
+
+    // Phase v2: rowid-paginated scans via idx_services_protocol and idx_services_source
+    if (prevVersion < 2) {
+      const scanV2MppStmt = database.prepare(`
+        SELECT rowid, id, price_usd, payment_asset, payment_network, supply_tier
+        FROM services
+        WHERE protocol = 'MPP' AND rowid > ?
+        ORDER BY rowid
+        LIMIT ?
+      `)
+      const scanV2SelfRegStmt = database.prepare(`
+        SELECT rowid, id, protocol, price_usd, payment_asset, payment_network, supply_tier
+        FROM services
+        WHERE source = 'self-registered' AND rowid > ?
+        ORDER BY rowid
+        LIMIT ?
+      `)
+      const updateV2NanoStmt = database.prepare(`
+        UPDATE services
+        SET price_usd = NULL,
+            payment_asset = CASE
+              WHEN lower(COALESCE(payment_asset, '')) IN ('usdc', 'usdt', 'usdc.e', 'ousd', 'pathusd', 'usd') THEN 'XNO'
+              ELSE payment_asset
+            END,
+            updated_at = datetime('now')
+        WHERE id = ?
+      `)
+      const updateV2BoundsStmt = database.prepare(`
+        UPDATE services
+        SET price_usd = NULL,
+            updated_at = datetime('now')
+        WHERE id = ?
+          AND typeof(price_usd) IN ('integer', 'real')
+          AND (price_usd > ? OR price_usd < 0)
+      `)
+
+      const applyV2Chunk = database.transaction((rows, skipMpp) => {
+        let count = 0
+        for (const row of rows) {
+          if (skipMpp && row.protocol === 'MPP') continue
+          if (row.supply_tier === 'tier1_curated') continue
+
+          const netLower = typeof row.payment_network === 'string'
+            ? row.payment_network.trim().toLowerCase()
+            : ''
+          const assetLower = typeof row.payment_asset === 'string'
+            ? row.payment_asset.trim().toLowerCase()
+            : ''
+
+          // Mutually exclusive branch 1: Nano rail
+          if (netLower === 'nano' || netLower.startsWith('nano:')) {
+            if (row.price_usd !== null || V2_NANO_USD_ASSETS.has(assetLower)) {
+              count += updateV2NanoStmt.run(row.id).changes
+            }
+            continue
+          }
+
+          // Mutually exclusive branch 2: Astronomical or negative numeric price_usd
+          if (
+            typeof row.price_usd === 'number' &&
+            (!Number.isFinite(row.price_usd) || row.price_usd > MAX_PRICE_USD || row.price_usd < 0)
+          ) {
+            count += updateV2BoundsStmt.run(row.id, MAX_PRICE_USD).changes
+          }
+        }
+        return count
+      })
+
+      for (const [scanStmt, skipMpp] of [[scanV2MppStmt, false], [scanV2SelfRegStmt, true]]) {
+        let lastRowid = 0
+        while (true) {
+          if (stopped()) return { updated, skipped: false, aborted: true }
+          const rows = scanStmt.all(lastRowid, chunkSize)
+          if (rows.length === 0) break
+          updated += applyV2Chunk(rows, skipMpp)
+          lastRowid = rows[rows.length - 1].rowid
+          if (rows.length < chunkSize) break
+          await pause()
+        }
+      }
+
+      if (stopped()) return { updated, skipped: false, aborted: true }
+
+      writeMarkerStmt.run(MPP_PRICE_CLEANUP_KEY, MPP_PRICE_CLEANUP_VERSION)
+    }
+
+    if (updated > 0) {
+      console.log(`[db] MPP micro-USDC price cleanup v${MPP_PRICE_CLEANUP_VERSION} normalized ${updated} row(s)`)
+    }
+    return { updated, skipped: false, aborted: false }
+  } catch (err) {
+    if (!database?.open) return { updated, skipped: false, aborted: true }
+    console.warn(`[db] runMppPriceCleanup failed: ${err.message}`)
+    return { updated, skipped: false, aborted: false }
+  }
+}
 
 /**
  * Populate sqlite_stat1 and sqlite_stat4 for `services` indexes one index at a time
@@ -1688,7 +2130,7 @@ export async function runDeferredBootTasks(
     await pause()
     if (stopped()) return result
 
-    result.verifiedSync = syncVerifiedDomainFlags(database)
+    result.verifiedSync = await syncVerifiedDomainFlagsAsync(database, { pause, shouldAbort })
 
     await pause()
     if (stopped()) return result
@@ -1705,6 +2147,14 @@ export async function runDeferredBootTasks(
 
     await analyzeServicesIndexesAsync(database, {
       force: false,
+      pause,
+      shouldAbort,
+    })
+
+    await pause()
+    if (stopped()) return result
+
+    await runMppPriceCleanup(database, {
       pause,
       shouldAbort,
     })

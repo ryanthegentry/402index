@@ -1,0 +1,38 @@
+slug: allium-prices
+name: Allium Token Prices
+description: Real-time and multi-chain token USD prices by chain and contract address via Allium Developer MPP.
+url: https://agents.allium.so/api/v1/developer/prices
+protocol: MPP
+http_method: POST
+provider: Allium
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: finance-pricing
+capabilities:
+  - finance-pricing
+  - onchain-data
+probe_body: '[{"chain":"ethereum","token_address":"0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"}]'
+input_schema:
+  type: array
+  items:
+    type: object
+    properties:
+      chain:
+        type: string
+      token_address:
+        type: string
+    required:
+      - chain
+      - token_address
+fallback_for:
+  - target: coingecko-simple-price
+    capability: finance-pricing
+    priority: 55
+  - target: mycelia-btc-usd
+    capability: finance-pricing
+    priority: 40

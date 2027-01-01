@@ -117,9 +117,9 @@ describe('1. Wave 1A registration, metadata & registry hook validation', () => {
     );
   });
 
-  test('does NOT auto-register Wave 1A wrappers in default buildRoutes() and keeps default ROUTER_ROUTE_ORDER unchanged', () => {
+  test('does NOT auto-register Wave 1A wrappers in default buildRoutes() and exposes 5-rail default ROUTER_ROUTE_ORDER', () => {
     const cfg = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
-    assert.deepEqual(cfg.routeOrder, ['direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
 
     const [resellerRoute] = buildRoutes(['saas-reseller']);
     assert.equal(
@@ -1425,14 +1425,19 @@ describe('6. Real SQLite pending_jobs.wrapper_params_json migration & createRout
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
 
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:wave1a-e2e'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));

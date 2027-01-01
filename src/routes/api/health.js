@@ -210,6 +210,7 @@ export function* computeHealthStats(database, { chunkRows = SCAN_CHUNK_ROWS } = 
 }
 
 router.get('/health', (req, res) => {
+  res.set('Cache-Control', 'no-store')
   try {
     res.json({
       status: 'ok',

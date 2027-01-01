@@ -13,7 +13,7 @@ payment_network: Lightning
 category: voice-speech
 capabilities:
   - voice-speech
-probe_body: "{}"
+probe_body: "{\"file\":\"UklGRmQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"type\":\"audio/wav\"}"
 input_schema:
   type: object
   properties:

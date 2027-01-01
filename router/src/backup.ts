@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
-import type { RouterConfig } from './config.js';
+import { resolveEffectivePrivacyTenantSalt, type RouterConfig } from './config.js';
 import {
   runSnapshotInWorker,
   type RunSnapshotInWorkerOptions,
@@ -57,11 +57,28 @@ const SECRET_ENV_KEYS = [
   'STRIPE_SECRET_KEY',
   'STRIPE_WEBHOOK_SECRET',
   'X402_FACILITATOR_API_KEY',
+  'ZAPRITE_API_KEY',
+  'ZAPRITE_WEBHOOK_TOKEN',
+  'ZAPRITE_WEBHOOK_HMAC_SECRET',
   'GOLEM_HTTP_API_KEY',
   'REDIS_URL',
   'ROUTER_RECEIPT_SIGNING_KEY',
   'PRIVY_APP_SECRET',
-  'PRIVY_AUTHORIZATION_KEY'
+  'PRIVY_AUTHORIZATION_KEY',
+  'OPEN_METEO_COMMERCIAL_API_KEY',
+  'DATA_GOV_API_KEY',
+  'USPTO_API_KEY',
+  'EPO_CONSUMER_KEY',
+  'EPO_CONSUMER_SECRET',
+  'SAM_GOV_API_KEY',
+  'UK_COMPANIES_HOUSE_KEY',
+  'NVD_API_KEY',
+  'BLS_API_KEY',
+  'EIA_API_KEY',
+  'WTO_API_KEY',
+  'GITHUB_ADVISORY_TOKEN',
+  'TRIAL_DEDUP_PEPPER',
+  'PRIVACY_TENANT_SALT'
 ] as const;
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -381,6 +398,41 @@ function addPrivyRedactionTokens(
   }
 }
 
+function addZeroCogsBasicAuthRedactionTokens(
+  source: Record<string, string | undefined>,
+  secretValues: Set<string>
+): void {
+  const rawUk = source.UK_COMPANIES_HOUSE_KEY;
+  if (typeof rawUk === 'string' && rawUk.trim().length > 0) {
+    const ukKey = rawUk.trim();
+    addSecretToken(secretValues, Buffer.from(`${ukKey}:`, 'utf8').toString('base64'), 4);
+    if (rawUk !== ukKey) {
+      addSecretToken(secretValues, Buffer.from(`${rawUk}:`, 'utf8').toString('base64'), 4);
+    }
+  }
+
+  const rawEpoKey = source.EPO_CONSUMER_KEY;
+  const rawEpoSecret = source.EPO_CONSUMER_SECRET;
+  if (typeof rawEpoKey === 'string' && typeof rawEpoSecret === 'string') {
+    const epoKey = rawEpoKey.trim();
+    const epoSecret = rawEpoSecret.trim();
+    if (epoKey.length > 0 && epoSecret.length > 0) {
+      addSecretToken(
+        secretValues,
+        Buffer.from(`${epoKey}:${epoSecret}`, 'utf8').toString('base64'),
+        4
+      );
+      if (rawEpoKey !== epoKey || rawEpoSecret !== epoSecret) {
+        addSecretToken(
+          secretValues,
+          Buffer.from(`${rawEpoKey}:${rawEpoSecret}`, 'utf8').toString('base64'),
+          4
+        );
+      }
+    }
+  }
+}
+
 export function sanitizeBackupText(
   input: unknown,
   env: Record<string, string | undefined> = {},
@@ -400,12 +452,25 @@ export function sanitizeBackupText(
     if (!VENDOR_KEY_ENV_RE.test(key)) continue;
     if (typeof val === 'string' && val.trim().length > 0) {
       addSecretToken(secretValues, val, 1);
+      const trimmed = val.trim();
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx > 0 && colonIdx < trimmed.length - 1) {
+        const left = trimmed.slice(0, colonIdx);
+        const right = trimmed.slice(colonIdx + 1);
+        addSecretToken(secretValues, left, 4);
+        addSecretToken(secretValues, right, 4);
+        addSecretToken(secretValues, Buffer.from(trimmed, 'utf8').toString('base64'), 4);
+        if (val !== trimmed) {
+          addSecretToken(secretValues, Buffer.from(val, 'utf8').toString('base64'), 4);
+        }
+      }
     }
   }
   addRepoRedactionTokens(source.RESTIC_REPOSITORY, secretValues);
   addRedisUrlRedactionTokens(source.REDIS_URL, secretValues);
   addPemRedactionTokens(source.ROUTER_RECEIPT_SIGNING_KEY, secretValues);
   addPrivyRedactionTokens(source, secretValues);
+  addZeroCogsBasicAuthRedactionTokens(source, secretValues);
 
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length);
   for (const secret of sortedSecrets) {
@@ -420,7 +485,7 @@ export function sanitizeBackupText(
   // Redact Authorization headers, API-key headers, Privy authorization signatures, and AWS4-HMAC-SHA256 signatures
   text = text.replace(/(authorization\s*[:=]\s*)([^\r\n;]+)/gi, '$1[REDACTED]');
   text = text.replace(
-    /(["']?(?:x-api-key|api-?key|x-auth-token|x-access-token|x-vendor-key|x-secret-key)["']?\s*[:=]\s*["']?)([^\r\n;,}"']+)/gi,
+    /(["']?(?:x-api-key|api[-_]?key|ocp-apim-subscription-key|registrationkey|x-auth-token|x-access-token|x-vendor-key|x-secret-key)["']?\s*[:=]\s*["']?)([^\r\n;,}&"']+)/gi,
     '$1[REDACTED]'
   );
   text = text.replace(
@@ -429,11 +494,21 @@ export function sanitizeBackupText(
   );
   text = text.replace(/(AWS4-HMAC-SHA256\s+)[^\r\n]+/gi, '$1[REDACTED]');
 
-  // Redact AWS/S3 pre-signed URL query params (X-Amz-*, Signature, AWSAccessKeyId)
+  // Redact AWS/S3 pre-signed URL query params (X-Amz-*, Signature, AWSAccessKeyId) and vendor query tokens
   text = text.replace(
-    /([?&](?:X-Amz-[A-Za-z0-9-]+|Signature|AWSAccessKeyId)=)([^&\s'"`<>]+)/gi,
+    /([?&](?:X-Amz-[A-Za-z0-9-]+|Signature|AWSAccessKeyId|access_token|token)=)([^&\s'"`<>]+)/gi,
     '$1[REDACTED]'
   );
+
+  // Redact Zaprite webhook path tokens and checkout #access= fragments
+  text = text.replace(/\/webhooks\/zaprite\/[^/\s?"'#]+/gi, '/webhooks/zaprite/[REDACTED]');
+  text = text.replace(/#access=[^&\s"'<>]+/gi, '#access=[REDACTED]');
+
+  // Redact 402index bearer credentials and closed-beta invite codes (402a_* master tokens, 402r_* legacy tokens, beta_* invites, vk_* verification keys/macaroons)
+  text = text.replace(/\b402a_[A-Za-z0-9_-]+/g, '[REDACTED]');
+  text = text.replace(/\b402r_[A-Za-z0-9_-]+/g, '[REDACTED]');
+  text = text.replace(/\bbeta_[A-Za-z0-9_-]+/g, '[REDACTED]');
+  text = text.replace(/\bvk_[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_=-]+)*/g, '[REDACTED]');
 
   // Collapse control whitespace for clean single-line logs/details and truncate
   text = text.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -469,12 +544,30 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     STRIPE_SECRET_KEY: config.stripeSecretKey,
     STRIPE_WEBHOOK_SECRET: config.stripeWebhookSecret,
     X402_FACILITATOR_API_KEY: config.x402FacilitatorApiKey,
+    ZAPRITE_API_KEY: config.zapriteApiKey ?? '',
+    ZAPRITE_WEBHOOK_TOKEN: config.zapriteWebhookToken ?? '',
+    ZAPRITE_WEBHOOK_HMAC_SECRET: config.zapriteWebhookHmacSecret ?? '',
     GOLEM_HTTP_API_KEY: config.golemHttpApiKey,
     REDIS_URL: config.redisUrl,
     ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey,
     PRIVY_APP_ID: config.privy.appId,
     PRIVY_APP_SECRET: config.privy.appSecret,
     PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey,
+    OPEN_METEO_COMMERCIAL_API_KEY:
+      config.zeroCogsKeys?.openMeteoCommercialApiKey || config.openMeteoCommercialApiKey,
+    DATA_GOV_API_KEY: config.zeroCogsKeys?.dataGovApiKey ?? '',
+    USPTO_API_KEY: config.zeroCogsKeys?.usptoApiKey ?? '',
+    EPO_CONSUMER_KEY: config.zeroCogsKeys?.epoConsumerKey ?? '',
+    EPO_CONSUMER_SECRET: config.zeroCogsKeys?.epoConsumerSecret ?? '',
+    SAM_GOV_API_KEY: config.zeroCogsKeys?.samGovApiKey ?? '',
+    UK_COMPANIES_HOUSE_KEY: config.zeroCogsKeys?.ukCompaniesHouseKey ?? '',
+    NVD_API_KEY: config.zeroCogsKeys?.nvdApiKey ?? '',
+    BLS_API_KEY: config.zeroCogsKeys?.blsApiKey ?? '',
+    EIA_API_KEY: config.zeroCogsKeys?.eiaApiKey ?? '',
+    WTO_API_KEY: config.zeroCogsKeys?.wtoApiKey ?? '',
+    GITHUB_ADVISORY_TOKEN: config.zeroCogsKeys?.githubAdvisoryToken ?? '',
+    TRIAL_DEDUP_PEPPER: config.trialDedupPepper,
+    PRIVACY_TENANT_SALT: resolveEffectivePrivacyTenantSalt(config),
     ...vendorKeyEntries
   };
 }

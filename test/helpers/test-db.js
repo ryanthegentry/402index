@@ -67,7 +67,9 @@ export function createTestDb() {
       lnget_compatible INTEGER,
       probe_status TEXT DEFAULT 'probeable',
       supply_tier TEXT,
-      resale_tier TEXT
+      resale_tier TEXT,
+      mpp_intent TEXT,
+      privacy_tier TEXT
     );
 
     CREATE INDEX idx_services_protocol ON services(protocol);

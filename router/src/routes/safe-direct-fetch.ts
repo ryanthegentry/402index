@@ -1,4 +1,8 @@
 import { assertSafeUpstreamUrl, RequestBuildError } from '../request-builder.js';
+import {
+  buildAnonymizedUpstreamHeaders,
+  UNIFORM_ROUTER_USER_AGENT
+} from '../privacy/headers.js';
 import type { ResolveDnsFn } from '../vendors/safe-fetch.js';
 import type { UpstreamRequest } from './index.js';
 import { mergeQuoteHeaders } from './index.js';
@@ -16,6 +20,30 @@ const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set([
   'payment-authorization'
 ]);
 
+export function normalizeHost(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.+$/, '');
+}
+
+export function isHostExcluded(hostname: string, excludedHost: string | null | undefined): boolean {
+  if (!excludedHost) return false;
+  const normExcluded = normalizeHost(excludedHost);
+  if (!normExcluded) return false;
+  const normHost = normalizeHost(hostname);
+  if (!normHost) return false;
+  return normHost === normExcluded || normHost.endsWith(`.${normExcluded}`);
+}
+
+export function isUrlExcluded(rawUrl: string, excludedHost: string | null | undefined): boolean {
+  if (!excludedHost) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  return isHostExcluded(parsed.hostname, excludedHost);
+}
+
 export interface SafeDirectFetchOptions {
   method: string;
   headers?: Record<string, string>;
@@ -24,7 +52,9 @@ export interface SafeDirectFetchOptions {
   timeoutMs?: number;
   fetchImpl: typeof fetch;
   resolveDns?: ResolveDnsFn;
+  maxRedirects?: number;
   blockCrossOriginRedirects?: boolean;
+  excludedHost?: string | null;
 }
 
 export interface DirectProbeResult {
@@ -92,15 +122,26 @@ export async function fetchWithSafeRedirects(
   opts: SafeDirectFetchOptions
 ): Promise<{ res: Response; finalUrl: string }> {
   let currentParsed = await assertSafeUpstreamUrl(initialUrl, { resolveDns: opts.resolveDns });
+  if (opts.excludedHost && isHostExcluded(currentParsed.hostname, opts.excludedHost)) {
+    throw new RequestBuildError(
+      'SELF_ROUTING_BLOCKED',
+      `Refused request to excluded host "${normalizeHost(currentParsed.hostname)}"`
+    );
+  }
   let currentUrl = initialUrl;
   let currentMethod = opts.method.toUpperCase();
   let currentBody = opts.body;
-  let currentHeaders = opts.headers ? { ...opts.headers } : undefined;
+  let currentHeaders: Record<string, string> | undefined = buildAnonymizedUpstreamHeaders({
+    routerHeaders: opts.headers,
+    userAgent: UNIFORM_ROUTER_USER_AGENT
+  });
   const signal =
     opts.signal ??
     (typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? AbortSignal.timeout(opts.timeoutMs)
       : undefined);
+
+  const maxRedirects = opts.maxRedirects ?? MAX_REDIRECT_HOPS;
 
   for (let hop = 0; ; hop++) {
     const res = await opts.fetchImpl(currentUrl, {
@@ -115,8 +156,13 @@ export async function fetchWithSafeRedirects(
 
     if (res.status >= 300 && res.status < 400) {
       await cancelBodyQuietly(res);
-      if (hop >= MAX_REDIRECT_HOPS) {
-        throw new RequestBuildError('SSRF_BLOCKED', `Exceeded maximum redirect hops (${MAX_REDIRECT_HOPS})`);
+      if (hop >= maxRedirects) {
+        throw new RequestBuildError(
+          'SSRF_BLOCKED',
+          maxRedirects === 0
+            ? 'Upstream redirects are not allowed'
+            : `Exceeded maximum redirect hops (${maxRedirects})`
+        );
       }
       const location = res.headers.get('location');
       if (!location || !location.trim()) {
@@ -132,6 +178,12 @@ export async function fetchWithSafeRedirects(
         throw new RequestBuildError('SSRF_BLOCKED', 'Refused https to http redirect downgrade');
       }
       const validatedNext = await assertSafeUpstreamUrl(nextUrl.toString(), { resolveDns: opts.resolveDns });
+      if (opts.excludedHost && isHostExcluded(validatedNext.hostname, opts.excludedHost)) {
+        throw new RequestBuildError(
+          'SELF_ROUTING_BLOCKED',
+          `Refused redirect to excluded host "${normalizeHost(validatedNext.hostname)}"`
+        );
+      }
 
       if (validatedNext.origin !== currentParsed.origin) {
         if (opts.blockCrossOriginRedirects) {
@@ -178,6 +230,13 @@ export async function fetchWithSafeRedirects(
         throw new RequestBuildError('SSRF_BLOCKED', 'Refused https to http redirect downgrade');
       }
       const validatedReported = await assertSafeUpstreamUrl(res.url, { resolveDns: opts.resolveDns });
+      if (opts.excludedHost && isHostExcluded(validatedReported.hostname, opts.excludedHost)) {
+        await cancelBodyQuietly(res);
+        throw new RequestBuildError(
+          'SELF_ROUTING_BLOCKED',
+          `Refused response from excluded host "${normalizeHost(validatedReported.hostname)}"`
+        );
+      }
       if (opts.blockCrossOriginRedirects && validatedReported.origin !== currentParsed.origin) {
         await cancelBodyQuietly(res);
         throw new RequestBuildError('SSRF_BLOCKED', 'Refused cross-origin redirect during payment redemption');
@@ -195,6 +254,7 @@ export async function probeDirect402(
     fetchImpl: typeof fetch;
     resolveDns?: ResolveDnsFn;
     timeoutMs?: number;
+    excludedHost?: string | null;
   }
 ): Promise<DirectProbeResult> {
   const quoteHeaders = mergeQuoteHeaders(req.headers, Boolean(req.body));
@@ -204,7 +264,8 @@ export async function probeDirect402(
     body: req.body,
     timeoutMs: opts.timeoutMs ?? DEFAULT_QUOTE_TIMEOUT_MS,
     fetchImpl: opts.fetchImpl,
-    resolveDns: opts.resolveDns
+    resolveDns: opts.resolveDns,
+    excludedHost: opts.excludedHost
   });
   if (res.status !== 402) {
     await cancelBodyQuietly(res);

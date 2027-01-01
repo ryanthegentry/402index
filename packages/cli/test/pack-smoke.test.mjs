@@ -220,9 +220,27 @@ describe('packages/cli npm pack + isolated symlink smoke test', () => {
     t.after(() => new Promise((resolve) => server.close(resolve)))
     const mockBase = `http://127.0.0.1:${server.address().port}`
 
-    const runSub = (args) => spawnAsync(symlinkBin, [...args, '--base-url', mockBase], {
+    // Cross-origin protection: fakeHome has stored base_url=https://402index.io, so overriding
+    // --base-url to mockBase MUST fail closed with zero requests received by mockBase.
+    const crossOriginRes = await spawnAsync(symlinkBin, ['balance', '--base-url', mockBase], {
       cwd: workDir,
       env,
+    })
+    assert.notEqual(crossOriginRes.status, 0, 'cross-origin --base-url with stored production credentials must fail closed')
+    assert.equal(seen.length, 0, 'mock server must receive zero requests on cross-origin credential mismatch')
+
+    // Initialize a separate mockHome bound to mockBase, then invoke subcommands WITHOUT --base-url
+    const mockHome = mkdtempSync(join(tmpdir(), 'cli-pack-mockhome-'))
+    t.after(() => rmSync(mockHome, { recursive: true, force: true }))
+    const mockEnv = { ...env, HOME: mockHome }
+    const mockInit = spawnSync(symlinkBin, [
+      'init', '--api-key', FAKE_TOKEN, '--base-url', mockBase, '--yes',
+    ], { cwd: workDir, encoding: 'utf8', env: mockEnv })
+    assert.equal(mockInit.status, 0, `mockHome init failed: ${mockInit.stderr}`)
+
+    const runSub = (args) => spawnAsync(symlinkBin, args, {
+      cwd: workDir,
+      env: mockEnv,
     })
 
     const rSearch = await runSub(['search', 'lightning', '--protocol', 'l402', '--max-usd', '0.05', '--limit', '5'])
@@ -232,6 +250,10 @@ describe('packages/cli npm pack + isolated symlink smoke test', () => {
     const rQuote = await runSub(['quote', 'web-search', '--params', '{"query":"btc"}', '--max-usd', '0.05'])
     assert.equal(rQuote.status, 0, rQuote.stderr)
     assert.equal(JSON.parse(rQuote.stdout).quoted_usd, 0.01)
+
+    const rQuoteInput = await runSub(['quote', 'web-search', '--input', 'latest bitcoin news', '--max-usd', '0.05'])
+    assert.equal(rQuoteInput.status, 0, rQuoteInput.stderr)
+    assert.equal(JSON.parse(rQuoteInput.stdout).quoted_usd, 0.01)
 
     const rRoute = await runSub(['route', 'web-search', '--params', '{"query":"btc"}', '--max-usd', '0.05', '--idempotency-key', 'k1'])
     assert.equal(rRoute.status, 0, rRoute.stderr)
@@ -249,10 +271,11 @@ describe('packages/cli npm pack + isolated symlink smoke test', () => {
     assert.equal(rVerify.status, 0, rVerify.stderr)
     assert.equal(JSON.parse(rVerify.stdout).valid, true)
 
-    assert.equal(seen.length, 6)
-    assert.equal(seen[2].idem, 'k1')
-    assert.deepEqual(seen[2].body, { query: 'btc', max_price_usd: 0.05 })
-    assert.equal(seen[3].idem, 'k2')
-    assert.deepEqual(seen[3].body, { capability: 'ai-llm', input: 'hello', max_price_usd: 0.02 })
+    assert.equal(seen.length, 7)
+    assert.deepEqual(seen[2].body, { capability: 'web-search', input: 'latest bitcoin news', max_price_usd: 0.05 })
+    assert.equal(seen[3].idem, 'k1')
+    assert.deepEqual(seen[3].body, { query: 'btc', max_price_usd: 0.05 })
+    assert.equal(seen[4].idem, 'k2')
+    assert.deepEqual(seen[4].body, { capability: 'ai-llm', input: 'hello', max_price_usd: 0.02 })
   })
 })

@@ -115,7 +115,7 @@ describe('before the first background refresh', () => {
     const full = await fetch(`${BASE}/llms-full.txt`)
     assert.equal(full.status, 200)
     assert.match(full.headers.get('content-type'), /text\/markdown/)
-    assert.equal(full.headers.get('cache-control'), 'public, max-age=3600')
+    assert.equal(full.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=300')
     assert.ok((await full.text()).includes('/api/v2/discover'))
   })
 })
@@ -131,7 +131,7 @@ describe('after the background refresh', () => {
 
   it('GET / shows the cached counts with the normal cache header', async () => {
     const r = await fetch(`${BASE}/`)
-    assert.equal(r.headers.get('cache-control'), 'public, max-age=300')
+    assert.equal(r.headers.get('cache-control'), 'public, max-age=300, stale-while-revalidate=300')
     const html = await r.text()
     const { stats } = pages.homepageCache.get().value
     assert.ok(stats.totalIndexed >= 1)

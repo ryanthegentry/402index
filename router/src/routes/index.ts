@@ -7,6 +7,7 @@ import {
   type VendorCache,
   type VendorRegistry
 } from '../vendors/registry.js';
+import type { ZeroCogsApiKeys } from '../vendors/zero-cogs/index.js';
 import { createDirectL402Route } from './direct-l402.js';
 import { createDirectMppRoute } from './direct-mpp.js';
 import { createDirectX402Route } from './direct-x402.js';
@@ -57,11 +58,16 @@ export interface RedeemJob {
   headers?: Record<string, string> | null;
   wrapper_params?: Record<string, unknown> | null;
   params?: Record<string, unknown> | null;
+  principal?: string;
 }
 
 export interface BuildRoutesOptions {
   vendorRegistry?: VendorRegistry;
   vendorKeys?: Record<string, string>;
+  privacyTenantSalt?: string;
+  privacyTenantEpoch?: string;
+  openMeteoCommercialApiKey?: string;
+  zeroCogsKeys?: ZeroCogsApiKeys;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   cache?: VendorCache;
@@ -74,6 +80,7 @@ export interface RouteQuoteContext {
   directProbe?: () => Promise<DirectProbeResult>;
   nowMs?: () => number;
   timeoutMs?: number;
+  excludedHost?: string | null;
 }
 
 export interface Route {
@@ -83,7 +90,7 @@ export interface Route {
   redeem(
     job: RedeemJob,
     settlement: { proof: string },
-    opts: { timeoutMs: number; fetchImpl: typeof fetch }
+    opts: { timeoutMs: number; fetchImpl: typeof fetch; excludedHost?: string | null }
   ): Promise<Response>;
 }
 
@@ -91,11 +98,15 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
   'direct-l402': (opts) => createDirectL402Route({ resolveDns: opts?.resolveDns }),
   'direct-x402': (opts) => createDirectX402Route({ resolveDns: opts?.resolveDns }),
   'direct-mpp': (opts) => createDirectMppRoute({ resolveDns: opts?.resolveDns }),
-  'l402space': () => createL402SpaceRoute(),
+  'l402space': (opts) => createL402SpaceRoute({ resolveDns: opts?.resolveDns }),
   'saas-reseller': (opts) =>
     createSaasResellerRoute({
       registry: opts?.vendorRegistry ?? createVendorRegistry(),
       vendorKeys: opts?.vendorKeys,
+      privacyTenantSalt: opts?.privacyTenantSalt,
+      privacyTenantEpoch: opts?.privacyTenantEpoch,
+      openMeteoCommercialApiKey: opts?.openMeteoCommercialApiKey,
+      zeroCogsKeys: opts?.zeroCogsKeys,
       fetchImpl: opts?.fetchImpl,
       resolveDns: opts?.resolveDns,
       cache: opts?.cache,

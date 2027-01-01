@@ -3,6 +3,8 @@ import https from 'node:https'
 import { redactSecrets } from '../services/outcomes-sync.js'
 
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024 // 1 MiB
+const ZAPRITE_WEBHOOK_MAX_BODY_BYTES = 64 * 1024 // 64 KiB
+const ZAPRITE_WEBHOOK_PATH_RE = /^\/webhooks\/zaprite\/[A-Za-z0-9_-]{16,128}$/
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 330_000
 const MIN_UPSTREAM_TIMEOUT_MS = 1_000
 const MAX_UPSTREAM_TIMEOUT_MS = 600_000
@@ -36,6 +38,8 @@ const ALLOWED_REQUEST_HEADERS = new Set([
   'idempotency-key',
   'x-402-referer',
   'x-402-title',
+  'x-zaprite-signature',
+  'x-signature',
   'user-agent',
   'x-request-id',
 ])
@@ -162,7 +166,8 @@ function validateProxyPath(originalUrl) {
     rawPath === '/v1' ||
     rawPath.startsWith('/v1/') ||
     rawPath === '/mcp' ||
-    rawPath.startsWith('/mcp/')
+    rawPath.startsWith('/mcp/') ||
+    ZAPRITE_WEBHOOK_PATH_RE.test(rawPath)
   if (!allowed) return null
 
   return { rawPath, rawQuery }
@@ -222,8 +227,20 @@ export function createRouterProxy(options = {}) {
     // Override helmet's global same-origin CORP on proxied /v1 & /mcp responses (including errors)
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
 
-    // 1. Bounded per-IP rate limit (separate higher bounded ceiling for Bearer auth only)
-    const isBearer = hasBearerAuthorization(req.headers.authorization)
+    const rawPathOnly = typeof req.originalUrl === 'string' ? req.originalUrl.split('?')[0] : ''
+    const isZapriteWebhookPath =
+      rawPathOnly === '/webhooks/zaprite' || rawPathOnly.startsWith('/webhooks/zaprite/')
+
+    // Reject non-POST on /webhooks/zaprite* immediately with 405 + Allow: POST
+    if (isZapriteWebhookPath && req.method !== 'POST') {
+      res.setHeader('Allow', 'POST')
+      sendJsonError(res, 405, 'Method Not Allowed')
+      return
+    }
+
+    // 1. Bounded per-IP rate limit (separate higher bounded ceiling for Bearer auth only;
+    // never promote /webhooks/zaprite/* to authLimiter even if Authorization: Bearer is supplied)
+    const isBearer = !isZapriteWebhookPath && hasBearerAuthorization(req.headers.authorization)
     const rl = isBearer
       ? authLimiter.check(
           clientIp,
@@ -237,7 +254,7 @@ export function createRouterProxy(options = {}) {
       return
     }
 
-    // 2. Strict path traversal & allowed surface validation (/v1/* and /mcp/* only)
+    // 2. Strict path traversal & allowed surface validation (/v1/*, /mcp/*, /webhooks/zaprite/:token)
     const validatedPath = validateProxyPath(req.originalUrl)
     if (!validatedPath) {
       sendJsonError(res, 400, 'Invalid request path')
@@ -251,11 +268,14 @@ export function createRouterProxy(options = {}) {
       return
     }
 
-    // 4. Upfront Content-Length cap (1 MiB)
+    // 4. Upfront Content-Length cap (64 KiB for Zaprite webhooks, 1 MiB otherwise)
+    const effectiveMaxBodyBytes = isZapriteWebhookPath
+      ? Math.min(maxBodyBytes, ZAPRITE_WEBHOOK_MAX_BODY_BYTES)
+      : maxBodyBytes
     const rawContentLength = req.headers['content-length']
     if (rawContentLength !== undefined) {
       const declared = Number(rawContentLength)
-      if (!Number.isFinite(declared) || declared < 0 || declared > maxBodyBytes) {
+      if (!Number.isFinite(declared) || declared < 0 || declared > effectiveMaxBodyBytes) {
         sendJsonError(res, 413, 'Request body too large')
         return
       }
@@ -349,7 +369,8 @@ export function createRouterProxy(options = {}) {
     proxyReq.on('error', (err) => {
       if (bodyTooLarge || clientClosed) return
       const safeMsg = redactSecrets(err, internalSecret)
-      console.error(`[router-proxy] ${req.method} ${validatedPath.rawPath} failed: ${safeMsg}`)
+      const safePath = redactSecrets(validatedPath.rawPath, internalSecret)
+      console.error(`[router-proxy] ${req.method} ${safePath} failed: ${safeMsg}`)
       sendJsonError(res, timedOut ? 504 : 502, timedOut ? 'Upstream router timeout' : 'Upstream router error')
     })
 
@@ -363,7 +384,7 @@ export function createRouterProxy(options = {}) {
 
     // Stream request body with strict 1 MiB cap and backpressure
     let receivedBytes = 0
-    if (req.method === 'GET' || req.method === 'HEAD') {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
       proxyReq.end()
       return
     }
@@ -375,7 +396,7 @@ export function createRouterProxy(options = {}) {
     req.on('data', (chunk) => {
       if (bodyTooLarge || clientClosed) return
       receivedBytes += chunk.length
-      if (receivedBytes > maxBodyBytes) {
+      if (receivedBytes > effectiveMaxBodyBytes) {
         bodyTooLarge = true
         req.pause()
         proxyReq.destroy()

@@ -10,6 +10,7 @@ resale_tier: "open_x402"
 probe_status: "probeable"
 payment_asset: "USDC"
 payment_network: "Base"
+privacy_tier: "green"
 category: "web-search"
 capabilities:
   - web-search
@@ -28,4 +29,4 @@ fallback_for:
     priority: 20
   - target: parallel
     capability: web-search
-    priority: 10
+    priority: 20

@@ -105,7 +105,6 @@ async function startTestRouter(t, { envOverrides = {}, overrides = {} } = {}) {
 
 function seedAccountAndKey(router, {
   accountId = 'acct_' + 'aa'.repeat(16),
-  email = 'dev@example.com',
   paidMicros = 5_000_000,
   frozenAtMs = null,
   stripeCustomerId = `cus_secret_${accountId}`,
@@ -114,10 +113,10 @@ function seedAccountAndKey(router, {
   const now = Date.now();
   router.routerDb
     .prepare(
-      `INSERT INTO accounts (account_id, email, stripe_customer_id, frozen_at_ms, created_at_ms, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, frozen_at_ms, created_at_ms, updated_at_ms)
+       VALUES (?, NULL, ?, ?, ?, ?)`
     )
-    .run(accountId, email, stripeCustomerId, frozenAtMs, now, now);
+    .run(accountId, stripeCustomerId, frozenAtMs, now, now);
   if (paidMicros > 0) {
     router.billingLedger.creditAccount({
       accountId,
@@ -162,27 +161,28 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     });
     const legacyToken = issueToken(router.routerDb, active.accountId);
 
-    // 1. Missing auth -> 401
+    // 1. Missing auth -> 401 + WWW-Authenticate: Bearer
     const noAuth = await fetch(`${router.baseUrl}/v1/account/balance`);
     assert.equal(noAuth.status, 401);
     assert.equal(noAuth.headers.get('cache-control'), 'no-store');
+    assert.equal(noAuth.headers.get('www-authenticate'), 'Bearer');
 
-    // 2. Legacy 402r_* token -> 401
+    // 2. Legacy 402r_* token -> 401 + WWW-Authenticate: Bearer
     const legacyRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
       headers: { Authorization: `Bearer ${legacyToken}` }
     });
     assert.equal(legacyRes.status, 401);
+    assert.equal(legacyRes.headers.get('www-authenticate'), 'Bearer');
 
-    // 3. Cookie only -> 401
+    // 3. Cookie only -> 401 + WWW-Authenticate: Bearer
     const cookieRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
       headers: { Cookie: 'c402_session=some-session-cookie' }
     });
     assert.equal(cookieRes.status, 401);
+    assert.equal(cookieRes.headers.get('www-authenticate'), 'Bearer');
 
-    // Rate limit triggered on 4th call from same IP
-    const rlRes = await fetch(`${router.baseUrl}/v1/account/balance`, {
-      headers: { Authorization: `Bearer ${active.token}` }
-    });
+    // Unauth rate limit triggered on 4th unauthenticated call from same IP (valid Bearer stays unblocked)
+    const rlRes = await fetch(`${router.baseUrl}/v1/account/balance`);
     assert.equal(rlRes.status, 429);
     assert.equal(rlRes.headers.get('cache-control'), 'no-store');
     assert.ok(Number(rlRes.headers.get('retry-after')) >= 1);
@@ -468,18 +468,14 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(vatBody.data.provider_slug, 'eu-vies-vat-check');
     assert.equal(vatBody.data.valid, true);
 
-    // E. compliance-check auto failover: ofac-sdn-screen 502 -> cisa-kev-search, honestly reporting check_type='kev'
+    // E. compliance-check auto mode isolates domains (NO cross-domain failover from OFAC 502 to CISA KEV)
     const autoCompRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ entity_name_or_vat: 'Acme', check_type: 'auto' })
     });
-    assert.equal(autoCompRes.status, 200);
-    const autoCompBody = await autoCompRes.json();
+    assert.equal(autoCompRes.status, 502);
     assert.equal(ofacCalls, 1);
-    assert.equal(autoCompBody.data.check_type, 'kev');
-    assert.equal(autoCompBody.data.provider_slug, 'cisa-kev-search');
-    assert.equal(autoCompBody.data.matched, true);
 
     // F. crypto-market price failover: hyperliquid-mids 502 -> hyperliquid-perp-meta
     const cmRes = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
@@ -731,13 +727,15 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
   });
 
   test('enforces macaroon allowed_capabilities and allowed_tiers caveats on primary AND fallback hops', async (t) => {
+    let gleifFallbackCalls = 0;
     const mockFetch = async (url) => {
       const u = String(url);
-      if (u.includes('sanctionslistservice.ofac.treas.gov')) {
-        return new Response('OFAC 502', { status: 502 });
+      if (u.includes('efts.sec.gov/LATEST/search-index')) {
+        return new Response('SEC EFTS 502', { status: 502 });
       }
-      if (u.includes('cisa.gov')) {
-        return new Response(JSON.stringify({ vulnerabilities: [] }), {
+      if (u.includes('api.gleif.org/api/v1/lei-records')) {
+        gleifFallbackCalls += 1;
+        return new Response(JSON.stringify({ data: [] }), {
           status: 200,
           headers: { 'content-type': 'application/json' }
         });
@@ -747,19 +745,21 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
 
     const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
 
-    // Key 1: allowedCapabilities=['compliance-sanctions'] only -> OFAC fails 502, MUST NOT fall back to cisa-kev-search (ai-security)!
+    // Key 1: allowedCapabilities=['financial-filings'] only -> sec-edgar-fulltext-search fails 502,
+    // MUST NOT fall back to gleif-lei-search (compliance-kyb)!
     const scopedCap = seedAccountAndKey(router, {
       accountId: 'acct_' + '30'.repeat(16),
       email: 'cap@example.com',
-      keyOpts: { allowedCapabilities: ['compliance-sanctions'] }
+      keyOpts: { allowedCapabilities: ['financial-filings'] }
     });
-    const res1 = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+    const res1 = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${scopedCap.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ entity_name_or_vat: 'Acme', check_type: 'auto' })
+      body: JSON.stringify({ ticker_or_lei: 'AAPL' })
     });
-    // Must fail (502) rather than silently calling ai-security fallback!
+    // Must fail (502) rather than silently calling compliance-kyb fallback!
     assert.equal(res1.status, 502);
+    assert.equal(gleifFallbackCalls, 0);
 
     // Key 2: allowedCapabilities=['web-search'] calling company-filings -> 403 CAPABILITY_DENIED
     const wrongCap = seedAccountAndKey(router, {
@@ -921,7 +921,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     const d1Body = await d1.json();
     assert.equal(d1Body.ok, true);
     assert.equal(d1Body.degraded, false);
-    assert.equal(d1Body.canonical_routes.length, 5);
+    assert.equal(d1Body.canonical_routes.length, 6);
     assert.ok(d1Body.services.some((s) => s.id === 'svc-up-1'));
     assert.ok(d1Body.services.some((s) => s.id === 'mempool-fees'));
 
@@ -959,6 +959,164 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM billing_reservations').get().c, 0);
     assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_reservations').get().c, 0);
     assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_ledger').get().c, 0);
+  });
+
+  test('POST /v1/quote aligns canonical dispatch, raw input handling, and max_price_usd capping with POST /v1/invoke', async (t) => {
+    let sentUpstreamBody = null;
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (
+        u.includes('/api/v1/capabilities/web-search/routes') ||
+        u.includes('/api/v2/discover') ||
+        u.includes('/api/v1/services')
+      ) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-raw-search',
+                name: 'Raw Search Wrapper',
+                url: 'https://api.rawsearch.example/query',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallbacks: []
+              }
+            ],
+            candidates: [
+              {
+                id: 'svc-raw-search',
+                name: 'Raw Search Wrapper',
+                url: 'https://api.rawsearch.example/query',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01
+              }
+            ],
+            services: [
+              {
+                id: 'svc-raw-search',
+                name: 'Raw Search Wrapper',
+                url: 'https://api.rawsearch.example/query',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://api.rawsearch.example/query') {
+        sentUpstreamBody = init.body ? JSON.parse(String(init.body)) : null;
+        return new Response('', {
+          status: 402,
+          headers: { 'payment-required': makeX402ChallengeHeader(10_000) }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '55'.repeat(16), email: 'quote@example.com' });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. web-search with raw input falls through to non-canonical quoting (forwarding input)
+    const wsInputRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ capability: 'web-search', input: 'bitcoin lightning news', max_price_usd: 0.05 })
+    });
+    assert.equal(wsInputRes.status, 200);
+    const wsInputBody = await wsInputRes.json();
+    assert.equal(wsInputBody.ok, true);
+    assert.equal(wsInputBody.service_id, 'svc-raw-search');
+    assert.equal(sentUpstreamBody?.messages?.[0]?.content, 'bitcoin lightning news');
+
+    // 2. Strictly structured canonical slug (company-filings) with raw input returns 400 VALIDATION_ERROR
+    const cfInputRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ capability: 'company-filings', input: 'AAPL 10-K' })
+    });
+    assert.equal(cfInputRes.status, 400);
+    const cfInputBody = await cfInputRes.json();
+    assert.equal(cfInputBody.ok, false);
+    assert.equal(cfInputBody.error, 'VALIDATION_ERROR');
+
+    // 3. Tighter params.max_price_usd is NOT overwritten by looser top-level max_price_usd (Math.min)
+    // hyperliquid-mids costs $0.005 (5_000 micros). Tighter param cap 0.001 MUST reject even when body.max_price_usd is 1.0!
+    const tighterParamRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'crypto-market',
+        params: { symbol: 'BTC', metric: 'price', max_price_usd: 0.001 },
+        max_price_usd: 1.0
+      })
+    });
+    assert.equal(tighterParamRes.status, 502);
+    const tighterParamBody = await tighterParamRes.json();
+    assert.equal(tighterParamBody.ok, false);
+    assert.match(tighterParamBody.detail, /exceeds max_price_usd|0\.001/i);
+
+    // 4. Tighter top-level max_price_usd caps looser params.max_price_usd
+    const tighterTopRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'crypto-market',
+        params: { symbol: 'BTC', metric: 'price', max_price_usd: 1.0 },
+        max_price_usd: 0.001
+      })
+    });
+    assert.equal(tighterTopRes.status, 502);
+    const tighterTopBody = await tighterTopRes.json();
+    assert.equal(tighterTopBody.ok, false);
+    assert.match(tighterTopBody.detail, /exceeds max_price_usd|0\.001/i);
+
+    // 5. Omitting params preserves top-level max_price_usd (both non-canonical wrapper & web-search fallthrough)
+    const noParamsWrapperRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'mempool-fees',
+        max_price_usd: 0.001
+      })
+    });
+    const noParamsWrapperBody = await noParamsWrapperRes.json();
+    assert.equal(noParamsWrapperRes.status, 502);
+    assert.equal(noParamsWrapperBody.ok, false);
+    assert.match(noParamsWrapperBody.detail, /exceeds max_price_usd|0\.001/i);
+
+    const noParamsRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'web-search',
+        max_price_usd: 0.001
+      })
+    });
+    const noParamsBody = await noParamsRes.json();
+    assert.equal(noParamsRes.status, 503, `unexpected status ${noParamsRes.status}: ${JSON.stringify(noParamsBody)}`);
+    assert.equal(noParamsBody.ok, false);
+    assert.equal(noParamsBody.error, 'NO_CANDIDATES');
+    assert.match(noParamsBody.detail, /0\.001/);
   });
 
   test('enforces strict tenant isolation on GET /v1/receipts/:seq/proof (no cross-tenant IDOR)', async (t) => {

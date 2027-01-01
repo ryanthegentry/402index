@@ -57,7 +57,17 @@ All four are probed healthy on 402index.io at the last-verified date. If any ret
 
 ### Option A: MCP Server (preferred — structured data, token-efficient)
 
-If the 402 Index MCP server is registered (`@402index/mcp-server`), use these tools:
+If the 402 Index MCP server is registered (`@402index/mcp-server`), prefer `discover_services` for ranked non-template multi-rail discovery (`GET /api/v2/discover`), or use `search_services` for filtered catalog browsing:
+
+```
+discover_services({
+  q: "image generation",
+  protocol: "MPP",
+  max_price_usd: 0.05,
+  min_reliability: 80,
+  limit: 10
+})
+```
 
 ```
 search_services({
@@ -69,21 +79,38 @@ search_services({
 })
 ```
 
-**Available filters:** `protocol` (L402, x402, MPP), `category`, `health` (healthy, degraded, down), `q` (text search), `max_price_usd`, `sort` (name, price, latency, uptime, reliability), `featured`, `payment_asset`, `lnget_compatible`.
+**Available filters on `search_services`:** `protocol` (L402, x402, MPP), `category`, `health` (healthy, degraded, down, unknown), `source`, `q` (text search), `max_price_usd`, `sort` (name, price, latency, uptime, reliability, registered_at), `featured`, `verified`, `payment_asset`, `lnget_compatible`, `exclude_templates`, `cursor` (pass `""` for page 1, then follow `next_cursor`; incompatible with `offset > 0`, `q`, `sort`, or `order`), and `offset` (max `10000`; max `1000` for hybrid `q` search without explicit `sort`).
 
-Then inspect a specific endpoint:
+Then inspect a specific endpoint by UUID:
 
 ```
-get_service_detail({ id: "<service-id>" })
+get_service_detail({ id: "<service-uuid>" })
 ```
 
 This returns full metadata including URL, pricing, health history, probe body format, and protocol details.
 
 ### Option B: REST API (no setup required)
 
+Ranked non-template multi-rail discovery (`GET /api/v2/discover`):
+
 ```bash
-curl -s "https://402index.io/api/v1/services?q=image+generation&health=healthy&protocol=MPP&sort=price&limit=5" | jq '.services[] | {name, url, protocol, price_usd, health_status}'
+curl -s "https://402index.io/api/v2/discover?q=image+generation&protocol=MPP&max_price_usd=0.05&limit=5" | jq '.candidates[] | {id, name, url, protocol, price_usd, health_status}'
 ```
+
+Filtered directory search (`GET /api/v1/services` — `offset <= 10000`, or `<= 1000` for hybrid `?q=` without explicit `?sort=`; for deep traversal use `?cursor=` keyset pagination following `next_cursor`, or download the free gzipped NDJSON snapshot at `GET /api/v1/catalog.jsonl.gz`):
+
+```bash
+curl -s "https://402index.io/api/v1/services?q=image+generation&health=healthy&protocol=MPP&sort=price&limit=5" | jq '.services[] | {id, name, url, protocol, price_usd, health_status}'
+
+# Keyset pagination (page 1 -> follow next_cursor)
+curl -s "https://402index.io/api/v1/services?cursor=&limit=50"
+
+# Free bulk NDJSON catalog snapshot (gzipped)
+curl -sL "https://402index.io/api/v1/catalog.jsonl.gz" | gunzip | head -n 5
+```
+
+- **CSV export (`GET /api/v1/export.csv`):** L402-gated export. When the L402 payment gateway is unavailable, it returns HTTP `503` (`reason: "l402_gateway_unavailable"`) with `catalog_url: "/api/v1/catalog.jsonl.gz"` as the free bulk fallback.
+- **RSS 2.0 feed (`GET /feed.xml`):** Public feed using `xmlns:l402="https://402index.io/ns/l402"` with `<l402:endpoint>`, `<l402:protocol>`, and `<l402:price>` item tags. Filters: `?protocol`, `?health`, `?type=new`.
 
 ### Option C: llms.txt (quick orientation)
 

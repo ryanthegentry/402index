@@ -8,10 +8,13 @@ import {
   scalarParam,
   hasTable,
   getServiceColumnSet,
+  parsePrivacyTierFilter,
+  privacyTierAllowedValues,
 } from './graph-search.js'
 import {
   VALID_SOURCE,
   SORT_COLUMNS,
+  DEFAULT_SORT_ORDER,
   SUPPORTED_SERVICE_QUERY_PARAMS,
   findUnsupportedServiceQueryParams,
   pickPublicServiceFilters,
@@ -46,7 +49,7 @@ export {
 
 const VALID_HEALTH = new Set(['healthy', 'degraded', 'down', 'unknown'])
 const VALID_PROBE_STATUS = new Set(['probeable', 'unprobeable'])
-const OPTIONAL_ENRICH_COLS = ['supply_tier', 'is_template', 'is_demo', 'verified', 'status']
+const OPTIONAL_ENRICH_COLS = ['supply_tier', 'privacy_tier', 'is_template', 'is_demo', 'verified', 'status']
 const SQLITE_IN_CHUNK_SIZE = 900
 const CURSOR_BASE64URL_RE = /^[A-Za-z0-9_-]+$/
 const RESOLVE_MATCHING_SOURCES_SQL =
@@ -155,6 +158,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     max_price_usd,
     payment_asset,
     payment_valid,
+    privacy_tier,
     verified,
     l402_compliant,
     l402_format,
@@ -167,6 +171,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     rawOffset,
     quarantined,
     _hasGraphScores,
+    _hasPrivacyTierCol,
     _useGraphDemotion,
     _useGraphJoin,
     _resolvedSources,
@@ -201,6 +206,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     max_price_usd,
     payment_asset,
     payment_valid,
+    privacy_tier,
     verified,
     l402_compliant,
     l402_format,
@@ -221,6 +227,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
   if (resolvedQ !== undefined) out.q = resolvedQ
   if (resolvedHealth !== undefined) out.health = resolvedHealth
   if (_hasGraphScores !== undefined) out._hasGraphScores = _hasGraphScores
+  if (_hasPrivacyTierCol !== undefined) out._hasPrivacyTierCol = _hasPrivacyTierCol
   if (_useGraphDemotion !== undefined) out._useGraphDemotion = _useGraphDemotion
   if (_useGraphJoin !== undefined) out._useGraphJoin = _useGraphJoin
   if (_resolvedSources !== undefined) out._resolvedSources = _resolvedSources
@@ -248,6 +255,7 @@ export function buildServiceQuery(opts = {}) {
     max_price_usd,
     payment_asset,
     payment_valid,
+    privacy_tier,
     verified,
     l402_compliant,
     l402_format,
@@ -260,6 +268,7 @@ export function buildServiceQuery(opts = {}) {
     rawOffset,
     quarantined,
     _hasGraphScores,
+    _hasPrivacyTierCol,
     _useGraphDemotion,
     _useGraphJoin,
     _resolvedSources,
@@ -340,6 +349,24 @@ export function buildServiceQuery(opts = {}) {
     conditions.push('payment_asset = @payment_asset')
     params.payment_asset = payment_asset
   }
+  if (privacy_tier !== undefined && privacy_tier !== '') {
+    if (_hasPrivacyTierCol === false) {
+      conditions.push('1 = 0')
+    } else {
+      const parsedPt = parsePrivacyTierFilter(privacy_tier)
+      if (!parsedPt.ok) {
+        conditions.push('1 = 0')
+      } else if (parsedPt.value) {
+        const allowed = privacyTierAllowedValues(parsedPt.value)
+        const placeholders = allowed.map((tier, i) => {
+          const key = `__pt${i}`
+          params[key] = tier
+          return `@${key}`
+        })
+        conditions.push(`services.privacy_tier IN (${placeholders.join(', ')})`)
+      }
+    }
+  }
   if (q && q !== '*') {
     if (_qFastPath === 'uuid_id') {
       const shape = classifyQueryShape(q)
@@ -358,6 +385,16 @@ export function buildServiceQuery(opts = {}) {
         conditions.push("(services.hostname = @qHostname AND url LIKE @q ESCAPE '\\')")
         params.qHostname = shape.hostname
         params.q = `%${escaped}%`
+      } else {
+        const escaped = q.replace(/[%_\\]/g, '\\$&')
+        conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
+        params.q = `%${escaped}%`
+      }
+    } else if (_qFastPath === 'hostname') {
+      const shape = classifyQueryShape(q)
+      if (shape.kind === 'hostname') {
+        conditions.push('services.hostname = @qHostname')
+        params.qHostname = shape.hostname
       } else {
         const escaped = q.replace(/[%_\\]/g, '\\$&')
         conditions.push("(name LIKE @q ESCAPE '\\' OR description LIKE @q ESCAPE '\\' OR url LIKE @q ESCAPE '\\')")
@@ -418,16 +455,22 @@ export function buildServiceQuery(opts = {}) {
     orderBy = 'ORDER BY services.id ASC'
   } else {
     const sortCol = SORT_COLUMNS[sort]
-    const sortDir = order === 'desc' ? 'DESC' : 'ASC'
-    orderBy = sortCol
-      ? `ORDER BY featured DESC, ${sortCol} ${sortDir}`
-      : (_useGraphDemotion ? (useJoin ? GRAPH_DEMOTED_JOIN_ORDER : GRAPH_DEMOTED_DEFAULT_ORDER) : DEFAULT_ORDER)
+    if (sortCol) {
+      const sortDir = order === 'asc'
+        ? 'ASC'
+        : (order === 'desc' ? 'DESC' : DEFAULT_SORT_ORDER[sort])
+      orderBy = `ORDER BY services.${sortCol} ${sortDir} NULLS LAST, services.id ASC`
+    } else {
+      orderBy = _useGraphDemotion
+        ? (useJoin ? GRAPH_DEMOTED_JOIN_ORDER : GRAPH_DEMOTED_DEFAULT_ORDER)
+        : DEFAULT_ORDER
+    }
   }
 
   return { join, where, params, orderBy, limit, offset }
 }
 
-function buildSelectClause(db, columns, useGraphJoin) {
+export function buildSelectClause(db, columns, useGraphJoin) {
   if (columns !== API_COLUMNS) return columns
   const colSet = getServiceColumnSet(db)
   const extra = []
@@ -483,7 +526,7 @@ export function attachRelatedProtocols(db, rows) {
   return rows
 }
 
-function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
+export function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
   if (columns !== API_COLUMNS || !Array.isArray(rows) || rows.length === 0) return rows
 
   const missingClusterIds = []
@@ -531,6 +574,7 @@ function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
     }
 
     s.supply_tier = computeSupplyTier({ ...s, ...meta }, isTemplateCluster, false)
+    s.privacy_tier = meta.privacy_tier ?? null
     s.capabilities = capsMap.get(s.id) || []
   }
   return rows
@@ -547,6 +591,7 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
     : normalized
   const cursorMode = baseNormalized.cursor !== undefined
   const hasGraphScores = hasTable(db, 'graph_endpoint_scores')
+  const hasPrivacyTierCol = getServiceColumnSet(db).has('privacy_tier')
   const useGraphDemotion = !cursorMode && isGraphSearchEnabled() && hasGraphScores
   const wantsExcludeTemplates = wantsExcludeTemplatesFlag(baseNormalized?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
@@ -561,6 +606,7 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
       _qFastPath: fastPath,
       _resolvedSources: resolvedSources,
       _hasGraphScores: hasGraphScores,
+      _hasPrivacyTierCol: hasPrivacyTierCol,
       _useGraphDemotion: useGraphDemotion,
       _useGraphJoin: useGraphJoin,
     })
@@ -576,7 +622,8 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
 
     const countJoin = wantsExcludeTemplates ? join : ''
     const computeCount = () => db.prepare(`SELECT COUNT(*) as c FROM services ${countJoin} ${where}`).get(params).c
-    const total = fastPath === 'uuid_id'
+    const isFallbackFastPath = fastPath === 'uuid_id' || fastPath === 'hostname'
+    const total = isFallbackFastPath
       ? computeCount()
       : getOrComputeServicesCount({
         db,
@@ -585,7 +632,7 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
         params,
         compute: computeCount,
       })
-    if (fastPath === 'uuid_id' && total === 0) {
+    if (isFallbackFastPath && total === 0) {
       return { fallback: true }
     }
     const services = db.prepare(
@@ -603,6 +650,15 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
   } else if (shape?.kind === 'url') {
     const urlFastPath = getServiceColumnSet(db).has('hostname') ? 'url_hostname' : undefined
     res = executeQuery(urlFastPath)
+  } else if (shape?.kind === 'hostname') {
+    if (getServiceColumnSet(db).has('hostname')) {
+      res = executeQuery('hostname')
+      if (res.fallback || (cursorMode && res.services.length === 0)) {
+        res = executeQuery(undefined)
+      }
+    } else {
+      res = executeQuery(undefined)
+    }
   } else {
     res = executeQuery(baseNormalized._qFastPath)
   }
@@ -721,6 +777,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vec
 
   // ─── Run LIKE query (always authoritative) ───────────────────────────────
   const hasGraphScores = hasTable(db, 'graph_endpoint_scores')
+  const hasPrivacyTierCol = getServiceColumnSet(db).has('privacy_tier')
   const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
   const wantsExcludeTemplates = wantsExcludeTemplatesFlag(normalizedOpts?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
@@ -731,6 +788,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vec
     ...normalizedOpts,
     _resolvedSources: resolvedSources,
     _hasGraphScores: hasGraphScores,
+    _hasPrivacyTierCol: hasPrivacyTierCol,
     _useGraphDemotion: useGraphDemotion,
     _useGraphJoin: useGraphJoin,
   })
@@ -927,6 +985,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vec
       rawOffset: undefined,
       _resolvedSources: resolvedSources,
       _hasGraphScores: hasGraphScores,
+      _hasPrivacyTierCol: hasPrivacyTierCol,
       _useGraphJoin: semUseGraphJoin,
     }
     const { join: filterJoin, where: filterWhere, params: filterParams } = buildServiceQuery(noQOpts)

@@ -4,6 +4,7 @@ import {
   MAX_ALLOWED_REDIRECTS,
   VendorError,
   validateBaseUrl,
+  validateInternalBaseUrl,
   type VendorErrorCode
 } from './safe-fetch.js';
 
@@ -51,6 +52,7 @@ const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE']);
 export const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
 const RFC7230_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const QUERY_PARAM_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
 const FORBIDDEN_WHOLESALE_HEADERS = new Set([
   'connection',
@@ -68,11 +70,71 @@ const FORBIDDEN_WHOLESALE_HEADERS = new Set([
 ]);
 
 export type ResaleTier = 'zero_cogs_public' | 'commercial_wholesale';
+export type PrivacyTier = 'green' | 'yellow' | 'red';
 
-export interface WholesaleAuthConfig {
-  envVar: string;
-  headerName: string;
-  scheme?: string;
+const PRIVACY_TIER_SET = new Set<string>(['green', 'yellow', 'red']);
+
+export function normalizePrivacyTier(raw: unknown): PrivacyTier | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return PRIVACY_TIER_SET.has(trimmed) ? (trimmed as PrivacyTier) : null;
+}
+
+/**
+ * Enforces runtime privacy_tier isolation for zero-PII accounts (`stripe_customer_id IS NULL`).
+ * Zero-PII accounts block `'yellow'` and `'red'` candidates while permitting `'green'` and untagged `null`.
+ * Accounts with a non-empty `stripe_customer_id` permit all tiers.
+ */
+export function isPrivacyTierAllowed(
+  isZeroPiiAccount: boolean,
+  candidatePrivacyTier: PrivacyTier | string | null | undefined
+): boolean {
+  if (!isZeroPiiAccount) return true;
+  const normalized = normalizePrivacyTier(candidatePrivacyTier);
+  return normalized !== 'yellow' && normalized !== 'red';
+}
+
+export interface OAuth2ClientCredentialsConfig {
+  tokenUrl: string;
+  clientId: string;
+  clientSecret: string;
+  safetyMarginMs?: number;
+}
+
+export type WholesaleAuthConfig =
+  | { mode?: 'header'; envVar: string; headerName: string; scheme?: string }
+  | { mode: 'basic_pair'; envVar: string }
+  | { mode: 'split_headers'; envVar: string; headerNames: readonly [string, string] }
+  | { mode: 'query_param'; envVar: string; paramName: string }
+  | { mode: 'goplus_token'; envVar: string; tokenUrl: string; safetyMarginMs?: number };
+
+export function splitPairSecret(raw: string | undefined): [string, string] | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  const idx = trimmed.indexOf(':');
+  if (idx <= 0 || idx >= trimmed.length - 1) return null;
+  const left = trimmed.slice(0, idx);
+  const right = trimmed.slice(idx + 1);
+  if (left.trim().length === 0 || right.trim().length === 0) return null;
+  return [left, right];
+}
+
+export function isWholesaleKeyValidForAuth(
+  auth: WholesaleAuthConfig,
+  rawKey: string | undefined
+): boolean {
+  if (typeof rawKey !== 'string') return false;
+  const trimmed = rawKey.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return false;
+  const mode = auth.mode ?? 'header';
+  if (mode === 'basic_pair' || mode === 'split_headers') {
+    return splitPairSecret(trimmed) !== null;
+  }
+  if (mode === 'goplus_token' && trimmed.includes(':')) {
+    return splitPairSecret(trimmed) !== null;
+  }
+  return true;
 }
 
 export function vendorKeyEnvName(slug: string): string {
@@ -93,6 +155,7 @@ export interface WrapperRateLimitConfig {
   minIntervalMs?: number;
   maxWaitMs?: number;
   maxQueueDepth?: number;
+  maxConcurrency?: number;
   bucketKey?: string;
 }
 
@@ -107,6 +170,19 @@ export interface ParsedUpstreamResponseMeta {
   status: number;
   headers: Headers;
   url: string;
+  bodyBytes?: Buffer;
+}
+
+export interface PrepareFetchContext {
+  tenantHmac?: string;
+}
+
+export interface AsyncPollConfig {
+  extractJobId: (response: ParsedUpstreamResponseMeta, bodyText: string) => string;
+  buildPollPath: (jobId: string) => string;
+  isComplete: (response: ParsedUpstreamResponseMeta, bodyText: string) => boolean;
+  pollIntervalMs?: number;
+  maxPolls?: number;
 }
 
 export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown> {
@@ -123,13 +199,19 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   capability: CanonicalCapability;
   upstreamBaseUrl: string;
   allowedBaseUrls?: readonly string[];
+  allowPrivateBaseUrl?: boolean;
+  callerUrlFields?: readonly string[];
   httpMethod: 'GET' | 'POST' | 'PUT' | 'DELETE';
   paramsSchema: z.ZodType<TParams>;
   inputSchema: Record<string, unknown>;
   priceUsd: number;
   cogsUsd: number;
   resaleTier: ResaleTier;
+  privacyTier?: PrivacyTier;
+  binaryResponse?: boolean;
+  oauth2ClientCredentials?: OAuth2ClientCredentialsConfig;
   wholesaleAuth?: WholesaleAuthConfig;
+  asyncPoll?: AsyncPollConfig;
   rateLimit: WrapperRateLimitConfig;
   cacheTtlMs?: number;
   maxBytes?: number;
@@ -138,7 +220,11 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   acceptedStatuses?: number[];
   timeoutMs?: number;
   buildRequest: (params: TParams) => BuiltUpstreamRequest;
-  prepareFetch?: (req: BuiltUpstreamRequest, params?: TParams) => BuiltUpstreamRequest;
+  prepareFetch?: (
+    req: BuiltUpstreamRequest,
+    params?: TParams,
+    ctx?: PrepareFetchContext
+  ) => BuiltUpstreamRequest;
   parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string, params?: TParams) => TCached;
   postProcess?: (cached: TCached, params: TParams) => TResult;
   datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
@@ -260,29 +346,151 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
         `Wrapper "${s.slug}": wholesaleAuth.envVar must match /^VENDOR_KEY_[A-Z0-9_]+$/`
       );
     }
-    if (
-      typeof wa.headerName !== 'string' ||
-      !RFC7230_HEADER_TOKEN_RE.test(wa.headerName) ||
-      FORBIDDEN_WHOLESALE_HEADERS.has(wa.headerName.toLowerCase())
-    ) {
+    const authMode = wa.mode === undefined ? 'header' : wa.mode;
+    if (authMode === 'header') {
+      if (
+        typeof wa.headerName !== 'string' ||
+        !RFC7230_HEADER_TOKEN_RE.test(wa.headerName) ||
+        FORBIDDEN_WHOLESALE_HEADERS.has(wa.headerName.toLowerCase())
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.headerName must be a valid non-hop-by-hop HTTP header token`
+        );
+      }
+      if (
+        wa.scheme !== undefined &&
+        (typeof wa.scheme !== 'string' || wa.scheme.trim().length === 0 || CONTROL_CHAR_RE.test(wa.scheme))
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.scheme must be a non-empty string without control chars`
+        );
+      }
+    } else if (authMode === 'basic_pair') {
+      // No additional required fields
+    } else if (authMode === 'split_headers') {
+      if (
+        !Array.isArray(wa.headerNames) ||
+        wa.headerNames.length !== 2 ||
+        !wa.headerNames.every(
+          (h) =>
+            typeof h === 'string' &&
+            RFC7230_HEADER_TOKEN_RE.test(h) &&
+            !FORBIDDEN_WHOLESALE_HEADERS.has(h.toLowerCase())
+        ) ||
+        wa.headerNames[0].toLowerCase() === wa.headerNames[1].toLowerCase()
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.headerNames must be 2 distinct valid non-hop-by-hop HTTP header tokens`
+        );
+      }
+    } else if (authMode === 'query_param') {
+      if (typeof wa.paramName !== 'string' || !QUERY_PARAM_NAME_RE.test(wa.paramName)) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.paramName must match /^[A-Za-z0-9_.-]{1,64}$/`
+        );
+      }
+    } else if (authMode === 'goplus_token') {
+      validateBaseUrl(String(wa.tokenUrl ?? ''));
+      if (
+        wa.safetyMarginMs !== undefined &&
+        (typeof wa.safetyMarginMs !== 'number' || !Number.isFinite(wa.safetyMarginMs) || wa.safetyMarginMs < 0)
+      ) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": wholesaleAuth.safetyMarginMs must be a non-negative finite number`
+        );
+      }
+    } else {
       throw new VendorError(
         'VALIDATION_ERROR',
-        `Wrapper "${s.slug}": wholesaleAuth.headerName must be a valid non-hop-by-hop HTTP header token`
-      );
-    }
-    if (
-      wa.scheme !== undefined &&
-      (typeof wa.scheme !== 'string' || wa.scheme.trim().length === 0 || CONTROL_CHAR_RE.test(wa.scheme))
-    ) {
-      throw new VendorError(
-        'VALIDATION_ERROR',
-        `Wrapper "${s.slug}": wholesaleAuth.scheme must be a non-empty string without control chars`
+        `Wrapper "${s.slug}": unsupported wholesaleAuth.mode "${String(authMode)}"`
       );
     }
   }
 
-  // Validates https:, no userinfo, non-empty non-local/internal host, no private/reserved IP literals
-  validateBaseUrl(String(s.upstreamBaseUrl ?? ''));
+  if (s.allowPrivateBaseUrl !== undefined && typeof s.allowPrivateBaseUrl !== 'boolean') {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${s.slug}": allowPrivateBaseUrl must be a boolean`
+    );
+  }
+
+  if (s.allowPrivateBaseUrl === true) {
+    if (s.maxRedirects !== 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": allowPrivateBaseUrl requires maxRedirects === 0`
+      );
+    }
+    if (s.allowCrossOriginRedirects === true) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": allowPrivateBaseUrl forbids allowCrossOriginRedirects`
+      );
+    }
+    if (s.allowedBaseUrls !== undefined) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": allowPrivateBaseUrl requires allowedBaseUrls to be undefined`
+      );
+    }
+    validateInternalBaseUrl(String(s.upstreamBaseUrl ?? ''));
+  } else {
+    // Validates https:, no userinfo, non-empty non-local/internal host, no private/reserved IP literals
+    validateBaseUrl(String(s.upstreamBaseUrl ?? ''));
+  }
+
+  if (s.callerUrlFields !== undefined) {
+    if (
+      !Array.isArray(s.callerUrlFields) ||
+      s.callerUrlFields.length === 0 ||
+      !s.callerUrlFields.every((f) => typeof f === 'string' && f.trim().length > 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlFields must be a non-empty array of non-empty field names`
+      );
+    }
+  }
+
+  if (s.asyncPoll !== undefined) {
+    if (!isPlainObject(s.asyncPoll)) {
+      throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": asyncPoll must be a plain object`);
+    }
+    const ap = s.asyncPoll as Record<string, unknown>;
+    if (
+      typeof ap.extractJobId !== 'function' ||
+      typeof ap.buildPollPath !== 'function' ||
+      typeof ap.isComplete !== 'function'
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": asyncPoll requires extractJobId, buildPollPath, and isComplete functions`
+      );
+    }
+    if (
+      ap.pollIntervalMs !== undefined &&
+      (typeof ap.pollIntervalMs !== 'number' || !Number.isFinite(ap.pollIntervalMs) || ap.pollIntervalMs <= 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": asyncPoll.pollIntervalMs must be a positive finite number`
+      );
+    }
+    if (
+      ap.maxPolls !== undefined &&
+      (typeof ap.maxPolls !== 'number' || !Number.isInteger(ap.maxPolls) || ap.maxPolls < 1 || ap.maxPolls > 30)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": asyncPoll.maxPolls must be an integer in [1, 30]`
+      );
+    }
+  }
 
   if (s.allowedBaseUrls !== undefined) {
     if (!Array.isArray(s.allowedBaseUrls) || s.allowedBaseUrls.length === 0) {
@@ -377,14 +585,74 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
   ) {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxWaitMs must be >= 0`);
   }
-  if (
-    rl.maxQueueDepth !== undefined &&
+  if (rl.maxQueueDepth !== undefined &&
     (typeof rl.maxQueueDepth !== 'number' || !Number.isInteger(rl.maxQueueDepth) || rl.maxQueueDepth < 0)
   ) {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxQueueDepth must be a non-negative integer`);
   }
+  if (
+    rl.maxConcurrency !== undefined &&
+    (typeof rl.maxConcurrency !== 'number' || !Number.isInteger(rl.maxConcurrency) || rl.maxConcurrency < 1)
+  ) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxConcurrency must be a positive integer`);
+  }
   if (rl.bucketKey !== undefined && (typeof rl.bucketKey !== 'string' || rl.bucketKey.trim().length === 0)) {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.bucketKey must be a non-empty string`);
+  }
+
+  if (s.privacyTier !== undefined && (typeof s.privacyTier !== 'string' || !PRIVACY_TIER_SET.has(s.privacyTier))) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": privacyTier must be "green", "yellow", or "red"`);
+  }
+  if (s.binaryResponse !== undefined && typeof s.binaryResponse !== 'boolean') {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": binaryResponse must be a boolean`);
+  }
+  if (s.oauth2ClientCredentials !== undefined) {
+    if (!isPlainObject(s.oauth2ClientCredentials)) {
+      throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": oauth2ClientCredentials must be an object`);
+    }
+    const oa = s.oauth2ClientCredentials as Record<string, unknown>;
+    validateBaseUrl(String(oa.tokenUrl ?? ''));
+    if (
+      typeof oa.clientId !== 'string' ||
+      oa.clientId.trim().length === 0 ||
+      CONTROL_CHAR_RE.test(oa.clientId)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials.clientId must be a non-empty string without control chars`
+      );
+    }
+    if (
+      typeof oa.clientSecret !== 'string' ||
+      oa.clientSecret.trim().length === 0 ||
+      CONTROL_CHAR_RE.test(oa.clientSecret)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials.clientSecret must be a non-empty string without control chars`
+      );
+    }
+    if (
+      oa.safetyMarginMs !== undefined &&
+      (typeof oa.safetyMarginMs !== 'number' || !Number.isFinite(oa.safetyMarginMs) || oa.safetyMarginMs < 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials.safetyMarginMs must be a non-negative finite number`
+      );
+    }
+    if (s.maxRedirects !== undefined && s.maxRedirects !== 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials requires maxRedirects to be unset or 0`
+      );
+    }
+    if (s.allowCrossOriginRedirects === true) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials forbids allowCrossOriginRedirects`
+      );
+    }
   }
 
   if (
@@ -455,7 +723,11 @@ export function createVendorRegistry(): VendorRegistry {
       if (specs.has(spec.slug)) {
         throw new VendorError('VALIDATION_ERROR', `Duplicate wrapper slug "${spec.slug}"`);
       }
-      specs.set(spec.slug, spec as VendorWrapperSpec);
+      const storedSpec =
+        spec.resaleTier === 'zero_cogs_public'
+          ? ({ ...spec, privacyTier: spec.privacyTier ?? 'green' } as VendorWrapperSpec)
+          : (spec as VendorWrapperSpec);
+      specs.set(spec.slug, storedSpec);
     },
 
     get(slug: string): VendorWrapperSpec | undefined {
@@ -476,14 +748,23 @@ export function createVendorRegistry(): VendorRegistry {
 }
 
 // =========================================================================
-// Per-Upstream Rate Limiter (Token Bucket + Min Interval + Bounded Queue)
+// Per-Upstream Rate Limiter (FIFO Concurrency + Token Bucket + Min Interval)
 // =========================================================================
+
+interface ConcurrencyWaiter {
+  active: boolean;
+  grant: () => void;
+  cleanup: () => void;
+}
 
 interface RateBucket {
   tokens: number;
   lastRefillMs: number;
   nextAvailableMs: number;
+  lastDispatchedAtMs: number | null;
   queued: number;
+  inFlight: number;
+  concurrencyWaiters: ConcurrencyWaiter[];
 }
 
 export interface UpstreamRateLimiter {
@@ -491,19 +772,40 @@ export interface UpstreamRateLimiter {
     bucketKey: string,
     config: WrapperRateLimitConfig,
     opts?: { signal?: AbortSignal }
-  ): Promise<void>;
+  ): Promise<() => void>;
 }
+
+const NOOP_RELEASE = (): void => {};
 
 export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): UpstreamRateLimiter {
   const nowFn = opts?.nowMs ?? (() => Date.now());
   const buckets = new Map<string, RateBucket>();
+
+  function makeConcurrencyRelease(bucket: RateBucket): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      while (bucket.concurrencyWaiters.length > 0) {
+        const next = bucket.concurrencyWaiters.shift()!;
+        if (next.active) {
+          next.active = false;
+          next.cleanup();
+          // Direct ownership handoff: inFlight stays unchanged while next waiter takes the permit
+          next.grant();
+          return;
+        }
+      }
+      bucket.inFlight = Math.max(0, bucket.inFlight - 1);
+    };
+  }
 
   return {
     async acquire(
       bucketKey: string,
       config: WrapperRateLimitConfig,
       acquireOpts?: { signal?: AbortSignal }
-    ): Promise<void> {
+    ): Promise<() => void> {
       const signal = acquireOpts?.signal;
       if (signal?.aborted) {
         throw new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted');
@@ -514,77 +816,195 @@ export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): Upst
       const minIntervalMs = config.minIntervalMs ?? 0;
       const maxWaitMs = config.maxWaitMs ?? DEFAULT_RATE_LIMIT_MAX_WAIT_MS;
       const maxQueueDepth = config.maxQueueDepth ?? DEFAULT_RATE_LIMIT_MAX_QUEUE_DEPTH;
-      const now = nowFn();
+      const maxConcurrency =
+        typeof config.maxConcurrency === 'number' &&
+        Number.isInteger(config.maxConcurrency) &&
+        config.maxConcurrency >= 1
+          ? config.maxConcurrency
+          : null;
+
+      const startNow = nowFn();
+      const deadlineMs = startNow + maxWaitMs;
 
       let bucket = buckets.get(bucketKey);
       if (!bucket) {
         bucket = {
           tokens: burst,
-          lastRefillMs: now,
-          nextAvailableMs: now,
-          queued: 0
+          lastRefillMs: startNow,
+          nextAvailableMs: startNow,
+          lastDispatchedAtMs: null,
+          queued: 0,
+          inFlight: 0,
+          concurrencyWaiters: []
         };
         buckets.set(bucketKey, bucket);
-      } else {
+      }
+
+      let release: () => void = NOOP_RELEASE;
+
+      // Stage 1: FIFO concurrency permit acquisition (bounded by maxQueueDepth, shared deadlineMs, signal)
+      if (maxConcurrency !== null) {
+        if (bucket.inFlight < maxConcurrency && bucket.concurrencyWaiters.length === 0) {
+          bucket.inFlight += 1;
+          release = makeConcurrencyRelease(bucket);
+        } else {
+          if (bucket.queued + bucket.concurrencyWaiters.length >= maxQueueDepth) {
+            throw new VendorError(
+              'RATE_LIMITED',
+              `Upstream concurrency queue exceeded for bucket "${bucketKey}"`
+            );
+          }
+          const remainingForConcurrency = Math.max(0, deadlineMs - nowFn());
+          if (remainingForConcurrency <= 0) {
+            throw new VendorError(
+              'RATE_LIMITED',
+              `Upstream concurrency limit exceeded for bucket "${bucketKey}"`
+            );
+          }
+
+          await new Promise<void>((resolve, reject) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const removeWaiter = () => {
+              const idx = bucket!.concurrencyWaiters.indexOf(waiter);
+              if (idx !== -1) bucket!.concurrencyWaiters.splice(idx, 1);
+            };
+            const cleanup = () => {
+              if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+              }
+              if (signal) {
+                signal.removeEventListener('abort', onAbort);
+              }
+            };
+            const onAbort = () => {
+              if (!waiter.active) return;
+              waiter.active = false;
+              removeWaiter();
+              cleanup();
+              reject(new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted'));
+            };
+            const onTimeout = () => {
+              if (!waiter.active) return;
+              waiter.active = false;
+              removeWaiter();
+              cleanup();
+              reject(
+                new VendorError(
+                  'RATE_LIMITED',
+                  `Upstream concurrency limit exceeded for bucket "${bucketKey}"`
+                )
+              );
+            };
+            const waiter: ConcurrencyWaiter = {
+              active: true,
+              cleanup,
+              grant: () => {
+                resolve();
+              }
+            };
+            bucket!.concurrencyWaiters.push(waiter);
+            if (signal) {
+              if (signal.aborted) {
+                onAbort();
+                return;
+              }
+              signal.addEventListener('abort', onAbort, { once: true });
+            }
+            timer = setTimeout(onTimeout, remainingForConcurrency);
+          });
+
+          release = makeConcurrencyRelease(bucket);
+          if (signal?.aborted) {
+            release();
+            throw new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted');
+          }
+        }
+      }
+
+      // Stage 2: Token bucket + minIntervalMs against the shared remaining deadline
+      try {
+        const now = nowFn();
         const elapsedMs = Math.max(0, now - bucket.lastRefillMs);
         if (elapsedMs > 0) {
           bucket.tokens = Math.min(burst, bucket.tokens + (elapsedMs * rps) / 1000);
           bucket.lastRefillMs = now;
         }
-      }
 
-      const tokenWaitMs =
-        bucket.tokens >= 1 ? 0 : Math.ceil(((1 - bucket.tokens) / rps) * 1000);
-      const intervalWaitMs = Math.max(0, bucket.nextAvailableMs - now);
-      const waitMs = Math.max(tokenWaitMs, intervalWaitMs);
+        const tokenWaitMs =
+          bucket.tokens >= 1 ? 0 : Math.ceil(((1 - bucket.tokens) / rps) * 1000);
+        const intervalWaitMs = Math.max(0, bucket.nextAvailableMs - now);
+        const waitMs = Math.max(tokenWaitMs, intervalWaitMs);
 
-      if (waitMs === 0) {
+        if (waitMs === 0) {
+          bucket.tokens -= 1;
+          bucket.lastDispatchedAtMs = now;
+          bucket.nextAvailableMs = minIntervalMs > 0 ? now + minIntervalMs : now;
+          return release;
+        }
+
+        const remainingMs = Math.max(0, deadlineMs - now);
+        if (bucket.queued >= maxQueueDepth || waitMs > remainingMs) {
+          throw new VendorError(
+            'RATE_LIMITED',
+            `Upstream rate limit exceeded for bucket "${bucketKey}"`
+          );
+        }
+
+        // Reserve slot eagerly so concurrent callers serialize cleanly
+        const slotStepMs = minIntervalMs > 0 ? minIntervalMs : Math.ceil(1000 / rps);
         bucket.tokens -= 1;
-        bucket.nextAvailableMs = minIntervalMs > 0 ? now + minIntervalMs : now;
-        return;
-      }
+        bucket.nextAvailableMs = Math.max(now, bucket.nextAvailableMs) + slotStepMs;
+        bucket.queued += 1;
 
-      if (bucket.queued >= maxQueueDepth || waitMs > maxWaitMs) {
-        throw new VendorError(
-          'RATE_LIMITED',
-          `Upstream rate limit exceeded for bucket "${bucketKey}"`
-        );
-      }
-
-      // Reserve slot eagerly so concurrent callers serialize cleanly
-      bucket.tokens -= 1;
-      bucket.nextAvailableMs = Math.max(now, bucket.nextAvailableMs) + (minIntervalMs > 0 ? minIntervalMs : Math.ceil(1000 / rps));
-      bucket.queued += 1;
-
-      try {
-        await new Promise<void>((resolve, reject) => {
-          let settled = false;
-          const finish = (err?: Error) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const finish = (err?: Error) => {
+              if (settled) return;
+              settled = true;
+              if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+              }
+              if (signal) {
+                signal.removeEventListener('abort', onAbort);
+              }
+              if (err) {
+                reject(err);
+              } else {
+                bucket!.lastDispatchedAtMs = nowFn();
+                resolve();
+              }
+            };
+            const onAbort = () => {
+              // Refund reserved token and roll back nextAvailableMs without violating lastDispatchedAtMs + minIntervalMs
+              bucket!.tokens = Math.min(burst, bucket!.tokens + 1);
+              const minFloor =
+                bucket!.lastDispatchedAtMs !== null && minIntervalMs > 0
+                  ? bucket!.lastDispatchedAtMs + minIntervalMs
+                  : 0;
+              bucket!.nextAvailableMs = Math.max(minFloor, bucket!.nextAvailableMs - slotStepMs);
+              finish(new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted'));
+            };
             if (signal) {
-              signal.removeEventListener('abort', onAbort);
+              if (signal.aborted) {
+                onAbort();
+                return;
+              }
+              signal.addEventListener('abort', onAbort, { once: true });
             }
-            if (err) reject(err);
-            else resolve();
-          };
-          const onAbort = () => {
-            // Refund reserved token on abort before dispatch
-            bucket!.tokens = Math.min(burst, bucket!.tokens + 1);
-            finish(new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted'));
-          };
-          if (signal) {
-            if (signal.aborted) {
-              onAbort();
-              return;
-            }
-            signal.addEventListener('abort', onAbort, { once: true });
-          }
-          const timer = setTimeout(() => finish(), waitMs);
-        });
-      } finally {
-        bucket.queued = Math.max(0, bucket.queued - 1);
+            timer = setTimeout(() => finish(), waitMs);
+          });
+        } finally {
+          bucket.queued = Math.max(0, bucket.queued - 1);
+        }
+
+        return release;
+      } catch (err) {
+        release();
+        throw err;
       }
     }
   };

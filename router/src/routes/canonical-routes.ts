@@ -1,18 +1,31 @@
 import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
+import { computeSpreadPriceMicros, satsToMicrosCeil } from '../billing/pricing.js';
 import { formatSqliteUtc } from '../db.js';
-import { fetchCandidates, isLocusProxyHost, type Candidate } from '../quote.js';
+import { fetchCandidates, isLocusProxyHost, QuoteError, type Candidate } from '../quote.js';
+import { filterSettleableRouteNames } from '../settlement/index.js';
 import { usdToMicros } from '../spend-caps.js';
+import type { AuthPrincipal } from '../auth.js';
+import type { PrivacyTier } from '../macaroon.js';
 import type { VendorRegistry, VendorWrapperSpec } from '../vendors/registry.js';
+import {
+  computeWholesaleBuyerPriceMicros,
+  isWholesaleSpecConfigured
+} from '../vendors/paid-green/index.js';
 import type { UpstreamRequest } from './index.js';
-import type { CandidateRequestResolver, InvokeDeps } from '../tools/invoke.js';
+import {
+  checkCandidateCaveats,
+  type CandidateRequestResolver,
+  type InvokeDeps
+} from '../tools/invoke.js';
 
 export const CANONICAL_ROUTE_SLUGS = [
   'web-search',
   'web-scrape',
   'company-filings',
   'compliance-check',
-  'crypto-market'
+  'crypto-market',
+  'doc-parse'
 ] as const;
 
 export type CanonicalRouteSlug = (typeof CANONICAL_ROUTE_SLUGS)[number];
@@ -30,6 +43,7 @@ export interface CanonicalRouteCatalogEntry {
   description: string;
   capabilities: string[];
   supply_tier: 'tier1_curated';
+  privacy_tier: PrivacyTier;
   protocols: string[];
   min_price_usd: number;
   input_schema: Record<string, unknown>;
@@ -43,6 +57,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Normalized web search across Exa, Parallel, Brave Search, and compatible web-search fallbacks with automatic failover.',
     capabilities: ['web-search'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['x402', 'MPP', 'L402'],
     min_price_usd: 0.005,
     input_schema: {
@@ -64,6 +79,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Normalized webpage scraping to markdown/text/html across Firecrawl, Apify, and compatible web-scraping fallbacks.',
     capabilities: ['web-scraping'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['x402', 'MPP', 'L402'],
     min_price_usd: 0.01,
     input_schema: {
@@ -84,6 +100,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Company filings and legal entity records across SEC EDGAR, GLEIF LEI, and France Annuaire des Entreprises.',
     capabilities: ['financial-filings', 'compliance-kyb'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['reseller'],
     min_price_usd: 0.005,
     input_schema: {
@@ -110,6 +127,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Sanctions screening, EU/XI VIES VAT validation, and CISA KEV vulnerability checks via OFAC SDN, EU VIES, and CISA KEV.',
     capabilities: ['compliance-sanctions', 'compliance-payments', 'ai-security'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['reseller'],
     min_price_usd: 0.01,
     input_schema: {
@@ -136,6 +154,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Crypto spot/perp prices, funding, candles, Bitcoin fees, and BTC/EVM address balances via Hyperliquid, Mempool.space, and Blockscout.',
     capabilities: ['finance-pricing', 'onchain-data'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['reseller'],
     min_price_usd: 0.005,
     input_schema: {
@@ -154,6 +173,42 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
         interval: { type: 'string', enum: ['1m', '5m', '15m', '1h', '4h', '1d'] },
         start_time_ms: { type: 'integer', minimum: 1 },
         end_time_ms: { type: 'integer', minimum: 1 },
+        max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
+      }
+    }
+  },
+  {
+    slug: 'doc-parse',
+    path: '/v1/route/doc-parse',
+    name: 'Normalized Document OCR & Parsing',
+    description: 'Normalized PDF/image OCR and document parsing to markdown, pages, and tables across Mistral OCR, Reducto, Mathpix, and Docling with automatic failover.',
+    capabilities: ['doc-parse'],
+    supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
+    protocols: ['reseller'],
+    min_price_usd: 0.005,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['document_url'],
+      properties: {
+        document_url: {
+          type: 'string',
+          format: 'uri',
+          minLength: 1,
+          maxLength: 2048,
+          description: 'Public HTTPS URL of PDF or image document to parse'
+        },
+        page_range: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['start', 'end'],
+          properties: {
+            start: { type: 'integer', minimum: 1 },
+            end: { type: 'integer', minimum: 1 }
+          },
+          description: 'Optional 1-indexed page range (max 10 pages across commercial OCR providers)'
+        },
         max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
       }
     }
@@ -249,6 +304,7 @@ export function buildZeroCogsCandidate(
     capabilities: [spec.capability],
     supplyTier: 'tier1_curated',
     resaleTier: spec.resaleTier,
+    privacyTier: spec.privacyTier ?? null,
     wrapperSlug: spec.slug,
     inputSchema: spec.inputSchema
   };
@@ -390,13 +446,54 @@ const cryptoMarketBodySchema = z
   })
   .strict();
 
+const docParseBodySchema = z
+  .object({
+    document_url: z
+      .string()
+      .transform((s) => s.trim())
+      .refine(
+        (s) => s.length >= 1 && s.length <= 2048 && !CONTROL_CHAR_RE.test(s),
+        'document_url must be a valid https: URL'
+      )
+      .refine((s) => {
+        try {
+          const parsed = new URL(s);
+          return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+        } catch {
+          return false;
+        }
+      }, 'document_url must use https: scheme without userinfo'),
+    page_range: z
+      .object({
+        start: z.number().int().min(1).max(10_000),
+        end: z.number().int().min(1).max(10_000)
+      })
+      .strict()
+      .refine((r) => r.end >= r.start, 'page_range.end must be >= page_range.start')
+      .refine((r) => r.end - r.start + 1 <= 10, 'page_range span must be <= 10 pages')
+      .optional(),
+    max_price_usd: maxPriceOptional
+  })
+  .strict();
+
 // =========================================================================
 // Provider Request Translators & Response Normalizers
 // =========================================================================
 
-function matchesProvider(candidate: Candidate, keyword: string): boolean {
-  const hay = `${candidate.id} ${candidate.name} ${candidate.url}`.toLowerCase();
-  return hay.includes(keyword);
+export function matchesProvider(candidate: Candidate, keyword: string): boolean {
+  const target = keyword.trim().toLowerCase();
+  if (!target) return false;
+  try {
+    const hostLabels = new URL(candidate.url).hostname.toLowerCase().split('.');
+    if (hostLabels.includes(target)) return true;
+  } catch {
+    // ignore unparseable URL
+  }
+  const idTokens = (candidate.id || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (idTokens.includes(target)) return true;
+  const nameTokens = (candidate.name || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (nameTokens.includes(target)) return true;
+  return false;
 }
 
 function hasIncompatibleRequiredSchema(
@@ -819,6 +916,25 @@ function normalizeCryptoMarketResponse(
   };
 }
 
+function normalizeDocParseResponse(rawText: string, winningSlug: string) {
+  const parsed = parseJsonSafe(rawText);
+  const obj = isPlainObject(parsed) ? parsed : {};
+  const markdown = typeof obj.markdown === 'string' ? obj.markdown : '';
+  const pages = Array.isArray(obj.pages) ? obj.pages : [];
+  const tables = Array.isArray(obj.tables) ? obj.tables : [];
+  const pageCount =
+    typeof obj.page_count === 'number' && Number.isFinite(obj.page_count) && obj.page_count >= 0
+      ? Math.trunc(obj.page_count)
+      : pages.length;
+  return {
+    markdown,
+    pages,
+    tables,
+    provider_slug: typeof obj.provider_slug === 'string' && obj.provider_slug ? obj.provider_slug : winningSlug,
+    page_count: pageCount
+  };
+}
+
 // =========================================================================
 // Main Canonical Route Planner
 // =========================================================================
@@ -831,12 +947,52 @@ export interface CanonicalRoutePlan {
   candidatesOverride: Candidate[];
   resolveCandidateRequest: CandidateRequestResolver;
   reserveFloorMicros?: number;
+  maxFailoverHops?: number;
   normalizeResponse: (rawText: string, winningServiceId: string) => Record<string, unknown>;
 }
 
 export type CanonicalRoutePlanResult =
   | CanonicalRoutePlan
   | { ok: false; status: number; code: string; error: string };
+
+function computeCatalogReserveFloorMicros(
+  ranked: Candidate[],
+  maxPriceUsd: number,
+  btcUsd: number,
+  spreadBps: number
+): number {
+  const maxPriceMicros = usdToMicros(maxPriceUsd);
+  let maxCatalogMicros = 0;
+  const inspectCandidate = (c: Candidate) => {
+    let baseMicros = 0;
+    if (typeof c.priceUsd === 'number' && Number.isFinite(c.priceUsd) && c.priceUsd > 0) {
+      baseMicros = usdToMicros(c.priceUsd, { allowZero: true });
+    } else if (
+      typeof c.priceSats === 'number' &&
+      Number.isSafeInteger(c.priceSats) &&
+      c.priceSats > 0 &&
+      btcUsd > 0
+    ) {
+      baseMicros = satsToMicrosCeil(c.priceSats, btcUsd);
+    }
+    if (baseMicros > 0) {
+      const withSpread = computeSpreadPriceMicros(baseMicros, spreadBps);
+      if (withSpread > maxCatalogMicros) maxCatalogMicros = withSpread;
+    }
+  };
+  for (const c of ranked) {
+    inspectCandidate(c);
+    if (Array.isArray(c.fallbacks)) {
+      for (const fb of c.fallbacks) {
+        inspectCandidate(fb);
+      }
+    }
+  }
+  if (maxCatalogMicros > 0) {
+    return Math.min(maxCatalogMicros, maxPriceMicros);
+  }
+  return Math.min(maxPriceMicros, usdToMicros(DEFAULT_CANONICAL_MAX_PRICE_USD));
+}
 
 export async function planCanonicalRoute(
   slug: CanonicalRouteSlug,
@@ -846,6 +1002,7 @@ export async function planCanonicalRoute(
     vendorRegistry: VendorRegistry;
     routeNames: string[];
     nowMs: number;
+    auth?: AuthPrincipal;
   }
 ): Promise<CanonicalRoutePlanResult> {
   if (!isPlainObject(rawBody)) {
@@ -857,27 +1014,53 @@ export async function planCanonicalRoute(
     maxPriceUsd: number,
     orderedSlugs: string[],
     paramsForSlug: (wrapperSlug: string) => Record<string, unknown> | null,
-    normalizeResponse: (rawText: string, winningServiceId: string) => Record<string, unknown>
+    normalizeResponse: (rawText: string, winningServiceId: string) => Record<string, unknown>,
+    planOpts?: { maxFailoverHops?: number }
   ): CanonicalRoutePlanResult => {
     const candidates: Candidate[] = [];
     let maxChainMicros = 0;
+    let privacyBlockedCount = 0;
     for (const wSlug of orderedSlugs) {
       const spec = ctx.vendorRegistry.get(wSlug);
       if (!spec) continue;
+      if (!isWholesaleSpecConfigured(spec, ctx.deps.config.vendorKeys)) continue;
       const mapped = paramsForSlug(wSlug);
       if (!mapped) continue;
+      if (ctx.auth?.privacyTier) {
+        const ptCheck = checkCandidateCaveats(
+          ctx.auth,
+          [spec.capability],
+          'tier1_curated',
+          spec.privacyTier ?? null
+        );
+        if (!ptCheck.ok && ptCheck.code === 'PRIVACY_TIER_FORBIDDEN') {
+          privacyBlockedCount += 1;
+          continue;
+        }
+      }
       const degraded = loadDegradedRoutesForService(ctx.deps.routerDb, spec.slug, ctx.nowMs);
       if (degraded.includes('*') || degraded.includes('saas-reseller')) continue;
       candidates.push(buildZeroCogsCandidate(spec, degraded));
-      const specMicros = usdToMicros(spec.priceUsd, { allowZero: true });
+      const specMicros =
+        spec.resaleTier === 'commercial_wholesale'
+          ? computeWholesaleBuyerPriceMicros(spec, ctx.deps.config.spreadBps)
+          : usdToMicros(spec.priceUsd, { allowZero: true }) || ctx.deps.config.zeroCogsFeeMicros;
       if (specMicros > maxChainMicros) maxChainMicros = specMicros;
     }
     if (candidates.length === 0) {
+      if (privacyBlockedCount > 0) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'PRIVACY_TIER_FORBIDDEN',
+          error: 'candidate does not satisfy key privacy_tier policy'
+        };
+      }
       return {
         ok: false,
         status: 503,
         code: 'NO_CANDIDATES',
-        error: `No healthy zero-COGS providers available for canonical route "${slug}"`
+        error: `No healthy providers available for canonical route "${slug}"`
       };
     }
     const chained = attachFallbackChain(candidates);
@@ -900,6 +1083,7 @@ export async function planCanonicalRoute(
       candidatesOverride: chained,
       resolveCandidateRequest,
       reserveFloorMicros: maxChainMicros > 0 ? maxChainMicros : undefined,
+      ...(planOpts?.maxFailoverHops !== undefined ? { maxFailoverHops: planOpts.maxFailoverHops } : {}),
       normalizeResponse
     };
   };
@@ -922,18 +1106,72 @@ export async function planCanonicalRoute(
       .all()
       .filter((a) => a.movesRealFunds && a.rails.includes('l402'))
       .map((a) => a.minSats);
-    const fetched = await fetchCandidates(ctx.deps.routerDb, {
-      capability: 'web-search',
-      maxPriceUsd,
-      minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
-      btcUsd,
-      fetchImpl: ctx.deps.fetchImpl,
-      apiBase: ctx.deps.config.indexApiBase,
-      provenFallbacks: ctx.deps.config.provenFallbacks,
-      routeNames: ctx.routeNames,
-      nowMs: ctx.nowMs
-    });
-    const ranked = attachFallbackChain(rankNonLocusFirst(fetched));
+    let fetched: Candidate[];
+    try {
+      fetched = await fetchCandidates(ctx.deps.routerDb, {
+        capability: 'web-search',
+        maxPriceUsd,
+        minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+        btcUsd,
+        fetchImpl: ctx.deps.fetchImpl,
+        apiBase: ctx.deps.config.indexApiBase,
+        provenFallbacks: ctx.deps.config.provenFallbacks,
+        routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+        nowMs: ctx.nowMs,
+        privacyTier: ctx.auth?.privacyTier ?? null
+      });
+    } catch (err) {
+      if (err instanceof QuoteError) {
+        fetched = [];
+      } else {
+        throw err;
+      }
+    }
+    const privacyAllowed = ctx.auth?.privacyTier
+      ? fetched
+          .filter((c) => checkCandidateCaveats(ctx.auth, c.capabilities, c.supplyTier, c.privacyTier).ok)
+          .map((c) => ({
+            ...c,
+            fallbacks: c.fallbacks?.filter(
+              (fb) => checkCandidateCaveats(ctx.auth, fb.capabilities, fb.supplyTier, fb.privacyTier).ok
+            )
+          }))
+      : fetched;
+    if (privacyAllowed.length === 0 && ctx.auth?.privacyTier) {
+      let unfiltered: Candidate[] = [];
+      try {
+        unfiltered = await fetchCandidates(ctx.deps.routerDb, {
+          capability: 'web-search',
+          maxPriceUsd,
+          minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+          btcUsd,
+          fetchImpl: ctx.deps.fetchImpl,
+          apiBase: ctx.deps.config.indexApiBase,
+          provenFallbacks: ctx.deps.config.provenFallbacks,
+          routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+          nowMs: ctx.nowMs,
+          privacyTier: null,
+          limit: 1
+        });
+      } catch (err) {
+        if (!(err instanceof QuoteError)) throw err;
+      }
+      if (unfiltered.length > 0) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'PRIVACY_TIER_FORBIDDEN',
+          error: 'candidate does not satisfy key privacy_tier policy'
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: 'NO_CANDIDATES',
+        error: `No healthy providers available for canonical route "${slug}"`
+      };
+    }
+    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
       if (matchesProvider(candidate, 'exa')) {
         return {
@@ -992,6 +1230,12 @@ export async function planCanonicalRoute(
       maxPriceUsd,
       candidatesOverride: ranked,
       resolveCandidateRequest,
+      reserveFloorMicros: computeCatalogReserveFloorMicros(
+        ranked,
+        maxPriceUsd,
+        btcUsd,
+        ctx.deps.config.spreadBps
+      ),
       normalizeResponse: (rawText) => normalizeWebSearchResponse(rawText, query)
     };
   }
@@ -1014,18 +1258,72 @@ export async function planCanonicalRoute(
       .all()
       .filter((a) => a.movesRealFunds && a.rails.includes('l402'))
       .map((a) => a.minSats);
-    const fetched = await fetchCandidates(ctx.deps.routerDb, {
-      capability: 'web-scraping',
-      maxPriceUsd,
-      minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
-      btcUsd,
-      fetchImpl: ctx.deps.fetchImpl,
-      apiBase: ctx.deps.config.indexApiBase,
-      provenFallbacks: ctx.deps.config.provenFallbacks,
-      routeNames: ctx.routeNames,
-      nowMs: ctx.nowMs
-    });
-    const ranked = attachFallbackChain(rankNonLocusFirst(fetched));
+    let fetched: Candidate[];
+    try {
+      fetched = await fetchCandidates(ctx.deps.routerDb, {
+        capability: 'web-scraping',
+        maxPriceUsd,
+        minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+        btcUsd,
+        fetchImpl: ctx.deps.fetchImpl,
+        apiBase: ctx.deps.config.indexApiBase,
+        provenFallbacks: ctx.deps.config.provenFallbacks,
+        routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+        nowMs: ctx.nowMs,
+        privacyTier: ctx.auth?.privacyTier ?? null
+      });
+    } catch (err) {
+      if (err instanceof QuoteError) {
+        fetched = [];
+      } else {
+        throw err;
+      }
+    }
+    const privacyAllowed = ctx.auth?.privacyTier
+      ? fetched
+          .filter((c) => checkCandidateCaveats(ctx.auth, c.capabilities, c.supplyTier, c.privacyTier).ok)
+          .map((c) => ({
+            ...c,
+            fallbacks: c.fallbacks?.filter(
+              (fb) => checkCandidateCaveats(ctx.auth, fb.capabilities, fb.supplyTier, fb.privacyTier).ok
+            )
+          }))
+      : fetched;
+    if (privacyAllowed.length === 0 && ctx.auth?.privacyTier) {
+      let unfiltered: Candidate[] = [];
+      try {
+        unfiltered = await fetchCandidates(ctx.deps.routerDb, {
+          capability: 'web-scraping',
+          maxPriceUsd,
+          minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+          btcUsd,
+          fetchImpl: ctx.deps.fetchImpl,
+          apiBase: ctx.deps.config.indexApiBase,
+          provenFallbacks: ctx.deps.config.provenFallbacks,
+          routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+          nowMs: ctx.nowMs,
+          privacyTier: null,
+          limit: 1
+        });
+      } catch (err) {
+        if (!(err instanceof QuoteError)) throw err;
+      }
+      if (unfiltered.length > 0) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'PRIVACY_TIER_FORBIDDEN',
+          error: 'candidate does not satisfy key privacy_tier policy'
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: 'NO_CANDIDATES',
+        error: `No healthy providers available for canonical route "${slug}"`
+      };
+    }
+    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
       if (matchesProvider(candidate, 'firecrawl')) {
         return {
@@ -1071,6 +1369,12 @@ export async function planCanonicalRoute(
       maxPriceUsd,
       candidatesOverride: ranked,
       resolveCandidateRequest,
+      reserveFloorMicros: computeCatalogReserveFloorMicros(
+        ranked,
+        maxPriceUsd,
+        btcUsd,
+        ctx.deps.config.spreadBps
+      ),
       normalizeResponse: (rawText) => normalizeWebScrapeResponse(rawText, url)
     };
   }
@@ -1144,6 +1448,7 @@ export async function planCanonicalRoute(
     const isCve = CVE_RE.test(entity_name_or_vat);
 
     let chain: string[];
+    let domainCapability: string;
     if (check_type === 'vat') {
       if (!parsedVat) {
         return {
@@ -1154,23 +1459,29 @@ export async function planCanonicalRoute(
         };
       }
       chain = ['eu-vies-vat-check'];
+      domainCapability = 'compliance-payments';
     } else if (check_type === 'kev') {
       chain = ['cisa-kev-search'];
+      domainCapability = 'ai-security';
     } else if (check_type === 'sanctions') {
       chain = ['ofac-sdn-screen'];
+      domainCapability = 'compliance-sanctions';
     } else {
-      // auto mode
+      // auto mode — strict domain isolation, zero cross-domain failover
       if (parsedVat) {
-        chain = ['eu-vies-vat-check', 'ofac-sdn-screen'];
+        chain = ['eu-vies-vat-check'];
+        domainCapability = 'compliance-payments';
       } else if (isCve) {
         chain = ['cisa-kev-search'];
+        domainCapability = 'ai-security';
       } else {
-        chain = ['ofac-sdn-screen', 'cisa-kev-search'];
+        chain = ['ofac-sdn-screen'];
+        domainCapability = 'compliance-sanctions';
       }
     }
 
     return buildZeroCogsPlan(
-      'compliance-sanctions',
+      domainCapability,
       maxPriceUsd,
       chain,
       (wrapperSlug) => {
@@ -1191,7 +1502,58 @@ export async function planCanonicalRoute(
     );
   }
 
-  // 5. POST /v1/route/crypto-market
+  // 5. POST /v1/route/doc-parse
+  if (slug === 'doc-parse') {
+    const parsed = docParseBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues.map((i) => i.message).join('; ')
+      };
+    }
+    const { document_url, page_range, max_price_usd } = parsed.data;
+    const maxPriceUsd = max_price_usd ?? DEFAULT_CANONICAL_MAX_PRICE_USD;
+    const chain = ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse'];
+    return buildZeroCogsPlan(
+      'doc-parse',
+      maxPriceUsd,
+      chain,
+      (wrapperSlug) => {
+        if (wrapperSlug === 'mistral-ocr') {
+          return {
+            document_url,
+            ...(page_range
+              ? {
+                  pages: Array.from(
+                    { length: page_range.end - page_range.start + 1 },
+                    (_, i) => page_range.start - 1 + i
+                  )
+                }
+              : {})
+          };
+        }
+        if (wrapperSlug === 'reducto-parse' || wrapperSlug === 'docling-parse') {
+          return {
+            document_url,
+            ...(page_range ? { page_range } : {})
+          };
+        }
+        if (wrapperSlug === 'mathpix-ocr') {
+          return {
+            document_url,
+            ...(page_range ? { page_ranges: `${page_range.start}-${page_range.end}` } : {})
+          };
+        }
+        return null;
+      },
+      (rawText, winningServiceId) => normalizeDocParseResponse(rawText, winningServiceId),
+      { maxFailoverHops: 3 }
+    );
+  }
+
+  // 6. POST /v1/route/crypto-market
   const parsed = cryptoMarketBodySchema.safeParse(rawBody);
   if (!parsed.success) {
     return {

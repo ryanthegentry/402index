@@ -353,6 +353,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.005,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: HYPERLIQUID_RATE_LIMIT,
     cacheTtlMs: 5_000,
     buildRequest: () => ({
@@ -418,6 +419,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: HYPERLIQUID_RATE_LIMIT,
     cacheTtlMs: 10_000,
     buildRequest: () => ({
@@ -524,6 +526,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: HYPERLIQUID_RATE_LIMIT,
     cacheTtlMs: 15_000,
     buildRequest: ({ coin, interval, startTime, endTime }) => ({
@@ -590,6 +593,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: POLYMARKET_GAMMA_RATE_LIMIT,
     cacheTtlMs: 30_000,
     buildRequest: (params) => ({
@@ -634,6 +638,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: POLYMARKET_GAMMA_RATE_LIMIT,
     cacheTtlMs: 30_000,
     buildRequest: (params) => ({
@@ -693,6 +698,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.005,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: POLYMARKET_CLOB_RATE_LIMIT,
     cacheTtlMs: 5_000,
     buildRequest: ({ token_id }) => {
@@ -770,6 +776,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.005,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: MEMPOOL_RATE_LIMIT,
     cacheTtlMs: 15_000,
     buildRequest: () => ({
@@ -815,6 +822,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.005,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: MEMPOOL_RATE_LIMIT,
     cacheTtlMs: 30_000,
     buildRequest: ({ txid }) => ({
@@ -878,6 +886,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.005,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: MEMPOOL_RATE_LIMIT,
     cacheTtlMs: 15_000,
     buildRequest: ({ address }) => ({
@@ -946,6 +955,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: BLOCKSCOUT_RATE_LIMIT,
     cacheTtlMs: 15_000,
     buildRequest: ({ chain, address }) => {
@@ -1005,6 +1015,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: BLOCKSCOUT_RATE_LIMIT,
     cacheTtlMs: 30_000,
     buildRequest: ({ chain, txHash }) => {
@@ -1075,6 +1086,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.02,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: HONEYPOT_RATE_LIMIT,
     cacheTtlMs: 60_000,
     buildRequest: ({ address, chainId, pair }) => {
@@ -1164,6 +1176,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: WEB3BIO_RATE_LIMIT,
     cacheTtlMs: 60_000,
     buildRequest: ({ identity }) => ({
@@ -1230,6 +1243,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.005,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: ENSDATA_RATE_LIMIT,
     cacheTtlMs: 60_000,
     buildRequest: ({ name }) => ({
@@ -1302,6 +1316,7 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
     rateLimit: LIFI_RATE_LIMIT,
     cacheTtlMs: 0,
     buildRequest: (params) => {

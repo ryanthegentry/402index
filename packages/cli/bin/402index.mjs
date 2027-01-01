@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url'
 
 import {
   DEFAULT_BASE_URL,
+  createZapriteTopup,
   getBalance,
   getReceiptProof,
+  getZapriteTopupStatus,
   invokeCapability,
   quoteCapability,
   redactSecrets,
@@ -37,6 +39,7 @@ Usage:
         --client <name|all>   claude|cursor|codex|hermes|opencode|openclaw|all (repeatable/comma-separated)
         --yes                 Non-interactive confirmation
         --api-key <token>     Provision credential directly without browser device flow
+        --invite <code>       Redeem a single-use closed-beta invite code (beta_...)
         --no-browser          Print verification URL instead of opening browser
         --base-url <url>      Override API base URL (default: https://402index.io)
 
@@ -55,6 +58,12 @@ Usage:
 
   402index balance
       Fetch account balance and key spend caps from GET /v1/account/balance.
+
+  402index topup [--pack <pack_id> | --usd <int>] [--method lightning|bitcoin] [--wait] [--timeout <sec>] [--idempotency-key <key>] [--base-url <url>]
+      Create a zero-PII Zaprite Bitcoin/Lightning/Stablecoin top-up order (and optionally wait for credit).
+
+  402index topup status <order-id> [--base-url <url>]
+      Check and reconcile the status of a Zaprite top-up order.
 
   402index verify-receipt [<seq>] [--file <path|->] [--public-key-id <hex64>] [--pubkey <pem-path>]
       Verify an RFC 6962 Merkle + Ed25519 STH delivery receipt locally.
@@ -178,12 +187,17 @@ export async function runCli(argv, io = {}) {
     return 0
   }
 
-  const defaultBaseUrl = env.INDEX402_BASE_URL || DEFAULT_BASE_URL
+  const envBaseUrl = typeof env.INDEX402_BASE_URL === 'string' && env.INDEX402_BASE_URL.length > 0
+    ? env.INDEX402_BASE_URL
+    : undefined
+  const resolveExplicitBaseUrl = (flags) => (
+    flags['--base-url'] !== undefined ? flags['--base-url'] : envBaseUrl
+  )
 
   try {
     if (cmd === 'init') {
       const { flags } = parseArgs(rest, {
-        valueFlags: new Set(['--api-key', '--base-url']),
+        valueFlags: new Set(['--api-key', '--invite', '--base-url']),
         boolFlags: new Set(['--yes', '--no-browser', '--help']),
         repeatableFlags: new Set(['--client']),
       })
@@ -195,8 +209,9 @@ export async function runCli(argv, io = {}) {
         clients: flags['--client'] || [],
         yes: Boolean(flags['--yes']),
         apiKey: flags['--api-key'],
+        invite: flags['--invite'],
         noBrowser: Boolean(flags['--no-browser']),
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags) ?? DEFAULT_BASE_URL,
         homeDir,
         env,
         stdin,
@@ -229,7 +244,7 @@ export async function runCli(argv, io = {}) {
       const query = positionals.length > 0 ? positionals.join(' ') : undefined
 
       const data = await searchServices({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         query,
         capability: flags['--capability'],
         protocol,
@@ -267,7 +282,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await quoteCapability({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         capability,
         params,
         input: flags['--input'],
@@ -299,7 +314,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await routeCanonical({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         slug,
         params,
         maxUsd,
@@ -336,7 +351,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await invokeCapability({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         capability,
         params,
         input: flags['--input'],
@@ -360,13 +375,134 @@ export async function runCli(argv, io = {}) {
         return 0
       }
       const data = await getBalance({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         env,
         homeDir,
         fetchImpl,
       })
       stdout.write(`${JSON.stringify(data, null, 2)}\n`)
       return 0
+    }
+
+    if (cmd === 'topup') {
+      if (rest[0] === 'status') {
+        const { positionals, flags } = parseArgs(rest.slice(1), {
+          valueFlags: new Set(['--base-url']),
+          boolFlags: new Set(['--help']),
+        })
+        if (flags['--help'] || flags['-h']) {
+          stdout.write(HELP_TEXT)
+          return 0
+        }
+        const orderId = positionals[0]
+        if (!orderId) {
+          throw new Error('Usage: 402index topup status <order-id> [--base-url <url>]')
+        }
+        const data = await getZapriteTopupStatus({
+          baseUrl: resolveExplicitBaseUrl(flags),
+          orderId,
+          env,
+          homeDir,
+          fetchImpl,
+        })
+        stdout.write(`${JSON.stringify(data, null, 2)}\n`)
+        return 0
+      }
+
+      const { flags } = parseArgs(rest, {
+        valueFlags: new Set(['--pack', '--usd', '--method', '--timeout', '--idempotency-key', '--base-url']),
+        boolFlags: new Set(['--wait', '--help']),
+      })
+      if (flags['--help'] || flags['-h']) {
+        stdout.write(HELP_TEXT)
+        return 0
+      }
+      const packId = flags['--pack']
+      const amountUsd = flags['--usd'] !== undefined
+        ? parsePositiveIntFlag(flags['--usd'], '--usd')
+        : undefined
+      if ((packId !== undefined) === (amountUsd !== undefined)) {
+        throw new Error('Usage: 402index topup [--pack <pack_id> | --usd <int>] [--method lightning|bitcoin] [--wait] [--timeout <sec>] [--idempotency-key <key>]')
+      }
+      const paymentMethod = flags['--method'] ? flags['--method'].toLowerCase() : undefined
+      if (paymentMethod && paymentMethod !== 'lightning' && paymentMethod !== 'bitcoin') {
+        throw new Error('--method must be "lightning" or "bitcoin"')
+      }
+      const timeoutSec = flags['--timeout'] !== undefined
+        ? parsePositiveIntFlag(flags['--timeout'], '--timeout')
+        : 1800
+
+      const baseUrl = resolveExplicitBaseUrl(flags)
+      const order = await createZapriteTopup({
+        baseUrl,
+        packId,
+        amountUsd,
+        paymentMethod,
+        idempotencyKey: flags['--idempotency-key'],
+        env,
+        homeDir,
+        fetchImpl,
+      })
+
+      if (!flags['--wait']) {
+        stdout.write(`${JSON.stringify(order, null, 2)}\n`)
+        return 0
+      }
+
+      // Emit checkout_url (and quote.payment_url if present) to stderr BEFORE polling so stdout stays a single JSON doc
+      if (order.checkout_url) {
+        stderr.write(`Checkout URL: ${order.checkout_url}\n`)
+      }
+      if (order.quote?.payment_url) {
+        stderr.write(`Payment URL (${order.quote.method || 'quote'}): ${order.quote.payment_url}\n`)
+      }
+
+      const terminalNonCredit = new Set(['expired', 'failed', 'over_cap_review', 'frozen_review'])
+      if (order.status === 'credited') {
+        stdout.write(`${JSON.stringify(order, null, 2)}\n`)
+        return 0
+      }
+      if (terminalNonCredit.has(order.status)) {
+        stdout.write(`${JSON.stringify(order, null, 2)}\n`)
+        return 1
+      }
+
+      const orderId = order.reservation_id || order.zaprite_order_id
+      const nowFn = typeof io.nowMs === 'function' ? io.nowMs : () => Date.now()
+      const sleepFn = typeof io.sleep === 'function'
+        ? io.sleep
+        : (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      const pollIntervalMs = Math.max(
+        5_000,
+        typeof io.pollIntervalMs === 'number' && Number.isFinite(io.pollIntervalMs)
+          ? io.pollIntervalMs
+          : 5_000
+      )
+      const deadlineMs = nowFn() + timeoutSec * 1000
+      let latest = order
+
+      while (nowFn() < deadlineMs) {
+        await sleepFn(pollIntervalMs)
+        latest = await getZapriteTopupStatus({
+          baseUrl,
+          orderId,
+          env,
+          homeDir,
+          fetchImpl,
+        })
+        if (latest.status === 'credited') {
+          stdout.write(`${JSON.stringify(latest, null, 2)}\n`)
+          return 0
+        }
+        if (terminalNonCredit.has(latest.status)) {
+          stdout.write(`${JSON.stringify(latest, null, 2)}\n`)
+          return 1
+        }
+      }
+
+      stderr.write(`Timed out waiting for top-up order ${orderId} after ${timeoutSec}s\n`)
+      stdout.write(`${JSON.stringify({ ...latest, timed_out: true }, null, 2)}\n`)
+      return 1
     }
 
     if (cmd === 'verify-receipt') {
@@ -396,7 +532,7 @@ export async function runCli(argv, io = {}) {
       } else {
         const seq = parsePositiveIntFlag(seqArg, 'seq')
         proofObj = await getReceiptProof({
-          baseUrl: flags['--base-url'] || defaultBaseUrl,
+          baseUrl: resolveExplicitBaseUrl(flags),
           seq,
           env,
           homeDir,

@@ -7,6 +7,7 @@ import { SignerError, type SignerProvider } from './signer.js';
 export const BASE_NETWORK = 'eip155:8453';
 export const BASE_CHAIN_ID = 8453;
 export const BASE_USDC_ADDRESS = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' as const;
+export const MAX_X402_TIMEOUT_SECONDS = 300;
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const EVM_ADDRESS_HEX_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -183,8 +184,29 @@ export function createX402Settlement(options: X402SettlementOptions): Settlement
     }
 
     const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
-    if (req.expiresAt !== null && (!Number.isFinite(req.expiresAt) || req.expiresAt <= nowMs)) {
-      throw new SettlementError('PAY_FAILED', 'x402 challenge has expired');
+    if (accepted.maxTimeoutSeconds !== undefined && accepted.maxTimeoutSeconds !== null) {
+      if (
+        typeof accepted.maxTimeoutSeconds !== 'number' ||
+        !Number.isFinite(accepted.maxTimeoutSeconds) ||
+        accepted.maxTimeoutSeconds <= 0 ||
+        accepted.maxTimeoutSeconds > MAX_X402_TIMEOUT_SECONDS
+      ) {
+        throw new SettlementError(
+          'PAY_FAILED',
+          `x402 maxTimeoutSeconds (${String(accepted.maxTimeoutSeconds)}) must be in (0, ${MAX_X402_TIMEOUT_SECONDS}]`
+        );
+      }
+    }
+    if (req.expiresAt !== null) {
+      if (!Number.isFinite(req.expiresAt) || req.expiresAt <= nowMs) {
+        throw new SettlementError('PAY_FAILED', 'x402 challenge has expired');
+      }
+      if (req.expiresAt - nowMs > MAX_X402_TIMEOUT_SECONDS * 1000) {
+        throw new SettlementError(
+          'PAY_FAILED',
+          `x402 challenge expiresAt exceeds maximum ${MAX_X402_TIMEOUT_SECONDS}s authorization window`
+        );
+      }
     }
 
     const maxMicros = usdToMaxBaseUnits(opts.maxUsd, 6);
@@ -206,17 +228,17 @@ export function createX402Settlement(options: X402SettlementOptions): Settlement
 
     const nowSec = Math.floor(nowMs / 1000);
     const validAfter = BigInt(Math.max(0, nowSec - 600));
-    let validBeforeSec: number;
-    if (req.expiresAt !== null) {
-      validBeforeSec = Math.max(nowSec + 1, Math.ceil(req.expiresAt / 1000));
-    } else if (
-      typeof accepted.maxTimeoutSeconds === 'number' &&
-      Number.isFinite(accepted.maxTimeoutSeconds) &&
-      accepted.maxTimeoutSeconds > 0
-    ) {
-      validBeforeSec = nowSec + Math.floor(accepted.maxTimeoutSeconds);
-    } else {
-      validBeforeSec = nowSec + 300;
+    const validBeforeSec =
+      req.expiresAt !== null
+        ? Math.min(nowSec + MAX_X402_TIMEOUT_SECONDS, Math.max(nowSec + 1, Math.ceil(req.expiresAt / 1000)))
+        : typeof accepted.maxTimeoutSeconds === 'number'
+          ? nowSec + Math.max(1, Math.floor(accepted.maxTimeoutSeconds))
+          : nowSec + MAX_X402_TIMEOUT_SECONDS;
+    if (validBeforeSec - nowSec > MAX_X402_TIMEOUT_SECONDS) {
+      throw new SettlementError(
+        'PAY_FAILED',
+        `x402 validBefore exceeds maximum ${MAX_X402_TIMEOUT_SECONDS}s authorization window`
+      );
     }
 
     const nonce = `0x${randomBytes(32).toString('hex')}` as `0x${string}`;

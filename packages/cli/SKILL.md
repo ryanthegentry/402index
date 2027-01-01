@@ -39,7 +39,7 @@ Once `npx 402index init` completes, your agent has direct access to the stateles
 | `discover` | Search canonical routes, curated wrappers, and directory services by query, capability, protocol, or max USD price |
 | `describe_and_quote` | Inspect input schemas and obtain a firm USD quote before paying (zero settlement) |
 | `invoke` | Execute a canonical route, capability slug, or wrapper slug with automatic failover and delivery receipts |
-| `account_and_receipts` | Check USD balances, spend caps, and recent Merkle delivery receipts |
+| `account_status` | Check USD balances, spend caps, and recent Merkle delivery receipts |
 
 Prefer the remote MCP tools when running inside an MCP-capable coding agent; use the CLI below from terminals, shell tools, or scripts.
 

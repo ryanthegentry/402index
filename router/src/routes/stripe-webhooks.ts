@@ -63,7 +63,7 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       (stripe_event_id, event_type, livemode, account_id, status, processed_at_ms)
      VALUES (?, ?, ?, ?, ?, ?)`
   );
-  const stmtAccountExists = db.prepare('SELECT account_id FROM accounts WHERE account_id = ?');
+  const stmtAccountExists = db.prepare('SELECT account_id, frozen_at_ms FROM accounts WHERE account_id = ?');
   const stmtFindAccountByCustomer = db.prepare(
     `SELECT account_id FROM stripe_customers WHERE stripe_customer_id = ?
      UNION
@@ -148,6 +148,12 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
   const stmtExpireAccountOpenX402Reservations = db.prepare(
     "UPDATE x402_topup_reservations SET status = 'expired' WHERE account_id = ? AND status = 'pending'"
   );
+  const stmtFailAccountPendingZapriteOrders = db.prepare(
+    "UPDATE zaprite_topup_orders SET status = 'failed', checkout_url = NULL, updated_at_ms = ? WHERE account_id = ? AND status = 'pending_create'"
+  );
+  const stmtExpireAccountOpenZapriteOrders = db.prepare(
+    "UPDATE zaprite_topup_orders SET status = 'expired', checkout_url = NULL, updated_at_ms = ? WHERE account_id = ? AND status = 'open'"
+  );
 
   function lookupAccountByCustomer(customerId: string | null): string | null {
     if (!customerId) return null;
@@ -208,8 +214,25 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       planId: PlanId | null;
       nowMs: number;
     }) => {
-      if (stmtFindProcessedEvent.get(params.eventId)) return { duplicate: true };
-      if (params.accountId && stmtAccountExists.get(params.accountId)) {
+      if (stmtFindProcessedEvent.get(params.eventId)) return { duplicate: true, status: 'duplicate' };
+      const accountRow = params.accountId
+        ? (stmtAccountExists.get(params.accountId) as { account_id: string; frozen_at_ms: number | null } | undefined)
+        : undefined;
+      if (accountRow && accountRow.frozen_at_ms !== null) {
+        if (params.sessionId) {
+          stmtMarkCheckoutExpired.run(params.sessionId);
+        }
+        stmtInsertProcessedEvent.run(
+          params.eventId,
+          'checkout.session.completed',
+          params.livemode ? 1 : 0,
+          params.accountId,
+          'frozen_review',
+          params.nowMs
+        );
+        return { duplicate: false, status: 'frozen_review' };
+      }
+      if (params.accountId && accountRow) {
         recordRefsInTx(
           params.accountId,
           params.customerId,
@@ -242,7 +265,7 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
         'processed',
         params.nowMs
       );
-      return { duplicate: false };
+      return { duplicate: false, status: 'processed' };
     }
   );
 
@@ -259,6 +282,21 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       nowMs: number;
     }) => {
       if (stmtFindProcessedEvent.get(params.eventId)) return { duplicate: true, status: 'duplicate' };
+      const accountRow = stmtAccountExists.get(params.accountId) as
+        | { account_id: string; frozen_at_ms: number | null }
+        | undefined;
+      if (!accountRow || accountRow.frozen_at_ms !== null) {
+        stmtMarkCheckoutExpired.run(params.sessionId);
+        stmtInsertProcessedEvent.run(
+          params.eventId,
+          'checkout.session.completed',
+          params.livemode ? 1 : 0,
+          params.accountId,
+          'frozen_review',
+          params.nowMs
+        );
+        return { duplicate: false, status: 'frozen_review' };
+      }
       const pack = STRIPE_CREDIT_PACKS[params.packId];
       recordRefsInTx(
         params.accountId,
@@ -339,6 +377,28 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       nowMs: number;
     }) => {
       if (stmtFindProcessedEvent.get(params.eventId)) return { duplicate: true, status: 'duplicate' };
+      const accountRow = stmtAccountExists.get(params.accountId) as
+        | { account_id: string; frozen_at_ms: number | null }
+        | undefined;
+      if (!accountRow || accountRow.frozen_at_ms !== null) {
+        if (params.billingReason === 'subscription_create') {
+          const openRow = stmtFindOpenPlanCheckout.get(params.accountId, params.planId, params.nowMs) as
+            | { stripe_session_id: string | null }
+            | undefined;
+          if (openRow?.stripe_session_id) {
+            stmtMarkCheckoutExpired.run(openRow.stripe_session_id);
+          }
+        }
+        stmtInsertProcessedEvent.run(
+          params.eventId,
+          'invoice.paid',
+          params.livemode ? 1 : 0,
+          params.accountId,
+          'frozen_review',
+          params.nowMs
+        );
+        return { duplicate: false, status: 'frozen_review' };
+      }
       const plan = STRIPE_MONTHLY_PLANS[params.planId];
       recordRefsInTx(
         params.accountId,
@@ -373,16 +433,20 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
         matchingOpenPlanSessionId = openRow?.stripe_session_id ?? null;
       }
 
-      const { completedLoads24hMicros, openLoadsMicros } = stripePlans.readCapComponentsInTx(
-        params.accountId,
-        params.nowMs,
-        matchingOpenPlanSessionId
-      );
+      const { completedLoads24hMicros, openLoadsMicros, currentPaidMicros } =
+        stripePlans.readCapComponentsInTx(
+          params.accountId,
+          params.nowMs,
+          matchingOpenPlanSessionId
+        );
 
       const exceedsDaily =
         params.usageTotalMicros + completedLoads24hMicros + openLoadsMicros + plan.allowanceMicros >
         CLOSED_LOOP_DAILY_CAP_MICROS;
-      if (exceedsDaily) {
+      const exceedsBalance =
+        currentPaidMicros + openLoadsMicros + plan.allowanceMicros >
+        CLOSED_LOOP_MAX_BALANCE_MICROS;
+      if (exceedsDaily || exceedsBalance) {
         stmtInsertProcessedEvent.run(
           params.eventId,
           'invoice.paid',
@@ -430,7 +494,21 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       currentPeriodEndMs: number | null;
       nowMs: number;
     }) => {
-      if (stmtFindProcessedEvent.get(params.eventId)) return { duplicate: true };
+      if (stmtFindProcessedEvent.get(params.eventId)) return { duplicate: true, status: 'duplicate' };
+      const accountRow = params.accountId
+        ? (stmtAccountExists.get(params.accountId) as { account_id: string; frozen_at_ms: number | null } | undefined)
+        : undefined;
+      if (accountRow && accountRow.frozen_at_ms !== null) {
+        stmtInsertProcessedEvent.run(
+          params.eventId,
+          params.eventType,
+          params.livemode ? 1 : 0,
+          params.accountId,
+          'frozen_review',
+          params.nowMs
+        );
+        return { duplicate: false, status: 'frozen_review' };
+      }
       if (params.accountId && params.customerId && params.planId) {
         recordRefsInTx(params.accountId, params.customerId, [`sub:${params.subscriptionId}`], params.nowMs);
         stmtUpsertSubscription.run(
@@ -451,7 +529,7 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
         'processed',
         params.nowMs
       );
-      return { duplicate: false };
+      return { duplicate: false, status: 'processed' };
     }
   );
 
@@ -480,6 +558,8 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       stmtExpireAccountDevices.run(params.accountId);
       stmtExpireAccountOpenCheckouts.run(params.accountId);
       stmtExpireAccountOpenX402Reservations.run(params.accountId);
+      stmtFailAccountPendingZapriteOrders.run(params.nowMs, params.accountId);
+      stmtExpireAccountOpenZapriteOrders.run(params.nowMs, params.accountId);
       return { duplicate: false };
     }
   );
@@ -730,12 +810,14 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
           existingSub?.account_id ??
           lookupAccountByCustomer(customerId);
         const planId = resolvePlanFromInvoice(invoice, existingSub?.plan_id ?? null);
+        const planSpec = planId ? STRIPE_MONTHLY_PLANS[planId] : null;
         const accountValid = accountId !== null && Boolean(stmtAccountExists.get(accountId));
 
         if (
           !invoiceId ||
           !isPaid ||
-          amountPaid <= 0 ||
+          !planSpec ||
+          amountPaid < planSpec.amountCents ||
           currency !== 'usd' ||
           !isSubscriptionInvoice ||
           !accountValid ||

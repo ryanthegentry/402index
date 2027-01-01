@@ -22,22 +22,53 @@ import {
 } from '../../queries/service-params.js'
 
 export { resolveMaxServicesOffset }
-import { isGraphSearchEnabled } from '../../graph/sync.js'
+import { isGraphSearchEnabled, computeSupplyTier } from '../../graph/sync.js'
 import {
   MAX_SERVICES_SEARCH_CACHE_QUERY_LENGTH,
   resolveServicesSearchCacheTtlMs,
   buildServicesSearchCacheKey,
   getOrComputeServicesSearchCache,
 } from '../../queries/services-search-cache.js'
-import { getServiceFallbacks, scalarParam } from '../../queries/graph-search.js'
+import {
+  getServiceFallbacks,
+  scalarParam,
+  fetchSqliteCapabilities,
+  hasTable,
+  getServiceColumnSet,
+  parsePrivacyTierFilter,
+} from '../../queries/graph-search.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { getProvider } from '../../services/l402-provider.js'
 import { sendGatewayUnavailable } from '../../services/l402-degraded.js'
+import { isHostQuarantined } from '../../services/visibility.js'
+import { extractHostname } from '../../services/url-normalize.js'
 
 const router = Router()
 
+const PUBLIC_DETAIL_EXTRA_COLUMNS = 'input_schema, output_schema, agent_spec_url, verified, resale_tier, mpp_intent, privacy_tier'
+export const PUBLIC_DETAIL_COLUMNS = `${API_COLUMNS}, ${PUBLIC_DETAIL_EXTRA_COLUMNS}`
+
 const SORTED_SUPPORTED_SERVICE_QUERY_PARAMS = [...SUPPORTED_SERVICE_QUERY_PARAMS].sort()
 const MAX_HYBRID_SEARCH_OFFSET = 1_000
+const CATALOG_LINK_HEADER = '</api/v1/catalog.jsonl.gz>; rel="alternate"; type="application/gzip"'
+const EXCLUDED_NEXT_LINK_KEYS = new Set(['cursor', 'offset', 'l402'])
+
+function buildServicesLinkHeader(normalizedFilters, clampedLimit, nextCursor) {
+  if (typeof nextCursor !== 'string' || nextCursor.length === 0) {
+    return CATALOG_LINK_HEADER
+  }
+  const nextParams = new URLSearchParams()
+  for (const key of Object.keys(normalizedFilters).sort()) {
+    if (EXCLUDED_NEXT_LINK_KEYS.has(key)) continue
+    const val = normalizedFilters[key]
+    if (typeof val === 'string' && val.length > 0) {
+      nextParams.set(key, val)
+    }
+  }
+  nextParams.set('limit', String(clampedLimit))
+  nextParams.set('cursor', nextCursor)
+  return `${CATALOG_LINK_HEADER}, </api/v1/services?${nextParams.toString()}>; rel="next"`
+}
 
 function validateServicesRequestQuery(query, env = process.env) {
   const unsupported = findUnsupportedServiceQueryParams(query)
@@ -53,6 +84,15 @@ function validateServicesRequestQuery(query, env = process.env) {
   }
 
   const normalized = normalizeServiceQueryOpts(query)
+  const parsedPrivacyTier = parsePrivacyTierFilter(query?.privacy_tier)
+  if (!parsedPrivacyTier.ok) {
+    return {
+      status: 400,
+      body: {
+        error: 'Invalid privacy_tier parameter. Must be one of: green, yellow, red.',
+      },
+    }
+  }
   const rawOffset = scalarParam(query?.offset)
   const parsedOffsetRaw = parseInt(rawOffset, 10)
   const parsedOffset = Number.isNaN(parsedOffsetRaw) ? 0 : Math.max(0, parsedOffsetRaw)
@@ -201,8 +241,10 @@ router.get('/services', async (req, res) => {
     const { degradedReason, semantic_cap, ...responseBody } = result
     if (degradedReason) {
       res.set('X-402index-Search-Degraded', degradedReason)
+      res.set('Cache-Control', 'no-store')
     }
     res.set('X-402index-Semantic-Cap', String(semantic_cap ?? false))
+    res.set('Link', buildServicesLinkHeader(normalizedFilters, clampedLimit, responseBody.next_cursor))
     res.json(responseBody)
 
     const { q, ...filterParams } = normalizedFilters
@@ -226,7 +268,11 @@ router.get('/services', async (req, res) => {
 // GET /api/v1/services/:id
 router.get('/services/:id', (req, res) => {
   try {
-    const service = db.prepare("SELECT * FROM services WHERE id = ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)").get(req.params.id)
+    const service = db.prepare(
+      `SELECT ${PUBLIC_DETAIL_COLUMNS}, supply_tier AS __supply_tier, is_template AS __is_template, is_demo AS __is_demo, status AS __status, hostname AS __hostname
+       FROM services
+       WHERE id = ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)`
+    ).get(req.params.id)
     if (!service) {
       return res.status(404).json({ error: 'Service not found' })
     }
@@ -241,7 +287,43 @@ router.get('/services/:id', (req, res) => {
        WHERE url = ? AND id != ? AND (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)`
     ).all(service.url, service.id)
 
-    res.json({ ...service, health_checks, related_services })
+    let isTemplateCluster = false
+    if (hasTable(db, 'graph_endpoint_scores')) {
+      const scoreRow = db.prepare(
+        'SELECT is_template_cluster FROM graph_endpoint_scores WHERE service_id = ?'
+      ).get(service.id)
+      isTemplateCluster = scoreRow?.is_template_cluster === 1
+    }
+
+    const hostname = service.__hostname || extractHostname(service.url)
+    const isQuarantined = Boolean(isHostQuarantined(db, hostname))
+    const supply_tier = computeSupplyTier(
+      {
+        ...service,
+        supply_tier: service.__supply_tier,
+        is_template: service.__is_template,
+        is_demo: service.__is_demo,
+        status: service.__status,
+      },
+      isTemplateCluster,
+      isQuarantined,
+    )
+
+    for (const key of Object.keys(service)) {
+      if (key.startsWith('__')) delete service[key]
+    }
+
+    const capabilities = fetchSqliteCapabilities(db, [service]).get(service.id) || []
+    const related_protocols = related_services.map(r => r.protocol)
+
+    res.json({
+      ...service,
+      supply_tier,
+      capabilities,
+      related_protocols,
+      health_checks,
+      related_services,
+    })
   } catch (err) {
     console.error('GET /api/v1/services/:id error:', err)
     res.status(500).json({ error: 'Internal Server Error' })
@@ -251,13 +333,21 @@ router.get('/services/:id', (req, res) => {
 // GET /api/v1/services/:id/fallbacks
 router.get('/services/:id/fallbacks', async (req, res) => {
   try {
+    const parsedPrivacyTier = parsePrivacyTierFilter(req.query.privacy_tier)
+    if (!parsedPrivacyTier.ok) {
+      return res.status(400).json({ error: 'Invalid privacy_tier parameter. Must be one of: green, yellow, red.' })
+    }
     const result = await getServiceFallbacks({
       db,
       serviceId: req.params.id,
+      privacyTier: parsedPrivacyTier.value,
       limit: scalarParam(req.query.limit),
     })
     if (!result) {
       return res.status(404).json({ error: 'Service not found' })
+    }
+    if (result.degraded_reason === 'graph-error' || result.degraded_reason === 'graph-rebuilding') {
+      res.set('Cache-Control', 'no-store')
     }
     res.json(result)
   } catch (err) {
@@ -304,7 +394,7 @@ router.get('/export.csv', async (req, res) => {
       // the old bare 402 sent agents to `?l402=require`, which answered 429. Say what is
       // actually true instead.
       console.error('[export.csv] L402 challenge creation failed:', err.message)
-      return sendGatewayUnavailable(res)
+      return sendGatewayUnavailable(res, undefined, { catalog_url: '/api/v1/catalog.jsonl.gz' })
     }
     // No challenge and no error: the provider is the stub, meaning this deployment has no
     // payment gateway wired at all. That is a configuration state, not an outage, so it
@@ -324,6 +414,7 @@ router.get('/export.csv', async (req, res) => {
   const { where, params, orderBy } = buildServiceQuery({
     ...normalizedFilters,
     _resolvedSources: resolvedSources,
+    _hasPrivacyTierCol: getServiceColumnSet(db).has('privacy_tier'),
     rawLimit: 10000,
     rawOffset: 0,
   })

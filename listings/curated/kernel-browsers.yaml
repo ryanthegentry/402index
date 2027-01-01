@@ -11,6 +11,7 @@ probe_status: probeable
 price_usd: 0.5
 payment_asset: USD
 payment_network: Stripe
+mpp_intent: session
 category: cloud-browser
 capabilities:
   - cloud-browser

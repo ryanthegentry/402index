@@ -1,4 +1,14 @@
 import type { Database } from 'better-sqlite3';
+import { assertSafeUpstreamUrl } from './request-builder.js';
+import { cancelBodyQuietly, fetchWithSafeRedirects } from './routes/safe-direct-fetch.js';
+import { normalizePrivacyTier, type PrivacyTier } from './vendors/registry.js';
+import { PRIVACY_TIER_RANK } from './macaroon.js';
+import {
+  buildAnonymizedUpstreamHeaders,
+  sanitizePrivacyErrorText,
+  UNIFORM_ROUTER_USER_AGENT
+} from './privacy/headers.js';
+import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { formatSqliteUtc } from './db.js';
 
 // Candidate selection from the LIVE 402index.io API plus the firm quote from
@@ -34,6 +44,7 @@ export interface Candidate {
   name: string;
   url: string;
   priceSats: number;
+  priceUsd?: number | null;
   latencyMs: number | null;
   httpMethod: string;
   score: number;
@@ -48,12 +59,16 @@ export interface Candidate {
   belowCatalogFloor: boolean;
   protocol?: string;
   rails?: string[];
+  paymentNetwork?: string | null;
+  paymentAsset?: string | null;
+  mppIntent?: string | null;
   authorityScore?: number;
   deliveryRate?: number | null;
   deliveryVerified?: boolean;
   capabilities?: string[];
   supplyTier?: string | null;
   resaleTier?: string | null;
+  privacyTier?: PrivacyTier | null;
   wrapperSlug?: string | null;
   inputSchema?: Record<string, unknown> | null;
   fallbacks?: Candidate[];
@@ -72,6 +87,7 @@ interface LiveServiceRow {
   capabilities?: string | null;
   supply_tier?: string | null;
   resale_tier?: string | null;
+  privacy_tier?: string | null;
   wrapper_slug?: string | null;
   input_schema?: unknown;
 }
@@ -85,12 +101,16 @@ interface V2CandidateRow {
   capabilities?: unknown;
   supply_tier?: string | null;
   resale_tier?: string | null;
+  privacy_tier?: string | null;
   wrapper_slug?: string | null;
   input_schema?: unknown;
   health_status?: string;
   http_method?: string | null;
   price_usd?: number | null;
   price_sats?: number | null;
+  payment_network?: string | null;
+  payment_asset?: string | null;
+  mpp_intent?: string | null;
   latency_p50_ms?: number | null;
   lnget_compatible?: boolean | number | null;
   authority_score?: number | null;
@@ -120,6 +140,19 @@ export interface FetchCandidatesOptions {
   v2TimeoutMs?: number;
   // Optional clock override (epoch ms) for deterministic degraded_candidates TTL checks.
   nowMs?: number;
+  // Optional privacy_tier ceiling forwarded to 402index and enforced fail-closed locally.
+  privacyTier?: PrivacyTier | null;
+  // Optional bounded result limit (e.g. limit=1 for unfiltered existence checks).
+  limit?: number;
+}
+
+function isCandidatePrivacyTierAllowed(
+  required: PrivacyTier | null | undefined,
+  candidateTier: PrivacyTier | null | undefined
+): boolean {
+  if (!required) return true;
+  if (!candidateTier) return false;
+  return PRIVACY_TIER_RANK[candidateTier] <= PRIVACY_TIER_RANK[required];
 }
 
 // Matches src/graph/rank.js:normalizeCapabilitySlug (returns '' instead of null).
@@ -270,13 +303,19 @@ function loadDegradedByService(routerDb: Database, nowMs?: number): Map<string, 
   return degradedBy;
 }
 
-function isFullyDegraded(degradedRoutes: Set<string> | undefined, routeNames?: string[]): boolean {
+function isFullyDegraded(
+  degradedRoutes: Set<string> | undefined,
+  routeNames?: string[],
+  isResellerTier = false
+): boolean {
   if (!degradedRoutes) return false;
   if (degradedRoutes.has('*')) return true;
-  if (routeNames && routeNames.length > 0 && routeNames.every((name) => degradedRoutes.has(name))) {
-    return true;
-  }
-  return false;
+  if (!routeNames || routeNames.length === 0) return false;
+  const applicable = isResellerTier
+    ? routeNames.filter((name) => name === 'saas-reseller')
+    : routeNames.filter((name) => name !== 'saas-reseller');
+  if (applicable.length === 0) return false;
+  return applicable.every((name) => degradedRoutes.has(name));
 }
 
 export function isLocusProxyHost(rawUrl: string): boolean {
@@ -300,12 +339,103 @@ function isExemptFromL402Floor(
   }
   const hasDirectX402 = configured.has('direct-x402');
   const hasDirectMpp = configured.has('direct-mpp');
-  if (hasDirectX402 && lowerRails.some((r) => r === 'x402' || r === 'mpp' || r === 'both')) {
+  if (hasDirectX402 && lowerRails.some((r) => r === 'x402' || r === 'both')) {
     return true;
   }
-  if (hasDirectMpp && lowerRails.some((r) => r === 'mpp' || r === 'x402' || r === 'both')) {
+  if (hasDirectMpp && lowerRails.some((r) => r === 'mpp')) {
     return true;
   }
+  return false;
+}
+
+export interface WaveASettleabilityInput {
+  resaleTier?: string | null;
+  protocol?: string | null;
+  rails?: readonly string[] | null;
+  paymentNetwork?: string | null;
+  paymentAsset?: string | null;
+  mppIntent?: string | null;
+}
+
+const WAVE_A_MPP_TEMPO_NETWORKS = new Set(['tempo', 'eip155:4217']);
+const WAVE_A_MPP_TEMPO_ASSETS = new Set([
+  'usdc',
+  'usdc.e',
+  '0x20c000000000000000000000b9537d11c60e8b50'
+]);
+const WAVE_A_X402_BASE_NETWORKS = new Set(['base', 'eip155:8453']);
+const WAVE_A_X402_BASE_ASSETS = new Set([
+  'usdc',
+  'usd coin',
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+]);
+
+function normalizeOptionalString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeLowerOptionalString(raw: unknown): string | null {
+  const s = normalizeOptionalString(raw);
+  return s ? s.toLowerCase() : null;
+}
+
+/**
+ * Pure Wave-A settleability filter.
+ * Keeps reseller tiers, unannotated candidates (no protocol/rails or null network/asset/intent),
+ * and candidates with at least one rail settleable under Wave A:
+ *   - l402: always settleable
+ *   - mpp: intent null/charge, network null/tempo/eip155:4217, asset null/usdc/usdc.e/Tempo USDC.e address
+ *   - x402: network null/base/eip155:8453, asset null/usdc/'usd coin'/Base USDC address
+ */
+export function isWaveASettleableCandidate(candidate: WaveASettleabilityInput): boolean {
+  const tier = normalizeLowerOptionalString(candidate.resaleTier);
+  if (tier === 'zero_cogs_public' || tier === 'commercial_wholesale') {
+    return true;
+  }
+
+  const rails: string[] = [];
+  if (Array.isArray(candidate.rails) && candidate.rails.length > 0) {
+    for (const r of candidate.rails) {
+      const lower = normalizeLowerOptionalString(r);
+      if (!lower) continue;
+      if (lower === 'both') {
+        rails.push('l402', 'x402');
+      } else {
+        rails.push(lower);
+      }
+    }
+  }
+  if (rails.length === 0) {
+    const proto = normalizeLowerOptionalString(candidate.protocol);
+    if (proto === 'both') {
+      rails.push('l402', 'x402');
+    } else if (proto) {
+      rails.push(proto);
+    }
+  }
+
+  if (rails.length === 0) return true;
+
+  const network = normalizeLowerOptionalString(candidate.paymentNetwork);
+  const asset = normalizeLowerOptionalString(candidate.paymentAsset);
+  const mppIntent = normalizeLowerOptionalString(candidate.mppIntent);
+
+  for (const rail of rails) {
+    if (rail === 'l402') return true;
+    if (rail === 'mpp') {
+      const intentOk = mppIntent === null || mppIntent === 'charge';
+      const networkOk = network === null || WAVE_A_MPP_TEMPO_NETWORKS.has(network);
+      const assetOk = asset === null || WAVE_A_MPP_TEMPO_ASSETS.has(asset);
+      if (intentOk && networkOk && assetOk) return true;
+    } else if (rail === 'x402') {
+      const networkOk = network === null || WAVE_A_X402_BASE_NETWORKS.has(network);
+      const assetOk = asset === null || WAVE_A_X402_BASE_ASSETS.has(asset);
+      if (networkOk && assetOk) return true;
+    }
+  }
+
   return false;
 }
 
@@ -321,12 +451,34 @@ function buildV2Candidate(
   }
   if (row.health_status !== 'healthy') return null;
 
-  const rails = normalizeRails(row);
-  if (wantedProtocols && wantedProtocols.size > 0) {
-    if (!rails.some((r) => wantedProtocols.has(r.toLowerCase()))) return null;
-  }
+  const privacyTier = normalizePrivacyTier(row.privacy_tier);
+  if (!isCandidatePrivacyTierAllowed(opts.privacyTier, privacyTier)) return null;
 
   const resaleTier = normalizeSupplyTier(row.resale_tier);
+  const isResellerTier = resaleTier === 'zero_cogs_public' || resaleTier === 'commercial_wholesale';
+  const hasResellerRoute = Boolean(opts.routeNames?.includes('saas-reseller'));
+  const rails = normalizeRails(row);
+  if (wantedProtocols && wantedProtocols.size > 0) {
+    const allowViaReseller = isResellerTier && hasResellerRoute;
+    if (!allowViaReseller && !rails.some((r) => wantedProtocols.has(r.toLowerCase()))) return null;
+  }
+
+  const paymentNetwork = normalizeOptionalString(row.payment_network);
+  const paymentAsset = normalizeOptionalString(row.payment_asset);
+  const mppIntent = normalizeOptionalString(row.mpp_intent);
+  if (
+    !isWaveASettleableCandidate({
+      resaleTier,
+      protocol: typeof row.protocol === 'string' ? row.protocol : null,
+      rails,
+      paymentNetwork,
+      paymentAsset,
+      mppIntent
+    })
+  ) {
+    return null;
+  }
+
   const wrapperSlug =
     typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
       ? row.wrapper_slug.trim()
@@ -338,7 +490,6 @@ function buildV2Candidate(
   const isL402Only = lowerRails.length > 0 && lowerRails.every((r) => r === 'l402');
   const requiresDirectL402Only =
     wantedProtocols !== null && wantedProtocols.size === 1 && wantedProtocols.has('l402');
-  const isResellerTier = resaleTier === 'zero_cogs_public' || resaleTier === 'commercial_wholesale';
   const needsLngetCheck =
     !isResellerTier &&
     (isL402Only || (requiresDirectL402Only && lowerRails.includes('l402')));
@@ -369,7 +520,7 @@ function buildV2Candidate(
   }
 
   const degradedRoutes = degradedBy.get(row.id);
-  if (isFullyDegraded(degradedRoutes, opts.routeNames)) return null;
+  if (isFullyDegraded(degradedRoutes, opts.routeNames, isResellerTier)) return null;
 
   const authorityScore =
     typeof row.authority_score === 'number' && Number.isFinite(row.authority_score)
@@ -391,6 +542,7 @@ function buildV2Candidate(
     name: row.name ?? row.url,
     url: row.url,
     priceSats,
+    ...(priceUsd !== null ? { priceUsd } : {}),
     latencyMs,
     httpMethod,
     score: authorityScore ?? 0,
@@ -399,11 +551,15 @@ function buildV2Candidate(
     belowCatalogFloor,
     protocol: typeof row.protocol === 'string' ? row.protocol : undefined,
     rails,
+    ...(paymentNetwork !== null ? { paymentNetwork } : {}),
+    ...(paymentAsset !== null ? { paymentAsset } : {}),
+    ...(mppIntent !== null ? { mppIntent } : {}),
     authorityScore,
     deliveryRate,
     deliveryVerified,
     capabilities: normalizeCandidateCapabilities(row.capabilities),
     supplyTier: normalizeSupplyTier(row.supply_tier),
+    privacyTier,
     inputSchema: parseCandidateInputSchema(row.input_schema),
     ...(resaleTier ? { resaleTier } : {}),
     ...(wrapperSlug ? { wrapperSlug } : {})
@@ -554,7 +710,13 @@ async function fetchV2Json(
     // keep raw label if unparseable
   }
   try {
-    const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetchImpl(url, {
+      headers: buildAnonymizedUpstreamHeaders({
+        headers: { Accept: 'application/json' },
+        userAgent: UNIFORM_ROUTER_USER_AGENT
+      }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
     if (!res.ok) {
       console.warn(`[quote] v2 discovery ${pathLabel} returned HTTP ${res.status}; falling back`);
       return { ok: false };
@@ -566,7 +728,7 @@ async function fetchV2Json(
     }
     return { ok: true, body: body as Record<string, unknown> };
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = sanitizePrivacyErrorText(err instanceof Error ? err.message : String(err));
     console.warn(`[quote] v2 discovery ${pathLabel} failed (${reason}); falling back`);
     return { ok: false };
   }
@@ -578,15 +740,25 @@ async function fetchCandidatesLegacy(
   fetchImpl: typeof fetch,
   opts: FetchCandidatesOptions
 ): Promise<Candidate[]> {
+  const pageSize =
+    typeof opts.limit === 'number' && Number.isInteger(opts.limit) && opts.limit > 0
+      ? Math.min(opts.limit, PAGE_SIZE)
+      : PAGE_SIZE;
+  const privacyQuery = opts.privacyTier ? `&privacy_tier=${encodeURIComponent(opts.privacyTier)}` : '';
   const rows: LiveServiceRow[] = [];
-  for (let offset = 0; ; offset += PAGE_SIZE) {
-    const url = `${v1Base}/services?protocol=L402&health=healthy&exclude_templates=true&limit=${PAGE_SIZE}&offset=${offset}`;
-    const res = await fetchImpl(url);
+  for (let offset = 0; ; offset += pageSize) {
+    const url = `${v1Base}/services?protocol=L402&health=healthy&exclude_templates=true${privacyQuery}&limit=${pageSize}&offset=${offset}`;
+    const res = await fetchImpl(url, {
+      headers: buildAnonymizedUpstreamHeaders({
+        headers: { Accept: 'application/json' },
+        userAgent: UNIFORM_ROUTER_USER_AGENT
+      })
+    });
     if (!res.ok) throw new QuoteError('NO_CANDIDATES', `live index API returned ${res.status}`);
     const page = (await res.json()) as { services?: LiveServiceRow[] };
     const pageRows = page.services ?? [];
     rows.push(...pageRows);
-    if (pageRows.length < PAGE_SIZE) break;
+    if (pageRows.length < pageSize || (opts.limit !== undefined && rows.length >= opts.limit)) break;
   }
 
   const terms = opts.capability.toLowerCase().split(/[-_\s]+/).filter(Boolean);
@@ -595,11 +767,15 @@ async function fetchCandidatesLegacy(
   for (const row of rows) {
     const priceSats = row.price_sats ?? 0;
     if (!row.url) continue;
+    const privacyTier = normalizePrivacyTier(row.privacy_tier);
+    if (!isCandidatePrivacyTierAllowed(opts.privacyTier, privacyTier)) continue;
     const isFallback = fallbacks.has(row.url);
     if (row.lnget_compatible !== 1 && !isFallback) continue;
     if ((priceSats / 1e8) * opts.btcUsd > opts.maxPriceUsd) continue;
     const degradedRoutes = degradedBy.get(row.id);
-    if (isFullyDegraded(degradedRoutes, opts.routeNames)) continue;
+    const legacyResaleTier = normalizeSupplyTier(row.resale_tier);
+    const legacyIsReseller = legacyResaleTier === 'zero_cogs_public' || legacyResaleTier === 'commercial_wholesale';
+    if (isFullyDegraded(degradedRoutes, opts.routeNames, legacyIsReseller)) continue;
     const haystack = [row.name, row.description, row.category, row.capabilities, row.url]
       .filter(Boolean)
       .join(' ')
@@ -619,6 +795,7 @@ async function fetchCandidatesLegacy(
       belowCatalogFloor: priceSats < opts.minSats,
       capabilities: normalizeCandidateCapabilities(row.capabilities),
       supplyTier: normalizeSupplyTier(row.supply_tier),
+      privacyTier: normalizePrivacyTier(row.privacy_tier),
       inputSchema: parseCandidateInputSchema(row.input_schema),
       ...(normalizeSupplyTier(row.resale_tier) ? { resaleTier: normalizeSupplyTier(row.resale_tier) } : {}),
       ...(typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
@@ -650,11 +827,17 @@ export async function fetchCandidates(
       : DEFAULT_V2_TIMEOUT_MS;
   const degradedBy = loadDegradedByService(routerDb, opts.nowMs);
 
+  const effectiveLimit =
+    typeof opts.limit === 'number' && Number.isInteger(opts.limit) && opts.limit > 0
+      ? Math.min(opts.limit, V2_LIMIT)
+      : V2_LIMIT;
+  const privacyQuery = opts.privacyTier ? `&privacy_tier=${encodeURIComponent(opts.privacyTier)}` : '';
+
   const slug = toCapabilitySlug(opts.capability);
   let shouldTryDiscover = slug === '';
 
   if (slug !== '') {
-    const routesUrl = `${v1Base}/capabilities/${encodeURIComponent(slug)}/routes?limit=${V2_LIMIT}`;
+    const routesUrl = `${v1Base}/capabilities/${encodeURIComponent(slug)}/routes?limit=${effectiveLimit}${privacyQuery}`;
     const routesRes = await fetchV2Json(fetchImpl, routesUrl, v2TimeoutMs);
     if (routesRes.ok && Array.isArray(routesRes.body.routes)) {
       const flattened = flattenCapabilityRoutes(routesRes.body.routes as V2CandidateRow[]);
@@ -667,7 +850,7 @@ export async function fetchCandidates(
   }
 
   if (shouldTryDiscover) {
-    const discoverUrl = `${v2Base}/discover?q=${encodeURIComponent(opts.capability.trim())}&limit=${V2_LIMIT}`;
+    const discoverUrl = `${v2Base}/discover?q=${encodeURIComponent(opts.capability.trim())}&limit=${effectiveLimit}${privacyQuery}`;
     const discoverRes = await fetchV2Json(fetchImpl, discoverUrl, v2TimeoutMs);
     if (discoverRes.ok && Array.isArray(discoverRes.body.candidates)) {
       const items = (discoverRes.body.candidates as V2CandidateRow[]).map((row) => ({
@@ -718,10 +901,13 @@ export async function fetchQuote(
     headers?: Record<string, string>;
     fetchImpl?: typeof fetch;
     timeoutMs?: number;
+    resolveDns?: ResolveDnsFn;
   } = {}
 ): Promise<Quote> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const wrappedUrl = wrapForGateway(upstreamUrl);
+  await assertSafeUpstreamUrl(upstreamUrl, { resolveDns: opts.resolveDns });
+  await assertSafeUpstreamUrl(wrappedUrl, { resolveDns: opts.resolveDns });
   const headers: Record<string, string> = {};
   if (opts.headers) {
     for (const [k, v] of Object.entries(opts.headers)) {
@@ -735,17 +921,20 @@ export async function fetchQuote(
   if (opts.body) {
     headers['content-type'] = 'application/json';
   }
-  const signal =
-    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-      ? AbortSignal.timeout(opts.timeoutMs)
-      : undefined;
-  const res = await fetchImpl(wrappedUrl, {
+  const { res } = await fetchWithSafeRedirects(wrappedUrl, {
     method: opts.method ?? 'GET',
     ...(opts.body ? { body: opts.body } : {}),
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
-    ...(signal ? { signal } : {})
+    ...(typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? { timeoutMs: opts.timeoutMs }
+      : {}),
+    fetchImpl,
+    resolveDns: opts.resolveDns,
+    maxRedirects: 0,
+    blockCrossOriginRedirects: true
   });
   if (res.status !== 402) {
+    await cancelBodyQuietly(res);
     throw new QuoteError('NO_CHALLENGE', `expected 402 from gateway, got ${res.status}`);
   }
   const www = res.headers.get('www-authenticate') ?? '';

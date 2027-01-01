@@ -1060,7 +1060,7 @@ describe('HTTP routes: /api/v2/discover, /api/v1/capabilities/:slug/routes, /api
   it('serves GET /api/v2/discover with Cache-Control and handles repeated Express 5 query params without 500', async () => {
     const res = await fetch(`${API}/api/v2/discover?q=HTTP&q=ignored&protocol=l402&protocol=x402&max_price_usd=0.05&limit=0`)
     assert.equal(res.status, 200)
-    assert.equal(res.headers.get('cache-control'), 'public, max-age=60')
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=60, stale-while-revalidate=300')
     const body = await res.json()
     assert.equal(body.limit, 1)
     assert.equal(body.source, 'sqlite-fallback')
@@ -1072,7 +1072,7 @@ describe('HTTP routes: /api/v2/discover, /api/v1/capabilities/:slug/routes, /api
   it('serves GET /api/v1/capabilities/:slug/routes and returns 200 empty for uncategorized', async () => {
     const res = await fetch(`${API}/api/v1/capabilities/ai-inference/routes`)
     assert.equal(res.status, 200)
-    assert.equal(res.headers.get('cache-control'), 'public, max-age=60')
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=60, stale-while-revalidate=300')
     const body = await res.json()
     assert.equal(body.capability, 'ai-inference')
     assert.ok(body.routes.length >= 2)

@@ -196,10 +196,10 @@ describe('GET /api/v1/services SQL plan, enrichment, cursor pagination, and HTTP
       assert.deepEqual(r5.related_protocols, [])
       assert.equal(r5.supply_tier, 'template', 'is_template_cluster=1 must resolve supply_tier=template')
 
-      // Exact 32-key parity & zero __-prefixed internal columns
+      // Exact 33-key parity & zero __-prefixed internal columns
       for (const svc of second.services) {
         const keys = Object.keys(svc)
-        assert.equal(keys.length, 32, `Expected 32 Service keys, got ${keys.length}: ${keys.sort().join(', ')}`)
+        assert.equal(keys.length, 33, `Expected 33 Service keys, got ${keys.length}: ${keys.sort().join(', ')}`)
         assert.equal(keys.filter(k => k.startsWith('__')).length, 0, 'Must strip all __-prefixed internal enrichment keys')
       }
 
@@ -210,7 +210,7 @@ describe('GET /api/v1/services SQL plan, enrichment, cursor pagination, and HTTP
         const unjoined = servicesMod.queryServices(mem, { rawLimit: '20' }, servicesMod.API_COLUMNS)
         const r5Unjoined = unjoined.services.find(s => s.id === 'r-5')
         assert.equal(r5Unjoined.supply_tier, 'template', 'Unjoined query must still resolve is_template_cluster')
-        assert.equal(Object.keys(r5Unjoined).length, 32)
+        assert.equal(Object.keys(r5Unjoined).length, 33)
       } finally {
         if (prevGraph === undefined) delete process.env.GRAPH_SEARCH_ENABLED
         else process.env.GRAPH_SEARCH_ENABLED = prevGraph
@@ -244,7 +244,8 @@ describe('GET /api/v1/services SQL plan, enrichment, cursor pagination, and HTTP
 
       const res = servicesMod.queryServices(minDb, {}, servicesMod.API_COLUMNS)
       assert.equal(res.services.length, 1)
-      assert.equal(Object.keys(res.services[0]).length, 32)
+      assert.equal(Object.keys(res.services[0]).length, 33)
+      assert.equal(res.services[0].privacy_tier, null)
       assert.deepEqual(res.services[0].related_protocols, [])
     } finally {
       minDb.close()

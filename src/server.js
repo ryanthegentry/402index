@@ -11,11 +11,12 @@ import { validateServicesQueryParams } from './routes/api/services.js'
 import v2Routes from './routes/api/v2.js'
 import pageRoutes from './routes/pages.js'
 import { consoleRouter, deviceAuthRouter } from './routes/console.js'
+import { betaProviderClaimRouter } from './routes/api/beta.js'
 import { createRouterProxy } from './routes/router-proxy.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
 import { dropAbandonedRequests } from './middleware/drop-abandoned.js'
-import { diagConfig, diagHttpMiddleware, startDiagnostics } from './util/diag.js'
+import { diagConfig, diagHttpMiddleware, startDiagnostics, runJob } from './util/diag.js'
 import { startStatsCaches } from './services/stats-cache.js'
 import db, { DB_PATH } from './db.js'
 import { startVecWorker } from './services/vec-worker.js'
@@ -52,6 +53,41 @@ app.use(helmet({
 // spending the loop on answers nobody would read and so never catching up.
 app.use(dropAbandonedRequests)
 
+// Never allow CDN/edge caches to store any 4xx/5xx response (400, single-use 402, 404, 429, 500, 503).
+app.use((_req, res, next) => {
+  const origWriteHead = res.writeHead
+  res.writeHead = function guardedWriteHead(statusCode, ...args) {
+    if (Number(statusCode) >= 400 && !res.headersSent) {
+      res.setHeader('Cache-Control', 'no-store')
+      const headersIdx = typeof args[0] === 'string' ? 1 : 0
+      const explicitHeaders = args[headersIdx]
+      if (explicitHeaders && typeof explicitHeaders === 'object') {
+        if (Array.isArray(explicitHeaders)) {
+          const filtered = []
+          for (let i = 0; i < explicitHeaders.length; i += 2) {
+            const k = explicitHeaders[i]
+            if (typeof k === 'string' && k.toLowerCase() === 'cache-control') continue
+            filtered.push(k)
+            if (i + 1 < explicitHeaders.length) filtered.push(explicitHeaders[i + 1])
+          }
+          filtered.push('Cache-Control', 'no-store')
+          args[headersIdx] = filtered
+        } else {
+          const cloned = {}
+          for (const [k, v] of Object.entries(explicitHeaders)) {
+            if (k.toLowerCase() === 'cache-control') continue
+            cloned[k] = v
+          }
+          cloned['Cache-Control'] = 'no-store'
+          args[headersIdx] = cloned
+        }
+      }
+    }
+    return origWriteHead.call(this, statusCode, ...args)
+  }
+  next()
+})
+
 app.use(express.static('public'))
 
 // Trust proxy in production (Railway, Fly.io)
@@ -60,13 +96,26 @@ if (process.env.NODE_ENV === 'production') {
 }
 
 // ─── Cache-Control Headers ───────────────────────────────────────────────────
-// Homepage: 5 min (stats change on health checker cycle)
-app.use(/^\/$/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=300'); next() })
-// Static-ish pages: 1 hour
-app.use(/^\/(about|api-docs|opportunities|stats)$/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=3600'); next() })
-// API reads: 1 min (not register, probe-live, webhooks, or admin)
-app.use(/^\/api\/v1\/(services|health|categories|opportunities|capabilities)/, (req, res, next) => { res.set('Cache-Control', 'public, max-age=60'); next() })
-app.use('/api/v2', (req, res, next) => { res.set('Cache-Control', 'public, max-age=60'); next() })
+const isReadMethod = (req) => req.method === 'GET' || req.method === 'HEAD'
+// Homepage: 5 min + SWR (stats change on health checker cycle)
+app.use(/^\/$/, (req, res, next) => {
+  if (isReadMethod(req)) res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=300')
+  next()
+})
+// Static-ish pages: 1 hour + SWR
+app.use(/^\/(about|api-docs|opportunities|stats|verify)$/, (req, res, next) => {
+  if (isReadMethod(req)) res.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=300')
+  next()
+})
+// API reads: 1 min + SWR on GET/HEAD, no-store on mutations (excludes health, register, webhooks, admin)
+app.use(/^\/api\/v1\/(services|categories|opportunities|capabilities)(?=\/|$)/, (req, res, next) => {
+  res.set('Cache-Control', isReadMethod(req) ? 'public, max-age=60, stale-while-revalidate=300' : 'no-store')
+  next()
+})
+app.use('/api/v2', (req, res, next) => {
+  res.set('Cache-Control', isReadMethod(req) ? 'public, max-age=60, stale-while-revalidate=300' : 'no-store')
+  next()
+})
 
 // Registration endpoint: JSON body parsing + IP-based rate limit (50/hour)
 // Per-domain limits (20 unverified / 100 verified) are the real abuse brake;
@@ -119,9 +168,8 @@ app.use('/api/v1/admin', express.json({ limit: '10kb' }), adminAuth)
 const apiRequestLogger = (req, res, next) => {
   const start = Date.now()
   res.on('finish', () => {
-    const ip = req.ip || req.socket.remoteAddress
     const ua = req.get('user-agent') || '-'
-    console.log(`[api] ${req.method} ${req.originalUrl} ${res.statusCode} ua=${ua} ip=${ip} ${Date.now() - start}ms`)
+    console.log(`[api] ${req.method} ${req.originalUrl} ${res.statusCode} ua=${ua} ${Date.now() - start}ms`)
   })
   next()
 }
@@ -132,7 +180,9 @@ app.use('/api/v1', apiRoutes)
 app.use('/api/v2', v2Routes)
 app.use('/console', express.urlencoded({ extended: false, limit: '16kb' }), express.json({ limit: '16kb' }), consoleRouter)
 app.use('/v1/auth/device', express.json({ limit: '16kb' }), deviceAuthRouter)
+app.use('/v1/beta/claim-provider-credit', betaProviderClaimRouter)
 const routerProxy = createRouterProxy()
+app.use('/webhooks/zaprite', routerProxy)
 app.use('/v1', routerProxy)
 app.use('/mcp', routerProxy)
 app.use('/', pageRoutes)
@@ -159,7 +209,7 @@ if (isDirectRun) {
     // background from a few seconds after listen, never in the request path.
     startStatsCaches()
     // Opt-in off-thread quantized vector search worker (no-op unless VEC_WORKER_ENABLED=true).
-    startVecWorker({ database: db, dbPath: DB_PATH })
+    startVecWorker({ database: db, dbPath: DB_PATH, runJob })
   })
 
   process.on('SIGTERM', () => shutdown(server, 'SIGTERM'))

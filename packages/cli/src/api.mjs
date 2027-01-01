@@ -55,10 +55,16 @@ export function redactSecrets(text, extraSecret) {
   if (typeof extraSecret === 'string' && extraSecret.length > 0) {
     out = out.split(extraSecret).join('[REDACTED]')
   }
-  // Redact vk_<id>.<macaroon> tokens
+  // Redact 402a_* master account tokens, 402r_* legacy tokens, beta_* invite codes, and vk_<id>.<macaroon> tokens
+  out = out.replace(/\b402a_[A-Za-z0-9_-]+/g, '[REDACTED_ACCOUNT_TOKEN]')
+  out = out.replace(/\b402r_[A-Za-z0-9_-]+/g, '[REDACTED_TOKEN]')
+  out = out.replace(/\bbeta_[A-Za-z0-9_-]+/g, '[REDACTED_INVITE_CODE]')
   out = out.replace(/\bvk_[A-Za-z0-9_-]+\.[A-Za-z0-9_+/=-]+/g, '[REDACTED_TOKEN]')
   // Redact Authorization Bearer values
   out = out.replace(/(Bearer\s+)[^\s"',;}\]]+/gi, '$1[REDACTED]')
+  // Redact Zaprite webhook path tokens and checkout #access= fragments
+  out = out.replace(/\/webhooks\/zaprite\/[^/\s?"'#]+/gi, '/webhooks/zaprite/[REDACTED]')
+  out = out.replace(/#access=[^&\s"'<>]+/gi, '#access=[REDACTED]')
   return out
 }
 
@@ -132,8 +138,86 @@ export async function readBoundedText(response, maxBytes = DEFAULT_MAX_BYTES) {
   return text
 }
 
+function resolveAuthAndBaseUrl({
+  baseUrl,
+  token,
+  env = process.env,
+  homeDir = homedir(),
+  requireAuth = true,
+} = {}) {
+  const hasExplicitBaseUrl = baseUrl !== undefined
+
+  // 1. Explicit token passed by caller (never inherits stored.base_url)
+  if (token !== undefined) {
+    const resolvedToken = typeof token === 'string' && token.trim() ? token.trim() : null
+    if (requireAuth && !resolvedToken) {
+      throw new Error(
+        'Not authenticated. Run `npx 402index init` to authenticate, or set INDEX402_API_KEY.'
+      )
+    }
+    return {
+      token: resolvedToken,
+      baseUrl: validateBaseUrl(hasExplicitBaseUrl ? baseUrl : DEFAULT_BASE_URL),
+    }
+  }
+
+  // 2. Environment INDEX402_API_KEY (never inherits stored.base_url)
+  if (typeof env?.INDEX402_API_KEY === 'string' && env.INDEX402_API_KEY.trim()) {
+    return {
+      token: env.INDEX402_API_KEY.trim(),
+      baseUrl: validateBaseUrl(hasExplicitBaseUrl ? baseUrl : DEFAULT_BASE_URL),
+    }
+  }
+
+  // 3. Unauthenticated request (never reads credentials.json)
+  if (!requireAuth) {
+    return {
+      token: null,
+      baseUrl: validateBaseUrl(hasExplicitBaseUrl ? baseUrl : DEFAULT_BASE_URL),
+    }
+  }
+
+  // 4. Stored ~/.402index/credentials.json auth (coupled with stored.base_url)
+  const stored = readCredentials(homeDir)
+  const resolvedToken =
+    stored && typeof stored.api_key === 'string' && stored.api_key.trim()
+      ? stored.api_key.trim()
+      : null
+  if (!resolvedToken) {
+    throw new Error(
+      'Not authenticated. Run `npx 402index init` to authenticate, or set INDEX402_API_KEY.'
+    )
+  }
+
+  const storedBase =
+    stored.base_url !== undefined && stored.base_url !== null
+      ? validateBaseUrl(stored.base_url)
+      : DEFAULT_BASE_URL
+
+  if (!hasExplicitBaseUrl) {
+    return {
+      token: resolvedToken,
+      baseUrl: storedBase,
+    }
+  }
+
+  const overrideBase = validateBaseUrl(baseUrl)
+  const storedOrigin = new URL(storedBase).origin
+  const overrideOrigin = new URL(overrideBase).origin
+  if (overrideOrigin !== storedOrigin) {
+    throw new Error(
+      `Refusing to send stored credentials for ${storedOrigin} to different origin ${overrideOrigin}. Set INDEX402_API_KEY or re-run \`402index init --base-url ${overrideBase}\`.`
+    )
+  }
+
+  return {
+    token: resolvedToken,
+    baseUrl: overrideBase,
+  }
+}
+
 export async function apiRequest({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   method = 'GET',
   path,
   query,
@@ -147,14 +231,13 @@ export async function apiRequest({
   fetchImpl = globalThis.fetch,
   requireAuth = true,
 }) {
-  const normalizedBase = validateBaseUrl(baseUrl)
-  const resolvedToken = token !== undefined ? token : resolveCredential({ env, homeDir })
-
-  if (requireAuth && !resolvedToken) {
-    throw new Error(
-      'Not authenticated. Run `npx 402index init` to authenticate, or set INDEX402_API_KEY.'
-    )
-  }
+  const { token: resolvedToken, baseUrl: normalizedBase } = resolveAuthAndBaseUrl({
+    baseUrl,
+    token,
+    env,
+    homeDir,
+    requireAuth,
+  })
 
   const url = new URL(`${normalizedBase}${path}`)
   if (query && typeof query === 'object') {
@@ -236,7 +319,7 @@ export async function apiRequest({
 }
 
 export async function searchServices({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   query,
   capability,
   protocol,
@@ -269,7 +352,7 @@ export async function searchServices({
 }
 
 export async function quoteCapability({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   capability,
   params,
   input,
@@ -310,7 +393,7 @@ export async function quoteCapability({
 }
 
 export async function routeCanonical({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   slug,
   params,
   maxUsd,
@@ -355,7 +438,7 @@ export async function routeCanonical({
 }
 
 export async function invokeCapability({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   capability,
   params,
   input,
@@ -403,7 +486,7 @@ export async function invokeCapability({
 }
 
 export async function getBalance({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   token,
   env,
   homeDir,
@@ -424,7 +507,7 @@ export async function getBalance({
 }
 
 export async function getReceiptProof({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   seq,
   token,
   env,
@@ -439,6 +522,76 @@ export async function getReceiptProof({
     baseUrl,
     method: 'GET',
     path: `/v1/receipts/${encodeURIComponent(String(seq))}/proof`,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function createZapriteTopup({
+  baseUrl,
+  packId,
+  amountUsd,
+  paymentMethod,
+  includeQuote,
+  idempotencyKey,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  const hasPack = packId !== undefined && packId !== null
+  const hasUsd = amountUsd !== undefined && amountUsd !== null
+  if (hasPack === hasUsd) {
+    throw new Error('Provide either --pack <pack_id> or --usd <int>, not both')
+  }
+
+  const body = {}
+  if (hasPack) body.pack_id = packId
+  if (hasUsd) body.amount_usd = amountUsd
+  if (paymentMethod !== undefined) body.payment_method = paymentMethod
+  if (includeQuote !== undefined) body.include_quote = Boolean(includeQuote)
+
+  const headers = {}
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey
+  }
+
+  return apiRequest({
+    baseUrl,
+    method: 'POST',
+    path: '/v1/billing/topup/zaprite',
+    body,
+    headers,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function getZapriteTopupStatus({
+  baseUrl,
+  orderId,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  if (!orderId || typeof orderId !== 'string' || !orderId.trim()) {
+    throw new Error('topup status requires an <order-id>')
+  }
+  return apiRequest({
+    baseUrl,
+    method: 'GET',
+    path: `/v1/billing/topup/zaprite/${encodeURIComponent(orderId.trim())}`,
     token,
     env,
     homeDir,

@@ -70,6 +70,8 @@ function getHydrationColumns(database) {
   const extra = []
   if (cols.has('supply_tier')) extra.push('supply_tier')
   if (cols.has('resale_tier')) extra.push('resale_tier')
+  if (cols.has('mpp_intent')) extra.push('mpp_intent')
+  if (cols.has('privacy_tier')) extra.push('privacy_tier')
   if (cols.has('wrapper_slug')) extra.push('wrapper_slug')
   if (cols.has('status')) extra.push('status')
   if (cols.has('input_schema')) extra.push('input_schema')
@@ -77,12 +79,48 @@ function getHydrationColumns(database) {
 }
 
 const INVALID_PROTOCOL = Symbol('INVALID_PROTOCOL')
+const ALLOWED_PRIVACY_TIERS = new Set(['green', 'yellow', 'red'])
 const ALLOWED_DEGRADED_REASONS = new Set([
   'graph-disabled',
   'graph-unavailable',
   'graph-rebuilding',
   'graph-error',
 ])
+
+export function parsePrivacyTierFilter(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: null }
+  const s = scalarParam(raw)?.trim().toLowerCase()
+  if (!s) return { ok: true, value: null }
+  if (!ALLOWED_PRIVACY_TIERS.has(s)) return { ok: false, value: null }
+  return { ok: true, value: s }
+}
+
+export function privacyTierAllowedValues(tier) {
+  if (tier === 'green') return ['green']
+  if (tier === 'yellow') return ['green', 'yellow']
+  if (tier === 'red') return ['green', 'yellow', 'red']
+  return []
+}
+
+function chunkArray(arr, size = SQLITE_IN_CHUNK_SIZE) {
+  const chunks = []
+  for (let i = 0; i < arr.length; i += size) {
+    chunks.push(arr.slice(i, i + size))
+  }
+  return chunks
+}
+
+function fetchPrivacyTierMatchingIds(database, privacyTier) {
+  if (!privacyTier) return null
+  if (!getServiceColumnSet(database).has('privacy_tier')) return []
+  const allowed = privacyTierAllowedValues(privacyTier)
+  if (allowed.length === 0) return []
+  const placeholders = allowed.map(() => '?').join(', ')
+  return database
+    .prepare(`SELECT id FROM services WHERE privacy_tier IN (${placeholders}) AND ${LISTED}`)
+    .pluck()
+    .all(...allowed)
+}
 
 // ─── Input & Normalization Helpers ───────────────────────────────────────────
 
@@ -319,13 +357,21 @@ function isCacheableDiscoveryResult(result) {
 
 const SQLITE_IN_CHUNK_SIZE = 900
 
-function hydrateServicesByIds(database, ids, { includeTemplates = false, minReliability = null } = {}) {
+function hydrateServicesByIds(database, ids, { includeTemplates = false, minReliability = null, privacyTier = null } = {}) {
   const uniqueIds = [...new Set((ids || []).filter((id) => typeof id === 'string' && id.length > 0))]
   if (uniqueIds.length === 0) return new Map()
 
   const hasScores = hasTable(database, 'graph_endpoint_scores')
   const extraConditions = [LISTED]
   const extraParams = []
+
+  if (privacyTier) {
+    if (!getServiceColumnSet(database).has('privacy_tier')) return new Map()
+    const allowed = privacyTierAllowedValues(privacyTier)
+    if (allowed.length === 0) return new Map()
+    extraConditions.push(`privacy_tier IN (${allowed.map(() => '?').join(', ')})`)
+    extraParams.push(...allowed)
+  }
 
   if (!includeTemplates) {
     extraConditions.push('COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0')
@@ -621,6 +667,8 @@ function formatDiscoveryCandidate(row, { authorityScore, outcomes, capabilities,
     price_sats: row.price_sats ?? null,
     payment_asset: row.payment_asset ?? null,
     payment_network: row.payment_network ?? null,
+    mpp_intent: row.mpp_intent ?? null,
+    privacy_tier: row.privacy_tier ?? null,
     latency_p50_ms: row.latency_p50_ms ?? null,
     reliability_score: row.reliability_score ?? null,
     featured: row.featured === 1,
@@ -657,6 +705,8 @@ function formatFallbackCandidate(row, { authorityScore, outcomes, capabilities, 
     price_sats: row.price_sats ?? null,
     payment_asset: row.payment_asset ?? null,
     payment_network: row.payment_network ?? null,
+    mpp_intent: row.mpp_intent ?? null,
+    privacy_tier: row.privacy_tier ?? null,
     latency_p50_ms: row.latency_p50_ms ?? null,
     reliability_score: row.reliability_score ?? null,
     lnget_compatible: row.lnget_compatible == null ? null : row.lnget_compatible === 1,
@@ -752,8 +802,17 @@ function addGraphCandidateRows(rows, candidateIds, authById, tierById) {
 }
 
 async function discoverViaGraph(store, database, opts) {
-  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
+  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, privacyTier = null, limit } = opts
   const fetchLimit = Math.min(500, Math.max(limit * 5, 100))
+
+  let privacyIdChunks = null
+  if (privacyTier) {
+    const privacyIds = opts._precomputedPrivacyIds ?? fetchPrivacyTierMatchingIds(database, privacyTier)
+    if (!privacyIds || privacyIds.length === 0) {
+      return { candidates: [], total: 0, limit, source: 'graph', degraded_reason: null }
+    }
+    privacyIdChunks = chunkArray(privacyIds, SQLITE_IN_CHUNK_SIZE)
+  }
 
   let candidateIds = []
   const authById = new Map()
@@ -772,6 +831,9 @@ async function discoverViaGraph(store, database, opts) {
     }
     if (protocol === 'both') {
       endpointWhere.push("e.protocol = 'both'")
+    }
+    if (privacyIdChunks) {
+      endpointWhere.push('e.id IN $privacyIds')
     }
 
     let matchClause
@@ -797,8 +859,15 @@ async function discoverViaGraph(store, database, opts) {
       ORDER BY e.authority_score DESC, e.id ASC
       LIMIT ${fetchLimit}
     `
-    const rawRows = await store.query(cypher, Object.keys(params).length > 0 ? params : undefined)
-    addGraphCandidateRows(rawRows, candidateIds, authById, tierById)
+    if (privacyIdChunks) {
+      for (const chunk of privacyIdChunks) {
+        const rawRows = await store.query(cypher, { ...params, privacyIds: chunk })
+        addGraphCandidateRows(rawRows, candidateIds, authById, tierById)
+      }
+    } else {
+      const rawRows = await store.query(cypher, Object.keys(params).length > 0 ? params : undefined)
+      addGraphCandidateRows(rawRows, candidateIds, authById, tierById)
+    }
   } else {
     const sharedWhere = ["e.supply_tier <> 'quarantined'"]
     const sharedParams = {}
@@ -819,6 +888,9 @@ async function discoverViaGraph(store, database, opts) {
     } else if (protocol === 'MPP') {
       sharedWhere.push("e.protocol = 'MPP'")
     }
+    if (privacyIdChunks) {
+      sharedWhere.push('e.id IN $privacyIds')
+    }
 
     const sharedWhereSql = sharedWhere.join(' AND ')
     const qLower = q.toLowerCase()
@@ -833,9 +905,21 @@ async function discoverViaGraph(store, database, opts) {
     }
     matchingCapSlugs = [...new Set(matchingCapSlugs)]
 
+    const runChunkedPool = async (cypher, baseParams) => {
+      if (privacyIdChunks) {
+        for (const chunk of privacyIdChunks) {
+          const rows = await store.query(cypher, { ...baseParams, privacyIds: chunk })
+          addGraphCandidateRows(rows, candidateIds, authById, tierById)
+        }
+      } else {
+        const rows = await store.query(cypher, baseParams)
+        addGraphCandidateRows(rows, candidateIds, authById, tierById)
+      }
+    }
+
     if (matchingCapSlugs.length > 0) {
       const capParams = { ...sharedParams, capSlugs: matchingCapSlugs }
-      const capRows = await store.query(
+      await runChunkedPool(
         `MATCH (e:Endpoint)-[:IMPLEMENTS]->(c:Capability)
          WHERE c.slug IN $capSlugs AND ${sharedWhereSql}
          OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
@@ -847,7 +931,6 @@ async function discoverViaGraph(store, database, opts) {
          LIMIT ${fetchLimit}`,
         capParams
       )
-      addGraphCandidateRows(capRows, candidateIds, authById, tierById)
     }
 
     // Pool 2: Provider pool (never reference e.provider in Cypher)
@@ -857,7 +940,7 @@ async function discoverViaGraph(store, database, opts) {
       provParams.capability = capability
       provMatchClause = 'MATCH (p:Provider)-[:OPERATES]->(e:Endpoint)-[:IMPLEMENTS]->(:Capability {slug: $capability})'
     }
-    const provRows = await store.query(
+    await runChunkedPool(
       `${provMatchClause}
        WHERE lower(coalesce(p.name, '')) CONTAINS $qLower AND ${sharedWhereSql}
        OPTIONAL MATCH (e)-[:HOSTED_ON]->(h:Host)
@@ -869,7 +952,6 @@ async function discoverViaGraph(store, database, opts) {
        LIMIT ${fetchLimit}`,
       provParams
     )
-    addGraphCandidateRows(provRows, candidateIds, authById, tierById)
 
     // Pool 3: Prioritized single-pass text pool (curated > name > description > url-only)
     const textParams = { ...sharedParams, qLower }
@@ -883,7 +965,7 @@ async function discoverViaGraph(store, database, opts) {
     } else {
       textMatchClause = 'MATCH (e:Endpoint)'
     }
-    const textRows = await store.query(
+    await runChunkedPool(
       `${textMatchClause}
        WHERE ${sharedWhereSql}
          AND (lower(coalesce(e.name, '')) CONTAINS $qLower
@@ -903,21 +985,22 @@ async function discoverViaGraph(store, database, opts) {
        LIMIT ${fetchLimit}`,
       textParams
     )
-    addGraphCandidateRows(textRows, candidateIds, authById, tierById)
   }
 
   // Enforce isolated ACCEPTS rail intersection whenever single-rail protocol is requested
   // and candidates were not all constrained by ACCEPTS directly (capability filter or multi-pool q).
   if (protocol && protocol !== 'both' && candidateIds.length > 0 && (q || capability)) {
-    const railLimit = candidateIds.length
-    const railRows = await store.query(
-      `MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})
-       WHERE e.id IN $ids
-       RETURN e.id AS id
-       LIMIT ${railLimit}`,
-      { protocol, ids: candidateIds }
-    )
-    const allowed = new Set(railRows.map((r) => r.id))
+    const allowed = new Set()
+    for (const chunk of chunkArray(candidateIds, SQLITE_IN_CHUNK_SIZE)) {
+      const railRows = await store.query(
+        `MATCH (e:Endpoint)-[:ACCEPTS]->(:Rail {name: $protocol})
+         WHERE e.id IN $ids
+         RETURN e.id AS id
+         LIMIT ${chunk.length}`,
+        { protocol, ids: chunk }
+      )
+      for (const r of railRows) allowed.add(r.id)
+    }
     candidateIds = candidateIds.filter((id) => allowed.has(id))
   }
 
@@ -925,7 +1008,7 @@ async function discoverViaGraph(store, database, opts) {
     return { candidates: [], total: 0, limit, source: 'graph', degraded_reason: null }
   }
 
-  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates, minReliability })
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates, minReliability, privacyTier })
   const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
   if (hydratedIds.length === 0) {
     return { candidates: [], total: 0, limit, source: 'graph', degraded_reason: null }
@@ -956,13 +1039,42 @@ async function discoverViaGraph(store, database, opts) {
 }
 
 function discoverViaSqlite(database, opts, degradedReason, env = process.env) {
-  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, limit } = opts
+  const { q, capability, protocol, maxPriceUsd, minReliability, includeTemplates, privacyTier = null, limit } = opts
   const hasScores = hasTable(database, 'graph_endpoint_scores')
-  const hasSupplyTier = getServiceColumnSet(database).has('supply_tier')
+  const colSet = getServiceColumnSet(database)
+  const hasSupplyTier = colSet.has('supply_tier')
   const hasCapTable = hasTable(database, 'endpoint_capabilities')
   const joinSql = hasScores ? 'LEFT JOIN graph_endpoint_scores ges ON ges.service_id = services.id' : ''
   const conditions = [LISTED]
   const params = {}
+
+  if (privacyTier) {
+    if (!colSet.has('privacy_tier')) {
+      return {
+        candidates: [],
+        total: 0,
+        limit,
+        source: 'sqlite-fallback',
+        degraded_reason: sanitizeDegradedReason(degradedReason),
+      }
+    }
+    const allowed = privacyTierAllowedValues(privacyTier)
+    if (allowed.length === 0) {
+      return {
+        candidates: [],
+        total: 0,
+        limit,
+        source: 'sqlite-fallback',
+        degraded_reason: sanitizeDegradedReason(degradedReason),
+      }
+    }
+    const ptKeys = allowed.map((tier, idx) => {
+      const key = `pt${idx}`
+      params[key] = tier
+      return `@${key}`
+    })
+    conditions.push(`services.privacy_tier IN (${ptKeys.join(', ')})`)
+  }
 
   if (!includeTemplates) {
     conditions.push('COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0')
@@ -1118,6 +1230,7 @@ export async function discoverServicesV2({
   maxPriceUsd,
   minReliability,
   includeTemplates = false,
+  privacyTier,
   limit = 20,
   env = process.env,
 } = {}) {
@@ -1129,11 +1242,12 @@ export async function discoverServicesV2({
   const parsedMaxPrice = parseNonNegativeFloat(maxPriceUsd)
   const parsedMinRel = parseReliability(minReliability)
   const includeTpl = parseBoolFlag(includeTemplates)
+  const parsedPrivacyTier = parsePrivacyTierFilter(privacyTier)
 
   const { store, reason } = resolveGraphReader(graphStore, env)
 
-  // Unrecognized protocol or un-normalizable non-empty capability -> 0 matches cleanly
-  if (normalizedProtocol === INVALID_PROTOCOL || (rawCap && !normalizedCap)) {
+  // Unrecognized protocol, invalid privacy_tier, or un-normalizable non-empty capability -> 0 matches cleanly
+  if (normalizedProtocol === INVALID_PROTOCOL || !parsedPrivacyTier.ok || (rawCap && !normalizedCap)) {
     return {
       candidates: [],
       total: 0,
@@ -1150,6 +1264,7 @@ export async function discoverServicesV2({
     maxPriceUsd: parsedMaxPrice,
     minReliability: parsedMinRel,
     includeTemplates: includeTpl,
+    privacyTier: parsedPrivacyTier.value,
     limit: normalizedLimit,
   }
 
@@ -1171,6 +1286,7 @@ export async function discoverServicesV2({
       maxPriceUsd: parsedMaxPrice,
       minReliability: parsedMinRel,
       includeTemplates: includeTpl,
+      privacyTier: parsedPrivacyTier.value,
       limit: normalizedLimit,
     },
   })
@@ -1196,9 +1312,10 @@ export async function discoverServicesV2({
 
 // ─── 3. getCapabilityRoutes ──────────────────────────────────────────────────
 
-async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, maxPerPrimary = 5) {
+async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, maxPerPrimary = 5, privacyIds = null) {
   const byPrimary = new Map()
   if (!primaryIds || primaryIds.length === 0) return byPrimary
+  if (privacyIds !== null && privacyIds.length === 0) return byPrimary
 
   const addEntry = (primaryId, fbId, hops, priority, source, authScore, supplyTier) => {
     if (!primaryId || !fbId || primaryId === fbId) return
@@ -1220,54 +1337,63 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
     }
   }
 
+  const privacyPredicate = privacyIds !== null ? '\n       AND fb.id IN $privacyIds' : ''
+  const privacyChunks = privacyIds !== null ? chunkArray(privacyIds, SQLITE_IN_CHUNK_SIZE) : [null]
+
   // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p), scoped to requested capability (or exact_url)
   const hopLimit = Math.min(2000, Math.max(primaryIds.length * 10, 100))
-  const hop1 = await store.query(
-    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint)
+  const hop1Query = `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint)
      WHERE p.id IN $ids AND fb.id <> p.id
        AND (r.capability = $capability OR r.source = 'exact_url')
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
-       AND fb.is_template = false AND fb.is_demo = false
+       AND fb.is_template = false AND fb.is_demo = false${privacyPredicate}
      RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r.priority AS priority, r.source AS src
-     LIMIT ${hopLimit}`,
-    { ids: primaryIds, capability }
-  )
-  for (const r of hop1) {
-    addEntry(
-      r.primary_id,
-      r.fb_id,
-      1,
-      Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
-      r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
-      r.supply_tier
+     LIMIT ${hopLimit}`
+  for (const chunk of privacyChunks) {
+    const hop1 = await store.query(
+      hop1Query,
+      chunk ? { ids: primaryIds, capability, privacyIds: chunk } : { ids: primaryIds, capability }
     )
+    for (const r of hop1) {
+      addEntry(
+        r.primary_id,
+        r.fb_id,
+        1,
+        Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
+        r.src || 'derived',
+        Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+        r.supply_tier
+      )
+    }
   }
 
   // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p), scoped to requested capability (or exact_url)
-  const hop2 = await store.query(
-    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint)
+  const hop2Query = `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint)
      WHERE p.id IN $ids AND fb.id <> p.id AND mid.id <> p.id
        AND (r1.capability = $capability OR r1.source = 'exact_url')
        AND (r2.capability = $capability OR r2.source = 'exact_url')
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
-       AND fb.is_template = false AND fb.is_demo = false
+       AND fb.is_template = false AND fb.is_demo = false${privacyPredicate}
      RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r1.priority AS p1, r2.priority AS p2, r1.source AS src
-     LIMIT ${hopLimit}`,
-    { ids: primaryIds, capability }
-  )
-  for (const r of hop2) {
-    const p1 = Number.isFinite(Number(r.p1)) ? Number(r.p1) : 100
-    const p2 = Number.isFinite(Number(r.p2)) ? Number(r.p2) : 100
-    addEntry(
-      r.primary_id,
-      r.fb_id,
-      2,
-      p1 + p2,
-      r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
-      r.supply_tier
+     LIMIT ${hopLimit}`
+  for (const chunk of privacyChunks) {
+    const hop2 = await store.query(
+      hop2Query,
+      chunk ? { ids: primaryIds, capability, privacyIds: chunk } : { ids: primaryIds, capability }
     )
+    for (const r of hop2) {
+      const p1 = Number.isFinite(Number(r.p1)) ? Number(r.p1) : 100
+      const p2 = Number.isFinite(Number(r.p2)) ? Number(r.p2) : 100
+      addEntry(
+        r.primary_id,
+        r.fb_id,
+        2,
+        p1 + p2,
+        r.src || 'derived',
+        Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+        r.supply_tier
+      )
+    }
   }
 
   // Cap per primary
@@ -1278,7 +1404,12 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
   return byPrimary
 }
 
-async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPriceUsd, limit }) {
+async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPriceUsd, privacyTier = null, limit }) {
+  const privacyIds = privacyTier ? fetchPrivacyTierMatchingIds(database, privacyTier) : null
+  if (privacyIds !== null && privacyIds.length === 0) {
+    return { capability: slug, routes: [], total: 0, source: 'graph', degraded_reason: null }
+  }
+
   const disc = await discoverViaGraph(store, database, {
     q: null,
     capability: slug,
@@ -1286,6 +1417,8 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
     maxPriceUsd,
     minReliability: null,
     includeTemplates: false,
+    privacyTier,
+    _precomputedPrivacyIds: privacyIds,
     limit,
   })
 
@@ -1294,7 +1427,7 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
   }
 
   const primaryIds = disc.candidates.map((c) => c.id)
-  const rawFallbacksByPrimary = await fetchGraphFallbacksForPrimaries(store, primaryIds, slug, 5)
+  const rawFallbacksByPrimary = await fetchGraphFallbacksForPrimaries(store, primaryIds, slug, 5, privacyIds)
 
   const allFbIds = new Set()
   for (const list of rawFallbacksByPrimary.values()) {
@@ -1302,7 +1435,7 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
   }
 
   const fbIdList = [...allFbIds]
-  const hydratedFb = hydrateServicesByIds(database, fbIdList, { includeTemplates: false })
+  const hydratedFb = hydrateServicesByIds(database, fbIdList, { includeTemplates: false, privacyTier })
   const hydratedFbIds = fbIdList.filter((id) => hydratedFb.has(id))
   const [fbOutcomes, fbCaps] =
     hydratedFbIds.length > 0
@@ -1346,7 +1479,7 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
   }
 }
 
-function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limit }, degradedReason, env = process.env) {
+function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, privacyTier = null, limit }, degradedReason, env = process.env) {
   const disc = discoverViaSqlite(
     database,
     {
@@ -1356,6 +1489,7 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
       maxPriceUsd,
       minReliability: null,
       includeTemplates: false,
+      privacyTier,
       limit,
     },
     degradedReason,
@@ -1403,7 +1537,7 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, limi
   }
 
   // Also include shared-capability healthy non-template siblings from the candidate pool
-  const hydratedMap = hydrateServicesByIds(database, [...primaryIds, ...extraFbIds], { includeTemplates: false })
+  const hydratedMap = hydrateServicesByIds(database, [...primaryIds, ...extraFbIds], { includeTemplates: false, privacyTier })
   const allIds = [...hydratedMap.keys()]
   const scoresMap = fetchSqliteScores(database, allIds)
   const outcomesMap = fetchSqliteOutcomes(database, allIds)
@@ -1477,6 +1611,7 @@ export async function getCapabilityRoutes({
   slug,
   protocol,
   maxPriceUsd,
+  privacyTier,
   limit = 20,
   env = process.env,
 } = {}) {
@@ -1485,6 +1620,7 @@ export async function getCapabilityRoutes({
   const normalizedLimit = parseClampedLimit(limit, 20, 1, 100)
   const normalizedProtocol = canonicalizeProtocol(protocol)
   const parsedMaxPrice = parseNonNegativeFloat(maxPriceUsd)
+  const parsedPrivacyTier = parsePrivacyTierFilter(privacyTier)
 
   const { store, reason } = resolveGraphReader(graphStore, env)
 
@@ -1498,7 +1634,7 @@ export async function getCapabilityRoutes({
     }
   }
 
-  if (normalizedProtocol === INVALID_PROTOCOL) {
+  if (normalizedProtocol === INVALID_PROTOCOL || !parsedPrivacyTier.ok) {
     return {
       capability: normalizedSlug,
       routes: [],
@@ -1512,6 +1648,7 @@ export async function getCapabilityRoutes({
     slug: normalizedSlug,
     protocol: normalizedProtocol,
     maxPriceUsd: parsedMaxPrice,
+    privacyTier: parsedPrivacyTier.value,
     limit: normalizedLimit,
   }
 
@@ -1529,6 +1666,7 @@ export async function getCapabilityRoutes({
       slug: normalizedSlug,
       protocol: normalizedProtocol,
       maxPriceUsd: parsedMaxPrice,
+      privacyTier: parsedPrivacyTier.value,
       limit: normalizedLimit,
     },
   })
@@ -1553,9 +1691,18 @@ export async function getCapabilityRoutes({
 
 // ─── 4. getServiceFallbacks ──────────────────────────────────────────────────
 
-async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
+async function serviceFallbacksViaGraph(store, database, primaryRow, limit, privacyTier = null) {
   const serviceId = primaryRow.id
   const primaryHost = primaryRow.hostname || extractHostname(primaryRow.url)
+
+  const privacyIds = privacyTier ? fetchPrivacyTierMatchingIds(database, privacyTier) : null
+  if (privacyIds !== null && privacyIds.length === 0) {
+    return { service_id: serviceId, fallbacks: [], total: 0, source: 'graph', degraded_reason: null }
+  }
+  const privacyChunks = privacyIds !== null ? chunkArray(privacyIds, SQLITE_IN_CHUNK_SIZE) : [null]
+  const fbPrivacyPredicate = privacyIds !== null ? '\n       AND fb.id IN $privacyIds' : ''
+  const sibPrivacyPredicate = privacyIds !== null ? '\n           AND sib.id IN $privacyIds' : ''
+
   const rawMap = new Map()
 
   const recordCandidate = (id, hops, priority, source, authorityScore, supplyTier) => {
@@ -1575,47 +1722,53 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
 
   // 1-hop incoming: (fb)-[:FALLBACK_FOR]->(p)
   const hopLimit = Math.min(200, Math.max(limit * 4, 50))
-  const hop1 = await store.query(
-    `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
+  const hop1Query = `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
      WHERE fb.id <> $serviceId
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
-       AND fb.is_template = false AND fb.is_demo = false
+       AND fb.is_template = false AND fb.is_demo = false${fbPrivacyPredicate}
      RETURN fb.id AS id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r.priority AS priority, r.source AS src
-     LIMIT ${hopLimit}`,
-    { serviceId }
-  )
-  for (const r of hop1) {
-    recordCandidate(
-      r.id,
-      1,
-      Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
-      r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
-      r.supply_tier
+     LIMIT ${hopLimit}`
+  for (const chunk of privacyChunks) {
+    const hop1 = await store.query(
+      hop1Query,
+      chunk ? { serviceId, privacyIds: chunk } : { serviceId }
     )
+    for (const r of hop1) {
+      recordCandidate(
+        r.id,
+        1,
+        Number.isFinite(Number(r.priority)) ? Number(r.priority) : 100,
+        r.src || 'derived',
+        Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+        r.supply_tier
+      )
+    }
   }
 
   // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p)
-  const hop2 = await store.query(
-    `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
+  const hop2Query = `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
      WHERE fb.id <> $serviceId AND mid.id <> $serviceId
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
-       AND fb.is_template = false AND fb.is_demo = false
+       AND fb.is_template = false AND fb.is_demo = false${fbPrivacyPredicate}
      RETURN fb.id AS id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r1.priority AS p1, r2.priority AS p2, r1.source AS src
-     LIMIT ${hopLimit}`,
-    { serviceId }
-  )
-  for (const r of hop2) {
-    const p1 = Number.isFinite(Number(r.p1)) ? Number(r.p1) : 100
-    const p2 = Number.isFinite(Number(r.p2)) ? Number(r.p2) : 100
-    recordCandidate(
-      r.id,
-      2,
-      p1 + p2,
-      r.src || 'derived',
-      Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
-      r.supply_tier
+     LIMIT ${hopLimit}`
+  for (const chunk of privacyChunks) {
+    const hop2 = await store.query(
+      hop2Query,
+      chunk ? { serviceId, privacyIds: chunk } : { serviceId }
     )
+    for (const r of hop2) {
+      const p1 = Number.isFinite(Number(r.p1)) ? Number(r.p1) : 100
+      const p2 = Number.isFinite(Number(r.p2)) ? Number(r.p2) : 100
+      recordCandidate(
+        r.id,
+        2,
+        p1 + p2,
+        r.src || 'derived',
+        Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+        r.supply_tier
+      )
+    }
   }
 
   // If fewer than limit, supplement with shared-Capability healthy non-template siblings across distinct hosts/rails
@@ -1628,32 +1781,35 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
     )
     const slugs = capRows.map((r) => r.slug).filter(Boolean)
     if (slugs.length > 0) {
-      const siblingRows = await store.query(
-        `MATCH (sib:Endpoint)-[:IMPLEMENTS]->(c:Capability)
+      const sibQuery = `MATCH (sib:Endpoint)-[:IMPLEMENTS]->(c:Capability)
          WHERE c.slug IN $slugs AND sib.id <> $serviceId
            AND sib.health_status = 'healthy'
            AND sib.supply_tier <> 'quarantined' AND sib.supply_tier <> 'template'
-           AND sib.is_template = false AND sib.is_demo = false
+           AND sib.is_template = false AND sib.is_demo = false${sibPrivacyPredicate}
          OPTIONAL MATCH (sib)-[:HOSTED_ON]->(h:Host)
          WITH DISTINCT sib, h
          WHERE h IS NULL OR h.quarantined = false
          RETURN sib.id AS id, sib.authority_score AS authority_score, sib.supply_tier AS supply_tier, sib.hostname AS hostname, sib.protocol AS protocol
          ORDER BY sib.authority_score DESC, sib.id ASC
-         LIMIT ${hopLimit}`,
-        { slugs, serviceId }
-      )
-      for (const r of siblingRows) {
-        if (primaryHost && r.hostname && r.hostname === primaryHost && r.protocol === primaryRow.protocol) {
-          continue
-        }
-        recordCandidate(
-          r.id,
-          1,
-          200,
-          'capability_sibling',
-          Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
-          r.supply_tier
+         LIMIT ${hopLimit}`
+      for (const chunk of privacyChunks) {
+        const siblingRows = await store.query(
+          sibQuery,
+          chunk ? { slugs, serviceId, privacyIds: chunk } : { slugs, serviceId }
         )
+        for (const r of siblingRows) {
+          if (primaryHost && r.hostname && r.hostname === primaryHost && r.protocol === primaryRow.protocol) {
+            continue
+          }
+          recordCandidate(
+            r.id,
+            1,
+            200,
+            'capability_sibling',
+            Number.isFinite(Number(r.authority_score)) ? Number(r.authority_score) : null,
+            r.supply_tier
+          )
+        }
       }
     }
   }
@@ -1663,7 +1819,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
     return { service_id: serviceId, fallbacks: [], total: 0, source: 'graph', degraded_reason: null }
   }
 
-  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false })
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false, privacyTier })
   const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
   const [outcomesMap, capsMap] =
     hydratedIds.length > 0
@@ -1697,9 +1853,33 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit) {
   }
 }
 
-function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, env = process.env) {
+function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, env = process.env, privacyTier = null) {
   const serviceId = primaryRow.id
   const primaryHost = primaryRow.hostname || extractHostname(primaryRow.url)
+
+  let privacyAllowed = null
+  if (privacyTier) {
+    if (!getServiceColumnSet(database).has('privacy_tier')) {
+      return {
+        service_id: serviceId,
+        fallbacks: [],
+        total: 0,
+        source: 'sqlite-fallback',
+        degraded_reason: sanitizeDegradedReason(degradedReason),
+      }
+    }
+    privacyAllowed = privacyTierAllowedValues(privacyTier)
+    if (privacyAllowed.length === 0) {
+      return {
+        service_id: serviceId,
+        fallbacks: [],
+        total: 0,
+        source: 'sqlite-fallback',
+        degraded_reason: sanitizeDegradedReason(degradedReason),
+      }
+    }
+  }
+
   const rawMap = new Map()
 
   const recordCandidate = (id, hops, priority, source) => {
@@ -1737,9 +1917,11 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
 
   // 2. Exact-URL siblings
   if (primaryRow.url) {
+    const ptSql = privacyAllowed ? ` AND privacy_tier IN (${privacyAllowed.map(() => '?').join(', ')})` : ''
+    const ptArgs = privacyAllowed ?? []
     const exactRows = database
-      .prepare(`SELECT id, url FROM services WHERE url = ? AND id != ? AND ${LISTED} LIMIT 50`)
-      .all(primaryRow.url, serviceId)
+      .prepare(`SELECT id, url FROM services WHERE url = ? AND id != ? AND ${LISTED}${ptSql} LIMIT 50`)
+      .all(primaryRow.url, serviceId, ...ptArgs)
     for (const r of exactRows) {
       recordCandidate(r.id, 1, 10, 'exact_url')
     }
@@ -1748,8 +1930,8 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
     const normPrimary = normalizeUrl(primaryRow.url)
     if (normPrimary && normPrimary !== primaryRow.url) {
       const normRows = database
-        .prepare(`SELECT id FROM services WHERE url = ? AND id != ? AND ${LISTED} LIMIT 50`)
-        .all(normPrimary, serviceId)
+        .prepare(`SELECT id FROM services WHERE url = ? AND id != ? AND ${LISTED}${ptSql} LIMIT 50`)
+        .all(normPrimary, serviceId, ...ptArgs)
       for (const r of normRows) {
         recordCandidate(r.id, 1, 10, 'exact_url')
       }
@@ -1780,6 +1962,15 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
       'COALESCE(is_template, 0) = 0 AND COALESCE(is_demo, 0) = 0',
       cap.clause,
     ]
+    const sibParams = { serviceId, ...cap.params }
+    if (privacyAllowed) {
+      const ptKeys = privacyAllowed.map((tier, idx) => {
+        const key = `fbPt${idx}`
+        sibParams[key] = tier
+        return `@${key}`
+      })
+      conditions.push(`services.privacy_tier IN (${ptKeys.join(', ')})`)
+    }
     if (hasScores) {
       conditions.push(
         'NOT EXISTS (SELECT 1 FROM graph_endpoint_scores ges WHERE ges.service_id = services.id AND ges.is_template_cluster = 1)'
@@ -1787,7 +1978,7 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
     }
     const sibRows = database
       .prepare(`SELECT id, hostname, url, protocol FROM services WHERE ${conditions.join(' AND ')} LIMIT 100`)
-      .all({ serviceId, ...cap.params })
+      .all(sibParams)
     for (const r of sibRows) {
       const sibHost = r.hostname || extractHostname(r.url)
       if (primaryHost && sibHost && primaryHost === sibHost && r.protocol === primaryRow.protocol) {
@@ -1808,7 +1999,7 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
     }
   }
 
-  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false })
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false, privacyTier })
   const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
   const scoresMap = fetchSqliteScores(database, hydratedIds)
   const outcomesMap = fetchSqliteOutcomes(database, hydratedIds)
@@ -1844,6 +2035,7 @@ export async function getServiceFallbacks({
   graphStore,
   db: database,
   serviceId,
+  privacyTier,
   limit = 10,
   env = process.env,
 } = {}) {
@@ -1856,16 +2048,27 @@ export async function getServiceFallbacks({
   if (!primaryRow) return null
 
   const normalizedLimit = parseClampedLimit(limit, 10, 1, 50)
+  const parsedPrivacyTier = parsePrivacyTierFilter(privacyTier)
   const { store, reason } = resolveGraphReader(graphStore, env)
 
-  if (store) {
-    try {
-      return await serviceFallbacksViaGraph(store, database, primaryRow, normalizedLimit)
-    } catch (err) {
-      console.warn(`[graph-search] getServiceFallbacks graph error: ${sanitizeGraphError(err)}`)
-      return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, 'graph-error', env)
+  if (!parsedPrivacyTier.ok) {
+    return {
+      service_id: primaryRow.id,
+      fallbacks: [],
+      total: 0,
+      source: store ? 'graph' : 'sqlite-fallback',
+      degraded_reason: store ? null : sanitizeDegradedReason(reason),
     }
   }
 
-  return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, reason, env)
+  if (store) {
+    try {
+      return await serviceFallbacksViaGraph(store, database, primaryRow, normalizedLimit, parsedPrivacyTier.value)
+    } catch (err) {
+      console.warn(`[graph-search] getServiceFallbacks graph error: ${sanitizeGraphError(err)}`)
+      return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, 'graph-error', env, parsedPrivacyTier.value)
+    }
+  }
+
+  return serviceFallbacksViaSqlite(database, primaryRow, normalizedLimit, reason, env, parsedPrivacyTier.value)
 }
