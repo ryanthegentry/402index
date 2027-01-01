@@ -141,12 +141,15 @@ export const DEGRADED_BACKOFF_MS = [
   6 * 60 * 60 * 1000
 ] as const;
 
+export const DEGRADED_STALE_RESET_MS = 24 * 60 * 60 * 1000;
+
 export function recordDegradedCandidate(
   db: Database.Database,
   opts: { serviceId: string; route: string; reason: string; nowMs?: number }
 ): { failureCount: number; degradedAt: string; expiresAt: string } {
   const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
   const nowUtc = formatSqliteUtc(nowMs);
+  const staleCutoffUtc = formatSqliteUtc(nowMs - DEGRADED_STALE_RESET_MS);
   const exp1 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[0]);
   const exp2 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[1]);
   const exp3 = formatSqliteUtc(nowMs + DEGRADED_BACKOFF_MS[2]);
@@ -158,8 +161,16 @@ export function recordDegradedCandidate(
     ON CONFLICT(service_id, route) DO UPDATE SET
       reason = excluded.reason,
       degraded_at = @nowUtc,
-      failure_count = degraded_candidates.failure_count + 1,
+      failure_count = CASE
+        WHEN COALESCE(degraded_candidates.expires_at, degraded_candidates.degraded_at) <= @staleCutoffUtc
+          OR degraded_candidates.failure_count < 1
+        THEN 1
+        ELSE degraded_candidates.failure_count + 1
+      END,
       expires_at = CASE
+        WHEN COALESCE(degraded_candidates.expires_at, degraded_candidates.degraded_at) <= @staleCutoffUtc
+          OR degraded_candidates.failure_count < 1
+        THEN @exp1
         WHEN degraded_candidates.failure_count + 1 = 2 THEN @exp2
         WHEN degraded_candidates.failure_count + 1 = 3 THEN @exp3
         ELSE @exp4
@@ -169,6 +180,7 @@ export function recordDegradedCandidate(
     route: opts.route,
     reason: opts.reason,
     nowUtc,
+    staleCutoffUtc,
     exp1,
     exp2,
     exp3,
@@ -186,7 +198,7 @@ export function recordDegradedCandidate(
 }
 
 export function clearDegradedCandidate(db: Database.Database, serviceId: string, route: string): void {
-  db.prepare('DELETE FROM degraded_candidates WHERE service_id = ? AND route = ?').run(serviceId, route);
+  db.prepare("DELETE FROM degraded_candidates WHERE service_id = ? AND route IN (?, '*')").run(serviceId, route);
 }
 
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table

@@ -792,9 +792,9 @@ describe('4. ZeroCogsSettlementAdapter, realFloors preservation, and receipt pro
     assert.notEqual(hWithout, hWith);
   });
 
-  test('direct-l402 and l402space routes decline zero_cogs_public candidates; default routeOrder unchanged', () => {
+  test('direct-l402 and l402space routes decline zero_cogs_public candidates; default routeOrder includes all 5 rails', () => {
     const cfg = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
-    assert.deepEqual(cfg.routeOrder, ['direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
 
     const routes = buildRoutes(['direct-l402', 'l402space']);
     const zeroCogsCandidate = {

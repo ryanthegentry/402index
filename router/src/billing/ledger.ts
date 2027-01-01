@@ -129,6 +129,12 @@ export interface LedgerReservation {
   idempotent: boolean;
 }
 
+export interface ReserveFundsUpToResult {
+  reservation: LedgerReservation | null;
+  reservedMicros: number;
+  shortfallMicros: number;
+}
+
 export interface ExtendLedgerReservationParams {
   refId: string;
   accountId: string;
@@ -774,6 +780,150 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
     }
   );
 
+  const reserveFundsUpToTxn = db.transaction(
+    (
+      accountId: string,
+      amountMicros: number,
+      refId: string,
+      allowZeroCogsTrial: boolean,
+      allowPaidTrial: boolean,
+      effectiveCapMicros: number | null,
+      ttlMs: number,
+      nowMs: number
+    ): ReserveFundsUpToResult => {
+      reapAllForAccountInTx(accountId, nowMs);
+      if (allowPaidTrial && effectiveCapMicros !== null) {
+        reapAllExpiredPaidTrialInTx(nowMs);
+      }
+
+      const existingRes = stmtGetReservation.get(refId) as ReservationRow | undefined;
+      if (existingRes) {
+        if (
+          existingRes.status === 'pending' &&
+          existingRes.expires_at_ms > nowMs &&
+          existingRes.account_id === accountId &&
+          existingRes.reserved_micros <= amountMicros &&
+          (existingRes.allow_zero_cogs_trial === 1) === allowZeroCogsTrial &&
+          (existingRes.allow_paid_trial === 1) === allowPaidTrial
+        ) {
+          return {
+            reservation: {
+              refId: existingRes.ref_id,
+              accountId: existingRes.account_id,
+              status: 'pending',
+              reservedMicros: existingRes.reserved_micros,
+              paidDebitedMicros: existingRes.paid_debited_micros,
+              trialPaidDebitedMicros: existingRes.trial_paid_debited_micros,
+              trialZeroCogsDebitedMicros: existingRes.trial_zero_cogs_debited_micros,
+              allowZeroCogsTrial,
+              allowPaidTrial,
+              usedZeroCogsTrial: existingRes.trial_zero_cogs_debited_micros > 0,
+              usedPaidTrial: existingRes.trial_paid_debited_micros > 0,
+              expiresAtMs: existingRes.expires_at_ms,
+              idempotent: true
+            },
+            reservedMicros: existingRes.reserved_micros,
+            shortfallMicros: amountMicros - existingRes.reserved_micros
+          };
+        }
+        throw new LedgerError('IDEMPOTENCY_CONFLICT', `reservation refId "${refId}" conflict or already finalized`);
+      }
+
+      const existingEntries = stmtEntriesByRef.all(refId) as LedgerEntryRow[];
+      if (existingEntries.length > 0) {
+        throw new LedgerError('IDEMPOTENCY_CONFLICT', `refId "${refId}" already exists in billing_ledger_entries`);
+      }
+
+      const bal = stmtGetBalance.get(accountId) as AccountBalanceRow | undefined;
+      if (!bal) {
+        return { reservation: null, reservedMicros: 0, shortfallMicros: amountMicros };
+      }
+
+      let remaining = amountMicros;
+      let trialZeroDebited = 0;
+      let trialPaidDebited = 0;
+      let paidDebited = 0;
+
+      if (allowZeroCogsTrial) {
+        trialZeroDebited = Math.min(bal.trial_zero_cogs_micros, remaining);
+        remaining -= trialZeroDebited;
+      }
+
+      if (remaining > 0 && allowPaidTrial && bal.trial_paid_micros > 0) {
+        let maxTrialPaid = bal.trial_paid_micros;
+        if (effectiveCapMicros !== null) {
+          const dailyStatus = computeDailyPaidTrialStatusInTx(nowMs, effectiveCapMicros);
+          const room =
+            effectiveCapMicros === 0 ? 0 : Math.max(0, effectiveCapMicros - dailyStatus.usedMicros);
+          maxTrialPaid = Math.min(maxTrialPaid, room);
+        }
+        trialPaidDebited = Math.min(maxTrialPaid, remaining);
+        remaining -= trialPaidDebited;
+      }
+
+      if (remaining > 0) {
+        paidDebited = Math.min(bal.paid_micros, remaining);
+        remaining -= paidDebited;
+      }
+
+      const reservedMicros = trialZeroDebited + trialPaidDebited + paidDebited;
+      const shortfallMicros = amountMicros - reservedMicros;
+
+      if (reservedMicros === 0) {
+        return { reservation: null, reservedMicros: 0, shortfallMicros: amountMicros };
+      }
+
+      const expiresAtMs = safeAdd(nowMs, ttlMs, 'expiresAtMs');
+      const nextPaid = bal.paid_micros - paidDebited;
+      const nextTrialPaid = bal.trial_paid_micros - trialPaidDebited;
+      const nextTrialZero = bal.trial_zero_cogs_micros - trialZeroDebited;
+
+      stmtInsertReservation.run(
+        refId,
+        accountId,
+        reservedMicros,
+        paidDebited,
+        trialPaidDebited,
+        trialZeroDebited,
+        allowZeroCogsTrial ? 1 : 0,
+        allowPaidTrial ? 1 : 0,
+        nowMs,
+        expiresAtMs
+      );
+      stmtUpdateBalances.run(nextPaid, nextTrialPaid, nextTrialZero, accountId);
+
+      if (trialZeroDebited > 0) {
+        stmtInsertEntry.run(accountId, 'reserve', 'zero_cogs_trial', -trialZeroDebited, refId, nowMs);
+      }
+      if (trialPaidDebited > 0) {
+        stmtInsertEntry.run(accountId, 'reserve', 'paid_trial', -trialPaidDebited, refId, nowMs);
+      }
+      if (paidDebited > 0) {
+        stmtInsertEntry.run(accountId, 'reserve', 'paid', -paidDebited, refId, nowMs);
+      }
+
+      return {
+        reservation: {
+          refId,
+          accountId,
+          status: 'pending',
+          reservedMicros,
+          paidDebitedMicros: paidDebited,
+          trialPaidDebitedMicros: trialPaidDebited,
+          trialZeroCogsDebitedMicros: trialZeroDebited,
+          allowZeroCogsTrial,
+          allowPaidTrial,
+          usedZeroCogsTrial: trialZeroDebited > 0,
+          usedPaidTrial: trialPaidDebited > 0,
+          expiresAtMs,
+          idempotent: false
+        },
+        reservedMicros,
+        shortfallMicros
+      };
+    }
+  );
+
   // Return discriminated union from transaction callbacks that may persist an expiry reap
   // so better-sqlite3 COMMITS the reap before the outer wrapper throws RESERVATION_EXPIRED.
   type TxOutcome<T> = { ok: true; value: T } | { ok: false; error: LedgerError };
@@ -1067,6 +1217,37 @@ export function createBillingLedger(db: Database, opts?: CreateBillingLedgerOpti
             ? null
             : validateNonNegativeSafeInt(params.dailyPaidTrialCapMicros, 'dailyPaidTrialCapMicros');
       return reserveFundsTxn.immediate(
+        accountId,
+        amountMicros,
+        refId,
+        params.allowZeroCogsTrial,
+        allowPaidTrial,
+        effectiveCapMicros,
+        ttlMs,
+        nowMs
+      );
+    },
+
+    reserveFundsUpTo(params: ReserveFundsParams): ReserveFundsUpToResult {
+      const accountId = validateNonEmptyString(params.accountId, 'accountId');
+      const refId = validateNonEmptyString(params.refId, 'refId');
+      const amountMicros = validatePositiveSafeInt(params.amountMicros, 'amountMicros');
+      const ttlMs = validatePositiveSafeInt(params.ttlMs, 'ttlMs');
+      const nowMs = resolveNowMs(params.nowMs);
+      if (typeof params.allowZeroCogsTrial !== 'boolean') {
+        throw new LedgerError('INVALID_AMOUNT', 'allowZeroCogsTrial must be a boolean');
+      }
+      const allowPaidTrial = params.allowPaidTrial === undefined ? true : params.allowPaidTrial;
+      if (typeof allowPaidTrial !== 'boolean') {
+        throw new LedgerError('INVALID_AMOUNT', 'allowPaidTrial must be a boolean');
+      }
+      const effectiveCapMicros =
+        params.dailyPaidTrialCapMicros === undefined
+          ? defaultDailyPaidTrialCapMicros
+          : params.dailyPaidTrialCapMicros === null
+            ? null
+            : validateNonNegativeSafeInt(params.dailyPaidTrialCapMicros, 'dailyPaidTrialCapMicros');
+      return reserveFundsUpToTxn.immediate(
         accountId,
         amountMicros,
         refId,

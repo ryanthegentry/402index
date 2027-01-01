@@ -1003,7 +1003,75 @@ export function registerWeatherSecurityDomainWrappers(
     limit: z.number().int().min(1).max(100).optional()
   });
 
-  registry.register<z.infer<typeof cisaKevParams>, Record<string, unknown>, CompactKevCatalog>({
+  const parseKevDataset = (bodyText: string): Readonly<CompactKevCatalog> => {
+    const data = parseJsonObject(bodyText, 'cisa-kev-search');
+    if (!Array.isArray(data.vulnerabilities)) {
+      throw new Error('CISA KEV feed missing vulnerabilities array');
+    }
+    const entries: CompactKevEntry[] = data.vulnerabilities
+      .filter((v): v is Record<string, unknown> => isPlainObject(v))
+      .map((v) =>
+        Object.freeze({
+          cve_id: typeof v.cveID === 'string' ? v.cveID : '',
+          vendor: typeof v.vendorProject === 'string' ? v.vendorProject : '',
+          product: typeof v.product === 'string' ? v.product : '',
+          vulnerability_name: typeof v.vulnerabilityName === 'string' ? v.vulnerabilityName : '',
+          date_added: typeof v.dateAdded === 'string' ? v.dateAdded : null,
+          short_description: typeof v.shortDescription === 'string' ? v.shortDescription : null,
+          required_action: typeof v.requiredAction === 'string' ? v.requiredAction : null,
+          due_date: typeof v.dueDate === 'string' ? v.dueDate : null,
+          known_ransomware_campaign_use:
+            typeof v.knownRansomwareCampaignUse === 'string' &&
+            v.knownRansomwareCampaignUse.trim().toLowerCase() === 'known',
+          known_ransomware_campaign_use_raw:
+            typeof v.knownRansomwareCampaignUse === 'string' ? v.knownRansomwareCampaignUse : null,
+          cwes: Object.freeze(
+            Array.isArray(v.cwes) ? v.cwes.filter((c): c is string => typeof c === 'string') : []
+          ) as string[]
+        })
+      );
+
+    return Object.freeze({
+      catalog_version: typeof data.catalogVersion === 'string' ? data.catalogVersion : null,
+      date_released: typeof data.dateReleased === 'string' ? data.dateReleased : null,
+      catalog_count: typeof data.count === 'number' ? data.count : entries.length,
+      vulnerabilities: Object.freeze(entries) as CompactKevEntry[]
+    });
+  };
+
+  const queryKevDataset = (
+    dataset: unknown,
+    params: z.infer<typeof cisaKevParams>
+  ): Record<string, unknown> => {
+    const cached = dataset as CompactKevCatalog;
+    const safeParams = params ?? {};
+    const cveNeedle = safeParams.cve_id?.toUpperCase();
+    const vendorNeedle = safeParams.vendor?.toLowerCase();
+    const productNeedle = safeParams.product?.toLowerCase();
+    const ransomwareOnly = safeParams.ransomware_only === true;
+    const limit = safeParams.limit ?? 25;
+
+    const matched = cached.vulnerabilities.filter((entry) => {
+      if (cveNeedle && entry.cve_id.toUpperCase() !== cveNeedle) return false;
+      if (vendorNeedle && !entry.vendor.toLowerCase().includes(vendorNeedle)) return false;
+      if (productNeedle && !entry.product.toLowerCase().includes(productNeedle)) return false;
+      if (ransomwareOnly && entry.known_ransomware_campaign_use !== true) return false;
+      return true;
+    });
+
+    const sliced = matched.slice(0, limit).map((e) => ({ ...e, cwes: [...e.cwes] }));
+    return {
+      catalog_version: cached.catalog_version,
+      date_released: cached.date_released,
+      catalog_count: cached.catalog_count,
+      total_matches: matched.length,
+      returned: sliced.length,
+      truncated: matched.length > limit,
+      vulnerabilities: sliced
+    };
+  };
+
+  registry.register<z.infer<typeof cisaKevParams>, Record<string, unknown>>({
     slug: 'cisa-kev-search',
     name: 'CISA Known Exploited Vulnerabilities Search',
     provider: 'CISA',
@@ -1036,64 +1104,17 @@ export function registerWeatherSecurityDomainWrappers(
         headers: { Accept: 'application/json' }
       };
     },
-    parseResponse(_res, bodyText) {
-      const data = parseJsonObject(bodyText, 'cisa-kev-search');
-      if (!Array.isArray(data.vulnerabilities)) {
-        throw new Error('CISA KEV feed missing vulnerabilities array');
+    datasetCache: {
+      ttlMs: 6 * HOUR_MS,
+      parseDataset(_res, bodyText) {
+        return parseKevDataset(bodyText);
+      },
+      queryDataset(dataset, params) {
+        return queryKevDataset(dataset, params);
       }
-      const entries: CompactKevEntry[] = data.vulnerabilities
-        .filter((v): v is Record<string, unknown> => isPlainObject(v))
-        .map((v) => ({
-          cve_id: typeof v.cveID === 'string' ? v.cveID : '',
-          vendor: typeof v.vendorProject === 'string' ? v.vendorProject : '',
-          product: typeof v.product === 'string' ? v.product : '',
-          vulnerability_name: typeof v.vulnerabilityName === 'string' ? v.vulnerabilityName : '',
-          date_added: typeof v.dateAdded === 'string' ? v.dateAdded : null,
-          short_description: typeof v.shortDescription === 'string' ? v.shortDescription : null,
-          required_action: typeof v.requiredAction === 'string' ? v.requiredAction : null,
-          due_date: typeof v.dueDate === 'string' ? v.dueDate : null,
-          known_ransomware_campaign_use:
-            typeof v.knownRansomwareCampaignUse === 'string' &&
-            v.knownRansomwareCampaignUse.trim().toLowerCase() === 'known',
-          known_ransomware_campaign_use_raw:
-            typeof v.knownRansomwareCampaignUse === 'string' ? v.knownRansomwareCampaignUse : null,
-          cwes: Array.isArray(v.cwes)
-            ? v.cwes.filter((c): c is string => typeof c === 'string')
-            : []
-        }));
-
-      return {
-        catalog_version: typeof data.catalogVersion === 'string' ? data.catalogVersion : null,
-        date_released: typeof data.dateReleased === 'string' ? data.dateReleased : null,
-        catalog_count: typeof data.count === 'number' ? data.count : entries.length,
-        vulnerabilities: entries
-      };
     },
-    postProcess(cached, params) {
-      const cveNeedle = params.cve_id?.toUpperCase();
-      const vendorNeedle = params.vendor?.toLowerCase();
-      const productNeedle = params.product?.toLowerCase();
-      const ransomwareOnly = params.ransomware_only === true;
-      const limit = params.limit ?? 25;
-
-      const matched = cached.vulnerabilities.filter((entry) => {
-        if (cveNeedle && entry.cve_id.toUpperCase() !== cveNeedle) return false;
-        if (vendorNeedle && !entry.vendor.toLowerCase().includes(vendorNeedle)) return false;
-        if (productNeedle && !entry.product.toLowerCase().includes(productNeedle)) return false;
-        if (ransomwareOnly && entry.known_ransomware_campaign_use !== true) return false;
-        return true;
-      });
-
-      const sliced = matched.slice(0, limit);
-      return {
-        catalog_version: cached.catalog_version,
-        date_released: cached.date_released,
-        catalog_count: cached.catalog_count,
-        total_matches: matched.length,
-        returned: sliced.length,
-        truncated: matched.length > limit,
-        vulnerabilities: sliced
-      };
+    parseResponse(_res, bodyText, params) {
+      return queryKevDataset(parseKevDataset(bodyText), params ?? {});
     }
   });
 

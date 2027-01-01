@@ -26,7 +26,10 @@ import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
   isCanonicalRouteSlug,
-  planCanonicalRoute
+  planCanonicalRoute,
+  type CanonicalRouteCatalogEntry,
+  type CanonicalRoutePlan,
+  type CanonicalRouteSlug
 } from './canonical-routes.js';
 
 export interface RestV1RateLimitConfig {
@@ -62,6 +65,64 @@ const DISCOVER_UPSTREAM_TIMEOUT_MS = 5_000;
 const DISCOVER_UPSTREAM_MAX_BYTES = 512 * 1024;
 const ALLOWED_DISCOVER_QUERY_KEYS = new Set(['q', 'capability', 'protocol', 'max_price_usd', 'limit']);
 const ALLOWED_DISCOVER_PROTOCOLS = new Set(['l402', 'x402', 'mpp', 'reseller']);
+const EXCLUDED_DISCOVER_TIERS = new Set(['quarantined', 'template', 'rejected', 'disabled']);
+
+function isTruthyFlag(val: unknown): boolean {
+  return val === true || val === 1;
+}
+
+function isExcludedDiscoverRow(row: Record<string, unknown>): boolean {
+  const tier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
+  if (tier && EXCLUDED_DISCOVER_TIERS.has(tier)) return true;
+  if (isTruthyFlag(row.is_template) || isTruthyFlag(row.is_demo) || isTruthyFlag(row.provider_deleted)) {
+    return true;
+  }
+  if (
+    typeof row.status === 'string' &&
+    row.status.trim().length > 0 &&
+    row.status.trim().toLowerCase() !== 'active'
+  ) {
+    return true;
+  }
+  if (row.health_status === 'down' || row.health_status === 'unhealthy') {
+    return true;
+  }
+  return false;
+}
+
+function tokenizeDiscoverQuery(q: string): string[] {
+  return [...new Set(q.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))];
+}
+
+function scoreLocalDiscoverMatch(
+  qLower: string,
+  qSlug: string,
+  qTokens: string[],
+  item: { slug: string; capabilities: string[]; hay: string }
+): number {
+  if (qTokens.length === 0) return 1;
+  const slugLower = item.slug.toLowerCase();
+  const exactMatch =
+    slugLower === qLower ||
+    (qSlug.length > 0 && slugLower === qSlug) ||
+    item.capabilities.some((c) => {
+      const cl = c.toLowerCase();
+      return cl === qLower || (qSlug.length > 0 && cl === qSlug);
+    });
+  const phraseMatch = item.hay.includes(qLower);
+  const idCapHay = `${slugLower} ${item.capabilities.join(' ').toLowerCase()}`;
+  let matchedTokens = 0;
+  let idCapHits = 0;
+  for (const tok of qTokens) {
+    if (item.hay.includes(tok)) {
+      matchedTokens += 1;
+      if (idCapHay.includes(tok)) idCapHits += 1;
+    }
+  }
+  const threshold = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length / 2);
+  if (!exactMatch && !phraseMatch && matchedTokens < threshold) return 0;
+  return (exactMatch ? 100 : 0) + (phraseMatch ? 50 : 0) + matchedTokens * 10 + idCapHits * 5;
+}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -709,8 +770,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
     const inputVal = typeof body.input === 'string' ? body.input : undefined;
     const paramsVal = isPlainObject(body.params) ? body.params : undefined;
+    const hasExplicitMaxPrice = body.max_price_usd !== undefined;
     let maxPriceUsd = 1.0;
-    if (body.max_price_usd !== undefined) {
+    if (hasExplicitMaxPrice) {
       if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
         res.status(400).json({
           ok: false,
@@ -720,6 +782,55 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
       maxPriceUsd = body.max_price_usd;
+    }
+
+    // Resolve canonical slug dispatch (matching mcp-meta.ts) BEFORE claiming Idempotency-Key
+    const lowerCap = capability.toLowerCase();
+    let canonicalSlug: CanonicalRouteSlug | null = null;
+    if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
+      canonicalSlug = lowerCap;
+    } else if (lowerCap === 'web-search' && paramsVal && typeof paramsVal.query === 'string') {
+      canonicalSlug = 'web-search';
+    } else if (lowerCap === 'web-scrape' && paramsVal && typeof paramsVal.url === 'string') {
+      canonicalSlug = 'web-scrape';
+    }
+
+    let canonicalPlan: CanonicalRoutePlan | null = null;
+    let canonicalBody: Record<string, unknown> | null = null;
+    if (canonicalSlug !== null) {
+      if (inputVal !== undefined) {
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'canonical routes require structured params, not raw input'
+        });
+        return;
+      }
+      const rawCanonicalParams = paramsVal ?? {};
+      const paramMax =
+        typeof rawCanonicalParams.max_price_usd === 'number' && Number.isFinite(rawCanonicalParams.max_price_usd)
+          ? rawCanonicalParams.max_price_usd
+          : undefined;
+      canonicalBody = { ...rawCanonicalParams };
+      if (hasExplicitMaxPrice) {
+        canonicalBody.max_price_usd =
+          paramMax !== undefined ? Math.min(maxPriceUsd, paramMax) : maxPriceUsd;
+      }
+      const planRes = await planCanonicalRoute(canonicalSlug, canonicalBody, {
+        deps: invokeDeps,
+        vendorRegistry,
+        routeNames: effectiveRouteNames,
+        nowMs: ctx.nowMs
+      });
+      if (!planRes.ok) {
+        res.status(planRes.status).json({
+          ok: false,
+          error: planRes.code,
+          detail: sanitizeBackupText(planRes.error, secretEnv)
+        });
+        return;
+      }
+      canonicalPlan = planRes;
     }
 
     const idemParsed = parseOptionalIdempotencyKey(req, res);
@@ -754,11 +865,24 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     try {
-      // Direct wrapper slug lookup on in-process $0-COGS registry, else live discovery
-      const directSpec = vendorRegistry.get(capability);
-      let candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
-
       const execResult = await attributionContext.run(ctx.attribution, async () => {
+        if (canonicalPlan && canonicalBody) {
+          return executeDirectLedgerCall(invokeDeps, {
+            capability: canonicalPlan.capability,
+            params: canonicalBody,
+            maxPriceUsd: canonicalPlan.maxPriceUsd,
+            auth: ctx.auth,
+            candidatesOverride: canonicalPlan.candidatesOverride,
+            resolveCandidateRequest: canonicalPlan.resolveCandidateRequest,
+            reserveFloorMicros: canonicalPlan.reserveFloorMicros,
+            extraRoutes,
+            attribution: ctx.attribution
+          });
+        }
+        // Direct wrapper slug lookup on in-process $0-COGS registry, else live discovery
+        const directSpec = vendorRegistry.get(capability);
+        const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+
         const res1 = await executeDirectLedgerCall(invokeDeps, {
           capability,
           ...(inputVal !== undefined ? { input: inputVal } : {}),
@@ -816,11 +940,16 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
 
-      let parsedData: unknown = execResult.text;
-      try {
-        parsedData = JSON.parse(execResult.text);
-      } catch {
-        // non-JSON text stays string
+      let parsedData: unknown;
+      if (canonicalPlan) {
+        parsedData = canonicalPlan.normalizeResponse(execResult.text, execResult.serviceId);
+      } else {
+        parsedData = execResult.text;
+        try {
+          parsedData = JSON.parse(execResult.text);
+        } catch {
+          // non-JSON text stays string
+        }
       }
 
       const payload: Record<string, unknown> = {
@@ -1097,23 +1226,31 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         : maxPriceFilter;
 
     const qLower = q.toLowerCase();
+    const qSlug = q ? toCapabilitySlug(q) : '';
+    const qTokens = q ? tokenizeDiscoverQuery(q) : [];
 
-    // 1. Filter canonical routes by query + caveats
-    const canonicalRoutes = CANONICAL_ROUTE_CATALOG.filter((cr) => {
-      if (!checkCandidateCaveats(ctx.auth, cr.capabilities, cr.supply_tier).ok) return false;
-      if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) return false;
-      if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) return false;
-      if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) return false;
-      if (qLower) {
-        const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
-        if (!hay.includes(qLower)) return false;
-      }
-      return true;
-    });
+    // 1. Filter & score canonical routes by query + caveats
+    const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
+    for (let idx = 0; idx < CANONICAL_ROUTE_CATALOG.length; idx++) {
+      const cr = CANONICAL_ROUTE_CATALOG[idx];
+      if (!checkCandidateCaveats(ctx.auth, cr.capabilities, cr.supply_tier).ok) continue;
+      if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) continue;
+      if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+      if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
+      const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
+      const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+        slug: cr.slug,
+        capabilities: cr.capabilities,
+        hay
+      });
+      if (score <= 0) continue;
+      scoredCanonicalRoutes.push({ item: cr, score, idx });
+    }
+    scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
 
-    // 2. Local $0-COGS catalog
-    const localCatalog = serializeZeroCogsCatalog(vendorRegistry);
-    const mergedServices: {
+    // 2. Local $0-COGS catalog (scored and kept separate from directory results for non-starving blend)
+    type RestDiscoverService = {
       id: string;
       name: string;
       provider: string | null;
@@ -1124,86 +1261,119 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       resale_tier: string | null;
       price_usd: number | null;
       source: 'zero-cogs' | 'directory';
-    }[] = [];
-    const seenIds = new Set<string>();
+    };
 
-    for (const w of localCatalog.wrappers) {
+    const localCatalog = serializeZeroCogsCatalog(vendorRegistry);
+    const scoredLocalServices: { item: RestDiscoverService; score: number; idx: number }[] = [];
+    const localIds = new Set<string>();
+
+    for (let idx = 0; idx < localCatalog.wrappers.length; idx++) {
+      const w = localCatalog.wrappers[idx];
       const caps = [w.capability];
       if (!checkCandidateCaveats(ctx.auth, caps, 'tier1_curated').ok) continue;
       if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
       if (protocolFilter && protocolFilter !== 'reseller') continue;
       if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
-      if (qLower) {
-        const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
-        if (!hay.includes(qLower)) continue;
-      }
-      seenIds.add(w.slug);
-      mergedServices.push({
-        id: w.slug,
-        name: w.name,
-        provider: w.provider,
-        description: w.description,
-        protocol: 'reseller',
+      const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
+      const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+        slug: w.slug,
         capabilities: caps,
-        supply_tier: 'tier1_curated',
-        resale_tier: w.resale_tier,
-        price_usd: w.price_usd,
-        source: 'zero-cogs'
+        hay
+      });
+      if (score <= 0) continue;
+      localIds.add(w.slug);
+      scoredLocalServices.push({
+        item: {
+          id: w.slug,
+          name: w.name,
+          provider: w.provider,
+          description: w.description,
+          protocol: 'reseller',
+          capabilities: caps,
+          supply_tier: 'tier1_curated',
+          resale_tier: w.resale_tier,
+          price_usd: w.price_usd,
+          source: 'zero-cogs'
+        },
+        score,
+        idx
       });
     }
+    scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const localServices = scoredLocalServices.map((s) => s.item);
 
-    // 3. Bounded upstream index discovery with graceful fallback
+    // 3. Bounded upstream index discovery with headroom, hygiene filtering, and semantic preservation
+    const upstreamServices: RestDiscoverService[] = [];
     let degraded = false;
-    try {
-      const { v2Base } = resolveApiBases(config.indexApiBase);
-      const u = new URL(`${v2Base}/discover`);
-      if (q) u.searchParams.set('q', q);
-      if (capabilityFilter) u.searchParams.set('capability', capabilityFilter);
-      u.searchParams.set('limit', String(limit));
-      const upstreamRes = await fetchBoundedUpstreamDiscover(invokeDeps.fetchImpl, u.toString());
-      if (!upstreamRes.ok) {
-        degraded = true;
-      } else {
-        for (const row of upstreamRes.candidates) {
-          const id = typeof row.id === 'string' ? row.id : '';
-          if (!id || seenIds.has(id)) continue;
-          const caps = Array.isArray(row.capabilities)
-            ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
-            : [];
-          const supplyTier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
-          if (!checkCandidateCaveats(ctx.auth, caps, supplyTier).ok) continue;
-          if (capabilityFilter && !caps.includes(capabilityFilter)) continue;
-          const proto = typeof row.protocol === 'string' ? row.protocol : 'unknown';
-          const rails = Array.isArray(row.rails)
-            ? row.rails.filter((r): r is string => typeof r === 'string').map((r) => r.toLowerCase())
-            : [proto.toLowerCase()];
-          if (protocolFilter && !rails.includes(protocolFilter) && proto.toLowerCase() !== protocolFilter) continue;
-          const priceUsd = typeof row.price_usd === 'number' && Number.isFinite(row.price_usd) ? row.price_usd : null;
-          if (effectiveMaxPrice !== null && priceUsd !== null && priceUsd > effectiveMaxPrice) continue;
-          if (qLower) {
-            const hay = `${id} ${String(row.name ?? '')} ${String(row.description ?? '')} ${caps.join(' ')}`.toLowerCase();
-            if (!hay.includes(qLower)) continue;
+    if (protocolFilter !== 'reseller') {
+      try {
+        const { v2Base } = resolveApiBases(config.indexApiBase);
+        const u = new URL(`${v2Base}/discover`);
+        if (q) u.searchParams.set('q', q);
+        if (capabilityFilter) u.searchParams.set('capability', capabilityFilter);
+        if (protocolFilter) u.searchParams.set('protocol', protocolFilter);
+        if (effectiveMaxPrice !== null) u.searchParams.set('max_price_usd', String(effectiveMaxPrice));
+        const upstreamLimit = Math.min(100, Math.max(limit * 3, 50));
+        u.searchParams.set('limit', String(upstreamLimit));
+        const upstreamRes = await fetchBoundedUpstreamDiscover(invokeDeps.fetchImpl, u.toString());
+        if (!upstreamRes.ok) {
+          degraded = true;
+        } else {
+          const seenUpstreamIds = new Set<string>();
+          for (const row of upstreamRes.candidates) {
+            const id = typeof row.id === 'string' ? row.id : '';
+            if (!id || localIds.has(id) || seenUpstreamIds.has(id)) continue;
+            if (isExcludedDiscoverRow(row)) continue;
+            const caps = Array.isArray(row.capabilities)
+              ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
+              : [];
+            const supplyTier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
+            if (!checkCandidateCaveats(ctx.auth, caps, supplyTier).ok) continue;
+            if (capabilityFilter && !caps.includes(capabilityFilter)) continue;
+            const proto = typeof row.protocol === 'string' ? row.protocol : 'unknown';
+            const rails = Array.isArray(row.rails)
+              ? row.rails.filter((r): r is string => typeof r === 'string').map((r) => r.toLowerCase())
+              : [proto.toLowerCase()];
+            if (protocolFilter && !rails.includes(protocolFilter) && proto.toLowerCase() !== protocolFilter) continue;
+            const priceUsd = typeof row.price_usd === 'number' && Number.isFinite(row.price_usd) ? row.price_usd : null;
+            if (effectiveMaxPrice !== null && priceUsd !== null && priceUsd > effectiveMaxPrice) continue;
+            seenUpstreamIds.add(id);
+            upstreamServices.push({
+              id,
+              name: typeof row.name === 'string' ? row.name : id,
+              provider: typeof row.provider === 'string' ? row.provider : null,
+              description: typeof row.description === 'string' ? row.description : '',
+              protocol: proto,
+              capabilities: caps,
+              supply_tier: supplyTier,
+              resale_tier: typeof row.resale_tier === 'string' ? row.resale_tier : null,
+              price_usd: priceUsd,
+              source: 'directory'
+            });
           }
-          seenIds.add(id);
-          mergedServices.push({
-            id,
-            name: typeof row.name === 'string' ? row.name : id,
-            provider: typeof row.provider === 'string' ? row.provider : null,
-            description: typeof row.description === 'string' ? row.description : '',
-            protocol: proto,
-            capabilities: caps,
-            supply_tier: supplyTier,
-            resale_tier: typeof row.resale_tier === 'string' ? row.resale_tier : null,
-            price_usd: priceUsd,
-            source: 'directory'
-          });
         }
+      } catch {
+        degraded = true;
       }
-    } catch {
-      degraded = true;
     }
 
-    const sliced = mergedServices.slice(0, limit);
+    const total = localServices.length + upstreamServices.length;
+    let sliced: RestDiscoverService[];
+    if (localServices.length === 0) {
+      sliced = upstreamServices.slice(0, limit);
+    } else if (upstreamServices.length === 0) {
+      sliced = localServices.slice(0, limit);
+    } else if (total <= limit) {
+      sliced = [...upstreamServices, ...localServices];
+    } else {
+      const targetLocal = Math.min(
+        localServices.length,
+        limit >= 3 ? Math.max(1, Math.floor(limit / 3)) : Math.floor(limit / 2)
+      );
+      const dirTake = Math.min(upstreamServices.length, limit - targetLocal);
+      const localTake = Math.min(localServices.length, limit - dirTake);
+      sliced = [...upstreamServices.slice(0, dirTake), ...localServices.slice(0, localTake)];
+    }
 
     recordAppAttribution(db, {
       accountId: ctx.accountId,
@@ -1220,7 +1390,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       ok: true,
       canonical_routes: canonicalRoutes,
       services: sliced,
-      total: mergedServices.length,
+      total,
       degraded
     });
   });

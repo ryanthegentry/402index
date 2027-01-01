@@ -1296,6 +1296,59 @@ describe('3. Lua Static Checks & Localhost TCP RESP2 Client', () => {
       const ends = (stripped.match(/\bend\b/g) ?? []).length;
       assert.equal(opens, ends, `${name} has unbalanced Lua blocks (opens=${opens}, ends=${ends})`);
     }
+
+    // Track 2C: Bounded reaping (LIMIT 0 256) and chunked HMGET (<= 256 unpack) + read-only read scripts
+    for (const writeReap of ['RESERVE_LUA', 'EXTEND_LUA']) {
+      const src = LUA_SCRIPTS[writeReap];
+      assert.match(src, /ZRANGEBYSCORE['"],\s*zKey,\s*'-inf',\s*tostring\(maxScore\),\s*'LIMIT',\s*0,\s*256/, `${writeReap} reapLe must bound ZRANGEBYSCORE with LIMIT 0 256`);
+      assert.match(src, /redis\.call\('ZREM',\s*zKey,\s*unpack\(expired\)\)/, `${writeReap} reapLe must batch ZREM`);
+      assert.match(src, /redis\.call\('HDEL',\s*hKey,\s*unpack\(expired\)\)/, `${writeReap} reapLe must batch HDEL`);
+    }
+    for (const sumScript of ['PREFLIGHT_LUA', 'RESERVE_LUA', 'EXTEND_LUA', 'REFUND_ABUSE_LUA', 'SCOPE_STATS_LUA']) {
+      const src = LUA_SCRIPTS[sumScript];
+      assert.match(src, /redis\.call\('HMGET',\s*hKey,\s*unpack\(ids,\s*i,\s*j\)\)/, `${sumScript} must batch HMGET with bounded chunk unpack`);
+      assert.match(src, /j\s*=\s*i\s*\+\s*255/, `${sumScript} chunk size must be bounded to <= 256`);
+    }
+    for (const readScript of ['PREFLIGHT_LUA', 'REFUND_ABUSE_LUA', 'SCOPE_STATS_LUA']) {
+      const src = LUA_SCRIPTS[readScript];
+      assert.equal(
+        /redis\.call\s*\(\s*['"](?:HSET|HDEL|ZADD|ZREM|SADD|SET|DEL|PEXPIRE|EXPIRE)['"]/i.test(src),
+        false,
+        `${readScript} must remain strictly read-only`
+      );
+    }
+  });
+
+  test('RedisSpendCapStore enforces exact $2,000 FinCEN cap and expiry rollover across > 300 entries', async (t) => {
+    const mod = await import('../dist/spend-caps.js');
+    const client = createInMemoryRedisClient(mod.LUA_SCRIPTS);
+    const store = new mod.RedisSpendCapStore(client);
+    t.after(() => store.close());
+
+    const T0 = 1_760_000_000_000;
+    // Commit 320 entries of $6.25 each = $2,000.00 exact (320 * 6.25 = 2000)
+    for (let i = 0; i < 320; i += 1) {
+      const runId = `bulk-${i}`;
+      await store.reserve({ principal: 'bulk-p', vkId: 'vk_bulk', runId, amountUsd: 6.25, nowMs: T0 + i });
+      await store.commit({ runId, actualUsd: 6.25, nowMs: T0 + i + 1 });
+    }
+
+    // $0.01 more must be rejected by exact $2,000 FinCEN cap
+    await assert.rejects(
+      () => store.reserve({ principal: 'bulk-p', vkId: 'vk_bulk', runId: 'bulk-over', amountUsd: 0.01, nowMs: T0 + 1000 }),
+      (err) => err instanceof GuardError && err.code === 'DAILY_CAP_EXCEEDED'
+    );
+
+    const summaryBefore = await store.getSpendSummary({ principal: 'bulk-p', nowMs: T0 + 1000 });
+    assert.equal(summaryBefore.principal_summary.committed_24h_usd, 2000);
+    assert.equal(summaryBefore.principal_summary.remaining_hard_daily_usd, 0);
+
+    // After 24h window rolls past all 320 entries, full $2,000 capacity is available again
+    const after24h = T0 + 86_400_000 + 5000;
+    await store.reserve({ principal: 'bulk-p', vkId: 'vk_bulk', runId: 'bulk-after', amountUsd: 6.25, nowMs: after24h });
+    await store.commit({ runId: 'bulk-after', actualUsd: 6.25, nowMs: after24h + 1 });
+    const summaryAfter = await store.getSpendSummary({ principal: 'bulk-p', nowMs: after24h + 2 });
+    assert.equal(summaryAfter.principal_summary.committed_24h_usd, 6.25);
   });
 
   function startFakeRespServer(t, handler) {

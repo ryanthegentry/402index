@@ -469,18 +469,14 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(vatBody.data.provider_slug, 'eu-vies-vat-check');
     assert.equal(vatBody.data.valid, true);
 
-    // E. compliance-check auto failover: ofac-sdn-screen 502 -> cisa-kev-search, honestly reporting check_type='kev'
+    // E. compliance-check auto mode isolates domains (NO cross-domain failover from OFAC 502 to CISA KEV)
     const autoCompRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ entity_name_or_vat: 'Acme', check_type: 'auto' })
     });
-    assert.equal(autoCompRes.status, 200);
-    const autoCompBody = await autoCompRes.json();
+    assert.equal(autoCompRes.status, 502);
     assert.equal(ofacCalls, 1);
-    assert.equal(autoCompBody.data.check_type, 'kev');
-    assert.equal(autoCompBody.data.provider_slug, 'cisa-kev-search');
-    assert.equal(autoCompBody.data.matched, true);
 
     // F. crypto-market price failover: hyperliquid-mids 502 -> hyperliquid-perp-meta
     const cmRes = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
@@ -732,13 +728,15 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
   });
 
   test('enforces macaroon allowed_capabilities and allowed_tiers caveats on primary AND fallback hops', async (t) => {
+    let gleifFallbackCalls = 0;
     const mockFetch = async (url) => {
       const u = String(url);
-      if (u.includes('sanctionslistservice.ofac.treas.gov')) {
-        return new Response('OFAC 502', { status: 502 });
+      if (u.includes('efts.sec.gov/LATEST/search-index')) {
+        return new Response('SEC EFTS 502', { status: 502 });
       }
-      if (u.includes('cisa.gov')) {
-        return new Response(JSON.stringify({ vulnerabilities: [] }), {
+      if (u.includes('api.gleif.org/api/v1/lei-records')) {
+        gleifFallbackCalls += 1;
+        return new Response(JSON.stringify({ data: [] }), {
           status: 200,
           headers: { 'content-type': 'application/json' }
         });
@@ -748,19 +746,21 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
 
     const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
 
-    // Key 1: allowedCapabilities=['compliance-sanctions'] only -> OFAC fails 502, MUST NOT fall back to cisa-kev-search (ai-security)!
+    // Key 1: allowedCapabilities=['financial-filings'] only -> sec-edgar-fulltext-search fails 502,
+    // MUST NOT fall back to gleif-lei-search (compliance-kyb)!
     const scopedCap = seedAccountAndKey(router, {
       accountId: 'acct_' + '30'.repeat(16),
       email: 'cap@example.com',
-      keyOpts: { allowedCapabilities: ['compliance-sanctions'] }
+      keyOpts: { allowedCapabilities: ['financial-filings'] }
     });
-    const res1 = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+    const res1 = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${scopedCap.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ entity_name_or_vat: 'Acme', check_type: 'auto' })
+      body: JSON.stringify({ ticker_or_lei: 'AAPL' })
     });
-    // Must fail (502) rather than silently calling ai-security fallback!
+    // Must fail (502) rather than silently calling compliance-kyb fallback!
     assert.equal(res1.status, 502);
+    assert.equal(gleifFallbackCalls, 0);
 
     // Key 2: allowedCapabilities=['web-search'] calling company-filings -> 403 CAPABILITY_DENIED
     const wrongCap = seedAccountAndKey(router, {

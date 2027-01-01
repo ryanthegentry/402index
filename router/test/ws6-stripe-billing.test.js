@@ -1463,24 +1463,50 @@ describe('WS6-4.6 Metered overages through /mcp invoke & idempotent retry flush'
     assert.equal(ovgAfterFlush.status, 'reported');
     assert.equal(ovgAfterFlush.attempts, 2);
 
-    // 3. Delivered call with $0 paid_micros (100% overage = 105_000 micros) across consent round-trip!
+    // 3. Delivered call with $0 paid_micros (100% overage = 105_000 micros) across 2-RT consent round-trip
+    // (exercising executeLegacyInvoke directly since MCP Path 3 now executes acct_* <vk>.<macaroon> cold calls 1-RT)
     r.routerDb.prepare('DELETE FROM mandates WHERE principal = ?').run(acctId);
-    const coldCall = await callInvokeMcp(r.baseUrl, key.token, {
-      capability: 'web-search',
-      max_price_usd: 0.5,
-      params: { q: 'test-zero-bal' }
+    const { authContext, resolveToken } = await import('../dist/auth.js');
+    const { executeLegacyInvoke } = await import('../dist/tools/invoke.js');
+    const { createGuards } = await import('../dist/guards.js');
+    const { createLedger } = await import('../dist/ledger.js');
+    const { createCredentials } = await import('../dist/credentials.js');
+    const { buildRoutes } = await import('../dist/routes/index.js');
+    const resolvedAuth = resolveToken(r.routerDb, `Bearer ${key.token}`, {
+      nowMs: BASE_NOW_MS,
+      encryptionKeyHex: TEST_STATE_KEY
     });
-    assert.ok(coldCall.result.requestState, JSON.stringify(coldCall));
-    const retryCall = await callInvokeMcp(
-      r.baseUrl,
-      key.token,
-      { capability: 'web-search', max_price_usd: 0.5, params: { q: 'test-zero-bal' } },
-      {
-        requestState: coldCall.result.requestState,
-        inputResponses: { consent: { action: 'accept', content: { approve: true } } }
-      }
+    const legacyDeps = {
+      config: r.config,
+      routerDb: r.routerDb,
+      spendCapStore: r.spendCapStore,
+      billingLedger: r.billingLedger,
+      stripePlans: r.stripePlans,
+      guards: createGuards(r.routerDb, { maxSatsPerJob: r.config.maxSatsPerJob, maxTotalSats: r.config.maxTotalSats }),
+      ledger: createLedger(r.routerDb, { receiptStore: r.receiptStore }),
+      credentials: createCredentials(r.routerDb),
+      billing: { authorize: async () => { throw new Error('unused'); }, capture: async () => ({ status: 'ok' }), void: async () => ({ status: 'ok' }) },
+      registry: makeX402Registry(),
+      routes: buildRoutes(['direct-x402'], { fetchImpl, resolveDns: async () => [{ address: '93.184.216.34', family: 4 }], nowMs: () => BASE_NOW_MS }),
+      fetchImpl,
+      btcUsd: async () => 100_000,
+      nowMs: () => BASE_NOW_MS,
+      resolveDns: async () => [{ address: '93.184.216.34', family: 4 }]
+    };
+    const zeroBalArgs = { capability: 'web-search', max_price_usd: 0.5, params: { q: 'test-zero-bal' } };
+    const coldCall = await authContext.run(resolvedAuth, () =>
+      executeLegacyInvoke(legacyDeps, zeroBalArgs, { mcpReq: {} })
     );
-    assert.ok(!retryCall.result.isError, JSON.stringify(retryCall));
+    assert.ok(coldCall.requestState, JSON.stringify(coldCall));
+    const retryCall = await authContext.run(resolvedAuth, () =>
+      executeLegacyInvoke(legacyDeps, zeroBalArgs, {
+        mcpReq: {
+          requestState: () => coldCall.requestState,
+          inputResponses: { consent: { action: 'accept', content: { approve: true } } }
+        }
+      })
+    );
+    assert.ok(!retryCall.isError, JSON.stringify(retryCall));
     assert.equal(r.billingLedger.getBalance(acctId, { nowMs: BASE_NOW_MS }).paidMicros, 0);
     assertLedgerReconciled(r.routerDb, acctId);
 

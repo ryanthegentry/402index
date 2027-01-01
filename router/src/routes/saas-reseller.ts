@@ -304,7 +304,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           validatedParams = isPlainObject(parsedParams.data)
             ? (parsedParams.data as Record<string, unknown>)
             : undefined;
-        } else if (spec.postProcess) {
+        } else if (spec.postProcess || spec.datasetCache) {
           const parsedParams = spec.paramsSchema.safeParse({});
           if (!parsedParams.success) {
             throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
@@ -314,8 +314,6 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           validatedParams = isPlainObject(parsedParams.data)
             ? (parsedParams.data as Record<string, unknown>)
             : undefined;
-        } else if (spec.datasetCache) {
-          throw new VendorError('VALIDATION_ERROR', `Wrapper "${spec.slug}" requires validated parameters`);
         }
 
         const validatedUrl = await validateUpstreamUrl(job.redeem_url, allowedBaseUrls(spec), {

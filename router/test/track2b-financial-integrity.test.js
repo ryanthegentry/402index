@@ -708,9 +708,41 @@ describe('Track 2B.2: Failover headroom, spendCapStore shrink, overage headroom,
       return res.json();
     };
 
+    // Exercise 2-RT handleColdCall -> pending_jobs -> handleRetry directly via executeLegacyInvoke
+    // (MCP Path 3 now executes acct_* <vk>.<macaroon> cold calls single-round-trip per Track 2C)
+    const { authContext, resolveToken } = await import('../dist/auth.js');
+    const { createGuards } = await import('../dist/guards.js');
+    const { createLedger } = await import('../dist/ledger.js');
+    const { createCredentials } = await import('../dist/credentials.js');
+    const { buildRoutes } = await import('../dist/routes/index.js');
+    const { buildRegistry } = await import('../dist/settlement/index.js');
+    const resolvedAuth = resolveToken(router.routerDb, `Bearer ${user.token}`, {
+      nowMs: BASE_NOW_MS,
+      encryptionKeyHex: STATE_KEY
+    });
+    const legacyDeps = {
+      config: router.cfg,
+      routerDb: router.routerDb,
+      spendCapStore: router.spendCapStore,
+      billingLedger: router.billingLedger,
+      stripePlans: router.stripePlans,
+      guards: createGuards(router.routerDb, { maxSatsPerJob: router.cfg.maxSatsPerJob, maxTotalSats: router.cfg.maxTotalSats }),
+      ledger: createLedger(router.routerDb, { receiptStore: router.receiptStore }),
+      credentials: createCredentials(router.routerDb),
+      billing: { authorize: async () => { throw new Error('unused'); }, capture: async () => ({ status: 'ok' }), void: async () => ({ status: 'ok' }) },
+      registry: buildRegistry({ ...router.cfg, signerProvider: signer }),
+      routes: buildRoutes(['direct-x402'], { fetchImpl, resolveDns: PUBLIC_DNS, nowMs: () => BASE_NOW_MS }),
+      fetchImpl,
+      btcUsd: async () => 100_000,
+      nowMs: () => BASE_NOW_MS,
+      resolveDns: PUBLIC_DNS
+    };
+
     const args = { capability: 'web-search', params: { q: 'retry' }, max_price_usd: 0.25 };
-    const cold = await callInvokeBearer(args);
-    assert.ok(cold.result?.requestState, JSON.stringify(cold));
+    const cold = await authContext.run(resolvedAuth, () =>
+      invokeModule.executeLegacyInvoke(legacyDeps, args, { mcpReq: {} })
+    );
+    assert.ok(cold?.requestState, JSON.stringify(cold));
 
     // Simulate headroom reserved > primary charged_usd (0.0105) in billing_reservations & pending_jobs
     const pendingJob = router.routerDb.prepare('SELECT nonce FROM pending_jobs LIMIT 1').get();
@@ -724,12 +756,16 @@ describe('Track 2B.2: Failover headroom, spendCapStore shrink, overage headroom,
       .prepare('UPDATE pending_jobs SET reserved_micros = 50000 WHERE nonce = ?')
       .run(pendingJob.nonce);
 
-    const retry = await callInvokeBearer(args, {
-      requestState: cold.result.requestState,
-      inputResponses: { consent: { action: 'accept', content: { approve: true } } }
-    });
-    assert.ok(!retry.result?.isError, JSON.stringify(retry));
-    assert.equal(retry.result.structuredContent.charged_usd, 0.0105, 'primary win must charge primary price (0.0105), not reserved ceiling');
+    const retry = await authContext.run(resolvedAuth, () =>
+      invokeModule.executeLegacyInvoke(legacyDeps, args, {
+        mcpReq: {
+          requestState: () => cold.requestState,
+          inputResponses: { consent: { action: 'accept', content: { approve: true } } }
+        }
+      })
+    );
+    assert.ok(!retry?.isError, JSON.stringify(retry));
+    assert.equal(retry.structuredContent.charged_usd, 0.0105, 'primary win must charge primary price (0.0105), not reserved ceiling');
     // Balance refunded the difference (50_000 - 10_500 = 39_500) so final balance = 500_000 - 10_500
     assert.equal(router.billingLedger.getBalance(user.accountId, { nowMs: BASE_NOW_MS }).paidMicros, 500_000 - 10_500);
   });
