@@ -6,6 +6,7 @@ import { generateEmbedding } from '../services/embeddings.js'
 import { notifyVecWorkerDeleteBatch } from '../services/vec-worker.js'
 import { writeInBatches, yieldToEventLoop } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure, isEnvDisabled } from './watchdog.js'
+import { MAX_PRICE_USD } from '../services/detect-protocol.js'
 
 const MPPSCAN_API = 'https://mppscan.com/api/trpc/servers.list'
 const MAX_PAGES = 50
@@ -62,8 +63,8 @@ function getOriginKey(origin) {
 export function parsePriceUsd(raw) {
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw < 0) return null
-    if (Number.isSafeInteger(raw) && raw >= 100) return raw / 1e6
-    return raw
+    const normalized = Number.isSafeInteger(raw) && raw >= 100 ? raw / 1e6 : raw
+    return normalized <= MAX_PRICE_USD ? normalized : null
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
@@ -71,8 +72,8 @@ export function parsePriceUsd(raw) {
     const hasDecimalOrExp = trimmed.includes('.') || trimmed.includes('e') || trimmed.includes('E')
     const parsed = Number(trimmed)
     if (!Number.isFinite(parsed) || parsed < 0) return null
-    if (!hasDecimalOrExp && Number.isSafeInteger(parsed) && parsed >= 100) return parsed / 1e6
-    return parsed
+    const normalized = !hasDecimalOrExp && Number.isSafeInteger(parsed) && parsed >= 100 ? parsed / 1e6 : parsed
+    return normalized <= MAX_PRICE_USD ? normalized : null
   }
   return null
 }

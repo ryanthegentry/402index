@@ -10,6 +10,7 @@ import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
 import { instrumentDatabase, runJob } from './util/diag.js'
 import { normalizeUrl } from './services/url-normalize.js'
+import { MAX_PRICE_USD } from './services/detect-protocol.js'
 import {
   notifyVecWorkerUpsert,
   notifyVecWorkerDelete,
@@ -1772,7 +1773,7 @@ export function logDiskDiagnostics(database = db) {
 
 const SERVICES_ANALYZE_LAST_AT_KEY = 'services_analyze_last_at'
 const SERVICES_ANALYZE_INTERVAL_MS = 24 * 60 * 60 * 1000
-export const MPP_PRICE_CLEANUP_VERSION = '1'
+export const MPP_PRICE_CLEANUP_VERSION = '2'
 const MPP_PRICE_CLEANUP_KEY = 'mpp_price_cleanup_version'
 const MPP_PRICE_CLEANUP_REQUIRED_COLS = [
   'id',
@@ -1784,7 +1785,8 @@ const MPP_PRICE_CLEANUP_REQUIRED_COLS = [
   'supply_tier',
   'updated_at',
 ]
-const MPP_PRICE_CLEANUP_CANDIDATES_SQL = `
+const MPP_PRICE_CLEANUP_V1_MAX_RAW = MAX_PRICE_USD * 1e6
+const MPP_PRICE_CLEANUP_V1_CANDIDATES_SQL = `
   SELECT id FROM services
   WHERE protocol = 'MPP'
     AND (
@@ -1796,9 +1798,15 @@ const MPP_PRICE_CLEANUP_CANDIDATES_SQL = `
       payment_asset IN ('USDC', 'USDT', 'USDC.e', 'OUSD', 'pathUSD')
       OR (payment_asset IS NULL AND payment_network = 'Tempo')
     )
+    AND typeof(price_usd) IN ('integer', 'real')
     AND price_usd >= 100
+    AND price_usd <= ${MPP_PRICE_CLEANUP_V1_MAX_RAW}
     AND price_usd = CAST(price_usd AS INTEGER)
+    AND lower(COALESCE(payment_network, '')) NOT IN ('nano', 'kaspa', 'lightning')
+    AND lower(COALESCE(payment_network, '')) NOT LIKE 'nano:%'
+    AND lower(COALESCE(payment_network, '')) NOT LIKE 'kaspa:%'
 `
+const V2_NANO_USD_ASSETS = new Set(['usdc', 'usdt', 'usdc.e', 'ousd', 'pathusd', 'usd'])
 
 export function mppPriceCleanupNeeded(database = db) {
   if (!database?.open) return false
@@ -1819,17 +1827,22 @@ export function mppPriceCleanupNeeded(database = db) {
     }
 
     const marker = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(MPP_PRICE_CLEANUP_KEY)
-    return marker?.value !== MPP_PRICE_CLEANUP_VERSION
+    return (Number(marker?.value) || 0) < Number(MPP_PRICE_CLEANUP_VERSION)
   } catch {
     return false
   }
 }
 
 /**
- * One-time versioned post-listen cleanup normalizing unscaled micro-USDC MPP rows
- * (self-registered / mppscan) via idx_services_protocol in bounded PK chunks.
+ * One-time versioned post-listen cleanup:
+ * - Phase v1 (prevVersion < 1 only): normalizes unscaled micro-USDC MPP rows
+ *   (self-registered / mppscan) via idx_services_protocol in bounded PK chunks,
+ *   then checkpoints marker '1' before Phase v2 so v1 never re-runs.
+ * - Phase v2 (prevVersion < 2): repairs Nano rail and astronomical/negative
+ *   price_usd rows across MPP and self-registered rows via rowid-paginated
+ *   idx_services_protocol and idx_services_source scans in bounded <= 500 chunks.
  * Advances updated_at so incremental graph.sync picks up repaired rows.
- * Never throws; honors shouldAbort() and database.open without writing marker on abort.
+ * Never throws; honors shouldAbort() and database.open without advancing marker on abort.
  */
 export async function runMppPriceCleanup(
   database = db,
@@ -1849,40 +1862,137 @@ export async function runMppPriceCleanup(
 
   let updated = 0
   try {
-    const ids = database.prepare(MPP_PRICE_CLEANUP_CANDIDATES_SQL).pluck().all()
-    if (ids.length > 0) {
-      const updateStmt = database.prepare(`
+    const marker = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(MPP_PRICE_CLEANUP_KEY)
+    const prevVersion = Number(marker?.value) || 0
+
+    const writeMarkerStmt = database.prepare(`
+      INSERT INTO sync_state (key, value, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `)
+
+    // Phase v1: ONLY when prevVersion < 1 (skipped on '1' -> '2' upgrades to prevent double-division)
+    if (prevVersion < 1) {
+      const ids = database.prepare(MPP_PRICE_CLEANUP_V1_CANDIDATES_SQL).pluck().all()
+      if (ids.length > 0) {
+        const updateV1Stmt = database.prepare(`
+          UPDATE services
+          SET price_usd = price_usd / 1000000.0,
+              updated_at = datetime('now')
+          WHERE id = ?
+            AND typeof(price_usd) IN ('integer', 'real')
+            AND price_usd >= 100
+            AND price_usd <= ${MPP_PRICE_CLEANUP_V1_MAX_RAW}
+            AND price_usd = CAST(price_usd AS INTEGER)
+        `)
+        const applyV1Chunk = database.transaction((chunk) => {
+          let count = 0
+          for (const id of chunk) {
+            count += updateV1Stmt.run(id).changes
+          }
+          return count
+        })
+
+        for (let i = 0; i < ids.length; i += chunkSize) {
+          if (stopped()) return { updated, skipped: false, aborted: true }
+          updated += applyV1Chunk(ids.slice(i, i + chunkSize))
+          if (i + chunkSize < ids.length) {
+            await pause()
+          }
+        }
+      }
+
+      if (stopped()) return { updated, skipped: false, aborted: true }
+
+      writeMarkerStmt.run(MPP_PRICE_CLEANUP_KEY, '1')
+      await pause()
+      if (stopped()) return { updated, skipped: false, aborted: true }
+    }
+
+    // Phase v2: rowid-paginated scans via idx_services_protocol and idx_services_source
+    if (prevVersion < 2) {
+      const scanV2MppStmt = database.prepare(`
+        SELECT rowid, id, price_usd, payment_asset, payment_network, supply_tier
+        FROM services
+        WHERE protocol = 'MPP' AND rowid > ?
+        ORDER BY rowid
+        LIMIT ?
+      `)
+      const scanV2SelfRegStmt = database.prepare(`
+        SELECT rowid, id, protocol, price_usd, payment_asset, payment_network, supply_tier
+        FROM services
+        WHERE source = 'self-registered' AND rowid > ?
+        ORDER BY rowid
+        LIMIT ?
+      `)
+      const updateV2NanoStmt = database.prepare(`
         UPDATE services
-        SET price_usd = price_usd / 1000000.0,
+        SET price_usd = NULL,
+            payment_asset = CASE
+              WHEN lower(COALESCE(payment_asset, '')) IN ('usdc', 'usdt', 'usdc.e', 'ousd', 'pathusd', 'usd') THEN 'XNO'
+              ELSE payment_asset
+            END,
             updated_at = datetime('now')
         WHERE id = ?
-          AND price_usd >= 100
-          AND price_usd = CAST(price_usd AS INTEGER)
       `)
-      const applyChunk = database.transaction((chunk) => {
+      const updateV2BoundsStmt = database.prepare(`
+        UPDATE services
+        SET price_usd = NULL,
+            updated_at = datetime('now')
+        WHERE id = ?
+          AND typeof(price_usd) IN ('integer', 'real')
+          AND (price_usd > ? OR price_usd < 0)
+      `)
+
+      const applyV2Chunk = database.transaction((rows, skipMpp) => {
         let count = 0
-        for (const id of chunk) {
-          count += updateStmt.run(id).changes
+        for (const row of rows) {
+          if (skipMpp && row.protocol === 'MPP') continue
+          if (row.supply_tier === 'tier1_curated') continue
+
+          const netLower = typeof row.payment_network === 'string'
+            ? row.payment_network.trim().toLowerCase()
+            : ''
+          const assetLower = typeof row.payment_asset === 'string'
+            ? row.payment_asset.trim().toLowerCase()
+            : ''
+
+          // Mutually exclusive branch 1: Nano rail
+          if (netLower === 'nano' || netLower.startsWith('nano:')) {
+            if (row.price_usd !== null || V2_NANO_USD_ASSETS.has(assetLower)) {
+              count += updateV2NanoStmt.run(row.id).changes
+            }
+            continue
+          }
+
+          // Mutually exclusive branch 2: Astronomical or negative numeric price_usd
+          if (
+            typeof row.price_usd === 'number' &&
+            (!Number.isFinite(row.price_usd) || row.price_usd > MAX_PRICE_USD || row.price_usd < 0)
+          ) {
+            count += updateV2BoundsStmt.run(row.id, MAX_PRICE_USD).changes
+          }
         }
         return count
       })
 
-      for (let i = 0; i < ids.length; i += chunkSize) {
-        if (stopped()) return { updated, skipped: false, aborted: true }
-        updated += applyChunk(ids.slice(i, i + chunkSize))
-        if (i + chunkSize < ids.length) {
+      for (const [scanStmt, skipMpp] of [[scanV2MppStmt, false], [scanV2SelfRegStmt, true]]) {
+        let lastRowid = 0
+        while (true) {
+          if (stopped()) return { updated, skipped: false, aborted: true }
+          const rows = scanStmt.all(lastRowid, chunkSize)
+          if (rows.length === 0) break
+          updated += applyV2Chunk(rows, skipMpp)
+          lastRowid = rows[rows.length - 1].rowid
+          if (rows.length < chunkSize) break
           await pause()
         }
       }
+
+      if (stopped()) return { updated, skipped: false, aborted: true }
+
+      writeMarkerStmt.run(MPP_PRICE_CLEANUP_KEY, MPP_PRICE_CLEANUP_VERSION)
     }
-
-    if (stopped()) return { updated, skipped: false, aborted: true }
-
-    database.prepare(`
-      INSERT INTO sync_state (key, value, updated_at)
-      VALUES (?, ?, datetime('now'))
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
-    `).run(MPP_PRICE_CLEANUP_KEY, MPP_PRICE_CLEANUP_VERSION)
 
     if (updated > 0) {
       console.log(`[db] MPP micro-USDC price cleanup v${MPP_PRICE_CLEANUP_VERSION} normalized ${updated} row(s)`)

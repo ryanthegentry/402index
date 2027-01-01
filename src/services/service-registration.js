@@ -1,4 +1,5 @@
 import db from '../db.js'
+import { MAX_PRICE_USD } from './detect-protocol.js'
 
 const stmts = {}
 function stmt(key, sql) {
@@ -13,7 +14,11 @@ export const registerUpsert = () => stmt('registerUpsert', `
     name = excluded.name,
     description = COALESCE(excluded.description, services.description),
     price_sats = COALESCE(excluded.price_sats, services.price_sats),
-    price_usd = COALESCE(excluded.price_usd, services.price_usd),
+    price_usd = CASE
+      WHEN excluded.price_usd IS NOT NULL THEN excluded.price_usd
+      WHEN typeof(services.price_usd) IN ('integer', 'real') AND (services.price_usd > ${MAX_PRICE_USD} OR services.price_usd < 0) THEN NULL
+      ELSE services.price_usd
+    END,
     payment_asset = COALESCE(excluded.payment_asset, services.payment_asset),
     payment_network = COALESCE(excluded.payment_network, services.payment_network),
     category = COALESCE(excluded.category, services.category),

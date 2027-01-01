@@ -4,6 +4,7 @@ import db, { suppressBazaarUrl, deleteVecEmbedding } from '../db.js'
 import { notifyVecWorkerDeleteBatch } from './vec-worker.js'
 import { generateEmbedding } from './embeddings.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
+import { MAX_PRICE_USD } from './detect-protocol.js'
 
 const TOKEN_BYTES = 32
 const CLAIM_EXPIRY_HOURS = 72
@@ -550,6 +551,9 @@ export function editService(serviceId, { domain, verification_token, ...updates 
     }
     if (fieldsToUpdate.price_usd < 0) {
       return { error: 'price_usd must be non-negative', status: 400 }
+    }
+    if (fieldsToUpdate.price_usd > MAX_PRICE_USD) {
+      return { error: `price_usd must not exceed ${MAX_PRICE_USD}`, status: 400 }
     }
   }
   if (fieldsToUpdate.price_sats !== undefined) {
