@@ -1,7 +1,6 @@
 import type { Route, RouteQuote, UpstreamRequest } from './index.js';
 import { buildRedeemQuoteHeaders, mergeQuoteHeaders, mergeRedeemHeaders } from './index.js';
-import type { Candidate } from '../quote.js';
-import { fetchQuote } from '../quote.js';
+import { fetchQuote, isWaveASettleableCandidate, type Candidate } from '../quote.js';
 import type { ResolveDnsFn } from '../vendors/safe-fetch.js';
 import { fetchWithSafeRedirects } from './safe-direct-fetch.js';
 
@@ -15,7 +14,10 @@ export function createL402SpaceRoute(routeOpts?: { resolveDns?: ResolveDnsFn }):
     name: 'l402space',
     supports: (candidate: Candidate) => {
       const tier = candidate.resaleTier?.toLowerCase();
-      return tier !== 'zero_cogs_public' && tier !== 'commercial_wholesale';
+      if (tier === 'zero_cogs_public' || tier === 'commercial_wholesale') {
+        return false;
+      }
+      return isWaveASettleableCandidate(candidate);
     },
 
     async quote(_candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {

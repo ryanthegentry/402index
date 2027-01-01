@@ -1756,17 +1756,19 @@ export function createRouterApp(
   });
 
   // Narrow pre-mcpApp bridge for authenticated 402index -> router private mesh hops on
-  // /v1/*, /mcp*, /health, and /zero-cogs/catalog. Always strips x-402-internal-proxy-secret
-  // and stores verification on res.locals.verifiedInternalProxy independently of allowedHosts.
-  // ONLY rewrites Host to allowedHosts[0] when all checks pass.
+  // /v1/*, /mcp*, /health, and /zero-cogs/catalog, plus Railway's private/loopback
+  // GET/HEAD /health readiness probe (Host: healthcheck.railway.app). Always strips
+  // x-402-internal-proxy-secret and stores verification on res.locals.verifiedInternalProxy
+  // independently of allowedHosts. ONLY rewrites Host to allowedHosts[0] when checks pass.
   app.use((req: Request, res: Response, next: NextFunction): void => {
     const rawProxySecret = req.headers['x-402-internal-proxy-secret'];
     delete req.headers['x-402-internal-proxy-secret'];
 
     const expectedInternal = config.internalSecret.trim();
+    const isPrivateClient = isPrivateOrLoopbackIp(req.socket?.remoteAddress);
     const verifiedInternalProxy =
       expectedInternal.length > 0 &&
-      isPrivateOrLoopbackIp(req.socket?.remoteAddress) &&
+      isPrivateClient &&
       typeof rawProxySecret === 'string' &&
       rawProxySecret.trim().length > 0 &&
       constantTimeSecretEqual(rawProxySecret.trim(), expectedInternal);
@@ -1780,7 +1782,17 @@ export function createRouterApp(
       req.path === '/health' ||
       req.path === '/zero-cogs/catalog';
 
-    if (verifiedInternalProxy && config.allowedHosts.length > 0 && isMeshHostRewriteSurface) {
+    const isRailwayHealthcheckProbe =
+      isPrivateClient &&
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      req.path === '/health' &&
+      typeof req.headers.host === 'string' &&
+      /^healthcheck\.railway\.app(?::\d+)?$/i.test(req.headers.host.trim());
+
+    if (
+      config.allowedHosts.length > 0 &&
+      ((verifiedInternalProxy && isMeshHostRewriteSurface) || isRailwayHealthcheckProbe)
+    ) {
       req.headers.host = config.allowedHosts[0];
     }
     next();

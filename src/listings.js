@@ -45,13 +45,48 @@ const UPSERT_LISTING_SQL = `
   RETURNING id
 `
 
-function getUpsertStmt(database) {
+function getCachedStmts(database) {
   let cached = stmtCache.get(database)
   if (!cached) {
-    cached = { upsert: database.prepare(UPSERT_LISTING_SQL) }
+    cached = {}
     stmtCache.set(database, cached)
   }
+  return cached
+}
+
+function getUpsertStmt(database) {
+  const cached = getCachedStmts(database)
+  if (!cached.upsert) {
+    cached.upsert = database.prepare(UPSERT_LISTING_SQL)
+  }
   return cached.upsert
+}
+
+function getRetireExampleTestStmt(database) {
+  const cached = getCachedStmts(database)
+  if (!cached.retireExampleTest) {
+    const cols = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+    const hasRetiredMeta = cols.has('retired_batch') && cols.has('retired_at')
+    const sql = hasRetiredMeta
+      ? `UPDATE services
+         SET status = 'retired',
+             retired_batch = 'example-test-cleanup',
+             retired_at = datetime('now'),
+             updated_at = datetime('now')
+         WHERE url = 'https://httpstat.us/402'
+           AND protocol = 'x402'
+           AND (source = 'exclusive' OR source_id = 'example-test.yaml')
+           AND (status IS NULL OR status != 'retired')`
+      : `UPDATE services
+         SET status = 'retired',
+             updated_at = datetime('now')
+         WHERE url = 'https://httpstat.us/402'
+           AND protocol = 'x402'
+           AND (source = 'exclusive' OR source_id = 'example-test.yaml')
+           AND (status IS NULL OR status != 'retired')`
+    cached.retireExampleTest = database.prepare(sql)
+  }
+  return cached.retireExampleTest
 }
 
 /**
@@ -63,7 +98,13 @@ function getUpsertStmt(database) {
 export function loadListings(database = db, { listingsDir = LISTINGS_DIR, embedFn = generateEmbedding } = {}) {
   let files
   try {
-    files = readdirSync(listingsDir).filter(f => (f.endsWith('.yaml') || f.endsWith('.yml')) && f !== 'featured.yaml')
+    files = readdirSync(listingsDir).filter(
+      f =>
+        (f.endsWith('.yaml') || f.endsWith('.yml')) &&
+        f !== 'featured.yaml' &&
+        f !== 'example-test.yaml' &&
+        f !== 'example-test.yml'
+    )
   } catch {
     return 0
   }
@@ -125,6 +166,8 @@ export function loadListings(database = db, { listingsDir = LISTINGS_DIR, embedF
     })
     txn()
   }
+
+  getRetireExampleTestStmt(database).run()
 
   for (const id of newIds) {
     setImmediate(() => {

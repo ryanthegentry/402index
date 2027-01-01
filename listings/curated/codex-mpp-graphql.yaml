@@ -28,10 +28,10 @@ input_schema:
 fallback_for:
   - target: zerion-portfolio
     capability: onchain-data
-    priority: 30
+    priority: 35
   - target: alchemy-mpp-nft
     capability: onchain-data
     priority: 10
   - target: coingecko-simple-price
     capability: finance-pricing
-    priority: 40
+    priority: 45

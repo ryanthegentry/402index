@@ -13,7 +13,7 @@ payment_network: Lightning
 category: sms-phone
 capabilities:
   - sms-phone
-probe_body: "{}"
+probe_body: "{\"country\":\"US\",\"service\":\"telegram\"}"
 input_schema:
   type: object
   properties:

@@ -14,7 +14,7 @@ payment_network: Lightning
 category: token-security
 capabilities:
   - token-security
-probe_body: "{}"
+probe_body: "{\"used\":\"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\",\"expected\":\"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\"}"
 input_schema:
   type: object
   properties:

@@ -28,4 +28,4 @@ fallback_for:
     priority: 20
   - target: parallel
     capability: web-search
-    priority: 10
+    priority: 20

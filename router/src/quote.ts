@@ -52,6 +52,9 @@ export interface Candidate {
   belowCatalogFloor: boolean;
   protocol?: string;
   rails?: string[];
+  paymentNetwork?: string | null;
+  paymentAsset?: string | null;
+  mppIntent?: string | null;
   authorityScore?: number;
   deliveryRate?: number | null;
   deliveryVerified?: boolean;
@@ -95,6 +98,9 @@ interface V2CandidateRow {
   http_method?: string | null;
   price_usd?: number | null;
   price_sats?: number | null;
+  payment_network?: string | null;
+  payment_asset?: string | null;
+  mpp_intent?: string | null;
   latency_p50_ms?: number | null;
   lnget_compatible?: boolean | number | null;
   authority_score?: number | null;
@@ -319,6 +325,97 @@ function isExemptFromL402Floor(
   return false;
 }
 
+export interface WaveASettleabilityInput {
+  resaleTier?: string | null;
+  protocol?: string | null;
+  rails?: readonly string[] | null;
+  paymentNetwork?: string | null;
+  paymentAsset?: string | null;
+  mppIntent?: string | null;
+}
+
+const WAVE_A_MPP_TEMPO_NETWORKS = new Set(['tempo', 'eip155:4217']);
+const WAVE_A_MPP_TEMPO_ASSETS = new Set([
+  'usdc',
+  'usdc.e',
+  '0x20c000000000000000000000b9537d11c60e8b50'
+]);
+const WAVE_A_X402_BASE_NETWORKS = new Set(['base', 'eip155:8453']);
+const WAVE_A_X402_BASE_ASSETS = new Set([
+  'usdc',
+  'usd coin',
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+]);
+
+function normalizeOptionalString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeLowerOptionalString(raw: unknown): string | null {
+  const s = normalizeOptionalString(raw);
+  return s ? s.toLowerCase() : null;
+}
+
+/**
+ * Pure Wave-A settleability filter.
+ * Keeps reseller tiers, unannotated candidates (no protocol/rails or null network/asset/intent),
+ * and candidates with at least one rail settleable under Wave A:
+ *   - l402: always settleable
+ *   - mpp: intent null/charge, network null/tempo/eip155:4217, asset null/usdc/usdc.e/Tempo USDC.e address
+ *   - x402: network null/base/eip155:8453, asset null/usdc/'usd coin'/Base USDC address
+ */
+export function isWaveASettleableCandidate(candidate: WaveASettleabilityInput): boolean {
+  const tier = normalizeLowerOptionalString(candidate.resaleTier);
+  if (tier === 'zero_cogs_public' || tier === 'commercial_wholesale') {
+    return true;
+  }
+
+  const rails: string[] = [];
+  if (Array.isArray(candidate.rails) && candidate.rails.length > 0) {
+    for (const r of candidate.rails) {
+      const lower = normalizeLowerOptionalString(r);
+      if (!lower) continue;
+      if (lower === 'both') {
+        rails.push('l402', 'x402');
+      } else {
+        rails.push(lower);
+      }
+    }
+  }
+  if (rails.length === 0) {
+    const proto = normalizeLowerOptionalString(candidate.protocol);
+    if (proto === 'both') {
+      rails.push('l402', 'x402');
+    } else if (proto) {
+      rails.push(proto);
+    }
+  }
+
+  if (rails.length === 0) return true;
+
+  const network = normalizeLowerOptionalString(candidate.paymentNetwork);
+  const asset = normalizeLowerOptionalString(candidate.paymentAsset);
+  const mppIntent = normalizeLowerOptionalString(candidate.mppIntent);
+
+  for (const rail of rails) {
+    if (rail === 'l402') return true;
+    if (rail === 'mpp') {
+      const intentOk = mppIntent === null || mppIntent === 'charge';
+      const networkOk = network === null || WAVE_A_MPP_TEMPO_NETWORKS.has(network);
+      const assetOk = asset === null || WAVE_A_MPP_TEMPO_ASSETS.has(asset);
+      if (intentOk && networkOk && assetOk) return true;
+    } else if (rail === 'x402') {
+      const networkOk = network === null || WAVE_A_X402_BASE_NETWORKS.has(network);
+      const assetOk = asset === null || WAVE_A_X402_BASE_ASSETS.has(asset);
+      if (networkOk && assetOk) return true;
+    }
+  }
+
+  return false;
+}
+
 function buildV2Candidate(
   row: V2CandidateRow,
   degradedBy: Map<string, Set<string>>,
@@ -338,6 +435,22 @@ function buildV2Candidate(
   if (wantedProtocols && wantedProtocols.size > 0) {
     const allowViaReseller = isResellerTier && hasResellerRoute;
     if (!allowViaReseller && !rails.some((r) => wantedProtocols.has(r.toLowerCase()))) return null;
+  }
+
+  const paymentNetwork = normalizeOptionalString(row.payment_network);
+  const paymentAsset = normalizeOptionalString(row.payment_asset);
+  const mppIntent = normalizeOptionalString(row.mpp_intent);
+  if (
+    !isWaveASettleableCandidate({
+      resaleTier,
+      protocol: typeof row.protocol === 'string' ? row.protocol : null,
+      rails,
+      paymentNetwork,
+      paymentAsset,
+      mppIntent
+    })
+  ) {
+    return null;
   }
 
   const wrapperSlug =
@@ -412,6 +525,9 @@ function buildV2Candidate(
     belowCatalogFloor,
     protocol: typeof row.protocol === 'string' ? row.protocol : undefined,
     rails,
+    ...(paymentNetwork !== null ? { paymentNetwork } : {}),
+    ...(paymentAsset !== null ? { paymentAsset } : {}),
+    ...(mppIntent !== null ? { mppIntent } : {}),
     authorityScore,
     deliveryRate,
     deliveryVerified,
