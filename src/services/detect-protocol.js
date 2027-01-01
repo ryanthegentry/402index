@@ -4,7 +4,10 @@
  */
 
 import { parseWwwAuthenticate, isValidMacaroon, isValidInvoice, validateL402Challenge } from './l402-utils.js'
-import { parsePaymentRequired, parsePaymentRequiredBody, validatePaymentRequirements, isLightningEntry } from './x402-utils.js'
+import { parsePaymentRequired, parsePaymentRequiredBody, validatePaymentRequirements, isLightningEntry, isKnownUSDC } from './x402-utils.js'
+
+export const MAX_PRICE_USD = 10_000
+export const MAX_MPP_DECIMALS = 30
 
 const MPP_REQUIRED_FIELDS = ['id', 'realm', 'method', 'intent', 'request']
 
@@ -19,6 +22,7 @@ const MPP_KNOWN_CURRENCIES = {
   pathusd: { asset: 'pathUSD', decimals: 6, usdPegged: true },
   ousd: { asset: 'OUSD', decimals: 6, usdPegged: true },
   kas: { asset: 'KAS', decimals: 8, usdPegged: false },
+  xno: { asset: 'XNO', decimals: 30, usdPegged: false },
 }
 
 const MPP_NETWORK_MAP = {
@@ -26,6 +30,7 @@ const MPP_NETWORK_MAP = {
   stripe: 'Stripe',
   lightning: 'Lightning',
   kaspa: 'Kaspa',
+  nano: 'Nano',
 }
 
 const MPP_METHOD_DEFAULTS = {
@@ -33,6 +38,7 @@ const MPP_METHOD_DEFAULTS = {
   stripe: { asset: null, decimals: 2, usdPegged: true },
   lightning: { asset: 'BTC', decimals: 0, usdPegged: false },
   kaspa: { asset: 'KAS', decimals: 8, usdPegged: false },
+  nano: { asset: 'XNO', decimals: 30, usdPegged: false },
 }
 
 /**
@@ -137,20 +143,32 @@ function resolveMppCurrencyInfo(currency, methodLower) {
     const trimmed = currency.trim()
     const lower = trimmed.toLowerCase()
     if (MPP_KNOWN_CURRENCIES[lower]) return MPP_KNOWN_CURRENCIES[lower]
-    if (lower.startsWith('0x')) return { asset: 'USDC', decimals: 6, usdPegged: true }
+    if (isKnownUSDC(lower).known) return { asset: 'USDC', decimals: 6, usdPegged: true }
+    if (lower.startsWith('0x')) return { asset: null, decimals: null, usdPegged: false }
     const asset = /^[A-Za-z]+$/.test(trimmed) ? trimmed.toUpperCase() : trimmed
     return { asset, decimals: null, usdPegged: false }
   }
   const methodDefaults = methodLower ? MPP_METHOD_DEFAULTS[methodLower] : null
   if (methodDefaults) return methodDefaults
-  return { asset: null, decimals: 6, usdPegged: true }
+  return { asset: null, decimals: null, usdPegged: false }
+}
+
+function formatBigIntDecimal(rawDigits, decimals) {
+  const value = BigInt(rawDigits)
+  if (decimals === 0) return value.toString()
+  const scale = 10n ** BigInt(decimals)
+  const intPart = value / scale
+  const fracPart = value % scale
+  if (fracPart === 0n) return intPart.toString()
+  const fracStr = fracPart.toString().padStart(decimals, '0').replace(/0+$/, '')
+  return `${intPart}.${fracStr}`
 }
 
 /**
  * Extract normalized payment metadata and display amount from a parsed MPP challenge.
- * Never fabricates price_usd for non-USD native assets (e.g. KAS).
+ * Never fabricates price_usd for non-USD native assets (e.g. KAS, XNO) or unknown rails.
  * @param {object} details - Parsed MPP challenge details ({ method, intent, request })
- * @returns {{ price_usd: number|null, payment_asset: string|null, payment_network: string|null, nativeAmount: number|null, formattedAmount: string|null, methodDetailsNetwork: string|null }}
+ * @returns {{ price_usd: number|null, payment_asset: string|null, payment_network: string|null, nativeAmount: number|null, formattedAmount: string|null, methodDetailsNetwork: string|null, decimals: number|null, usdPegged: boolean, rawAmount: number|null }}
  */
 export function extractMppPaymentDetails(details) {
   const empty = {
@@ -161,6 +179,8 @@ export function extractMppPaymentDetails(details) {
     formattedAmount: null,
     methodDetailsNetwork: null,
     decimals: null,
+    usdPegged: false,
+    rawAmount: null,
   }
   if (!details?.request) return empty
 
@@ -177,23 +197,25 @@ export function extractMppPaymentDetails(details) {
   const paymentAsset = currInfo.asset
 
   const explicitDecimals = reqData.methodDetails?.decimals ?? reqData.decimals
-  const decimals = Number.isInteger(explicitDecimals) && explicitDecimals >= 0
+  const decimals = Number.isInteger(explicitDecimals) && explicitDecimals >= 0 && explicitDecimals <= MAX_MPP_DECIMALS
     ? explicitDecimals
     : currInfo.decimals
 
   let priceUsd = null
   let nativeAmount = null
   let formattedAmount = null
+  let rawAmount = null
 
   if (reqData.amount != null && !reqData.dynamic) {
     const rawStr = String(reqData.amount).trim()
     const rawNum = Number(rawStr)
-    if (rawStr !== '' && Number.isFinite(rawNum)) {
+    if (rawStr !== '' && Number.isFinite(rawNum) && rawNum >= 0) {
+      rawAmount = rawNum
       const isDecimal = rawStr.includes('.')
       if (currInfo.usdPegged) {
         const dec = decimals ?? 6
         const usdVal = isDecimal ? rawNum : rawNum / Math.pow(10, dec)
-        if (Number.isFinite(usdVal)) {
+        if (Number.isFinite(usdVal) && usdVal >= 0 && usdVal <= MAX_PRICE_USD) {
           priceUsd = usdVal
           formattedAmount = `$${usdVal.toFixed(4)}`
         }
@@ -201,9 +223,14 @@ export function extractMppPaymentDetails(details) {
         const nativeVal = isDecimal ? rawNum : rawNum / Math.pow(10, decimals)
         if (Number.isFinite(nativeVal)) {
           nativeAmount = nativeVal
-          const numStr = isDecimal
-            ? rawStr
-            : nativeVal.toFixed(decimals).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1')
+          let numStr
+          if (isDecimal) {
+            numStr = rawStr
+          } else if (/^\d+$/.test(rawStr)) {
+            numStr = formatBigIntDecimal(rawStr, decimals)
+          } else {
+            numStr = nativeVal.toFixed(decimals).replace(/(\.\d*?[1-9])0+$|\.0+$/, '$1')
+          }
           formattedAmount = paymentAsset ? `${numStr} ${paymentAsset}` : numStr
         }
       }
@@ -218,6 +245,8 @@ export function extractMppPaymentDetails(details) {
     formattedAmount,
     methodDetailsNetwork,
     decimals: currInfo.usdPegged ? (decimals ?? 6) : decimals,
+    usdPegged: Boolean(currInfo.usdPegged),
+    rawAmount,
   }
 }
 

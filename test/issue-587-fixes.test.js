@@ -595,7 +595,7 @@ describe('Versioned bounded MPP micro-USDC cleanup in src/db.js (#587)', () => {
       ins.run({ id: 'skip-sub100', protocol: 'MPP', source: 'mppscan', price_usd: 99, payment_asset: 'USDC', payment_network: 'Tempo', supply_tier: null })
       ins.run({ id: 'skip-null-price', protocol: 'MPP', source: 'mppscan', price_usd: null, payment_asset: 'USDC', payment_network: 'Tempo', supply_tier: null })
 
-      assert.equal(MPP_PRICE_CLEANUP_VERSION, '1')
+      assert.equal(MPP_PRICE_CLEANUP_VERSION, '2')
       assert.equal(mppPriceCleanupNeeded(mem), true)
 
       // Verify EXPLAIN QUERY PLAN uses idx_services_protocol (never full SCAN services)
@@ -625,7 +625,7 @@ describe('Versioned bounded MPP micro-USDC cleanup in src/db.js (#587)', () => {
         chunkRows: 2,
         pause: async () => { pauses++ },
       })
-      assert.equal(r1.updated, 7)
+      assert.equal(r1.updated, 8)
       assert.equal(r1.skipped, false)
       assert.equal(r1.aborted, false)
       assert.ok(pauses >= 3, `expected >= 3 chunk pauses for 7 rows at chunkRows=2, got ${pauses}`)
@@ -639,13 +639,15 @@ describe('Versioned bounded MPP micro-USDC cleanup in src/db.js (#587)', () => {
       assert.equal(getRow('fix-usdt').price_usd, 0.0001)
       assert.equal(getRow('fix-usdce').price_usd, 0.0005)
       assert.equal(getRow('fix-large-idempotent').price_usd, 100)
+      // v2 cleanup nulls astronomical (> MAX_PRICE_USD) non-USD price_usd and advances updated_at
+      assert.equal(getRow('skip-kas').price_usd, null)
+      assert.notEqual(getRow('skip-kas').updated_at, '2026-01-01 00:00:00')
 
       // Untouched rows kept original price_usd and original updated_at
       for (const [id, expectedPrice] of [
         ['skip-tier1', 10000],
         ['skip-usd', 100],
         ['skip-btc', 1000],
-        ['skip-kas', 60000000],
         ['skip-null-non-tempo', 1000],
         ['skip-source-mpp', 10000],
         ['skip-source-substring', 10000],
