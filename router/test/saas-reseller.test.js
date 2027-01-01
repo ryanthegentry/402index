@@ -36,6 +36,8 @@ import { createLedger } from '../dist/ledger.js';
 import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
 import { loadConfig } from '../dist/config.js';
 import { createRouterApp } from '../dist/index.js';
+import { createDefaultZeroCogsRegistry } from '../dist/vendors/zero-cogs/index.js';
+import { registerPaidGreenWrappers } from '../dist/vendors/paid-green/index.js';
 import { fakeBilling, callInvoke } from './helpers/invoke-harness.js';
 
 const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -1119,5 +1121,232 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
     const stored = creds.get(credId);
     assert.equal(stored.attempts, 1);
     assert.equal(stored.redeemed, 0);
+  });
+});
+
+// =========================================================================
+// 6. Quote-Time Secret Leak Guard & basic_pair Login Email Collision (#640)
+// =========================================================================
+
+describe('6. Quote-time secret leak guard & basic_pair login collision (#640)', () => {
+  const DATAFORSEO_KEY = 'hello@402index.io:secretpass123456';
+  const DATAFORSEO_B64 = Buffer.from(DATAFORSEO_KEY, 'utf8').toString('base64');
+
+  const SIXTEEN_EMAIL_WRAPPERS = [
+    ['sec-edgar-submissions', { cik: '320193' }],
+    ['sec-edgar-company-facts', { cik: '320193' }],
+    ['sec-edgar-fulltext-search', { q: 'revenue' }],
+    ['sec-form4', { cik: '320193', accession_number: '0000320193-24-000123', document: 'form4.xml' }],
+    ['sec-13f', { cik: '1067983', accession_number: '0000950123-24-000123', document: 'infotable.xml' }],
+    ['sec-form-d', { cik: '320193', accession_number: '0000320193-24-000123', document: 'primary_doc.xml' }],
+    ['pkg-crates', { crate_name: 'serde' }],
+    ['noaa-weather', { mode: 'points', latitude: 30.2672, longitude: -97.7431 }],
+    ['wikidata-entity', { entity_id: 'Q42' }],
+    ['wikipedia-summary', { title: 'Bitcoin' }],
+    ['pubmed-search', { query: 'bitcoin' }],
+    ['pubmed-summary', { pmids: ['31452104'] }],
+    ['openalex-works-search', { query: 'cryptography' }],
+    ['openalex-work-by-doi', { doi: '10.1038/nature12373' }],
+    ['crossref-doi-lookup', { doi: '10.1038/nature12373' }],
+    ['unpaywall-doi', { doi: '10.1038/nature12373' }]
+  ];
+
+  function makeCandidateForSpec(spec) {
+    return {
+      id: spec.slug,
+      name: spec.name,
+      url: spec.upstreamBaseUrl,
+      priceSats: 0,
+      latencyMs: 50,
+      httpMethod: spec.httpMethod,
+      score: 1,
+      fallback: false,
+      degradedRoutes: [],
+      belowCatalogFloor: false,
+      resaleTier: spec.resaleTier,
+      wrapperSlug: spec.slug
+    };
+  }
+
+  test('all 16 hello@402index.io $0-COGS wrappers pass quote() under VENDOR_KEY_DATAFORSEO (zero-cogs-only and with paid-green registered)', async () => {
+    const vendorKeys = { VENDOR_KEY_DATAFORSEO: DATAFORSEO_KEY };
+
+    for (const withPaidGreen of [false, true]) {
+      const registry = createDefaultZeroCogsRegistry();
+      if (withPaidGreen) {
+        registerPaidGreenWrappers(registry, { vendorKeys });
+        assert.ok(registry.get('dataforseo-serp'), 'expected dataforseo-serp to be registered');
+      }
+      const route = createSaasResellerRoute({
+        registry,
+        vendorKeys,
+        resolveDns: PUBLIC_DNS
+      });
+
+      assert.equal(SIXTEEN_EMAIL_WRAPPERS.length, 16);
+      for (const [slug, params] of SIXTEEN_EMAIL_WRAPPERS) {
+        const spec = registry.get(slug);
+        assert.ok(spec, `expected wrapper "${slug}" to be registered`);
+        const quote = await route.quote(
+          makeCandidateForSpec(spec),
+          { url: spec.upstreamBaseUrl, method: spec.httpMethod, rawInput: JSON.stringify(params) },
+          { fetchImpl: async () => { throw new Error('must not fetch during quote'); } }
+        );
+        assert.equal(quote.route, 'saas-reseller', `quote failed for ${slug} (withPaidGreen=${withPaidGreen})`);
+        assert.equal(quote.paymentRequest.credential, slug);
+      }
+    }
+  });
+
+  test('still rejects quote leaks of pair[1], full login:password, and base64 (raw and URL-encoded) in URL or headers', async () => {
+    const vendorKeys = { VENDOR_KEY_DATAFORSEO: DATAFORSEO_KEY };
+    const secrets = [
+      ['pair[1] raw', 'secretpass123456'],
+      ['pair[1] encoded', encodeURIComponent('secretpass123456')],
+      ['full pair raw', DATAFORSEO_KEY],
+      ['full pair encoded', encodeURIComponent(DATAFORSEO_KEY)],
+      ['base64 raw', DATAFORSEO_B64],
+      ['base64 encoded', encodeURIComponent(DATAFORSEO_B64)]
+    ];
+
+    for (const [label, leakedValue] of secrets) {
+      for (const location of ['url', 'header']) {
+        const registry = createVendorRegistry();
+        const slug = 'leak-test-wrapper';
+        registry.register(
+          makeWrapperSpec({
+            slug,
+            paramsSchema: z.object({}),
+            inputSchema: { type: 'object', properties: {} },
+            buildRequest: () =>
+              location === 'url'
+                ? { url: `https://data.sec.gov/api/test?leak=${leakedValue}`, headers: { Accept: 'application/json' } }
+                : { url: 'https://data.sec.gov/api/test', headers: { Accept: 'application/json', 'X-Leak': leakedValue } }
+          })
+        );
+        const route = createSaasResellerRoute({ registry, vendorKeys, resolveDns: PUBLIC_DNS });
+        const spec = registry.get(slug);
+        await assert.rejects(
+          () =>
+            route.quote(
+              makeCandidateForSpec(spec),
+              { url: spec.upstreamBaseUrl, method: 'GET', rawInput: '{}' },
+              { fetchImpl: async () => { throw new Error('must not fetch'); } }
+            ),
+          (err) =>
+            err instanceof VendorError &&
+            err.code === 'VALIDATION_ERROR' &&
+            /must not embed credentials/i.test(err.message),
+          `Expected quote() to reject ${label} leaked in ${location}`
+        );
+      }
+    }
+  });
+
+  test('rejects pair[0] leaks for split_headers and goplus_token specs registered AFTER createSaasResellerRoute()', async () => {
+    const vendorKeys = {
+      VENDOR_KEY_TEST_SPLIT: 'app-id-secret:app-key-secret',
+      VENDOR_KEY_TEST_GOPLUS: 'gp-id-secret:gp-key-secret'
+    };
+    const registry = createVendorRegistry();
+    // Register one benign wrapper first and warm up the route cache BEFORE registering split_headers/goplus_token
+    registry.register(
+      makeWrapperSpec({
+        slug: 'benign-zero-cogs',
+        paramsSchema: z.object({}),
+        inputSchema: { type: 'object', properties: {} },
+        buildRequest: () => ({ url: 'https://data.sec.gov/api/benign', headers: { Accept: 'application/json' } })
+      })
+    );
+
+    const route = createSaasResellerRoute({ registry, vendorKeys, resolveDns: PUBLIC_DNS });
+    const benignSpec = registry.get('benign-zero-cogs');
+    const warmQuote = await route.quote(
+      makeCandidateForSpec(benignSpec),
+      { url: benignSpec.upstreamBaseUrl, method: 'GET', rawInput: '{}' },
+      { fetchImpl: async () => { throw new Error('must not fetch'); } }
+    );
+    assert.equal(warmQuote.paymentRequest.credential, 'benign-zero-cogs');
+
+    // Now register split_headers and goplus_token specs AFTER createSaasResellerRoute()
+    const postSpecs = [
+      {
+        slug: 'late-split-headers-url',
+        wholesaleAuth: {
+          mode: 'split_headers',
+          envVar: 'VENDOR_KEY_TEST_SPLIT',
+          headerNames: ['X-App-Id', 'X-App-Key']
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/split?id=app-id-secret',
+          headers: { Accept: 'application/json' }
+        })
+      },
+      {
+        slug: 'late-split-headers-hdr',
+        wholesaleAuth: {
+          mode: 'split_headers',
+          envVar: 'VENDOR_KEY_TEST_SPLIT',
+          headerNames: ['X-App-Id', 'X-App-Key']
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/split',
+          headers: { Accept: 'application/json', 'X-Debug': 'app-id-secret' }
+        })
+      },
+      {
+        slug: 'late-goplus-url',
+        wholesaleAuth: {
+          mode: 'goplus_token',
+          envVar: 'VENDOR_KEY_TEST_GOPLUS',
+          tokenUrl: 'https://api.gopluslabs.io/api/v1/token'
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/goplus?k=gp-id-secret',
+          headers: { Accept: 'application/json' }
+        })
+      },
+      {
+        slug: 'late-goplus-hdr',
+        wholesaleAuth: {
+          mode: 'goplus_token',
+          envVar: 'VENDOR_KEY_TEST_GOPLUS',
+          tokenUrl: 'https://api.gopluslabs.io/api/v1/token'
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/goplus',
+          headers: { Accept: 'application/json', 'X-Debug': 'gp-id-secret' }
+        })
+      }
+    ];
+
+    for (const def of postSpecs) {
+      registry.register(
+        makeWrapperSpec({
+          slug: def.slug,
+          resaleTier: 'commercial_wholesale',
+          cogsUsd: 0.005,
+          priceUsd: 0.02,
+          wholesaleAuth: def.wholesaleAuth,
+          paramsSchema: z.object({}),
+          inputSchema: { type: 'object', properties: {} },
+          buildRequest: def.buildRequest
+        })
+      );
+      const spec = registry.get(def.slug);
+      await assert.rejects(
+        () =>
+          route.quote(
+            makeCandidateForSpec(spec),
+            { url: spec.upstreamBaseUrl, method: 'GET', rawInput: '{}' },
+            { fetchImpl: async () => { throw new Error('must not fetch'); } }
+          ),
+        (err) =>
+          err instanceof VendorError &&
+          err.code === 'VALIDATION_ERROR' &&
+          /must not embed credentials/i.test(err.message),
+        `Expected quote() to reject pair[0] leak for post-registered ${def.slug}`
+      );
+    }
   });
 });

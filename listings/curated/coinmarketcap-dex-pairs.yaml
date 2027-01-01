@@ -1,7 +1,7 @@
 slug: coinmarketcap-dex-pairs
 name: CoinMarketCap DEX Pair Quotes
 description: Live decentralized exchange pool pair quotes, liquidity, and swap volume by network and contract address via CoinMarketCap x402.
-url: https://pro-api.coinmarketcap.com/x402/v4.1/dex/pairs/quotes/latest
+url: https://pro-api.coinmarketcap.com/x402/v4/dex/pairs/quotes/latest
 protocol: x402
 http_method: GET
 provider: CoinMarketCap

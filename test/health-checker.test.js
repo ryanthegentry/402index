@@ -10,6 +10,7 @@ import dns from 'dns'
 import db from '../src/db.js'
 import {
   checkService,
+  buildProtocolFields,
   persistHealthResult,
   resolveProbeBody,
   runHealthChecks,
@@ -940,5 +941,247 @@ describe('Issue #558 health checker hardening: waitForHost, DNS timeout, timeout
       pragmaMock.mock.restore()
       warnMock.mock.restore()
     }
+  })
+})
+
+describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry guards (#642)', () => {
+  function freshCycle() {
+    return { hostLastProbe: new Map(), checkedThisCycle: new Set() }
+  }
+
+  function makeV2PaymentHeader() {
+    const payload = {
+      x402Version: 2,
+      accepts: [{
+        scheme: 'exact',
+        network: 'eip155:8453',
+        amount: '10000',
+        asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+        payTo: '0x1234567890abcdef1234567890abcdef12345678',
+      }],
+    }
+    return Buffer.from(JSON.stringify(payload)).toString('base64')
+  }
+
+  function makeV1PaymentBody() {
+    return JSON.stringify({
+      x402Version: 1,
+      accepts: [{
+        scheme: 'exact',
+        network: 'eip155:8453',
+        maxAmountRequired: '10000',
+        asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+        payTo: '0x1234567890abcdef1234567890abcdef12345678',
+      }],
+    })
+  }
+
+  it('degrades x402 HTTP 402 with empty accepts: [] while keeping valid x402 v1 and v2 Base USDC challenges healthy', async () => {
+    // 1. Invalid challenge: {"x402Version":2,"accepts":[],"error":"Path not configured for x402 payment"}
+    const invalidSvc = insertTestService({ protocol: 'x402' })
+    const emptyAcceptsBody = JSON.stringify({
+      x402Version: 2,
+      accepts: [],
+      error: 'Path not configured for x402 payment',
+    })
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') return mockResponse(405, {})
+      return mockResponse(402, { 'content-type': 'application/json' }, emptyAcceptsBody)
+    }
+
+    const invalidRes = await checkService({
+      ...invalidSvc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+    }, { cycleState: freshCycle() })
+
+    assert.equal(invalidRes.healthStatus, 'degraded')
+    const invalidRow = getService(invalidSvc.id)
+    assert.equal(invalidRow.health_status, 'degraded')
+    assert.equal(invalidRow.x402_payment_valid, 0)
+    assert.equal(invalidRow.l402_degrade_reason, null)
+
+    const invalidCheck = db.prepare(
+      'SELECT status, http_status, error_message FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1'
+    ).get(invalidSvc.id)
+    assert.equal(invalidCheck.status, 'degraded')
+    assert.equal(invalidCheck.http_status, 402)
+    assert.equal(invalidCheck.error_message, null)
+
+    // 2. Valid x402 v2 Base USDC challenge in PAYMENT-REQUIRED header remains healthy
+    const v2Svc = insertTestService({ protocol: 'x402' })
+    const v2Header = makeV2PaymentHeader()
+    globalThis.fetch = async () => mockResponse(402, { 'payment-required': v2Header })
+
+    const v2Res = await checkService({
+      ...v2Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+    }, { cycleState: freshCycle() })
+
+    assert.equal(v2Res.healthStatus, 'healthy')
+    const v2Row = getService(v2Svc.id)
+    assert.equal(v2Row.health_status, 'healthy')
+    assert.equal(v2Row.x402_payment_valid, 1)
+    assert.equal(v2Row.l402_degrade_reason, null)
+    const v2Check = db.prepare(
+      'SELECT status, error_message FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1'
+    ).get(v2Svc.id)
+    assert.equal(v2Check.status, 'healthy')
+    assert.equal(v2Check.error_message, null)
+
+    // 3. Valid x402 v1 Base USDC challenge in JSON response body remains healthy
+    const v1Svc = insertTestService({ protocol: 'x402' })
+    const v1Body = makeV1PaymentBody()
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') return mockResponse(405, {})
+      return mockResponse(402, { 'content-type': 'application/json' }, v1Body)
+    }
+
+    const v1Res = await checkService({
+      ...v1Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+    }, { cycleState: freshCycle() })
+
+    assert.equal(v1Res.healthStatus, 'healthy')
+    const v1Row = getService(v1Svc.id)
+    assert.equal(v1Row.health_status, 'healthy')
+    assert.equal(v1Row.x402_payment_valid, 1)
+    const v1Check = db.prepare(
+      'SELECT status, error_message FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1'
+    ).get(v1Svc.id)
+    assert.equal(v1Check.status, 'healthy')
+    assert.equal(v1Check.error_message, null)
+  })
+
+  it('HEAD 402 without header starting with x402_payment_valid=0 re-runs GET retry and recovers to healthy/1 while preserving x402_payment_valid=1 fast-path', async () => {
+    const svc = insertTestService({ protocol: 'x402' })
+    db.prepare("UPDATE services SET health_status = 'degraded', x402_payment_valid = 0 WHERE id = ?").run(svc.id)
+
+    const validHeader = makeV2PaymentHeader()
+    let getCount = 0
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') return mockResponse(402, {})
+      getCount++
+      return mockResponse(402, { 'payment-required': validHeader })
+    }
+
+    // First check starts from x402_payment_valid = 0 -> must NOT take cached fast-path
+    const recovered = await checkService({
+      ...svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: 0,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+    }, { cycleState: freshCycle() })
+
+    assert.equal(getCount, 1, 'HEAD 402 with x402_payment_valid=0 must execute GET retry')
+    assert.equal(recovered.healthStatus, 'healthy')
+    const afterRecovery = getService(svc.id)
+    assert.equal(afterRecovery.health_status, 'healthy')
+    assert.equal(afterRecovery.x402_payment_valid, 1)
+    const checkRow = db.prepare(
+      'SELECT status FROM health_checks WHERE service_id = ? ORDER BY id DESC LIMIT 1'
+    ).get(svc.id)
+    assert.equal(checkRow.status, 'healthy')
+
+    // Second check starts from x402_payment_valid = 1 -> must take cached fast-path (zero extra GET)
+    const candidate = sweepCandidates().find(r => r.id === svc.id)
+    assert.ok(candidate, 'recovered service should appear in sweepCandidates()')
+    const second = await checkService(candidate, { cycleState: freshCycle() })
+    assert.equal(getCount, 1, 'HEAD 402 with x402_payment_valid=1 must remain on zero-extra-GET fast-path')
+    assert.equal(second.healthStatus, 'healthy')
+    assert.equal(getService(svc.id).x402_payment_valid, 1)
+  })
+
+  it('redirected HEAD 402 runs GET retry against result.finalUrl, and non-GET (PUT/DELETE/POST-promoted) x402 services never run a GET retry', async () => {
+    // 1. Redirected HEAD 402 -> GET retry must hit finalUrl, not pre-redirect service.url
+    const origUrl = `https://${testId()}-orig.example.com/v1/resource`
+    const finalUrl = `https://${testId()}-final.example.com/v2/resource`
+    const redirectSvc = insertTestService({ protocol: 'x402', url: origUrl })
+    const validHeader = makeV2PaymentHeader()
+    const calls = []
+
+    globalThis.fetch = async (url, opts) => {
+      const method = opts?.method || 'GET'
+      calls.push({ method, url })
+      if (url === origUrl) {
+        return mockResponse(302, { location: finalUrl })
+      }
+      if (url === finalUrl && method === 'HEAD') {
+        return mockResponse(402, {}) // headerless HEAD 402 at finalUrl
+      }
+      if (url === finalUrl && method === 'GET') {
+        return mockResponse(402, { 'payment-required': validHeader })
+      }
+      return mockResponse(500, {})
+    }
+
+    const redirectRes = await checkService({
+      ...redirectSvc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+    }, { cycleState: freshCycle() })
+
+    assert.equal(redirectRes.healthStatus, 'healthy')
+    const redirectRow = getService(redirectSvc.id)
+    assert.equal(redirectRow.health_status, 'healthy')
+    assert.equal(redirectRow.x402_payment_valid, 1)
+    assert.deepEqual(
+      calls.filter(c => c.method === 'GET'),
+      [{ method: 'GET', url: finalUrl }],
+      'GET retry must target result.finalUrl instead of pre-redirect service.url'
+    )
+
+    // 2. PUT and DELETE x402 services must NOT trigger a GET retry
+    for (const nonGetMethod of ['PUT', 'DELETE']) {
+      const svc = insertTestService({ protocol: 'x402', http_method: nonGetMethod })
+      const seenMethods = []
+      globalThis.fetch = async (_url, opts) => {
+        seenMethods.push(opts?.method || 'GET')
+        return mockResponse(402, {}, '')
+      }
+
+      const res = await checkService({
+        ...svc,
+        http_method: nonGetMethod,
+        latency_p50_ms: null,
+        consecutive_failures: 0,
+        x402_payment_valid: null,
+      }, { cycleState: freshCycle() })
+
+      assert.deepEqual(seenMethods, [nonGetMethod], `${nonGetMethod} service must not execute a GET retry`)
+      assert.equal(res.healthStatus, 'degraded')
+      assert.equal(getService(svc.id).x402_payment_valid, 0)
+    }
+
+    // 3. POST-promoted probe result (methodUsed='POST' on a service with http_method='GET') must NOT execute a GET retry
+    let fetchCalled = false
+    globalThis.fetch = async () => {
+      fetchCalled = true
+      return mockResponse(402, { 'payment-required': validHeader })
+    }
+    const postPromotedFields = await buildProtocolFields(
+      'x402',
+      { protocol: null, valid: false, details: {} },
+      {
+        httpStatus: 402,
+        errorMessage: null,
+        methodUsed: 'POST',
+        finalUrl: 'https://post-promoted.example.com/api',
+        paymentRequired: null,
+        responseBody: null,
+        detection: [],
+      },
+      { url: 'https://post-promoted.example.com/api', http_method: 'GET', x402_payment_valid: null }
+    )
+    assert.equal(fetchCalled, false, 'POST-promoted response must not execute a GET retry')
+    assert.equal(postPromotedFields.x402PaymentValid, 0)
   })
 })

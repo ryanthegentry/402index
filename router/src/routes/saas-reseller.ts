@@ -167,22 +167,24 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
     ...(wtoKey ? { WTO_API_KEY: wtoKey } : {}),
     ...(githubAdvisoryToken ? { GITHUB_ADVISORY_TOKEN: githubAdvisoryToken } : {})
   };
-  const derivedVendorSecrets: string[] = [];
-  for (const rawVal of Object.values(vendorKeys)) {
+  const staticVendorSecrets: string[] = [];
+  const pairLeftByEnvVar = new Map<string, string>();
+  for (const [envVar, rawVal] of Object.entries(vendorKeys)) {
     const trimmed = trimOpt(rawVal);
     if (!trimmed) continue;
-    derivedVendorSecrets.push(trimmed);
+    staticVendorSecrets.push(trimmed);
     const pair = splitPairSecret(trimmed);
     if (pair) {
-      if (pair[0].length >= 4) derivedVendorSecrets.push(pair[0]);
-      if (pair[1].length >= 4) derivedVendorSecrets.push(pair[1]);
+      const [left, right] = pair;
+      if (left.length >= 4) pairLeftByEnvVar.set(envVar, left);
+      if (right.length >= 4) staticVendorSecrets.push(right);
       const b64 = Buffer.from(trimmed, 'utf8').toString('base64');
-      if (b64.length >= 4) derivedVendorSecrets.push(b64);
+      if (b64.length >= 4) staticVendorSecrets.push(b64);
     }
   }
-  const zeroCogsSecretCandidates: string[] = [
+  const staticSecretCandidates: readonly string[] = [
     privacyTenantSalt,
-    ...derivedVendorSecrets,
+    ...staticVendorSecrets,
     openMeteoKey,
     dataGovKey,
     usptoKey,
@@ -200,6 +202,42 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       ? Buffer.from(`${epoConsumerKey}:${epoConsumerSecret}`, 'utf8').toString('base64')
       : ''
   ].filter((s) => s.length > 0);
+
+  let cachedSpecCount = -1;
+  let cachedQuoteSecretCandidates: readonly string[] = staticSecretCandidates;
+
+  function getQuoteSecretCandidates(): readonly string[] {
+    if (pairLeftByEnvVar.size === 0) {
+      return staticSecretCandidates;
+    }
+    const specs = registry.list();
+    if (specs.length === cachedSpecCount) {
+      return cachedQuoteSecretCandidates;
+    }
+    const pairLeftAllowedEnvVars = new Set<string>();
+    for (const spec of specs) {
+      const mode = spec.wholesaleAuth?.mode;
+      if (mode === 'split_headers' || mode === 'goplus_token') {
+        pairLeftAllowedEnvVars.add(spec.wholesaleAuth!.envVar);
+      }
+    }
+    if (pairLeftAllowedEnvVars.size === 0) {
+      cachedQuoteSecretCandidates = staticSecretCandidates;
+    } else {
+      const dynamicLeftSecrets: string[] = [];
+      for (const [envVar, left] of pairLeftByEnvVar.entries()) {
+        if (pairLeftAllowedEnvVars.has(envVar)) {
+          dynamicLeftSecrets.push(left);
+        }
+      }
+      cachedQuoteSecretCandidates =
+        dynamicLeftSecrets.length > 0
+          ? [...staticSecretCandidates, ...dynamicLeftSecrets]
+          : staticSecretCandidates;
+    }
+    cachedSpecCount = specs.length;
+    return cachedQuoteSecretCandidates;
+  }
 
   const defaultFetchImpl = options.fetchImpl;
   const nowFn = options.nowMs ?? (() => Date.now());
@@ -585,7 +623,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         const canonicalReqJson = canonicalJson(canonicalReqPayload);
 
         // Defense in depth: ensure no vendor/commercial secret ever enters quote payload or URL
-        const secretCandidates = [wholesaleKey, ...zeroCogsSecretCandidates].filter(
+        const secretCandidates = [wholesaleKey, ...getQuoteSecretCandidates()].filter(
           (s): s is string => typeof s === 'string' && s.length > 0
         );
         for (const secretVal of secretCandidates) {
