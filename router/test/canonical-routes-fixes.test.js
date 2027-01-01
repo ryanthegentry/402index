@@ -1,0 +1,981 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRouterApp } from '../dist/index.js';
+import { loadConfig } from '../dist/config.js';
+import { openRouterDb } from '../dist/db.js';
+import { issueVerificationKey } from '../dist/auth.js';
+import { createAdapterRegistry } from '../dist/settlement/index.js';
+import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
+import { createDefaultZeroCogsRegistry } from '../dist/vendors/zero-cogs/index.js';
+import { matchesProvider, planCanonicalRoute } from '../dist/routes/canonical-routes.js';
+
+const STATE_KEY = 'ef'.repeat(32);
+const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
+const FIXED_NOW_MS = Date.UTC(2026, 5, 15, 12, 0, 0); // 2026-06-15T12:00:00.000Z
+
+function makeX402ChallengeHeader(amountMicros) {
+  const payload = {
+    x402Version: 2,
+    accepts: [
+      {
+        scheme: 'exact',
+        network: 'eip155:8453',
+        asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+        amount: String(amountMicros),
+        payTo: '0x1111111111111111111111111111111111111111',
+        maxTimeoutSeconds: 60
+      }
+    ]
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+}
+
+function makeX402TestRegistry() {
+  const registry = createAdapterRegistry();
+  registry.register(createZeroCogsSettlement());
+  registry.register({
+    name: 'test-x402',
+    rails: ['x402'],
+    networks: ['*'],
+    minSats: 0,
+    movesRealFunds: true,
+    canSettle: (req) => req.rail === 'x402',
+    pay: async (req) => ({
+      proof: 'test-x402-sig-proof',
+      proofKind: 'txhash',
+      txHash: '0x' + 'ab'.repeat(32),
+      paidSats: 0,
+      paidAmount: req.amount,
+      feeSats: 0,
+      durationMs: 1,
+      preimage: ''
+    }),
+    payInvoice: async () => {
+      throw new Error('unused');
+    }
+  });
+  return registry;
+}
+
+async function startTestRouter(t, { envOverrides = {}, overrides = {} } = {}) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'canonical-fixes-'));
+  const cfg = loadConfig({
+    ROUTER_STATE_KEY: STATE_KEY,
+    ROUTER_DATA_DIR: dataDir,
+    ROUTER_AUTH_MODE: 'off',
+    ROUTER_RECEIPTS_ENABLED: 'true',
+    SETTLEMENT_ADAPTER: 'mock',
+    ...envOverrides
+  });
+  const router = createRouterApp(cfg, {
+    resolveDns: PUBLIC_DNS,
+    btcUsd: async () => 100_000,
+    ...overrides
+  });
+  const server = await new Promise((resolve) => {
+    const s = router.app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  t.after(async () => {
+    await new Promise((r) => server.close(r));
+    await router.shutdown();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  return { ...router, cfg, port, baseUrl };
+}
+
+function seedAccountAndKey(router, { accountId = 'acct_' + '11'.repeat(16), paidMicros = 5_000_000 } = {}) {
+  const now = FIXED_NOW_MS;
+  router.routerDb
+    .prepare(
+      `INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms)
+       VALUES (?, NULL, ?, ?)`
+    )
+    .run(accountId, now, now);
+  router.billingLedger.creditAccount({
+    accountId,
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: paidMicros,
+    refId: `seed-${accountId}-${now}`,
+    nowMs: now
+  });
+  const { token } = issueVerificationKey(router.routerDb, accountId, {
+    encryptionKeyHex: router.cfg.stateKeyHex
+  });
+  return { accountId, token };
+}
+
+function makePlanCtx(t, { fetchImpl, nowMs = FIXED_NOW_MS, db: providedDb } = {}) {
+  const dataDir = mkdtempSync(join(tmpdir(), 'canonical-plan-'));
+  const cfg = loadConfig({
+    ROUTER_STATE_KEY: STATE_KEY,
+    ROUTER_DATA_DIR: dataDir,
+    ROUTER_AUTH_MODE: 'off',
+    SETTLEMENT_ADAPTER: 'mock'
+  });
+  const routerDb = providedDb ?? openRouterDb(join(dataDir, 'router.db'));
+  t.after(() => {
+    if (!providedDb) routerDb.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const registry = makeX402TestRegistry();
+  const vendorRegistry = createDefaultZeroCogsRegistry();
+  return {
+    deps: {
+      config: cfg,
+      routerDb,
+      registry,
+      fetchImpl: fetchImpl ?? (async () => new Response('not found', { status: 404 })),
+      btcUsd: async () => 100_000,
+      resolveDns: PUBLIC_DNS
+    },
+    vendorRegistry,
+    routeNames: ['direct-x402', 'direct-l402', 'saas-reseller'],
+    nowMs
+  };
+}
+
+function cand(id, name, url, extra = {}) {
+  return {
+    id,
+    name,
+    url,
+    priceSats: 0,
+    priceUsd: 0.01,
+    latencyMs: null,
+    httpMethod: 'POST',
+    score: 1,
+    fallback: false,
+    degradedRoutes: [],
+    belowCatalogFloor: false,
+    protocol: 'x402',
+    rails: ['x402'],
+    capabilities: ['web-scraping'],
+    supplyTier: 'tier1_curated',
+    privacyTier: 'green',
+    ...extra
+  };
+}
+
+describe('Issue #641: matchesProvider host alias & negative-match invariants', () => {
+  test('matches parallelmpp.dev and subdomains for parallel even with UUID id and non-Parallel name', () => {
+    assert.equal(
+      matchesProvider(
+        cand('9a3f1c7e-4b2d-4c11-9e3a-0123456789ab', 'Web Extract Endpoint', 'https://parallelmpp.dev/api/extract'),
+        'parallel'
+      ),
+      true
+    );
+    assert.equal(
+      matchesProvider(
+        cand('uuid-sub', 'Extract API', 'https://api.parallelmpp.dev/api/extract'),
+        'parallel'
+      ),
+      true
+    );
+    assert.equal(
+      matchesProvider(
+        cand('uuid-dot', 'Extract API', 'https://parallelmpp.dev./api/extract'),
+        'parallel'
+      ),
+      true
+    );
+  });
+
+  test('preserves negative-match invariants against lookalike/substring hosts', () => {
+    assert.equal(matchesProvider(cand('s1', 'Unparalleled', 'https://unparalleled.io/search'), 'parallel'), false);
+    assert.equal(matchesProvider(cand('s2', 'Evil Host', 'https://evil-parallelmpp.dev/api/extract'), 'parallel'), false);
+    assert.equal(matchesProvider(cand('s3', 'Example', 'https://example.com/search'), 'exa'), false);
+    assert.equal(matchesProvider(cand('s4', 'Texas', 'https://texas.gov/search'), 'exa'), false);
+    assert.equal(matchesProvider(cand('s5', 'Bravery', 'https://bravery.io/search'), 'brave'), false);
+    assert.equal(matchesProvider(cand('s6', 'Firecrawler', 'https://myfirecrawler.io/scrape'), 'firecrawl'), false);
+    assert.equal(matchesProvider(cand('s7', 'Rapify', 'https://rapify.io/scrape'), 'apify'), false);
+  });
+});
+
+describe('Issue #641: web-scrape Exa/Parallel/Tako adapters, schema guards, normalizer, and soft-error failover', () => {
+  test('compiles urls:[url] payloads for Exa, Parallel (via parallelmpp.dev), and Tako, and guards every provider branch against incompatible required schemas', async (t) => {
+    const fetchImpl = async (url) => {
+      if (String(url).includes('/api/v1/capabilities/web-scraping/routes')) {
+        return new Response(JSON.stringify({ routes: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const ctx = makePlanCtx(t, { fetchImpl });
+    const mdPlan = await planCanonicalRoute('web-scrape', { url: 'https://example.org/article', format: 'markdown' }, ctx);
+    assert.equal(mdPlan.ok, true);
+
+    const htmlPlan = await planCanonicalRoute('web-scrape', { url: 'https://example.org/article', format: 'html' }, ctx);
+    assert.equal(htmlPlan.ok, true);
+
+    const exaCand = cand('exa-contents', 'Exa Contents Extraction', 'https://api.exa.ai/contents', {
+      inputSchema: { type: 'object', properties: { urls: { type: 'array' } }, required: ['urls'] }
+    });
+    const parallelCand = cand('550e8400-e29b-41d4-a716-446655440000', 'Extract Endpoint', 'https://parallelmpp.dev/api/extract', {
+      inputSchema: { type: 'object', properties: { urls: { type: 'array' } }, required: ['urls'] }
+    });
+    const takoCand = cand('tako-contents', 'Tako Contents Extraction', 'https://tako.com/api/mpp/v1/contents', {
+      inputSchema: { type: 'object', properties: { urls: { type: 'array' } }, required: ['urls'] }
+    });
+
+    const exaMdReq = await mdPlan.resolveCandidateRequest(exaCand);
+    assert.equal(exaMdReq?.method, 'POST');
+    assert.deepEqual(JSON.parse(exaMdReq.body), { urls: ['https://example.org/article'], text: true });
+
+    const exaHtmlReq = await htmlPlan.resolveCandidateRequest(exaCand);
+    assert.deepEqual(JSON.parse(exaHtmlReq.body), {
+      urls: ['https://example.org/article'],
+      text: { includeHtmlTags: true }
+    });
+
+    const parallelReq = await mdPlan.resolveCandidateRequest(parallelCand);
+    assert.equal(parallelReq?.method, 'POST');
+    assert.deepEqual(JSON.parse(parallelReq.body), { urls: ['https://example.org/article'] });
+
+    const takoReq = await mdPlan.resolveCandidateRequest(takoCand);
+    assert.equal(takoReq?.method, 'POST');
+    assert.deepEqual(JSON.parse(takoReq.body), { urls: ['https://example.org/article'] });
+
+    // Incompatible required schema guards on every web-scrape provider branch
+    const incompatibleBranches = [
+      cand('fc-bad', 'Firecrawl', 'https://api.firecrawl.dev/v1/batch', { inputSchema: { required: ['urls'] } }),
+      cand('apify-bad', 'Apify', 'https://api.apify.com/v2/other', { inputSchema: { required: ['datasetId'] } }),
+      cand('exa-bad', 'Exa', 'https://api.exa.ai/search', { inputSchema: { required: ['query'] } }),
+      cand('par-bad', 'Parallel', 'https://parallelmpp.dev/api/responses', { inputSchema: { required: ['input'] } }),
+      cand('tako-bad', 'Tako', 'https://tako.com/api/mpp/v1/search', { inputSchema: { required: ['query'] } })
+    ];
+    for (const c of incompatibleBranches) {
+      assert.equal(await mdPlan.resolveCandidateRequest(c), null, `expected null for incompatible ${c.id}`);
+    }
+  });
+
+  test('normalizeWebScrapeResponse unwraps Exa, Parallel, Tako, empty-string fallthroughs, and empty-results error envelopes', async (t) => {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ routes: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    const ctx = makePlanCtx(t, { fetchImpl });
+    const plan = await planCanonicalRoute('web-scrape', { url: 'https://example.org/page' }, ctx);
+    assert.equal(plan.ok, true);
+
+    // 1. Exa results[0].text
+    const exaNorm = plan.normalizeResponse(
+      JSON.stringify({
+        results: [{ url: 'https://example.org/page', title: 'Exa Title', text: 'Exa body content' }]
+      }),
+      'exa-contents'
+    );
+    assert.equal(exaNorm.markdown, 'Exa body content');
+    assert.equal(exaNorm.metadata.title, 'Exa Title');
+    assert.equal(exaNorm.status, 200);
+
+    // 2. Parallel results[0].full_content
+    const parFull = plan.normalizeResponse(
+      JSON.stringify({
+        results: [{ url: 'https://example.org/page', title: 'Parallel Title', full_content: '# Parallel Doc' }]
+      }),
+      'parallel-extract'
+    );
+    assert.equal(parFull.markdown, '# Parallel Doc');
+    assert.equal(parFull.metadata.title, 'Parallel Title');
+
+    // 3. Parallel empty-string full_content: "" falls through to excerpts joined by \n\n
+    const parExcerpts = plan.normalizeResponse(
+      JSON.stringify({
+        results: [
+          {
+            url: 'https://example.org/page',
+            full_content: '',
+            excerpts: ['  First paragraph  ', '   ', '', 'Second paragraph']
+          }
+        ]
+      }),
+      'parallel-extract'
+    );
+    assert.equal(parExcerpts.markdown, 'First paragraph\n\nSecond paragraph');
+
+    // 4. Empty excerpts: [] falls through to html
+    const parHtml = plan.normalizeResponse(
+      JSON.stringify({
+        results: [{ url: 'https://example.org/page', full_content: '   ', excerpts: [], html: '<p>Fallback HTML</p>' }]
+      }),
+      'parallel-extract'
+    );
+    assert.equal(parHtml.markdown, '<p>Fallback HTML</p>');
+
+    // 5. Tako content.text + content.title
+    const takoNorm = plan.normalizeResponse(
+      JSON.stringify({
+        url: 'https://example.org/page',
+        content: { title: 'Tako Doc Title', text: 'Cleaned Tako text' }
+      }),
+      'tako-contents'
+    );
+    assert.equal(takoNorm.markdown, 'Cleaned Tako text');
+    assert.equal(takoNorm.metadata.title, 'Tako Doc Title');
+
+    // 6. Empty results + statuses error envelope does NOT dump raw JSON and propagates httpStatusCode
+    const errNorm = plan.normalizeResponse(
+      JSON.stringify({
+        results: [],
+        statuses: [{ id: 'https://example.org/page', status: 'error', error: { tag: 'CRAWL_NOT_FOUND', httpStatusCode: 404 } }]
+      }),
+      'exa-contents'
+    );
+    assert.equal(errNorm.markdown, '');
+    assert.equal(errNorm.status, 404);
+  });
+
+  test('end-to-end paid failover from Exa HTTP 200 soft-error crawl 404 to Parallel Extract bills only Parallel', async (t) => {
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-scraping/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'exa-contents-x402',
+                name: 'Exa Contents Extraction (x402)',
+                url: 'https://api.exa.ai/contents',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                input_schema: { type: 'object', properties: { urls: { type: 'array' } }, required: ['urls'] },
+                fallbacks: [
+                  {
+                    id: '550e8400-e29b-41d4-a716-446655440001',
+                    name: 'Web Extract Fallback',
+                    url: 'https://parallelmpp.dev/api/extract',
+                    protocol: 'x402',
+                    rails: ['x402'],
+                    capabilities: ['web-scraping'],
+                    supply_tier: 'tier1_curated',
+                    privacy_tier: 'green',
+                    health_status: 'healthy',
+                    http_method: 'POST',
+                    price_usd: 0.012,
+                    input_schema: { type: 'object', properties: { urls: { type: 'array' } }, required: ['urls'] },
+                    hops: 1,
+                    priority: 1
+                  }
+                ]
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+      if (u === 'https://api.exa.ai/contents') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        assert.deepEqual(JSON.parse(String(init.body)), { urls: ['https://example.org/target'], text: true });
+        return new Response(
+          JSON.stringify({
+            results: [],
+            statuses: [{ id: 'https://example.org/target', status: 'error', error: { tag: 'CRAWL_NOT_FOUND', httpStatusCode: 404 } }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://parallelmpp.dev/api/extract') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(12_000) } });
+        }
+        assert.deepEqual(JSON.parse(String(init.body)), { urls: ['https://example.org/target'] });
+        return new Response(
+          JSON.stringify({
+            results: [{ url: 'https://example.org/target', title: 'Parallel Won', full_content: '# Parallel Markdown' }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch, registry: makeX402TestRegistry(), nowMs: () => FIXED_NOW_MS }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '21'.repeat(16) });
+    const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
+
+    const res = await fetch(`${router.baseUrl}/v1/route/web-scrape`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.org/target', format: 'markdown' })
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.provider.service_id, '550e8400-e29b-41d4-a716-446655440001');
+    assert.equal(body.data.markdown, '# Parallel Markdown');
+    assert.equal(body.data.metadata.title, 'Parallel Won');
+    assert.equal(body.data.status, 200);
+
+    // Charged ONLY for Parallel (12_000 * 1.05 = 12_600 micros), $0 for Exa soft-error!
+    const balAfter = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    assert.equal(body.billing.charged_micros, 12_600);
+    assert.equal(balBefore - balAfter, 12_600);
+  });
+});
+
+describe('Issue #641: company-filings ticker-to-CIK resolution, SEC isolation, LEI validation, and per-DB cache', () => {
+  const SAMPLE_TICKERS_JSON = JSON.stringify({
+    '0': { cik_str: 1050446, ticker: 'MSTR', title: 'MICROSTRATEGY INC' },
+    '1': { cik_str: '1067983', ticker: 'BRK-B', title: 'BERKSHIRE HATHAWAY INC' },
+    '2': { cik_str: 9999999, ticker: 'MSTR', title: 'DUPLICATE MUST NOT OVERWRITE' },
+    '3': { cik_str: 0, ticker: 'ZERO', title: 'INVALID ZERO CIK' }
+  });
+
+  test('resolves numeric & string cik_str for MSTR, mstr, and BRK.B to sec-edgar-submissions first and uses effectiveCik fallback when obj.cik is omitted', async (t) => {
+    const seenUrls = [];
+    const mockFetch = async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u === 'https://www.sec.gov/files/company_tickers.json') {
+        return new Response(SAMPLE_TICKERS_JSON, {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://data.sec.gov/submissions/CIK0001050446.json') {
+        return new Response(
+          JSON.stringify({
+            name: 'Strategy Inc',
+            stateOfIncorporation: 'DE',
+            filings: {
+              recent: {
+                accessionNumber: ['0001050446-26-000001'],
+                form: ['10-K'],
+                filingDate: ['2026-02-18'],
+                primaryDocument: ['mstr-10k.htm'],
+                primaryDocDescription: ['Annual Report']
+              }
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://data.sec.gov/submissions/CIK0001067983.json') {
+        return new Response(
+          JSON.stringify({
+            cik: '0001067983',
+            name: 'BERKSHIRE HATHAWAY INC',
+            stateOfIncorporation: 'DE',
+            filings: { recent: { accessionNumber: [], form: [], filingDate: [], primaryDocument: [], primaryDocDescription: [] } }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const ctx = makePlanCtx(t, { fetchImpl: mockFetch });
+    const planMstr = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR', filing_type: '10-K' }, ctx);
+    assert.equal(planMstr.ok, true);
+    assert.deepEqual(
+      planMstr.candidatesOverride.map((c) => c.id),
+      ['sec-edgar-submissions', 'sec-edgar-fulltext-search']
+    );
+    const subReq = await planMstr.resolveCandidateRequest(planMstr.candidatesOverride[0]);
+    assert.deepEqual(subReq?.params, { cik: '0001050446', forms: '10-K', limit: 10 });
+
+    // normalizeCompanyFilingsResponse emits 0001050446 when obj.cik is omitted (never 000000MSTR)
+    const normOmitted = planMstr.normalizeResponse(
+      JSON.stringify({ name: 'Strategy Inc', recentFilings: [] }),
+      'sec-edgar-submissions'
+    );
+    assert.equal(normOmitted.entity.identifier, '0001050446');
+    assert.equal(normOmitted.entity.identifier_type, 'cik');
+
+    // Lowercase "mstr" hits cache (still only 1 fetch to company_tickers.json)
+    const planLower = await planCanonicalRoute('company-filings', { ticker_or_lei: 'mstr' }, ctx);
+    assert.equal(planLower.ok, true);
+    assert.equal(planLower.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal((await planLower.resolveCandidateRequest(planLower.candidatesOverride[0]))?.params?.cik, '0001050446');
+
+    // Dot-class ticker "BRK.B" normalizes to "BRK-B" -> 0001067983
+    const planBrk = await planCanonicalRoute('company-filings', { ticker_or_lei: 'BRK.B' }, ctx);
+    assert.equal(planBrk.ok, true);
+    assert.deepEqual(
+      planBrk.candidatesOverride.map((c) => c.id),
+      ['sec-edgar-submissions', 'sec-edgar-fulltext-search']
+    );
+    assert.equal((await planBrk.resolveCandidateRequest(planBrk.candidatesOverride[0]))?.params?.cik, '0001067983');
+
+    // Invalid zero CIK entry was ignored
+    const planZero = await planCanonicalRoute('company-filings', { ticker_or_lei: 'ZERO', filing_type: '10-K' }, ctx);
+    assert.equal(planZero.ok, true);
+    assert.deepEqual(planZero.candidatesOverride.map((c) => c.id), ['sec-edgar-fulltext-search']);
+
+    assert.equal(
+      seenUrls.filter((u) => u === 'https://www.sec.gov/files/company_tickers.json').length,
+      1,
+      'company_tickers.json should be fetched once within 24h TTL'
+    );
+
+    // End-to-end HTTP call via /v1/route/company-filings for MSTR
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS } });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '31'.repeat(16) });
+    const res = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticker_or_lei: 'mstr', filing_type: '10-K' })
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.data.provider_slug, 'sec-edgar-submissions');
+    assert.equal(body.data.entity.identifier, '0001050446');
+    assert.equal(body.data.filings.length, 1);
+    assert.equal(body.data.filings[0].form, '10-K');
+  });
+
+  test('enforces strict SEC isolation on filing_type, CIK, and resolved ticker, rejects LEI + filing_type with 400, and handles 20-letter company names', async (t) => {
+    let gleifCalls = 0;
+    let frCalls = 0;
+    let eftsCalls = 0;
+
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://www.sec.gov/files/company_tickers.json') {
+        return new Response(SAMPLE_TICKERS_JSON, {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('data.sec.gov/submissions/')) {
+        return new Response('SEC submissions 502', { status: 502 });
+      }
+      if (u.includes('efts.sec.gov/LATEST/search-index')) {
+        eftsCalls += 1;
+        if (u.includes('MICROSOFT')) {
+          return new Response(
+            JSON.stringify({
+              hits: {
+                hits: [
+                  {
+                    _id: '0000789019-26-000010:msft.htm',
+                    _source: {
+                      form: '10-K',
+                      file_date: '2026-07-30',
+                      display_names: ['MICROSOFT CORP (MSFT) (CIK 0000789019)'],
+                      ciks: ['0000789019'],
+                      file_description: '10-K'
+                    }
+                  }
+                ]
+              }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('SEC EFTS 502', { status: 502 });
+      }
+      if (u.includes('api.gleif.org')) {
+        gleifCalls += 1;
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('recherche-entreprises.api.gouv.fr')) {
+        frCalls += 1;
+        return new Response(JSON.stringify({ results: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS } });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '32'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. Valid ISO 17442 LEI + filing_type -> 400 VALIDATION_ERROR
+    const badLei = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: '5493006MHB84DD0ZWV18', filing_type: '10-Q' })
+    });
+    assert.equal(badLei.status, 400);
+    const badLeiBody = await badLei.json();
+    assert.equal(badLeiBody.error, 'VALIDATION_ERROR');
+    assert.match(badLeiBody.detail, /filing_type is not supported with a 20-character LEI/);
+
+    // 2. 20-letter company name "MICROSOFT CORPORATION" + filing_type: "10-K" -> NOT 400, routes to sec-edgar-fulltext-search
+    const msftRes = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: 'MICROSOFT CORPORATION', filing_type: '10-K' })
+    });
+    assert.equal(msftRes.status, 200);
+    const msftBody = await msftRes.json();
+    assert.equal(msftBody.data.provider_slug, 'sec-edgar-fulltext-search');
+    assert.equal(msftBody.data.filings[0].form, '10-K');
+
+    // 3. Resolved ticker failing SEC -> MUST NOT call GLEIF or FR
+    const failTicker = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: 'MSTR' })
+    });
+    assert.equal(failTicker.status, 502);
+
+    // 4. CIK failing SEC -> clear degraded state so SEC is tried fresh; MUST NOT call GLEIF or FR
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
+    const failCik = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: '320193' })
+    });
+    assert.equal(failCik.status, 502);
+
+    // 5. Company name with filing_type failing SEC -> clear degraded state so SEC is tried fresh; MUST NOT call GLEIF or FR
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
+    const failFilingType = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: 'Some Unknown Corp', filing_type: '10-K' })
+    });
+    assert.equal(failFilingType.status, 502);
+
+    // 6. When SEC is already degraded, filing_type request returns 503 NO_CANDIDATES rather than falling back to GLEIF/FR
+    const failDegraded = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: 'Some Unknown Corp', filing_type: '10-K' })
+    });
+    assert.equal(failDegraded.status, 503);
+
+    assert.equal(gleifCalls, 0, 'GLEIF must never be called for SEC-scoped requests');
+    assert.equal(frCalls, 0, 'FR Annuaire must never be called for SEC-scoped requests');
+    assert.ok(eftsCalls >= 3);
+
+    // 7. Valid LEI without filing_type isolates strictly to ['gleif-lei-lookup', 'gleif-lei-search'] (never SEC)
+    const leiCtx = makePlanCtx(t, { fetchImpl: mockFetch, nowMs: FIXED_NOW_MS });
+    const leiPlan = await planCanonicalRoute('company-filings', { ticker_or_lei: '5493006MHB84DD0ZWV18' }, leiCtx);
+    assert.equal(leiPlan.ok, true);
+    assert.deepEqual(
+      leiPlan.candidatesOverride.map((c) => c.id),
+      ['gleif-lei-lookup', 'gleif-lei-search']
+    );
+  });
+
+  test('isolates ticker cache per routerDb, enforces 24h nowMs TTL, deduplicates single-flight, retains stale on refresh error, and backs off 60s on cold failure', async (t) => {
+    // 1. Isolation across distinct routerDb instances + 24h TTL + stale-on-refresh-error
+    let fetchCountA = 0;
+    let modeA = 'ok';
+    const fetchA = async (url) => {
+      if (String(url) === 'https://www.sec.gov/files/company_tickers.json') {
+        fetchCountA += 1;
+        if (modeA === '503') return new Response('unavailable', { status: 503 });
+        if (modeA === 'throw') throw new Error('ECONNRESET');
+        if (modeA === 'empty') return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+        return new Response(SAMPLE_TICKERS_JSON, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const ctxA = makePlanCtx(t, { fetchImpl: fetchA, nowMs: FIXED_NOW_MS });
+    const ctxB = makePlanCtx(t, {
+      fetchImpl: async () => new Response('down', { status: 503 }),
+      nowMs: FIXED_NOW_MS
+    });
+
+    // Populate DB A
+    const pA1 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, ctxA);
+    assert.equal(pA1.ok, true);
+    assert.equal(pA1.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(fetchCountA, 1);
+
+    // DB B must NOT see DB A's cached ticker map
+    const pB1 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, ctxB);
+    assert.equal(pB1.ok, true);
+    assert.equal(pB1.candidatesOverride[0].id, 'sec-edgar-fulltext-search');
+
+    // Within 24h TTL on DB A -> 0 additional fetches
+    const pA2 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, { ...ctxA, nowMs: FIXED_NOW_MS + 23 * 3_600_000 });
+    assert.equal(pA2.ok, true);
+    assert.equal(pA2.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(fetchCountA, 1);
+
+    // After 24h TTL expires and refresh returns 503 -> retains stale map!
+    modeA = '503';
+    const expiredMs = FIXED_NOW_MS + 24 * 3_600_000;
+    const pA3 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, { ...ctxA, nowMs: expiredMs });
+    assert.equal(pA3.ok, true);
+    assert.equal(pA3.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(fetchCountA, 2);
+
+    // Within 60s backoff after stale refresh error -> serves stale without refetching
+    const pA4 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, { ...ctxA, nowMs: expiredMs + 30_000 });
+    assert.equal(pA4.ok, true);
+    assert.equal(pA4.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(fetchCountA, 2);
+
+    // After 60s backoff expires and refresh throws network error -> still retains stale map!
+    modeA = 'throw';
+    const pA5 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, { ...ctxA, nowMs: expiredMs + 60_000 });
+    assert.equal(pA5.ok, true);
+    assert.equal(pA5.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(fetchCountA, 3);
+
+    // After another 60s backoff and refresh returns empty `{}` map -> treated as error, retains stale map!
+    modeA = 'empty';
+    const pA6 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, { ...ctxA, nowMs: expiredMs + 120_000 });
+    assert.equal(pA6.ok, true);
+    assert.equal(pA6.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(fetchCountA, 4);
+
+    // 2. Single-flight concurrency deduplication (1 fetch for concurrent callers)
+    let concurrentFetches = 0;
+    let releaseFetch;
+    const slowFetch = async (url) => {
+      if (String(url) === 'https://www.sec.gov/files/company_tickers.json') {
+        concurrentFetches += 1;
+        await new Promise((resolve) => {
+          releaseFetch = resolve;
+        });
+        return new Response(SAMPLE_TICKERS_JSON, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const ctxSF = makePlanCtx(t, { fetchImpl: slowFetch, nowMs: FIXED_NOW_MS });
+    const req1 = planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, ctxSF);
+    const req2 = planCanonicalRoute('company-filings', { ticker_or_lei: 'BRK.B' }, ctxSF);
+    // Allow microtasks to enter safeFetch
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(concurrentFetches, 1, 'concurrent callers must share a single in-flight fetch');
+    releaseFetch();
+    const [res1, res2] = await Promise.all([req1, req2]);
+    assert.equal(res1.ok, true);
+    assert.equal(res2.ok, true);
+    assert.equal(res1.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(res2.candidatesOverride[0].id, 'sec-edgar-submissions');
+
+    // 3. Cold-failure 60s backoff + fail-open to sec-edgar-fulltext-search
+    let coldFetches = 0;
+    let coldOk = false;
+    const coldFetch = async (url) => {
+      if (String(url) === 'https://www.sec.gov/files/company_tickers.json') {
+        coldFetches += 1;
+        if (!coldOk) return new Response('error', { status: 500 });
+        return new Response(SAMPLE_TICKERS_JSON, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const ctxCold = makePlanCtx(t, { fetchImpl: coldFetch, nowMs: FIXED_NOW_MS });
+    const c1 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, ctxCold);
+    assert.equal(c1.ok, true);
+    assert.equal(c1.candidatesOverride[0].id, 'sec-edgar-fulltext-search');
+    assert.equal(coldFetches, 1);
+
+    // Within 60s backoff: does not refetch
+    const c2 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, { ...ctxCold, nowMs: FIXED_NOW_MS + 59_999 });
+    assert.equal(c2.ok, true);
+    assert.equal(c2.candidatesOverride[0].id, 'sec-edgar-fulltext-search');
+    assert.equal(coldFetches, 1);
+
+    // At 60s backoff expiry: retries and resolves MSTR
+    coldOk = true;
+    const c3 = await planCanonicalRoute('company-filings', { ticker_or_lei: 'MSTR' }, { ...ctxCold, nowMs: FIXED_NOW_MS + 60_000 });
+    assert.equal(c3.ok, true);
+    assert.equal(c3.candidatesOverride[0].id, 'sec-edgar-submissions');
+    assert.equal(coldFetches, 2);
+  });
+});
+
+describe('Issue #641: web-search Exa startPublishedDate, contents.highlights, schema guards, and reserve headroom', () => {
+  test('Exa sends deterministic ctx.nowMs startPublishedDate for day/week/month/year + contents.highlights, skips parallel-responses, and formats highlights with ellipsis', async (t) => {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ routes: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    const ctx = makePlanCtx(t, { fetchImpl, nowMs: FIXED_NOW_MS });
+
+    const exaCand = cand('exa-search', 'Exa Search', 'https://api.exa.ai/search', {
+      capabilities: ['web-search'],
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] }
+    });
+    const parallelResponsesCand = cand('parallel-responses', 'Parallel Cited Web Responses', 'https://parallelmpp.dev/api/responses', {
+      capabilities: ['web-search'],
+      inputSchema: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] }
+    });
+
+    const expectedDeltas = {
+      day: 1 * 86_400_000,
+      week: 7 * 86_400_000,
+      month: 30 * 86_400_000,
+      year: 365 * 86_400_000
+    };
+
+    for (const [freshness, deltaMs] of Object.entries(expectedDeltas)) {
+      const plan = await planCanonicalRoute(
+        'web-search',
+        { query: 'bitcoin l402', num_results: 7, freshness },
+        ctx
+      );
+      assert.equal(plan.ok, true);
+      const exaReq = await plan.resolveCandidateRequest(exaCand);
+      assert.deepEqual(JSON.parse(exaReq.body), {
+        query: 'bitcoin l402',
+        numResults: 7,
+        startPublishedDate: new Date(FIXED_NOW_MS - deltaMs).toISOString(),
+        contents: { highlights: { maxCharacters: 400 } }
+      });
+      assert.equal(await plan.resolveCandidateRequest(parallelResponsesCand), null);
+    }
+
+    // Without freshness: startPublishedDate omitted, contents.highlights still sent
+    const noFreshPlan = await planCanonicalRoute('web-search', { query: 'bitcoin', num_results: 5 }, ctx);
+    assert.equal(noFreshPlan.ok, true);
+    const noFreshBody = JSON.parse((await noFreshPlan.resolveCandidateRequest(exaCand)).body);
+    assert.equal('startPublishedDate' in noFreshBody, false);
+    assert.deepEqual(noFreshBody.contents, { highlights: { maxCharacters: 400 } });
+
+    // Incompatible schema guard on Exa and Brave branches too
+    assert.equal(
+      await noFreshPlan.resolveCandidateRequest(
+        cand('exa-bad', 'Exa', 'https://api.exa.ai/contents', {
+          capabilities: ['web-search'],
+          inputSchema: { required: ['urls'] }
+        })
+      ),
+      null
+    );
+    assert.equal(
+      await noFreshPlan.resolveCandidateRequest(
+        cand('brave-bad', 'Brave', 'https://api.brave.com/res/v1/other', {
+          capabilities: ['web-search'],
+          inputSchema: { required: ['query_text'] }
+        })
+      ),
+      null
+    );
+
+    // normalizeWebSearchResponse trims/filters blank highlights and joins with ' … '
+    const normalized = noFreshPlan.normalizeResponse(
+      JSON.stringify({
+        results: [
+          {
+            title: 'Exa Result',
+            url: 'https://example.org/post',
+            highlights: ['  First highlight.  ', '', '   ', '\tSecond highlight.\n']
+          }
+        ]
+      }),
+      'exa-search'
+    );
+    assert.equal(normalized.results.length, 1);
+    assert.equal(normalized.results[0].snippet, 'First highlight. … Second highlight.');
+  });
+
+  test('failover from cheaper primary ($0.005) to Exa quoting $0.017 (catalog $0.007, num_results: 10) succeeds via Exa highlights reserve headroom', async (t) => {
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-cheap-primary',
+                name: 'Cheap Search',
+                url: 'https://api.cheapsearch.example/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.005,
+                fallbacks: [
+                  {
+                    id: 'exa-x402',
+                    name: 'Exa Search',
+                    url: 'https://api.exa.ai/search',
+                    protocol: 'x402',
+                    rails: ['x402'],
+                    capabilities: ['web-search'],
+                    supply_tier: 'tier1_curated',
+                    privacy_tier: 'green',
+                    health_status: 'healthy',
+                    http_method: 'POST',
+                    price_usd: 0.007,
+                    hops: 1,
+                    priority: 1
+                  }
+                ]
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+      if (u === 'https://api.cheapsearch.example/search') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(5_000) } });
+        }
+        return new Response('Primary upstream 502', { status: 502 });
+      }
+      if (u === 'https://api.exa.ai/search') {
+        if (!paidSig) {
+          // Exa quotes $0.017 ($0.007 search + 10 * $0.001 highlights)
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(17_000) } });
+        }
+        const sent = JSON.parse(String(init.body));
+        assert.equal(sent.numResults, 10);
+        assert.deepEqual(sent.contents, { highlights: { maxCharacters: 400 } });
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: 'Exa Failover Hit',
+                url: 'https://exa.ai/blog',
+                highlights: ['  Highlight one  ', ' ', 'Highlight two']
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch, registry: makeX402TestRegistry(), nowMs: () => FIXED_NOW_MS }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '41'.repeat(16) });
+    const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
+
+    const res = await fetch(`${router.baseUrl}/v1/route/web-search`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'lightning network', num_results: 10, freshness: 'week' })
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.provider.service_id, 'exa-x402');
+    assert.equal(body.data.results[0].snippet, 'Highlight one … Highlight two');
+
+    const balAfter = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    assert.equal(body.billing.charged_micros, 17_850);
+    assert.equal(balBefore - balAfter, 17_850);
+  });
+});

@@ -1395,7 +1395,8 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
     privacyTier: 'green',
     cacheTtlMs: 0,
     maxBytes: 16 * 1024 * 1024,
-    maxRedirects: 0,
+    maxRedirects: 2,
+    allowCrossOriginRedirects: true,
     timeoutMs: 30_000,
     rateLimit: { requestsPerSecond: 0.5, burst: 1, minIntervalMs: 2000 },
     paramsSchema: z.object({
