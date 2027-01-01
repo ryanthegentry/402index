@@ -26,6 +26,6 @@ export default [
     },
   },
   {
-    ignores: ['public/**', 'mcp-server/**', '**/node_modules/**', 'coverage/**'],
+    ignores: ['public/**', 'mcp-server/**', '**/node_modules/**', 'coverage/**', '.worktrees/**'],
   },
 ]
