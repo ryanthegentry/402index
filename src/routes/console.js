@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readOutcomesSyncConfig, redactSecrets } from '../services/outcomes-sync.js'
+import { claimProviderBetaCredit } from './api/beta.js'
 import {
   consoleDashboardPage,
   consoleDevicePage,
@@ -81,6 +82,8 @@ const deviceStartIpLimiter = createBoundedRateLimiter({ maxRequests: 20, windowM
 const devicePollIpLimiter = createBoundedRateLimiter({ maxRequests: 120, windowMs: 15 * 60_000 })
 const trialClaimLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
 const billingActionLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
+const betaRedeemIpLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
+const betaProviderClaimIpLimiter = createBoundedRateLimiter({ maxRequests: 10, windowMs: 15 * 60_000 })
 
 const ALLOWED_CHECKOUT_ITEMS = {
   plan: new Set(['starter', 'builder', 'scale']),
@@ -130,6 +133,8 @@ export function resetConsoleRateLimits() {
   devicePollIpLimiter.reset()
   trialClaimLimiter.reset()
   billingActionLimiter.reset()
+  betaRedeemIpLimiter.reset()
+  betaProviderClaimIpLimiter.reset()
 }
 
 function normalizeConsolePublicUrl(raw) {
@@ -269,7 +274,7 @@ export function sanitizeConsoleSecretText(input, env = process.env) {
       text = text.split(token).join('[REDACTED]')
     }
   }
-  text = text.replace(/\b(?:402r_[0-9a-f]+|402a_[A-Za-z0-9_-]+|beta_[A-Za-z0-9_-]+|gh[opusr]_[A-Za-z0-9_]+|vk_[0-9a-f]{32}\.[A-Za-z0-9_-]+)\b/g, '[REDACTED]')
+  text = text.replace(/\b(?:402r_[0-9a-f]+|402a_[A-Za-z0-9_-]+|beta_[A-Za-z0-9_-]+|gh[opusr]_[A-Za-z0-9_]+|vk_[0-9a-f]{32}\.[A-Za-z0-9_-]+)/g, '[REDACTED]')
   return text
 }
 
@@ -808,6 +813,259 @@ consoleRouter.post('/accounts/create', async (req, res) => {
     consoleDashboardPage(
       buildDashboardProps(dash.data, cfg, newAuth, {
         createdAccountToken: accountToken,
+      })
+    )
+  )
+})
+
+// POST /console/beta/redeem — redeem single-use $5 closed-beta invite code over private mesh
+consoleRouter.post('/beta/redeem', async (req, res) => {
+  const cfg = req.consoleConfig
+
+  if (!verifyPreauthCsrf(req, cfg)) {
+    return renderConsoleLoginPage(req, res, cfg, 403, {
+      error: 'Invalid or expired form. Please try again.',
+    })
+  }
+
+  const ipCheck = betaRedeemIpLimiter.check(getClientIp(req))
+  if (!ipCheck.allowed) {
+    res.set('Retry-After', String(ipCheck.retryAfterSec))
+    return renderConsoleLoginPage(req, res, cfg, 429, {
+      error: 'Too many invite redemption attempts. Please wait a few minutes and try again.',
+    })
+  }
+
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : ''
+  if (!code) {
+    return renderConsoleLoginPage(req, res, cfg, 400, {
+      error: 'Please enter a beta_ invite code.',
+    })
+  }
+
+  const oldSessionToken = readExistingSessionCookie(req)
+
+  const redeemRes = await callRouterInternal({
+    method: 'POST',
+    path: '/internal/beta/redeem',
+    body: { code, create_session: true },
+  })
+  if (!redeemRes.ok) {
+    const status = [400, 403, 404, 409, 410, 429, 503].includes(redeemRes.status) ? redeemRes.status : 502
+    const msg = [400, 403, 404, 409, 410, 429, 503].includes(redeemRes.status)
+      ? (redeemRes.error || 'Invite code could not be redeemed.')
+      : 'Unable to redeem closed-beta invite right now. Please try again.'
+    return renderConsoleLoginPage(req, res, cfg, status, { error: msg })
+  }
+
+  const account = redeemRes.data?.account
+  const accountToken =
+    typeof redeemRes.data?.account_token === 'string' ? redeemRes.data.account_token.trim() : ''
+  const newSessionToken =
+    typeof redeemRes.data?.session?.token === 'string' ? redeemRes.data.session.token.trim() : ''
+  const mintedToken =
+    typeof redeemRes.data?.key?.token === 'string'
+      ? redeemRes.data.key.token.trim()
+      : typeof redeemRes.data?.api_key === 'string'
+        ? redeemRes.data.api_key.trim()
+        : null
+  const mintedVkId =
+    typeof redeemRes.data?.key?.vk_id === 'string'
+      ? redeemRes.data.key.vk_id.trim()
+      : typeof redeemRes.data?.vk_id === 'string'
+        ? redeemRes.data.vk_id.trim()
+        : null
+
+  if (!account?.account_id || !accountToken || !newSessionToken || !mintedToken) {
+    return renderConsoleLoginPage(req, res, cfg, 502, {
+      error: 'Unable to redeem closed-beta invite right now. Please try again.',
+    })
+  }
+
+  appendSetCookie(
+    res,
+    formatCookie(SESSION_COOKIE_NAME, newSessionToken, {
+      maxAge: SESSION_COOKIE_MAX_AGE_SEC,
+      path: '/console',
+      secure: cfg.isProduction,
+      sameSite: 'Lax',
+    })
+  )
+  if (oldSessionToken && !safeEqualStrings(oldSessionToken, newSessionToken)) {
+    await revokeSessionTokenBestEffort(oldSessionToken)
+  }
+
+  const newAuth = {
+    sessionToken: newSessionToken,
+    csrfToken: deriveCsrfToken(cfg.sessionSecret, newSessionToken),
+    account,
+    balance: redeemRes.data.balance,
+    session: redeemRes.data.session,
+  }
+  const notice = 'Closed-beta invite redeemed ($5.00 credit up to $0.25/call). Save both one-time credentials below — lost unpaid 402a_ tokens are non-recoverable.'
+
+  res.set('Cache-Control', 'no-store')
+  const dash = await loadDashboardData(account.account_id)
+  if (!dash.ok) {
+    return res.status(200).type('html').send(
+      consoleDashboardPage({
+        account: newAuth.account,
+        balance: newAuth.balance,
+        trial: {
+          granted: true,
+          grant_method: 'beta_invite',
+          beta_paid_micros: redeemRes.data?.beta?.credit_micros ?? 5_000_000,
+          max_price_micros: redeemRes.data?.beta?.max_price_micros ?? 250_000,
+          excluded_host: redeemRes.data?.beta?.excluded_host ?? null,
+        },
+        billing: null,
+        liveBillingEnabled: false,
+        keys: [],
+        history: [],
+        csrfToken: newAuth.csrfToken,
+        createdAccountToken: accountToken,
+        mintedToken,
+        mintedVkId,
+        notice,
+        error: 'Your closed-beta account and API key were created below, but refreshing your dashboard failed. Copy both one-time credentials before leaving — lost unpaid 402a_ tokens are non-recoverable.',
+      })
+    )
+  }
+
+  return res.status(200).type('html').send(
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, newAuth, {
+        createdAccountToken: accountToken,
+        mintedToken,
+        mintedVkId,
+        notice,
+      })
+    )
+  )
+})
+
+// POST /console/beta/claim-provider-credit — self-serve verified-domain $5 closed-beta claim
+consoleRouter.post('/beta/claim-provider-credit', async (req, res) => {
+  const cfg = req.consoleConfig
+
+  if (!verifyPreauthCsrf(req, cfg)) {
+    return renderConsoleLoginPage(req, res, cfg, 403, {
+      error: 'Invalid or expired form. Please try again.',
+    })
+  }
+
+  const ipCheck = betaProviderClaimIpLimiter.check(getClientIp(req))
+  if (!ipCheck.allowed) {
+    res.set('Retry-After', String(ipCheck.retryAfterSec))
+    return renderConsoleLoginPage(req, res, cfg, 429, {
+      error: 'Too many provider credit claim attempts. Please wait a few minutes and try again.',
+    })
+  }
+
+  const domain = typeof req.body?.domain === 'string' ? req.body.domain.trim() : ''
+  const verificationToken =
+    typeof req.body?.verification_token === 'string' ? req.body.verification_token.trim() : ''
+  if (!domain || !verificationToken) {
+    return renderConsoleLoginPage(req, res, cfg, 400, {
+      error: 'Please enter both your verified domain and domain verification token.',
+    })
+  }
+
+  const oldSessionToken = readExistingSessionCookie(req)
+
+  const claimRes = await claimProviderBetaCredit({
+    domain,
+    verificationToken,
+    createSession: true,
+  })
+  if (!claimRes.ok) {
+    const status = [400, 403, 404, 409, 410, 429, 503].includes(claimRes.status) ? claimRes.status : 502
+    return renderConsoleLoginPage(req, res, cfg, status, {
+      error: sanitizeConsoleSecretText(claimRes.error || 'Could not claim provider beta credit.'),
+    })
+  }
+
+  const account = claimRes.data?.account
+  const accountToken =
+    typeof claimRes.data?.account_token === 'string' ? claimRes.data.account_token.trim() : ''
+  const newSessionToken =
+    typeof claimRes.data?.session?.token === 'string' ? claimRes.data.session.token.trim() : ''
+  const mintedToken =
+    typeof claimRes.data?.key?.token === 'string'
+      ? claimRes.data.key.token.trim()
+      : typeof claimRes.data?.api_key === 'string'
+        ? claimRes.data.api_key.trim()
+        : null
+  const mintedVkId =
+    typeof claimRes.data?.key?.vk_id === 'string'
+      ? claimRes.data.key.vk_id.trim()
+      : typeof claimRes.data?.vk_id === 'string'
+        ? claimRes.data.vk_id.trim()
+        : null
+
+  if (!account?.account_id || !accountToken || !newSessionToken || !mintedToken) {
+    return renderConsoleLoginPage(req, res, cfg, 502, {
+      error: 'Could not claim provider beta credit right now. Please try again.',
+    })
+  }
+
+  appendSetCookie(
+    res,
+    formatCookie(SESSION_COOKIE_NAME, newSessionToken, {
+      maxAge: SESSION_COOKIE_MAX_AGE_SEC,
+      path: '/console',
+      secure: cfg.isProduction,
+      sameSite: 'Lax',
+    })
+  )
+  if (oldSessionToken && !safeEqualStrings(oldSessionToken, newSessionToken)) {
+    await revokeSessionTokenBestEffort(oldSessionToken)
+  }
+
+  const newAuth = {
+    sessionToken: newSessionToken,
+    csrfToken: deriveCsrfToken(cfg.sessionSecret, newSessionToken),
+    account,
+    balance: claimRes.data.balance,
+    session: claimRes.data.session,
+  }
+  const notice = 'Verified-provider closed-beta credit granted ($5.00 up to $0.25/call). Save both one-time credentials below — lost unpaid 402a_ tokens are non-recoverable.'
+
+  res.set('Cache-Control', 'no-store')
+  const dash = await loadDashboardData(account.account_id)
+  if (!dash.ok) {
+    return res.status(200).type('html').send(
+      consoleDashboardPage({
+        account: newAuth.account,
+        balance: newAuth.balance,
+        trial: {
+          granted: true,
+          grant_method: 'provider_domain',
+          beta_paid_micros: claimRes.data?.beta?.credit_micros ?? 5_000_000,
+          max_price_micros: claimRes.data?.beta?.max_price_micros ?? 250_000,
+          excluded_host: claimRes.data?.beta?.excluded_host ?? domain.toLowerCase(),
+        },
+        billing: null,
+        liveBillingEnabled: false,
+        keys: [],
+        history: [],
+        csrfToken: newAuth.csrfToken,
+        createdAccountToken: accountToken,
+        mintedToken,
+        mintedVkId,
+        notice,
+        error: 'Your provider closed-beta account and API key were created below, but refreshing your dashboard failed. Copy both one-time credentials before leaving — lost unpaid 402a_ tokens are non-recoverable.',
+      })
+    )
+  }
+
+  return res.status(200).type('html').send(
+    consoleDashboardPage(
+      buildDashboardProps(dash.data, cfg, newAuth, {
+        createdAccountToken: accountToken,
+        mintedToken,
+        mintedVkId,
+        notice,
       })
     )
   )

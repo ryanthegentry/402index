@@ -55,7 +55,10 @@ export function redactSecrets(text, extraSecret) {
   if (typeof extraSecret === 'string' && extraSecret.length > 0) {
     out = out.split(extraSecret).join('[REDACTED]')
   }
-  // Redact vk_<id>.<macaroon> tokens
+  // Redact 402a_* master account tokens, 402r_* legacy tokens, beta_* invite codes, and vk_<id>.<macaroon> tokens
+  out = out.replace(/\b402a_[A-Za-z0-9_-]+/g, '[REDACTED_ACCOUNT_TOKEN]')
+  out = out.replace(/\b402r_[A-Za-z0-9_-]+/g, '[REDACTED_TOKEN]')
+  out = out.replace(/\bbeta_[A-Za-z0-9_-]+/g, '[REDACTED_INVITE_CODE]')
   out = out.replace(/\bvk_[A-Za-z0-9_-]+\.[A-Za-z0-9_+/=-]+/g, '[REDACTED_TOKEN]')
   // Redact Authorization Bearer values
   out = out.replace(/(Bearer\s+)[^\s"',;}\]]+/gi, '$1[REDACTED]')

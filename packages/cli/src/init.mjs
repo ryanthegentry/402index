@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 
-import { DEFAULT_BASE_URL, redactSecrets, validateBaseUrl } from './api.mjs'
+import { DEFAULT_BASE_URL, apiRequest, redactSecrets, validateBaseUrl } from './api.mjs'
 import {
   assertNotSymlink,
   atomicWriteFile,
@@ -236,10 +236,22 @@ async function promptForClients({ detected, stdin, stderr }) {
   }
 }
 
+function validateInviteCode(rawCode) {
+  const trimmed = typeof rawCode === 'string' ? rawCode.trim() : ''
+  if (!trimmed) {
+    throw new Error('Invite code must be a non-empty string')
+  }
+  if (/[\s\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new Error('Invite code must not contain whitespace or control characters')
+  }
+  return trimmed
+}
+
 export async function runInit({
   clients: rawClients = [],
   yes = false,
   apiKey,
+  invite,
   noBrowser = false,
   baseUrl = DEFAULT_BASE_URL,
   homeDir = homedir(),
@@ -255,6 +267,12 @@ export async function runInit({
   const normalizedBase = validateBaseUrl(baseUrl)
   const mcpUrl = `${normalizedBase}/mcp`
 
+  const hasApiKey = apiKey !== undefined && apiKey !== null && String(apiKey).trim() !== ''
+  const hasInvite = invite !== undefined && invite !== null && String(invite).trim() !== ''
+  if (hasApiKey && hasInvite) {
+    throw new Error('Cannot use --invite and --api-key together; pass only one')
+  }
+
   // 1. Validate client selection up front before starting auth
   let selectedClients = parseClientSelection(rawClients)
   if (selectedClients === null) {
@@ -266,12 +284,44 @@ export async function runInit({
     }
   }
 
-  // 2. Obtain credential (explicit --api-key > INDEX402_API_KEY env > RFC 8628 device flow)
+  // 2. Obtain credential (--invite > --api-key > INDEX402_API_KEY env > RFC 8628 device flow)
   let token = null
+  let oneTimeAccountToken = null
   let authMeta = { vk_id: null, account_id: null, method: 'api_key' }
   const envKey = typeof env?.INDEX402_API_KEY === 'string' ? env.INDEX402_API_KEY.trim() : ''
 
-  if (apiKey !== undefined && apiKey !== null && String(apiKey).trim() !== '') {
+  if (hasInvite) {
+    const inviteCode = validateInviteCode(invite)
+    const redeemRes = await apiRequest({
+      baseUrl: normalizedBase,
+      method: 'POST',
+      path: '/v1/beta/redeem',
+      body: { code: inviteCode },
+      token: null,
+      requireAuth: false,
+      fetchImpl,
+      env,
+      homeDir,
+    })
+    const redeemedKey = redeemRes?.api_key || redeemRes?.key?.token
+    const redeemedAccountToken = redeemRes?.account_token
+    if (
+      typeof redeemedKey !== 'string' ||
+      !redeemedKey.trim() ||
+      redeemedKey.trim().startsWith('402a_')
+    ) {
+      throw new Error('Invite redemption did not return a valid <vk>.<macaroon> API key')
+    }
+    token = validateApiKey(redeemedKey)
+    if (typeof redeemedAccountToken === 'string' && redeemedAccountToken.trim().startsWith('402a_')) {
+      oneTimeAccountToken = redeemedAccountToken.trim()
+    }
+    authMeta = {
+      vk_id: redeemRes?.vk_id || redeemRes?.key?.vk_id || null,
+      account_id: redeemRes?.account_id || redeemRes?.account?.account_id || null,
+      method: 'beta_invite',
+    }
+  } else if (hasApiKey) {
     token = validateApiKey(apiKey)
   } else if (envKey) {
     token = validateApiKey(envKey)
@@ -296,7 +346,7 @@ export async function runInit({
     }
   }
 
-  // 3. Persist credentials under ~/.402index/credentials.json (0700 dir, 0600 file)
+  // 3. Persist ONLY <vk>.<macaroon> credentials under ~/.402index/credentials.json (0700 dir, 0600 file)
   const credPath = saveCredentials(homeDir, {
     api_key: token,
     base_url: normalizedBase,
@@ -305,6 +355,13 @@ export async function runInit({
     saved_at: new Date().toISOString(),
   })
   stderr.write(`Saved credentials to ${credPath} (0600)\n`)
+
+  if (oneTimeAccountToken) {
+    stderr.write(
+      '\nOne-time Account Token (402a_, shown ONCE — save it now; lost unpaid tokens are non-recoverable):\n' +
+        `  ${oneTimeAccountToken}\n\n`
+    )
+  }
 
   // 4. Load bundled SKILL.md (offline, from package directory)
   const skillContent = readBundledSkill()
@@ -342,6 +399,8 @@ export async function runInit({
     base_url: normalizedBase,
     mcp_url: mcpUrl,
     auth_method: authMeta.method,
+    ...(authMeta.account_id ? { account_id: authMeta.account_id } : {}),
+    ...(authMeta.vk_id ? { vk_id: authMeta.vk_id } : {}),
     credentials_path: credPath,
     clients: configured,
     ...(errors.length > 0 ? { errors } : {}),

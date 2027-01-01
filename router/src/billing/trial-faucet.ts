@@ -360,6 +360,7 @@ export type TrialClaimResult =
       balance: {
         account_id: string;
         paid_micros: number;
+        beta_paid_micros: number;
         trial_paid_micros: number;
         trial_zero_cogs_micros: number;
         total_micros: number;
@@ -378,6 +379,9 @@ export interface AccountTrialStatus {
   grant_method: string | null;
   paid_trial_grant_micros: number;
   zero_cogs_trial_grant_micros: number;
+  beta_paid_micros: number;
+  max_price_micros: number | null;
+  excluded_host: string | null;
   paid_trial_max_price_micros: number;
   daily_cogs_cap_reached: boolean;
   daily_cogs_cap_usd: number | null;
@@ -437,7 +441,7 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
      WHERE account_id = ?`
   );
   const stmtGetBalanceRow = db.prepare(
-    'SELECT account_id, paid_micros, trial_paid_micros, trial_zero_cogs_micros FROM account_balances WHERE account_id = ?'
+    'SELECT account_id, paid_micros, beta_paid_micros, trial_paid_micros, trial_zero_cogs_micros FROM account_balances WHERE account_id = ?'
   );
   const stmtInsertLedgerEntry = db.prepare(
     `INSERT INTO billing_ledger_entries (account_id, kind, bucket, amount_micros, ref_id, created_at_ms)
@@ -446,12 +450,13 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
 
   function serializeBalRow(accountId: string) {
     const row = stmtGetBalanceRow.get(accountId) as
-      | { account_id: string; paid_micros: number; trial_paid_micros: number; trial_zero_cogs_micros: number }
+      | { account_id: string; paid_micros: number; beta_paid_micros: number; trial_paid_micros: number; trial_zero_cogs_micros: number }
       | undefined;
     if (!row) {
       return {
         account_id: accountId,
         paid_micros: 0,
+        beta_paid_micros: 0,
         trial_paid_micros: 0,
         trial_zero_cogs_micros: 0,
         total_micros: 0
@@ -460,9 +465,10 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
     return {
       account_id: row.account_id,
       paid_micros: row.paid_micros,
+      beta_paid_micros: row.beta_paid_micros,
       trial_paid_micros: row.trial_paid_micros,
       trial_zero_cogs_micros: row.trial_zero_cogs_micros,
-      total_micros: row.paid_micros + row.trial_paid_micros + row.trial_zero_cogs_micros
+      total_micros: row.paid_micros + row.beta_paid_micros + row.trial_paid_micros + row.trial_zero_cogs_micros
     };
   }
 
@@ -677,6 +683,9 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
       grant_method: grant?.grant_method ?? null,
       paid_trial_grant_micros: TRIAL_PAID_GRANT_MICROS,
       zero_cogs_trial_grant_micros: TRIAL_ZERO_COGS_GRANT_MICROS,
+      beta_paid_micros: grant?.beta_paid_micros ?? 0,
+      max_price_micros: grant?.max_price_micros ?? null,
+      excluded_host: grant?.excluded_host ?? null,
       paid_trial_max_price_micros: TRIAL_PAID_MAX_PRICE_MICROS,
       daily_cogs_cap_reached: capStatus.capReached,
       daily_cogs_cap_usd: opts.trialDailyCogsCapUsd

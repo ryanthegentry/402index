@@ -1470,10 +1470,12 @@ export const openapiSpec = {
                   type: 'object',
                   properties: {
                     paid_usd: { type: 'number' },
+                    beta_paid_usd: { type: 'number' },
                     trial_paid_usd: { type: 'number' },
                     trial_zero_cogs_usd: { type: 'number' },
                     total_usd: { type: 'number' },
                     paid_micros: { type: 'integer' },
+                    beta_paid_micros: { type: 'integer' },
                     trial_paid_micros: { type: 'integer' },
                     trial_zero_cogs_micros: { type: 'integer' },
                     total_micros: { type: 'integer' },

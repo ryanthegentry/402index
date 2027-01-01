@@ -156,6 +156,8 @@ export interface RouterConfig {
   trialDailyCogsCapMicros: number;
   // Server-side HMAC-SHA256 pepper for trial_grants.dedup_hmac (optional at boot; fails closed 503 on trial claims when unset)
   trialDedupPepper: string;
+  // Global closed-beta redemption cap across invite codes + verified provider domains (default 50, range 1..10000)
+  betaMaxRedemptions: number;
   // Feature-flagged closed-loop Base USDC x402 top-up endpoint (default false)
   x402TopupEnabled: boolean;
   // Destination EVM address receiving Base USDC top-up payments (checksummed when enabled)
@@ -183,6 +185,8 @@ export const DEFAULT_PRIVY_SIGNER_TIMEOUT_MS = 20_000;
 export const MAX_PRIVY_SIGNER_TIMEOUT_MS = 120_000;
 export const DEFAULT_TRIAL_DAILY_COGS_CAP_USD = 25;
 export const MAX_TRIAL_DAILY_COGS_CAP_USD = 50;
+export const DEFAULT_BETA_MAX_REDEMPTIONS = 50;
+export const MAX_BETA_MAX_REDEMPTIONS = 10_000;
 export const DEFAULT_AUTH_IP_RATE_LIMIT_MAX = 1200;
 export const MAX_AUTH_IP_RATE_LIMIT_MAX = 100_000;
 
@@ -495,6 +499,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
   const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
   const trialDedupPepper = (env.TRIAL_DEDUP_PEPPER ?? '').trim();
+  const betaMaxRedemptions = parseStrictIntRange(
+    env.BETA_MAX_REDEMPTIONS,
+    'BETA_MAX_REDEMPTIONS',
+    DEFAULT_BETA_MAX_REDEMPTIONS,
+    1,
+    MAX_BETA_MAX_REDEMPTIONS
+  );
   const x402TopupEnabled = parseStrictBooleanFlag(
     env.X402_TOPUP_ENABLED,
     'X402_TOPUP_ENABLED',
@@ -591,6 +602,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     trialDailyCogsCapUsd,
     trialDailyCogsCapMicros,
     trialDedupPepper,
+    betaMaxRedemptions,
     x402TopupEnabled,
     x402TopupPayTo: x402TopupPayToRaw,
     x402FacilitatorUrl,

@@ -39,6 +39,11 @@ import {
   extractAttributionHeaders,
   type RestV1RateLimitConfig
 } from './routes/rest-v1.js';
+import {
+  createBetaPublicRouter,
+  createBetaRedeemService,
+  type BetaRateLimitConfig
+} from './routes/beta-redeem.js';
 import { createSaasResellerRoute } from './routes/saas-reseller.js';
 import {
   buildRegistry,
@@ -107,6 +112,7 @@ export interface RouterOverrides {
   x402TopupRateLimit?: X402TopupRateLimitConfig;
   restV1RateLimit?: RestV1RateLimitConfig;
   accountCreateRateLimit?: RestV1RateLimitConfig;
+  betaRedeemRateLimit?: BetaRateLimitConfig;
   idempotencyInFlightLeaseMs?: number;
   mcpRateLimit?: RestV1RateLimitConfig;
   mcpDiscoverTimeoutMs?: number;
@@ -704,6 +710,13 @@ export function createRouterApp(
     nowMs: overrides.nowMs
   });
 
+  const betaRedeemService = createBetaRedeemService({
+    db: routerDb,
+    config,
+    billingLedger,
+    nowMs: overrides.nowMs
+  });
+
   const handleAccountsError = (res: Response, err: unknown): void => {
     if (res.headersSent || res.writableEnded) return;
     if (err instanceof AccountsError) {
@@ -718,6 +731,75 @@ export function createRouterApp(
       error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv)
     });
   };
+
+  app.post('/internal/beta/invites', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const result = betaRedeemService.mintInvites({
+        count: body.count,
+        credit_micros: body.credit_micros,
+        max_price_micros: body.max_price_micros,
+        excluded_host: body.excluded_host,
+        expires_in_days: body.expires_in_days,
+        expires_at_ms: body.expires_at_ms
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+        return;
+      }
+      res.status(201).json(result);
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/beta/redeem', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = betaRedeemService.redeemInviteCode({
+        code: body.code,
+        createSession: Boolean(body.create_session)
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+        return;
+      }
+      res.status(result.status).json(result);
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/beta/redeem-domain', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = betaRedeemService.redeemProviderDomain({
+        domain: body.domain,
+        createSession: Boolean(body.create_session)
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+        return;
+      }
+      res.status(result.status).json(result);
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
 
   app.post('/internal/accounts/create', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (_req: Request, res: Response) => {
     try {
@@ -1644,6 +1726,14 @@ export function createRouterApp(
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       rateLimit: overrides.x402TopupRateLimit,
+      nowMs: overrides.nowMs
+    })
+  );
+
+  mcpApp.use(
+    createBetaPublicRouter({
+      betaService: betaRedeemService,
+      rateLimit: overrides.betaRedeemRateLimit,
       nowMs: overrides.nowMs
     })
   );

@@ -21,7 +21,9 @@ function stmt(key, sql) {
  * Constant-time token comparison to prevent timing attacks.
  * The stored value (a) is already SHA-256(token). Hash the submitted value (b) before comparing.
  */
-function tokensMatch(storedHash, submittedRaw) {
+export function tokensMatch(storedHash, submittedRaw) {
+  if (typeof storedHash !== 'string' || storedHash.length === 0) return false
+  if (typeof submittedRaw !== 'string' || submittedRaw.length === 0) return false
   const submittedHash = createHash('sha256').update(submittedRaw).digest('hex')
   return constantTimeEqual(storedHash, submittedHash)
 }

@@ -2,7 +2,8 @@ import type { Route, RouteQuote, UpstreamRequest } from './index.js';
 import { buildRedeemQuoteHeaders, mergeQuoteHeaders, mergeRedeemHeaders } from './index.js';
 import { fetchQuote, isWaveASettleableCandidate, type Candidate } from '../quote.js';
 import type { ResolveDnsFn } from '../vendors/safe-fetch.js';
-import { fetchWithSafeRedirects } from './safe-direct-fetch.js';
+import { RequestBuildError } from '../request-builder.js';
+import { fetchWithSafeRedirects, isUrlExcluded } from './safe-direct-fetch.js';
 
 // The gateway route: l402.space wraps the upstream, re-quotes with its markup,
 // and settles the upstream's own rail. Breadth (x402/MPP upstreams reachable
@@ -21,6 +22,9 @@ export function createL402SpaceRoute(routeOpts?: { resolveDns?: ResolveDnsFn }):
     },
 
     async quote(_candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
+      if (ctx.excludedHost && isUrlExcluded(req.url, ctx.excludedHost)) {
+        throw new RequestBuildError('SELF_ROUTING_BLOCKED', 'Refused l402space quote for excluded host');
+      }
       const quoteHeaders = mergeQuoteHeaders(req.headers, Boolean(req.body));
       const q = await fetchQuote(req.url, {
         method: req.method,
@@ -30,6 +34,9 @@ export function createL402SpaceRoute(routeOpts?: { resolveDns?: ResolveDnsFn }):
         timeoutMs: ctx.timeoutMs,
         resolveDns
       });
+      if (ctx.excludedHost && isUrlExcluded(q.wrappedUrl, ctx.excludedHost)) {
+        throw new RequestBuildError('SELF_ROUTING_BLOCKED', 'Refused l402space wrapped URL on excluded host');
+      }
       const redeemHeadersOut = buildRedeemQuoteHeaders(req.headers, req.idempotencyKey);
       return {
         route: 'l402space',
@@ -67,7 +74,8 @@ export function createL402SpaceRoute(routeOpts?: { resolveDns?: ResolveDnsFn }):
         fetchImpl: opts.fetchImpl,
         resolveDns,
         maxRedirects: 0,
-        blockCrossOriginRedirects: true
+        blockCrossOriginRedirects: true,
+        excludedHost: opts.excludedHost
       });
       return res;
     }
