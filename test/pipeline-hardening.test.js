@@ -18,10 +18,14 @@ describe('pipeline-hardening', () => {
       )
     })
 
-    it('rebase check uses git merge-base --is-ancestor with PR head sha', () => {
+    it('rebase check uses git merge-base --is-ancestor with PR head sha against base branch', () => {
       assert.ok(
-        ciYml.includes('git merge-base --is-ancestor origin/master ${{ github.event.pull_request.head.sha }}'),
-        'ci.yml must contain "git merge-base --is-ancestor origin/master ${{ github.event.pull_request.head.sha }}" (not HEAD, which points to the merge commit)'
+        ciYml.includes('BASE_REF: ${{ github.base_ref }}'),
+        'ci.yml must bind BASE_REF from github.base_ref'
+      )
+      assert.ok(
+        ciYml.includes('git merge-base --is-ancestor "origin/$BASE_REF" "${{ github.event.pull_request.head.sha }}"'),
+        'ci.yml must contain \'git merge-base --is-ancestor "origin/$BASE_REF" "${{ github.event.pull_request.head.sha }}"\' (not HEAD, which points to the merge commit)'
       )
     })
 
@@ -34,8 +38,8 @@ describe('pipeline-hardening', () => {
 
     it('rebase check does not use HEAD (merge commit defeats the check)', () => {
       assert.ok(
-        !ciYml.includes('--is-ancestor origin/master HEAD'),
-        'ci.yml must not use HEAD — GitHub Actions checks out refs/pull/N/merge where HEAD always has origin/master as ancestor'
+        !ciYml.includes('--is-ancestor "origin/$BASE_REF" HEAD') && !ciYml.includes('--is-ancestor origin/master HEAD'),
+        'ci.yml must not use HEAD — GitHub Actions checks out refs/pull/N/merge where HEAD always has the base branch as ancestor'
       )
     })
 
@@ -47,7 +51,7 @@ describe('pipeline-hardening', () => {
     })
 
     it('rebase check runs before Install dependencies', () => {
-      const mergeBaseIndex = ciYml.indexOf('git merge-base --is-ancestor origin/master')
+      const mergeBaseIndex = ciYml.indexOf('git merge-base --is-ancestor "origin/$BASE_REF"')
       const installIndex = ciYml.indexOf('- name: Install dependencies')
       assert.ok(mergeBaseIndex > -1, 'git merge-base must exist in ci.yml')
       assert.ok(installIndex > -1, 'Install dependencies step must exist in ci.yml')

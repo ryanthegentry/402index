@@ -1,9 +1,23 @@
-import { describe, it, beforeEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'crypto'
+import dns from 'dns'
 import { readFileSync } from 'node:fs'
+import express from 'express'
 import Database from 'better-sqlite3'
-import { registerWebhook, deleteWebhook, getWebhook, buildWebhookPayload, verifySecret, createWebhooksTable } from '../src/services/webhooks.js'
+import { createWebhooksRouter } from '../src/routes/api/webhooks.js'
+import {
+  WebhookValidationError,
+  validateWebhookInput,
+  validateWebhookUrl,
+  registerWebhook,
+  deleteWebhook,
+  getWebhook,
+  buildWebhookPayload,
+  deliverWebhooks,
+  verifySecret,
+  createWebhooksTable,
+} from '../src/services/webhooks.js'
 
 function createTestDb() {
   const db = new Database(':memory:')
@@ -66,13 +80,106 @@ describe('registerWebhook', () => {
     }, /HTTPS/)
   })
 
-  it('accepts HTTP URLs for *.railway.internal (Railway private networking)', () => {
-    const result = registerWebhook(db, {
-      url: 'http://svc-a.railway.internal:8080/webhook',
+  it('rejects *.railway.internal, internal/private targets, embedded credentials, control chars, and non-string fields while allowing @ in path/query', () => {
+    // Reject HTTP and HTTPS *.railway.internal
+    assert.throws(() => {
+      registerWebhook(db, {
+        url: 'http://svc-a.railway.internal:8080/webhook',
+        secret: 'my-secret-123',
+      })
+    }, /HTTPS/)
+    assert.throws(() => {
+      registerWebhook(db, {
+        url: 'https://svc-a.railway.internal/webhook',
+        secret: 'my-secret-123',
+      })
+    }, /not allowed/)
+
+    // Reject internal/reserved hostnames and private IP literals
+    for (const blockedUrl of [
+      'https://localhost/hook',
+      'https://foo.localhost/hook',
+      'https://svc.local/hook',
+      'https://router:8080/hook',
+      'https://metadata.goog/hook',
+      'https://sub.metadata.goog/hook',
+      'https://127.0.0.1/hook',
+      'https://169.254.169.254/hook',
+      'https://[::1]/hook',
+      'https://224.0.0.1/hook',
+      'https://240.0.0.1/hook',
+    ]) {
+      assert.throws(() => {
+        registerWebhook(db, {
+          url: blockedUrl,
+          secret: 'my-secret-123',
+        })
+      }, /not allowed/, `expected ${blockedUrl} to be rejected`)
+    }
+
+    // Reject embedded credentials (including empty userinfo @ and /@)
+    for (const credUrl of [
+      'https://user:pass@example.com/hook',
+      'https://@example.com/hook',
+      'https:///@example.com/hook',
+    ]) {
+      assert.throws(() => {
+        registerWebhook(db, {
+          url: credUrl,
+          secret: 'my-secret-123',
+        })
+      }, /credentials/, `expected ${credUrl} to be rejected`)
+    }
+
+    // Reject whitespace and control characters
+    for (const badUrl of [
+      ' https://example.com/hook',
+      'https://example.com/hook ',
+      'https://example.com/hook\n',
+      'https://example.com/\x00hook',
+    ]) {
+      assert.throws(() => {
+        registerWebhook(db, {
+          url: badUrl,
+          secret: 'my-secret-123',
+        })
+      }, /HTTPS/, `expected ${JSON.stringify(badUrl)} to be rejected`)
+    }
+
+    // Reject non-string fields with WebhookValidationError (not TypeError)
+    for (const payload of [
+      { url: 123, secret: 'my-secret-123' },
+      { url: ['https://example.com/hook'], secret: 'my-secret-123' },
+      { url: 'https://example.com/hook', secret: 123 },
+      { url: 'https://example.com/hook', secret: { a: 1 } },
+      { url: 'https://example.com/hook', secret: 'my-secret-123', events: ['service.new'] },
+      { url: 'https://example.com/hook', secret: 'my-secret-123', events: 42 },
+      { url: 'https://example.com/hook', secret: 'my-secret-123', protocol_filter: 123 },
+      { url: 'https://example.com/hook', secret: 'my-secret-123', protocol_filter: ['L402'] },
+    ]) {
+      assert.throws(() => {
+        registerWebhook(db, payload)
+      }, (err) => {
+        assert.ok(err instanceof WebhookValidationError, `expected WebhookValidationError for ${JSON.stringify(payload)}, got ${err.name}: ${err.message}`)
+        assert.equal(err.name, 'WebhookValidationError')
+        assert.equal(err.statusCode, 400)
+        return true
+      })
+    }
+
+    // Still accept valid HTTPS URLs with @ in path or query
+    const pathAt = registerWebhook(db, {
+      url: 'https://hooks.example.com/@org/hook',
       secret: 'my-secret-123',
     })
-    assert.ok(result.id)
-    assert.equal(result.url, 'http://svc-a.railway.internal:8080/webhook')
+    assert.ok(pathAt.id)
+    assert.equal(pathAt.url, 'https://hooks.example.com/@org/hook')
+
+    const queryAt = registerWebhook(db, {
+      url: 'https://hooks.example.com/hook?user=a@b.com',
+      secret: 'my-secret-123',
+    })
+    assert.ok(queryAt.id)
   })
 
   it('rejects subdomain spoofing of railway.internal', () => {
@@ -267,5 +374,685 @@ describe('verifySecret timing-leak migration (#156)', () => {
       () => deleteWebhook(db, id, 'wrong'),
       /Unauthorized: secret mismatch/
     )
+  })
+})
+
+// ─── Webhook payload sanitization & delivery hardening (#631) ──────────
+
+describe('webhook payload sanitization & delivery hardening (#631)', () => {
+  const INTERNAL_COLUMNS = [
+    'contact_email',
+    'approval_reason',
+    'provider_deleted',
+    'deleted_at',
+    'janitor_flagged_template',
+    'probe_body',
+    'source_id',
+    'upstream_missing_since',
+    'bazaar_seen_pass',
+    'is_template',
+    'is_demo',
+    'consecutive_failures',
+    'consecutive_latency_spikes',
+    'last_seen_healthy',
+    'hostname',
+    'retired_at',
+    'retired_batch',
+    'updated_at',
+  ]
+
+  function makeFullServiceRow() {
+    return {
+      id: 'svc-631-1',
+      name: 'Sanitized Service',
+      description: null,
+      url: 'https://api.example.com/v1/paid',
+      protocol: 'L402',
+      price_sats: 100,
+      price_usd: 0.05,
+      payment_asset: 'BTC',
+      payment_network: 'Lightning',
+      category: 'ai/text',
+      provider: 'Example Provider',
+      source: 'self-registered',
+      featured: 0,
+      health_status: 'healthy',
+      probe_status: 'probeable',
+      uptime_30d: 99.9,
+      latency_p50_ms: 42,
+      last_checked: '2026-01-01 00:00:00',
+      registered_at: '2026-01-01 00:00:00',
+      http_method: 'GET',
+      reliability_score: 95,
+      x402_payment_valid: null,
+      domain_verified: 1,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+      l402_compliant: 1,
+      l402_degrade_reason: null,
+      l402_format: 'v2_tlv',
+      lnget_compatible: 1,
+      input_schema: null,
+      output_schema: null,
+      verified: 1,
+      resale_tier: 'direct',
+      mpp_intent: null,
+      privacy_tier: null,
+      status: 'active',
+      // Deliberately omit agent_spec_url and old_status to verify absent keys are omitted
+      // Internal & PII columns that must be stripped:
+      contact_email: 'founder@private-example.com',
+      approval_reason: 'domain-verified',
+      provider_deleted: 0,
+      deleted_at: null,
+      janitor_flagged_template: 0,
+      probe_body: '{"secret":"probe"}',
+      source_id: 'internal-src-999',
+      upstream_missing_since: '2026-01-02 00:00:00',
+      bazaar_seen_pass: 42,
+      is_template: 0,
+      is_demo: 0,
+      consecutive_failures: 3,
+      consecutive_latency_spikes: 1,
+      last_seen_healthy: '2026-01-01 00:00:00',
+      hostname: 'api.example.com',
+      retired_at: null,
+      retired_batch: 'batch-001',
+      updated_at: '2026-01-01 01:00:00',
+    }
+  }
+
+  it('buildWebhookPayload(service.new) strips PII/internal columns, keeps public fields + own nulls + status, omits absent keys, excludes prototype props, handles edge inputs, and never mutates input', () => {
+    const fullRow = makeFullServiceRow()
+    const snapshot = { ...fullRow }
+
+    const payload = buildWebhookPayload('service.new', fullRow)
+    assert.equal(payload.event, 'service.new')
+    assert.ok(payload.timestamp)
+    assert.notEqual(payload.service, fullRow)
+
+    // Internal and PII keys must not be present
+    for (const key of INTERNAL_COLUMNS) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(payload.service, key),
+        false,
+        `payload.service must not include ${key}`
+      )
+    }
+
+    // Present public fields + own nulls + status must be preserved
+    assert.equal(payload.service.id, 'svc-631-1')
+    assert.equal(payload.service.name, 'Sanitized Service')
+    assert.equal(payload.service.url, 'https://api.example.com/v1/paid')
+    assert.equal(payload.service.protocol, 'L402')
+    assert.equal(payload.service.status, 'active')
+    assert.equal(payload.service.domain_verified, 1)
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'description'), true)
+    assert.equal(payload.service.description, null)
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'privacy_tier'), true)
+    assert.equal(payload.service.privacy_tier, null)
+
+    // Absent keys must not be synthesized
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'agent_spec_url'), false)
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'old_status'), false)
+
+    // Input must remain unmutated
+    assert.deepEqual(fullRow, snapshot)
+
+    // Inherited prototype properties must not be copied
+    const proto = { id: 'inherited-id', name: 'Inherited', status: 'pending', contact_email: 'leak@example.com' }
+    const inheritedRow = Object.create(proto)
+    inheritedRow.url = 'https://own-only.example.com'
+    const inheritedPayload = buildWebhookPayload('service.new', inheritedRow)
+    assert.deepEqual(Object.keys(inheritedPayload.service), ['url'])
+    assert.equal(inheritedPayload.service.url, 'https://own-only.example.com')
+
+    // Null, undefined, primitive, and array inputs handled safely
+    assert.equal(buildWebhookPayload('service.new', null).service, null)
+    assert.equal(buildWebhookPayload('service.new', undefined).service, undefined)
+    assert.equal(buildWebhookPayload('service.new', 'not-an-object').service, null)
+    assert.equal(buildWebhookPayload('service.new', 42).service, null)
+    assert.equal(buildWebhookPayload('service.new', true).service, null)
+    assert.equal(buildWebhookPayload('service.new', ['a', 'b']).service, null)
+  })
+
+  it('buildWebhookPayload(service.health_changed) preserves public/event fields including old_status and strips contact_email', () => {
+    const input = {
+      id: 'svc-hc-1',
+      name: 'Health Service',
+      url: 'https://hc.example.com/api',
+      protocol: 'x402',
+      category: 'data',
+      health_status: 'down',
+      old_status: 'healthy',
+      contact_email: 'ops@private-example.com',
+    }
+    const payload = buildWebhookPayload('service.health_changed', input)
+    assert.deepEqual(
+      Object.keys(payload.service).sort(),
+      ['category', 'health_status', 'id', 'name', 'old_status', 'protocol', 'url']
+    )
+    assert.equal(payload.service.old_status, 'healthy')
+    assert.equal(payload.service.health_status, 'down')
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.service, 'contact_email'), false)
+    assert.equal(input.contact_email, 'ops@private-example.com')
+  })
+
+  it('deliverWebhooks against real :memory: SQLite POSTs only sanitized payload, cancels unread response body, handles null service with protocol_filter, and clears abort timer on fetch failure', async () => {
+    const db = createTestDb()
+    registerWebhook(db, {
+      url: 'https://hooks.example.com/l402',
+      secret: 'test-webhook-secret-1',
+      events: 'service.new',
+      protocol_filter: 'L402',
+    })
+    registerWebhook(db, {
+      url: 'https://hooks.example.com/all',
+      secret: 'test-webhook-secret-2',
+      events: 'service.new',
+    })
+
+    const origFetch = globalThis.fetch
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+    const lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ])
+
+    try {
+      // 1. Delivery with full service row sends sanitized JSON and cancels unread response body
+      const deliveries = []
+      let cancelCalls = 0
+      globalThis.fetch = async (url, init) => {
+        deliveries.push({ url, body: JSON.parse(init.body) })
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            cancel: () => {
+              cancelCalls++
+              return Promise.resolve()
+            },
+          },
+        }
+      }
+
+      const fullRow = makeFullServiceRow()
+      await deliverWebhooks(db, 'service.new', fullRow)
+
+      assert.equal(deliveries.length, 2)
+      assert.equal(cancelCalls, 2, 'unread response bodies must be cancelled')
+      for (const d of deliveries) {
+        assert.equal(d.body.event, 'service.new')
+        assert.equal(d.body.service.id, fullRow.id)
+        assert.equal(d.body.service.status, 'active')
+        for (const key of INTERNAL_COLUMNS) {
+          assert.equal(
+            Object.prototype.hasOwnProperty.call(d.body.service, key),
+            false,
+            `delivered webhook to ${d.url} must not contain ${key}`
+          )
+        }
+      }
+      assert.equal(fullRow.contact_email, 'founder@private-example.com')
+
+      // 2. deliverWebhooks(db, 'service.new', null) does not throw with active protocol_filter webhook
+      deliveries.length = 0
+      await assert.doesNotReject(() => deliverWebhooks(db, 'service.new', null))
+      assert.equal(deliveries.length, 1, 'protocol_filter webhook must be skipped when service is null')
+      assert.equal(deliveries[0].url, 'https://hooks.example.com/all')
+      assert.equal(deliveries[0].body.service, null)
+
+      // 3. Rejecting fetch() clears abort timer cleanly in finally
+      const createdTimers = []
+      const clearedTimers = []
+      globalThis.setTimeout = (...args) => {
+        const id = origSetTimeout(...args)
+        createdTimers.push(id)
+        return id
+      }
+      globalThis.clearTimeout = (id) => {
+        clearedTimers.push(id)
+        return origClearTimeout(id)
+      }
+      globalThis.fetch = async () => {
+        throw new Error('simulated network failure')
+      }
+
+      await deliverWebhooks(db, 'service.new', fullRow)
+      assert.equal(createdTimers.length, 2, 'should create one abort timer per matching webhook')
+      for (const timerId of createdTimers) {
+        assert.ok(clearedTimers.includes(timerId), 'abort timer must be cleared in finally when fetch rejects')
+      }
+      const rows = db.prepare('SELECT failure_count FROM webhooks').all()
+      assert.deepEqual(rows.map(r => r.failure_count), [1, 1])
+    } finally {
+      lookupMock.mock.restore()
+      globalThis.fetch = origFetch
+      globalThis.setTimeout = origSetTimeout
+      globalThis.clearTimeout = origClearTimeout
+      db.close()
+    }
+  })
+
+  it('structural: src/services/webhooks.js does not import db.js and uses service-params.js', async () => {
+    const src = readFileSync(new URL('../src/services/webhooks.js', import.meta.url), 'utf8')
+    assert.equal(/\bfrom\s+['"][^'"]*db\.js['"]/.test(src), false, 'webhooks.js must not import db.js')
+    assert.ok(src.includes("from '../queries/service-params.js'"), 'webhooks.js must import sanitizePublicService from ../queries/service-params.js')
+
+    const paramsMod = await import('../src/queries/service-params.js')
+    assert.equal(typeof paramsMod.sanitizePublicService, 'function')
+    assert.equal(paramsMod.API_COLUMN_LIST.length, 29)
+    assert.equal(paramsMod.PUBLIC_DETAIL_EXTRA_COLUMN_LIST.length, 7)
+    assert.equal(paramsMod.PUBLIC_DETAIL_COLUMN_LIST.length, 36)
+  })
+})
+
+// ─── Webhook SSRF protection on registration & delivery (#633) ─────────
+
+describe('POST /webhooks SSRF and error-handling router tests (#633)', () => {
+  let db
+  let server
+  let baseUrl
+  let lookupMock
+
+  async function startApp(dbInstance) {
+    assert.equal(typeof createWebhooksRouter, 'function', 'createWebhooksRouter must be exported')
+    assert.equal(typeof validateWebhookInput, 'function')
+    assert.equal(typeof validateWebhookUrl, 'function')
+    const app = express()
+    app.use(express.json({ limit: '10kb' }))
+    app.use(createWebhooksRouter(dbInstance))
+    await new Promise((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => {
+        baseUrl = `http://127.0.0.1:${server.address().port}`
+        resolve()
+      })
+    })
+  }
+
+  beforeEach(async () => {
+    db = createTestDb()
+    server = null
+    lookupMock = null
+  })
+
+  afterEach(async () => {
+    lookupMock?.mock.restore()
+    if (server) {
+      await new Promise((resolve) => server.close(resolve))
+      server = null
+    }
+    db?.close()
+  })
+
+  it('registers valid public HTTPS webhook when DNS resolves to public IP', async () => {
+    lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ])
+    await startApp(db)
+
+    const res = await fetch(`${baseUrl}/webhooks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://hooks.example.com/@org/hook',
+        secret: 'test-webhook-secret',
+        events: 'service.new',
+      }),
+    })
+    const body = await res.json()
+    assert.equal(res.status, 201)
+    assert.ok(body.id)
+    assert.equal(body.url, 'https://hooks.example.com/@org/hook')
+  })
+
+  it('returns 400 with client-safe message and never leaks resolved IPs or raw DNS errors', async () => {
+    await startApp(db)
+
+    const cases = [
+      {
+        label: 'private IPv4 DNS',
+        impl: async () => [{ address: '10.0.0.1', family: 4 }],
+        forbidden: ['10.0.0.1', 'private'],
+      },
+      {
+        label: 'Railway ULA IPv6 DNS',
+        impl: async () => [{ address: 'fd12::1', family: 6 }],
+        forbidden: ['fd12::1', 'fd12'],
+      },
+      {
+        label: 'dual-homed private IP DNS',
+        impl: async () => [
+          { address: '93.184.216.34', family: 4 },
+          { address: '10.0.0.1', family: 4 },
+        ],
+        forbidden: ['10.0.0.1', '93.184.216.34'],
+      },
+      {
+        label: 'empty DNS records',
+        impl: async () => [],
+        forbidden: ['no records', 'empty.example.com'],
+      },
+      {
+        label: 'DNS error',
+        impl: async () => {
+          const err = new Error('getaddrinfo ENOTFOUND secret-mesh.example.com')
+          err.code = 'ENOTFOUND'
+          throw err
+        },
+        forbidden: ['ENOTFOUND', 'getaddrinfo', 'secret-mesh'],
+      },
+    ]
+
+    for (const tc of cases) {
+      lookupMock?.mock.restore()
+      lookupMock = mock.method(dns.promises, 'lookup', tc.impl)
+
+      const res = await fetch(`${baseUrl}/webhooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://secret-mesh.example.com/hook',
+          secret: 'test-webhook-secret',
+        }),
+      })
+      const rawText = await res.text()
+      const body = JSON.parse(rawText)
+      assert.equal(res.status, 400, `${tc.label}: expected 400, got ${res.status} (${rawText})`)
+      assert.equal(body.error, 'Webhook URL target is not allowed', `${tc.label}: unexpected error message`)
+      for (const secretStr of tc.forbidden) {
+        assert.equal(rawText.includes(secretStr), false, `${tc.label}: response leaked ${secretStr}`)
+      }
+    }
+  })
+
+  it('runs static validation before DNS lookup and skips DNS when secret is missing or URL is statically rejected', async () => {
+    let lookupCalls = 0
+    lookupMock = mock.method(dns.promises, 'lookup', async () => {
+      lookupCalls++
+      return [{ address: '93.184.216.34', family: 4 }]
+    })
+    await startApp(db)
+
+    // Missing secret must fail statically without touching DNS
+    const missingSecret = await fetch(`${baseUrl}/webhooks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://hooks.example.com/hook' }),
+    })
+    assert.equal(missingSecret.status, 400)
+    assert.equal(lookupCalls, 0, 'DNS lookup must be skipped when secret is missing')
+
+    // Static URL rejections must not touch DNS
+    for (const payload of [
+      { url: 'http://svc-a.railway.internal:8080/webhook', secret: 'test-secret' },
+      { url: 'https://svc-a.railway.internal/webhook', secret: 'test-secret' },
+      { url: 'https://user:pass@example.com/hook', secret: 'test-secret' },
+      { url: 'https://@example.com/hook', secret: 'test-secret' },
+      { url: 12345, secret: 'test-secret' },
+      { url: 'https://hooks.example.com/hook', secret: 12345 },
+      { url: 'https://hooks.example.com/hook', secret: 'test-secret', events: ['service.new'] },
+      { url: 'https://hooks.example.com/hook', secret: 'test-secret', protocol_filter: 99 },
+    ]) {
+      const res = await fetch(`${baseUrl}/webhooks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(payload)}`)
+    }
+    assert.equal(lookupCalls, 0, 'DNS lookup must be skipped for all static validation failures')
+  })
+
+  it('returns generic 500 Internal server error on unexpected DB errors across POST, GET, and DELETE', async () => {
+    lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ])
+    const poisonedDb = {
+      prepare() {
+        throw new Error('SQLITE_CORRUPT: internal detail fd12::99')
+      },
+    }
+    await startApp(poisonedDb)
+
+    const postRes = await fetch(`${baseUrl}/webhooks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://hooks.example.com/hook', secret: 'test-secret' }),
+    })
+    const postBody = await postRes.json()
+    assert.equal(postRes.status, 500)
+    assert.deepEqual(postBody, { error: 'Internal server error' })
+
+    const getRes = await fetch(`${baseUrl}/webhooks/wh-1`, {
+      headers: { 'X-Webhook-Secret': 'test-secret' },
+    })
+    const getBody = await getRes.json()
+    assert.equal(getRes.status, 500)
+    assert.deepEqual(getBody, { error: 'Internal server error' })
+
+    const delRes = await fetch(`${baseUrl}/webhooks/wh-1`, {
+      method: 'DELETE',
+      headers: { 'X-Webhook-Secret': 'test-secret' },
+    })
+    const delBody = await delRes.json()
+    assert.equal(delRes.status, 500)
+    assert.deepEqual(delBody, { error: 'Internal server error' })
+  })
+})
+
+describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening (#633)', () => {
+  let db
+  let origFetch
+  let origSetTimeout
+  let origClearTimeout
+  let origConsoleError
+  let origConsoleWarn
+  let lookupMock
+
+  beforeEach(() => {
+    db = createTestDb()
+    origFetch = globalThis.fetch
+    origSetTimeout = globalThis.setTimeout
+    origClearTimeout = globalThis.clearTimeout
+    origConsoleError = console.error
+    origConsoleWarn = console.warn
+    lookupMock = null
+  })
+
+  afterEach(() => {
+    lookupMock?.mock.restore()
+    globalThis.fetch = origFetch
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+    console.error = origConsoleError
+    console.warn = origConsoleWarn
+    db?.close()
+  })
+
+  it('skips fetch(), clears abort timer, and redacts raw URL/credentials for pre-existing internal rows', async () => {
+    // Insert legacy rows directly into SQLite (bypassing registerWebhook)
+    db.prepare(`
+      INSERT INTO webhooks (id, url, secret, events, is_active, failure_count)
+      VALUES (?, ?, ?, 'service.new', 1, 0)
+    `).run('legacy-internal-1', 'http://router.railway.internal:8080/hook', 'test-secret-1')
+    db.prepare(`
+      INSERT INTO webhooks (id, url, secret, events, is_active, failure_count)
+      VALUES (?, ?, ?, 'service.new', 1, 0)
+    `).run('legacy-cred-2', 'https://admin:test-legacy-cred@hooks.example.com/hook', 'test-secret-2')
+
+    let fetchCalls = 0
+    globalThis.fetch = async () => {
+      fetchCalls++
+      return { ok: true, status: 200, body: { cancel: () => Promise.resolve() } }
+    }
+
+    const createdTimers = []
+    const clearedTimers = []
+    globalThis.setTimeout = (...args) => {
+      const id = origSetTimeout(...args)
+      createdTimers.push(id)
+      return id
+    }
+    globalThis.clearTimeout = (id) => {
+      clearedTimers.push(id)
+      return origClearTimeout(id)
+    }
+
+    const errorLogs = []
+    console.error = (...args) => { errorLogs.push(args.join(' ')) }
+
+    await deliverWebhooks(db, 'service.new', { id: 'svc-1', name: 'Test', protocol: 'L402' })
+
+    assert.equal(fetchCalls, 0, 'fetch() must never be called for blocked legacy rows')
+    assert.equal(createdTimers.length, 2, 'should create one abort timer per matching webhook')
+    for (const timerId of createdTimers) {
+      assert.ok(clearedTimers.includes(timerId), 'abort timer must be cleared when validation rejects')
+    }
+
+    const rows = db.prepare('SELECT id, failure_count FROM webhooks ORDER BY id').all()
+    assert.deepEqual(rows, [
+      { id: 'legacy-cred-2', failure_count: 1 },
+      { id: 'legacy-internal-1', failure_count: 1 },
+    ])
+
+    assert.equal(errorLogs.length, 2)
+    const combinedLogs = errorLogs.join('\n')
+    assert.ok(combinedLogs.includes('legacy-internal-1'), 'log should include webhook id')
+    assert.ok(combinedLogs.includes('legacy-cred-2'), 'log should include webhook id')
+    assert.equal(combinedLogs.includes('router.railway.internal'), false, 'log must not include raw internal URL')
+    assert.equal(combinedLogs.includes('test-legacy-cred'), false, 'log must not include embedded credentials')
+    assert.equal(combinedLogs.includes('hooks.example.com'), false, 'log must not include raw webhook URL')
+  })
+
+  it('skips fetch() and clears abort timer on delivery-time DNS rebinding to a private IP', async () => {
+    registerWebhook(db, {
+      url: 'https://rebind.example.com/hook',
+      secret: 'test-secret',
+      events: 'service.new',
+    })
+
+    lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '10.0.0.42', family: 4 },
+    ])
+
+    let fetchCalls = 0
+    globalThis.fetch = async () => {
+      fetchCalls++
+      return { ok: true, status: 200, body: { cancel: () => Promise.resolve() } }
+    }
+
+    const createdTimers = []
+    const clearedTimers = []
+    globalThis.setTimeout = (...args) => {
+      const id = origSetTimeout(...args)
+      createdTimers.push(id)
+      return id
+    }
+    globalThis.clearTimeout = (id) => {
+      clearedTimers.push(id)
+      return origClearTimeout(id)
+    }
+
+    const errorLogs = []
+    console.error = (...args) => { errorLogs.push(args.join(' ')) }
+
+    await deliverWebhooks(db, 'service.new', { id: 'svc-1', name: 'Test', protocol: 'L402' })
+
+    assert.equal(fetchCalls, 0, 'fetch() must not be called when DNS rebinds to private IP')
+    assert.equal(createdTimers.length, 1, 'should allocate exactly one timer (resolveAndCheck must not add a second)')
+    assert.ok(clearedTimers.includes(createdTimers[0]), 'abort timer must be cleared')
+
+    const row = db.prepare('SELECT failure_count FROM webhooks').get()
+    assert.equal(row.failure_count, 1)
+
+    const combinedLogs = errorLogs.join('\n')
+    assert.equal(combinedLogs.includes('10.0.0.42'), false, 'log must not leak resolved private IP')
+    assert.equal(combinedLogs.includes('rebind.example.com'), false, 'log must not leak raw webhook URL')
+  })
+
+  it('passes redirect: manual to fetch() and treats 307/308 responses as failures while cancelling unread bodies', async () => {
+    const { id } = registerWebhook(db, {
+      url: 'https://redirect.example.com/hook',
+      secret: 'test-secret',
+      events: 'service.new',
+    })
+
+    lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ])
+
+    const seenOpts = []
+    let cancelCalls = 0
+    const statuses = [307, 308]
+    let idx = 0
+
+    globalThis.fetch = async (_url, init) => {
+      seenOpts.push(init)
+      const status = statuses[idx++]
+      return {
+        ok: false,
+        status,
+        headers: new Headers({ location: 'http://router.railway.internal:8080/internal' }),
+        body: {
+          cancel: () => {
+            cancelCalls++
+            return Promise.resolve()
+          },
+        },
+      }
+    }
+
+    await deliverWebhooks(db, 'service.new', { id: 'svc-1', name: 'Test', protocol: 'L402' })
+    await deliverWebhooks(db, 'service.new', { id: 'svc-2', name: 'Test', protocol: 'L402' })
+
+    assert.equal(seenOpts.length, 2)
+    assert.equal(seenOpts[0].redirect, 'manual', 'fetch must use redirect: manual')
+    assert.equal(seenOpts[1].redirect, 'manual', 'fetch must use redirect: manual')
+    assert.equal(cancelCalls, 2, 'unread 3xx response bodies must be cancelled')
+
+    const row = db.prepare('SELECT failure_count, is_active FROM webhooks WHERE id = ?').get(id)
+    assert.equal(row.failure_count, 2, 'both 307 and 308 must count as failures')
+    assert.equal(row.is_active, 1)
+  })
+
+  it('atomically increments failure_count and deactivates webhook at MAX_FAILURES across concurrent deliveries', async () => {
+    const { id } = registerWebhook(db, {
+      url: 'https://flaky.example.com/hook',
+      secret: 'test-secret',
+      events: 'service.health_changed',
+    })
+
+    lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ])
+
+    // All 10 concurrent deliveries read failure_count = 0 before any fetch resolves
+    let releaseFetches
+    const gate = new Promise((resolve) => { releaseFetches = resolve })
+    let inFlight = 0
+
+    globalThis.fetch = async () => {
+      inFlight++
+      if (inFlight === 10) releaseFetches()
+      await gate
+      return { ok: false, status: 500, body: { cancel: () => Promise.resolve() } }
+    }
+
+    const warnLogs = []
+    console.warn = (...args) => { warnLogs.push(args.join(' ')) }
+
+    await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        deliverWebhooks(db, 'service.health_changed', { id: `svc-${i}`, protocol: 'L402' })
+      )
+    )
+
+    const row = db.prepare('SELECT failure_count, is_active FROM webhooks WHERE id = ?').get(id)
+    assert.equal(row.failure_count, 10, 'concurrent failures must atomically increment to 10 (no lost updates)')
+    assert.equal(row.is_active, 0, 'webhook must be deactivated at 10 consecutive failures')
+    assert.equal(warnLogs.length, 1, 'deactivation warning should be logged exactly once')
+    assert.ok(warnLogs[0].includes(id), 'deactivation warning should reference webhook id')
   })
 })

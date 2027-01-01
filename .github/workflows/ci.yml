@@ -4,7 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
-    branches: [master]
+    branches: [master, maintenance/nightly]
 
 jobs:
   test:
@@ -19,12 +19,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check branch is rebased on master
+      - name: Check branch is rebased on base branch
         if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          git fetch origin master
-          if ! git merge-base --is-ancestor origin/master ${{ github.event.pull_request.head.sha }}; then
-            echo "::error::Branch is behind master. Run: git pull --rebase origin master && git push --force-with-lease"
+          git fetch origin "$BASE_REF"
+          if ! git merge-base --is-ancestor "origin/$BASE_REF" "${{ github.event.pull_request.head.sha }}"; then
+            echo "::error::Branch is behind ${BASE_REF}. Run: git pull --rebase origin ${BASE_REF} && git push --force-with-lease"
             exit 1
           fi
 
@@ -124,9 +126,11 @@ jobs:
           fetch-depth: 0
 
       - name: Check for unjustified assertion flips
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          git fetch origin master
-          ./scripts/check-assertion-flips.sh --base origin/master --head HEAD
+          git fetch origin "$BASE_REF"
+          ./scripts/check-assertion-flips.sh --base "origin/$BASE_REF" --head HEAD
 
   e2e:
     runs-on: ubuntu-latest

@@ -1,7 +1,6 @@
 import { z } from 'zod';
-import type { Database } from 'better-sqlite3';
 import { computeSpreadPriceMicros, satsToMicrosCeil } from '../billing/pricing.js';
-import { formatSqliteUtc } from '../db.js';
+import { loadDegradedRoutesForService } from '../db.js';
 import { fetchCandidates, isLocusProxyHost, QuoteError, type Candidate } from '../quote.js';
 import { filterSettleableRouteNames } from '../settlement/index.js';
 import { usdToMicros } from '../spend-caps.js';
@@ -271,17 +270,12 @@ function parseJsonSafe(rawText: string): unknown {
   }
 }
 
-function loadDegradedRoutesForService(db: Database, serviceId: string, nowMs: number): string[] {
-  const nowUtc = formatSqliteUtc(nowMs);
-  const rows = db
-    .prepare(
-      `SELECT route FROM degraded_candidates
-       WHERE service_id = ?
-         AND ((expires_at IS NOT NULL AND expires_at > ?)
-           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
-    )
-    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
-  return rows.map((r) => r.route);
+function parseCandidateUrl(rawUrl: string): URL | null {
+  try {
+    return new URL(rawUrl);
+  } catch {
+    return null;
+  }
 }
 
 export function buildZeroCogsCandidate(
@@ -1171,9 +1165,13 @@ export async function planCanonicalRoute(
         error: `No healthy providers available for canonical route "${slug}"`
       };
     }
-    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
+      const parsedUrl = parseCandidateUrl(candidate.url);
+      if (!parsedUrl) return null;
       if (matchesProvider(candidate, 'exa')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['query', 'numResults'])) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
@@ -1182,6 +1180,9 @@ export async function planCanonicalRoute(
         };
       }
       if (matchesProvider(candidate, 'parallel')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['objective', 'max_results'])) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
@@ -1190,12 +1191,15 @@ export async function planCanonicalRoute(
         };
       }
       if (matchesProvider(candidate, 'brave')) {
-        const u = new URL(candidate.url);
-        u.searchParams.set('q', query);
-        u.searchParams.set('count', String(num_results));
-        if (freshness) u.searchParams.set('freshness', freshness);
+        const braveKeys = freshness ? ['q', 'count', 'freshness'] : ['q', 'count'];
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, braveKeys)) {
+          return null;
+        }
+        parsedUrl.searchParams.set('q', query);
+        parsedUrl.searchParams.set('count', String(num_results));
+        if (freshness) parsedUrl.searchParams.set('freshness', freshness);
         return {
-          url: u.toString(),
+          url: parsedUrl.toString(),
           method: 'GET',
           headers: { accept: 'application/json' }
         };
@@ -1205,11 +1209,10 @@ export async function planCanonicalRoute(
       }
       const method = (candidate.httpMethod || 'POST').toUpperCase();
       if (method === 'GET') {
-        const u = new URL(candidate.url);
-        u.searchParams.set('q', query);
-        u.searchParams.set('count', String(num_results));
-        if (freshness) u.searchParams.set('freshness', freshness);
-        return { url: u.toString(), method: 'GET', headers: { accept: 'application/json' } };
+        parsedUrl.searchParams.set('q', query);
+        parsedUrl.searchParams.set('count', String(num_results));
+        if (freshness) parsedUrl.searchParams.set('freshness', freshness);
+        return { url: parsedUrl.toString(), method: 'GET', headers: { accept: 'application/json' } };
       }
       return {
         url: candidate.url,
@@ -1222,6 +1225,15 @@ export async function planCanonicalRoute(
         })
       };
     };
+    const compatibleCandidates = privacyAllowed
+      .filter((c) => resolveCandidateRequest(c) !== null)
+      .map((c) => ({
+        ...c,
+        ...(c.fallbacks
+          ? { fallbacks: c.fallbacks.filter((fb) => resolveCandidateRequest(fb) !== null) }
+          : {})
+      }));
+    const ranked = attachFallbackChain(rankNonLocusFirst(compatibleCandidates));
 
     return {
       ok: true,
@@ -1323,9 +1335,13 @@ export async function planCanonicalRoute(
         error: `No healthy providers available for canonical route "${slug}"`
       };
     }
-    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
+      const parsedUrl = parseCandidateUrl(candidate.url);
+      if (!parsedUrl) return null;
       if (matchesProvider(candidate, 'firecrawl')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['url', 'formats'])) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
@@ -1334,6 +1350,9 @@ export async function planCanonicalRoute(
         };
       }
       if (matchesProvider(candidate, 'apify')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['actorId', 'input'])) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
@@ -1349,10 +1368,9 @@ export async function planCanonicalRoute(
       }
       const method = (candidate.httpMethod || 'POST').toUpperCase();
       if (method === 'GET') {
-        const u = new URL(candidate.url);
-        u.searchParams.set('url', url);
-        u.searchParams.set('format', format);
-        return { url: u.toString(), method: 'GET', headers: { accept: 'application/json' } };
+        parsedUrl.searchParams.set('url', url);
+        parsedUrl.searchParams.set('format', format);
+        return { url: parsedUrl.toString(), method: 'GET', headers: { accept: 'application/json' } };
       }
       return {
         url: candidate.url,
@@ -1361,6 +1379,15 @@ export async function planCanonicalRoute(
         body: JSON.stringify({ url, format })
       };
     };
+    const compatibleCandidates = privacyAllowed
+      .filter((c) => resolveCandidateRequest(c) !== null)
+      .map((c) => ({
+        ...c,
+        ...(c.fallbacks
+          ? { fallbacks: c.fallbacks.filter((fb) => resolveCandidateRequest(fb) !== null) }
+          : {})
+      }));
+    const ranked = attachFallbackChain(rankNonLocusFirst(compatibleCandidates));
 
     return {
       ok: true,

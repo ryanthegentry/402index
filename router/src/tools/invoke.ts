@@ -36,7 +36,7 @@ import { extractX402SettlementTxHash, X402ParseError } from '../challenge-x402.j
 import { ChallengeError, extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
-import { clearDegradedCandidate, formatSqliteUtc, recordDegradedCandidate } from '../db.js';
+import { clearDegradedCandidate, loadDegradedRoutesForService, recordDegradedCandidate } from '../db.js';
 import { secretEnvFromConfig } from '../backup.js';
 import { PRIVACY_TIER_RANK } from '../macaroon.js';
 import { sanitizePrivacyErrorText, stripUrlQueryAndFragment } from '../privacy/headers.js';
@@ -653,19 +653,6 @@ function parseStoredFailoverChain(raw: string | null | undefined): FailoverCandi
   }
 }
 
-function loadActiveDegradedRoutesForService(db: Database, serviceId: string, nowMs: number): Set<string> {
-  const nowUtc = formatSqliteUtc(nowMs);
-  const rows = db
-    .prepare(
-      `SELECT route FROM degraded_candidates
-       WHERE service_id = ?
-         AND ((expires_at IS NOT NULL AND expires_at > ?)
-           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
-    )
-    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
-  return new Set(rows.map((r) => r.route));
-}
-
 function shouldDegradeOnQuoteError(err: unknown): boolean {
   if (err instanceof RequestBuildError) return false;
   if (err instanceof VendorError) {
@@ -1020,7 +1007,12 @@ async function prepareJob(
   let selfRoutingBlockedReason: string | null = null;
   const isStructuredParamsMode = args.input === undefined;
   const routableCandidates = candidates.filter((candidate) =>
-    effectiveRoutes.some((r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name))
+    effectiveRoutes.some(
+      (r) =>
+        r.supports(candidate) &&
+        !candidate.degradedRoutes.includes('*') &&
+        !candidate.degradedRoutes.includes(r.name)
+    )
   );
   if (routableCandidates.length === 0) {
     return {
@@ -1174,7 +1166,10 @@ async function prepareJob(
       return directProbePromise;
     };
     for (const route of effectiveRoutes.filter(
-      (r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name)
+      (r) =>
+        r.supports(candidate) &&
+        !candidate.degradedRoutes.includes('*') &&
+        !candidate.degradedRoutes.includes(r.name)
     )) {
       let quote: RouteQuote;
       t = Date.now();
@@ -2758,7 +2753,7 @@ async function executeJob(
           if (!fbStaticAllowed.allowed) continue;
         }
 
-        const activeDegraded = loadActiveDegradedRoutesForService(deps.routerDb, fb.id, currentNowMs(deps));
+        const activeDegraded = new Set(loadDegradedRoutesForService(deps.routerDb, fb.id, currentNowMs(deps)));
         if (activeDegraded.has('*')) continue;
 
         const fbCandidate: Candidate = {
