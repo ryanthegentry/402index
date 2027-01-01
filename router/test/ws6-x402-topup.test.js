@@ -1577,6 +1577,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         router = await startRouter(
           {
             NODE_ENV: 'production',
+            ROUTER_ACCESS_LOG: 'false',
             FINTECH_COUNSEL_SIGNED_OFF: 'true',
             X402_TOPUP_ENABLED: 'true',
             X402_TOPUP_PAY_TO: VALID_PAY_TO_CHECKSUM,

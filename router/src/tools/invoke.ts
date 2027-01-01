@@ -38,6 +38,10 @@ import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
 import { clearDegradedCandidate, formatSqliteUtc, recordDegradedCandidate } from '../db.js';
 import { secretEnvFromConfig } from '../backup.js';
+import {
+  clearRequestTelemetryError,
+  recordRequestTelemetry
+} from '../access-log.js';
 import { PRIVACY_TIER_RANK } from '../macaroon.js';
 import { sanitizePrivacyErrorText, stripUrlQueryAndFragment } from '../privacy/headers.js';
 import {
@@ -341,7 +345,28 @@ export function parseResponseData(text: string): unknown {
   }
 }
 
+function canonicalRailForRouteName(routeName: string): string | null {
+  switch (routeName) {
+    case 'saas-reseller':
+      return 'reseller';
+    case 'direct-x402':
+      return 'x402';
+    case 'direct-mpp':
+      return 'mpp';
+    case 'direct-l402':
+    case 'l402space':
+      return 'l402';
+    default:
+      return null;
+  }
+}
+
 export function errResult(text: string, meta?: Record<string, unknown>) {
+  recordRequestTelemetry({
+    isInvokeError: true,
+    errorCode: parseErrorCodeAndStatus(text).code,
+    errorSummary: text
+  });
   return {
     content: [{ type: 'text' as const, text }],
     isError: true,
@@ -1125,6 +1150,7 @@ async function prepareJob(
     : MAX_DEAD_CANDIDATES;
 
   for (const candidate of orderedCandidates.slice(0, candidateScanLimit)) {
+    recordRequestTelemetry({ routeOrService: candidate.id });
     let upstream: UpstreamRequest;
     const isReseller = isResellerCandidate(candidate);
     if (overrides?.resolveCandidateRequest) {
@@ -1184,6 +1210,10 @@ async function prepareJob(
     for (const route of effectiveRoutes.filter(
       (r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name)
     )) {
+      recordRequestTelemetry({
+        routeOrService: candidate.id,
+        rail: canonicalRailForRouteName(route.name)
+      });
       let quote: RouteQuote;
       t = Date.now();
       try {
@@ -1438,8 +1468,6 @@ async function handleColdCall(
         `(${entryAbuse.count24h}/${entryAbuse.limitCount} refunds, $${entryAbuse.usd24h.toFixed(2)}/$${entryAbuse.limitUsd.toFixed(2)})`
     );
   }
-
-  console.log(`[invoke] cold call from "${principal}": ${args.capability} (max $${args.max_price_usd})`);
 
   const prepared = await prepareJob(deps, args, limits, auth);
   if (!prepared.ok) return errResult(prepared.error, prepared.meta);
@@ -2712,6 +2740,8 @@ async function executeJob(
     let lastSelfRoutingBlocked = primaryRes.selfRoutingBlocked;
     let hadSelfRoutingBlockedFailover = false;
     let lastCredentialId = primaryRes.credentialId;
+    let lastAttemptedServiceId = m.serviceId;
+    let lastAttemptedRail = m.rail;
 
     const failoverChain = m.failoverCandidates ?? [];
     const zeroPii = isZeroPiiAccount(deps.routerDb, opts.principal);
@@ -3042,6 +3072,8 @@ async function executeJob(
 
         visitedServiceIds.add(fb.id);
         fallbackAttempts += 1;
+        lastAttemptedServiceId = quotedHop.hop.serviceId;
+        lastAttemptedRail = quotedHop.hop.rail;
 
         const fbRes = await executeSingleSettledHop(
           quotedHop.hop,
@@ -3100,6 +3132,13 @@ async function executeJob(
               ? ' The candidate was marked degraded; the paid credential is retained for retry.'
               : ' The candidate was marked degraded.'
             : '');
+    recordRequestTelemetry({
+      routeOrService: lastAttemptedServiceId,
+      rail: lastAttemptedRail,
+      isInvokeError: true,
+      errorCode: parseErrorCodeAndStatus(failText).code,
+      errorSummary: failText
+    });
     return {
       content: [{ type: 'text' as const, text: failText }],
       isError: true,
@@ -3204,6 +3243,26 @@ export async function quoteDirectCandidates(
   deps: InvokeDeps,
   options: DirectLedgerCallOptions
 ): Promise<DirectQuoteResult> {
+  const result = await quoteDirectCandidatesInner(deps, options);
+  if (result.ok) {
+    clearRequestTelemetryError();
+    recordRequestTelemetry({
+      routeOrService: result.serviceId,
+      rail: result.rail
+    });
+  } else {
+    recordRequestTelemetry({
+      errorCode: result.code,
+      errorSummary: result.error
+    });
+  }
+  return result;
+}
+
+async function quoteDirectCandidatesInner(
+  deps: InvokeDeps,
+  options: DirectLedgerCallOptions
+): Promise<DirectQuoteResult> {
   const effectiveDeps = makeEffectiveDeps(deps, options.extraRoutes);
   const { auth } = options;
   const principal = auth.principal;
@@ -3286,6 +3345,44 @@ export async function executeDirectLedgerCall(
   deps: InvokeDeps,
   options: DirectLedgerCallOptions
 ): Promise<DirectLedgerResult> {
+  let preparedServiceId: string | undefined;
+  let preparedRail: string | undefined;
+  let enteredExecuteJob = false;
+  const result = await executeDirectLedgerCallInner(deps, options, {
+    onPrepared: (serviceId, rail) => {
+      preparedServiceId = serviceId;
+      preparedRail = rail;
+    },
+    onEnterExecuteJob: () => {
+      enteredExecuteJob = true;
+    }
+  });
+  if (result.ok) {
+    clearRequestTelemetryError();
+    recordRequestTelemetry({
+      routeOrService: result.serviceId,
+      rail: result.rail
+    });
+  } else {
+    recordRequestTelemetry({
+      isInvokeError: true,
+      errorCode: result.code,
+      errorSummary: result.error,
+      ...(!enteredExecuteJob && preparedServiceId ? { routeOrService: preparedServiceId } : {}),
+      ...(!enteredExecuteJob && preparedRail ? { rail: preparedRail } : {})
+    });
+  }
+  return result;
+}
+
+async function executeDirectLedgerCallInner(
+  deps: InvokeDeps,
+  options: DirectLedgerCallOptions,
+  hooks: {
+    onPrepared: (serviceId: string, rail: string) => void;
+    onEnterExecuteJob: () => void;
+  }
+): Promise<DirectLedgerResult> {
   const effectiveDeps = makeEffectiveDeps(deps, options.extraRoutes);
   const { auth } = options;
   const principal = auth.principal;
@@ -3357,6 +3454,7 @@ export async function executeDirectLedgerCall(
     };
   }
   const m = prepared.material;
+  hooks.onPrepared(m.serviceId, m.rail);
 
   if (isTokenExpired(auth, currentNowMs(effectiveDeps))) {
     return { ok: false, code: 'TOKEN_EXPIRED', status: 401, error: 'TOKEN_EXPIRED: delegated token expired before authorization' };
@@ -3524,6 +3622,7 @@ export async function executeDirectLedgerCall(
   usedBetaPaid = ledgerRes?.usedBetaPaid ?? false;
   m.stageTimings.authorize_ms = Date.now() - authStart;
 
+  hooks.onEnterExecuteJob();
   const execRes = await executeJob(
     effectiveDeps,
     {
