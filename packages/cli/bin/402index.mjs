@@ -37,6 +37,7 @@ Usage:
         --client <name|all>   claude|cursor|codex|hermes|opencode|openclaw|all (repeatable/comma-separated)
         --yes                 Non-interactive confirmation
         --api-key <token>     Provision credential directly without browser device flow
+        --invite <code>       Redeem a single-use closed-beta invite code (beta_...)
         --no-browser          Print verification URL instead of opening browser
         --base-url <url>      Override API base URL (default: https://402index.io)
 
@@ -188,7 +189,7 @@ export async function runCli(argv, io = {}) {
   try {
     if (cmd === 'init') {
       const { flags } = parseArgs(rest, {
-        valueFlags: new Set(['--api-key', '--base-url']),
+        valueFlags: new Set(['--api-key', '--invite', '--base-url']),
         boolFlags: new Set(['--yes', '--no-browser', '--help']),
         repeatableFlags: new Set(['--client']),
       })
@@ -200,6 +201,7 @@ export async function runCli(argv, io = {}) {
         clients: flags['--client'] || [],
         yes: Boolean(flags['--yes']),
         apiKey: flags['--api-key'],
+        invite: flags['--invite'],
         noBrowser: Boolean(flags['--no-browser']),
         baseUrl: resolveExplicitBaseUrl(flags) ?? DEFAULT_BASE_URL,
         homeDir,

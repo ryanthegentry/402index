@@ -847,6 +847,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         balance: {
           accountId: string;
           paidMicros: number;
+          betaPaidMicros: number;
           trialPaidMicros: number;
           trialZeroCogsMicros: number;
           totalMicros: number;
@@ -1396,6 +1397,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         balance: {
           account_id: finalized.balance.accountId,
           paid_micros: finalized.balance.paidMicros,
+          beta_paid_micros: finalized.balance.betaPaidMicros,
           trial_paid_micros: finalized.balance.trialPaidMicros,
           trial_zero_cogs_micros: finalized.balance.trialZeroCogsMicros,
           total_micros: finalized.balance.totalMicros

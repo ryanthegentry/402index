@@ -26,7 +26,12 @@ import {
   type Settlement
 } from '../settlement/index.js';
 import type { Route, RouteQuote, UpstreamRequest } from '../routes/index.js';
-import { probeDirect402, type DirectProbeResult } from '../routes/safe-direct-fetch.js';
+import {
+  isUrlExcluded,
+  normalizeHost,
+  probeDirect402,
+  type DirectProbeResult
+} from '../routes/safe-direct-fetch.js';
 import { extractX402SettlementTxHash, X402ParseError } from '../challenge-x402.js';
 import { ChallengeError, extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
@@ -134,7 +139,36 @@ const MAX_FAILOVER_HOPS = 2; // up to 2 fallback hops => at most 3 total attempt
 const MAX_STORED_FAILOVER_CANDIDATES = 5;
 const DEFAULT_REDEEM_TIMEOUT_MS = 300_000; // an impatient redeem burns the credit (see NOTES.md)
 const MAX_PAY_TIMEOUT_MS = 120_000; // upper bound for push/swap settlement payment wait
+const DEFAULT_BETA_MAX_PRICE_MICROS = 250_000; // $0.25/call fallback if grant_method is beta_*
 const URL_SHAPED_CAPABILITY_RE = /(?:^[a-z][a-z0-9+.-]*:\/\/)|:\/\//i;
+
+interface AccountBetaPolicy {
+  maxPriceMicros: number | null;
+  excludedHost: string | null;
+}
+
+function loadAccountBetaPolicy(db: Database, accountId: string): AccountBetaPolicy {
+  const row = db
+    .prepare('SELECT grant_method, max_price_micros, excluded_host FROM trial_grants WHERE account_id = ?')
+    .get(accountId) as
+    | { grant_method: string; max_price_micros: number | null; excluded_host: string | null }
+    | undefined;
+  if (!row) return { maxPriceMicros: null, excludedHost: null };
+  const isBetaGrant = row.grant_method === 'beta_invite' || row.grant_method === 'provider_domain';
+  const maxPriceMicros =
+    typeof row.max_price_micros === 'number' &&
+    Number.isSafeInteger(row.max_price_micros) &&
+    row.max_price_micros > 0
+      ? row.max_price_micros
+      : isBetaGrant
+        ? DEFAULT_BETA_MAX_PRICE_MICROS
+        : null;
+  const excludedHost =
+    typeof row.excluded_host === 'string' && row.excluded_host.trim().length > 0
+      ? normalizeHost(row.excluded_host)
+      : null;
+  return { maxPriceMicros, excludedHost };
+}
 
 export function computeExecTtlMs(deps: {
   config: { reservationTtlMs?: number };
@@ -258,6 +292,7 @@ interface JobMaterial {
   chargedUsd: number;
   usedZeroCogsTrial: boolean;
   usedPaidTrial: boolean;
+  usedBetaPaid: boolean;
   btcUsd: number;
   invoiceRaw: string;
   credential: string;
@@ -441,6 +476,7 @@ function reserveLedgerWithOverageFallback(
     primaryAmountMicros?: number;
     allowZeroCogsTrial: boolean;
     allowPaidTrial: boolean;
+    allowBetaPaid: boolean;
     ttlMs: number;
     nowMs: number;
   }
@@ -452,6 +488,7 @@ function reserveLedgerWithOverageFallback(
       refId: params.refId,
       allowZeroCogsTrial: params.allowZeroCogsTrial,
       allowPaidTrial: params.allowPaidTrial,
+      allowBetaPaid: params.allowBetaPaid,
       ttlMs: params.ttlMs,
       nowMs: params.nowMs
     });
@@ -474,6 +511,7 @@ function reserveLedgerWithOverageFallback(
           refId: params.refId,
           allowZeroCogsTrial: params.allowZeroCogsTrial,
           allowPaidTrial: params.allowPaidTrial,
+          allowBetaPaid: params.allowBetaPaid,
           ttlMs: params.ttlMs,
           nowMs: currentNowMs(deps)
         });
@@ -496,6 +534,7 @@ function reserveLedgerWithOverageFallback(
             refId: params.refId,
             allowZeroCogsTrial: params.allowZeroCogsTrial,
             allowPaidTrial: params.allowPaidTrial,
+            allowBetaPaid: params.allowBetaPaid,
             ttlMs: params.ttlMs,
             nowMs: params.nowMs
           });
@@ -638,7 +677,9 @@ function shouldDegradeOnQuoteError(err: unknown): boolean {
 }
 
 function isCallerInputRedeemError(err: unknown): boolean {
-  if (err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR') return true;
+  if (err instanceof RequestBuildError && (err.code === 'VALIDATION_ERROR' || err.code === 'SELF_ROUTING_BLOCKED')) {
+    return true;
+  }
   if (err instanceof VendorError) {
     if (err.code === 'VALIDATION_ERROR') return true;
     if (
@@ -683,6 +724,9 @@ function computeHopCogsUsd(params: {
 }
 
 function shouldDegradeOnRedeemError(err: unknown): boolean {
+  if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
+    return false;
+  }
   if (!(err instanceof VendorError)) return true;
   if (err.code === 'VALIDATION_ERROR' || err.code === 'RATE_LIMITED') {
     return false;
@@ -784,12 +828,14 @@ async function prepareJob(
         | 'overageAuthorizedMicros'
         | 'usedZeroCogsTrial'
         | 'usedPaidTrial'
+        | 'usedBetaPaid'
         | 'args'
       > & {
         quoteUsd: number;
         chargedUsd: number;
         allowZeroCogsTrial: boolean;
         allowPaidTrial: boolean;
+        allowBetaPaid: boolean;
         candidateCapabilities: string[];
         candidateSupplyTier: string | null;
       };
@@ -861,6 +907,8 @@ async function prepareJob(
 
   const failures: string[] = [];
   const trialPolicyRejections: string[] = [];
+  const betaPriceCapRejections: string[] = [];
+  let selfRoutingBlockedReason: string | null = null;
   const isStructuredParamsMode = args.input === undefined;
   const routableCandidates = candidates.filter((candidate) =>
     effectiveRoutes.some((r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name))
@@ -872,19 +920,52 @@ async function prepareJob(
     };
   }
 
+  const betaPolicy = loadAccountBetaPolicy(deps.routerDb, limits.principal);
+  let hostAllowedCandidates = routableCandidates;
+  if (betaPolicy.excludedHost) {
+    const filtered: Candidate[] = [];
+    for (const c of routableCandidates) {
+      if (isUrlExcluded(c.url, betaPolicy.excludedHost)) {
+        if (!selfRoutingBlockedReason) {
+          selfRoutingBlockedReason = `candidate host matches excluded_host "${betaPolicy.excludedHost}"`;
+        }
+        continue;
+      }
+      filtered.push(c);
+    }
+    if (filtered.length === 0 && selfRoutingBlockedReason) {
+      return {
+        ok: false,
+        error: `SELF_ROUTING_BLOCKED: ${selfRoutingBlockedReason}`,
+        meta: {
+          'io.402index/error': {
+            code: 'SELF_ROUTING_BLOCKED',
+            excluded_host: betaPolicy.excludedHost
+          }
+        }
+      };
+    }
+    hostAllowedCandidates = filtered;
+  }
+
   let hasPaidTrialOnly = false;
-  let orderedCandidates = routableCandidates;
+  let hasBetaPaidOnly = false;
+  let hasTrialPaid = false;
+  let hasTrialZero = false;
+  let orderedCandidates = hostAllowedCandidates;
   {
     const principalBalance = deps.billingLedger.getBalance(limits.principal, { nowMs: currentNowMs(deps) });
     const hasActiveSub = Boolean(deps.stripePlans?.getActiveSubscription(limits.principal));
     const hasPaid = Boolean((principalBalance && principalBalance.paidMicros > 0) || hasActiveSub);
-    const hasTrialPaid = Boolean(principalBalance && principalBalance.trialPaidMicros > 0);
-    const hasTrialZero = Boolean(principalBalance && principalBalance.trialZeroCogsMicros > 0);
-    hasPaidTrialOnly = !hasPaid && hasTrialPaid;
+    const hasBetaPaid = Boolean(principalBalance && principalBalance.betaPaidMicros > 0);
+    hasTrialPaid = Boolean(principalBalance && principalBalance.trialPaidMicros > 0);
+    hasTrialZero = Boolean(principalBalance && principalBalance.trialZeroCogsMicros > 0);
+    hasPaidTrialOnly = !hasPaid && !hasBetaPaid && hasTrialPaid;
+    hasBetaPaidOnly = !hasPaid && hasBetaPaid;
 
-    if (!hasPaid && (hasTrialPaid || hasTrialZero)) {
+    if (!hasPaid && !hasBetaPaid && (hasTrialPaid || hasTrialZero)) {
       const staticEligible: Candidate[] = [];
-      for (const c of routableCandidates) {
+      for (const c of hostAllowedCandidates) {
         const isZeroCogs = c.resaleTier?.toLowerCase() === 'zero_cogs_public';
         if (isZeroCogs) {
           if (hasTrialZero) staticEligible.push(c);
@@ -958,6 +1039,12 @@ async function prepareJob(
         throw err;
       }
     }
+    if (betaPolicy.excludedHost && isUrlExcluded(upstream.url, betaPolicy.excludedHost)) {
+      if (!selfRoutingBlockedReason) {
+        selfRoutingBlockedReason = `upstream host matches excluded_host "${betaPolicy.excludedHost}"`;
+      }
+      continue;
+    }
     // Single-probe memoization per (candidate, upstream) so dual-protocol direct
     // routes (direct-x402, direct-mpp, direct-l402) never double-probe POST upstreams.
     let directProbePromise: Promise<DirectProbeResult> | null = null;
@@ -965,7 +1052,8 @@ async function prepareJob(
       if (!directProbePromise) {
         directProbePromise = probeDirect402(upstream, {
           fetchImpl: deps.fetchImpl,
-          resolveDns: deps.resolveDns
+          resolveDns: deps.resolveDns,
+          excludedHost: betaPolicy.excludedHost
         });
       }
       return directProbePromise;
@@ -979,10 +1067,15 @@ async function prepareJob(
         quote = await route.quote(candidate, upstream, {
           fetchImpl: deps.fetchImpl,
           directProbe,
-          nowMs: () => currentNowMs(deps)
+          nowMs: () => currentNowMs(deps),
+          excludedHost: betaPolicy.excludedHost
         });
       } catch (err) {
         const safeMsg = sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv);
+        if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
+          if (!selfRoutingBlockedReason) selfRoutingBlockedReason = safeMsg;
+          break;
+        }
         if (overrides?.skipDegrade !== true && shouldDegradeOnQuoteError(err)) {
           recordDegradedCandidate(deps.routerDb, {
             serviceId: candidate.id,
@@ -995,6 +1088,13 @@ async function prepareJob(
         continue; // a dead or drifted route is stale data, not a bug — next route
       }
       stages.quote_ms = (stages.quote_ms ?? 0) + (Date.now() - t);
+
+      if (betaPolicy.excludedHost && isUrlExcluded(quote.redeemUrl, betaPolicy.excludedHost)) {
+        if (!selfRoutingBlockedReason) {
+          selfRoutingBlockedReason = `redeemUrl host matches excluded_host "${betaPolicy.excludedHost}"`;
+        }
+        break;
+      }
 
       const pr = quote.paymentRequest;
       const adapter = deps.registry.select(pr);
@@ -1062,6 +1162,21 @@ async function prepareJob(
           continue;
         }
       }
+      const betaMaxPriceMicros = betaPolicy.maxPriceMicros;
+      const allowBetaPaid =
+        betaMaxPriceMicros === null ||
+        (priced.buyerPriceMicros <= betaMaxPriceMicros && priced.cogsMicros <= betaMaxPriceMicros);
+      if (
+        !allowBetaPaid &&
+        hasBetaPaidOnly &&
+        !(allowZeroCogsTrial && hasTrialZero) &&
+        !(allowPaidTrial && hasTrialPaid)
+      ) {
+        betaPriceCapRejections.push(
+          `${candidate.url} via ${route.name}: quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds closed-beta per-call cap ${formatChargedUsd(betaMaxPriceMicros!)}`
+        );
+        continue;
+      }
       try {
         await deps.spendCapStore.preflight({
           principal: limits.principal,
@@ -1110,6 +1225,7 @@ async function prepareJob(
           chargedUsd,
           allowZeroCogsTrial,
           allowPaidTrial,
+          allowBetaPaid,
           btcUsd,
           invoiceRaw: pr.raw,
           credential: pr.credential,
@@ -1127,6 +1243,32 @@ async function prepareJob(
         }
       };
     }
+  }
+  if (selfRoutingBlockedReason) {
+    return {
+      ok: false,
+      error: `SELF_ROUTING_BLOCKED: ${selfRoutingBlockedReason}`,
+      meta: {
+        'io.402index/error': {
+          code: 'SELF_ROUTING_BLOCKED',
+          excluded_host: betaPolicy.excludedHost
+        }
+      }
+    };
+  }
+  if (hasBetaPaidOnly && betaPriceCapRejections.length > 0) {
+    const reason = betaPriceCapRejections[0];
+    return {
+      ok: false,
+      error: `BETA_PRICE_CAP_EXCEEDED: ${reason}`,
+      meta: {
+        'io.402index/error': {
+          code: 'BETA_PRICE_CAP_EXCEEDED',
+          max_price_micros: betaPolicy.maxPriceMicros,
+          reason
+        }
+      }
+    };
   }
   if (hasPaidTrialOnly && failures.length === 0 && trialPolicyRejections.length > 0) {
     const reason = trialPolicyRejections[0];
@@ -1210,6 +1352,7 @@ async function handleColdCall(
     amountMicros: m.chargedMicros,
     allowZeroCogsTrial: m.allowZeroCogsTrial,
     allowPaidTrial: m.allowPaidTrial,
+    allowBetaPaid: m.allowBetaPaid,
     ttlMs: ledgerReserveTtlMs,
     nowMs: reserveNowMs
   });
@@ -1230,8 +1373,18 @@ async function handleColdCall(
         });
       }
       if (err.code === 'INSUFFICIENT_BALANCE') {
+        const bal = deps.billingLedger.getBalance(principal, { nowMs: errNowMs });
+        if (!m.allowBetaPaid && bal && bal.paidMicros === 0 && bal.betaPaidMicros > 0) {
+          return errResult(
+            'BETA_PRICE_CAP_EXCEEDED: call exceeds the closed-beta per-call cap; add paid balance to invoke higher-priced endpoints.',
+            {
+              'io.402index/error': {
+                code: 'BETA_PRICE_CAP_EXCEEDED'
+              }
+            }
+          );
+        }
         if (!m.allowZeroCogsTrial && !m.allowPaidTrial) {
-          const bal = deps.billingLedger.getBalance(principal, { nowMs: errNowMs });
           if (bal && bal.paidMicros === 0 && bal.trialPaidMicros > 0) {
             return errResult(
               'TRIAL_ENDPOINT_NOT_ALLOWED: endpoint is not eligible for free trial credits; add paid balance to invoke it.',
@@ -1254,6 +1407,7 @@ async function handleColdCall(
   const paymentIntentId = `ledger:${runId}`;
   const usedZeroCogsTrial = ledgerAttempt.ledgerRes?.usedZeroCogsTrial ?? false;
   const usedPaidTrial = ledgerAttempt.ledgerRes?.usedPaidTrial ?? false;
+  const usedBetaPaid = ledgerAttempt.ledgerRes?.usedBetaPaid ?? false;
   m.stageTimings.authorize_ms = Date.now() - authStart;
 
   m.stageTimings.consent_start = Date.now(); // epoch marker; replaced by consent_wait_ms on retry
@@ -1279,7 +1433,8 @@ async function handleColdCall(
       reservedMicros,
       overageAuthorizedMicros,
       usedZeroCogsTrial,
-      usedPaidTrial
+      usedPaidTrial,
+      usedBetaPaid
     };
     deps.routerDb
       .prepare(
@@ -1289,8 +1444,8 @@ async function handleColdCall(
             vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
             asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
             cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
-            overage_authorized_micros)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            used_beta_paid, overage_authorized_micros)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -1314,6 +1469,7 @@ async function handleColdCall(
         reservedMicros,
         usedZeroCogsTrial ? 1 : 0,
         usedPaidTrial ? 1 : 0,
+        usedBetaPaid ? 1 : 0,
         overageAuthorizedMicros
       );
     blob = mintState(deps.config.stateKeyHex, payload);
@@ -1421,7 +1577,7 @@ async function handleRetry(
               vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
               asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
               cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
-              overage_authorized_micros
+              used_beta_paid, overage_authorized_micros
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -1439,6 +1595,7 @@ async function handleRetry(
         cogs_usd: number | null; failover_chain_json: string | null;
         billing_mode: string | null; reserved_micros: number | null;
         used_zero_cogs_trial: number | null; used_paid_trial: number | null;
+        used_beta_paid: number | null;
         overage_authorized_micros: number | null;
       }
     | undefined;
@@ -1556,6 +1713,7 @@ async function handleRetry(
   const failoverCandidates = parseStoredFailoverChain(job.failover_chain_json);
   const usedZeroCogsTrial = payload.usedZeroCogsTrial ?? job.used_zero_cogs_trial === 1;
   const usedPaidTrial = payload.usedPaidTrial ?? job.used_paid_trial === 1;
+  const usedBetaPaid = payload.usedBetaPaid ?? job.used_beta_paid === 1;
   const primaryChargedUsd =
     typeof job.charged_usd === 'number' && Number.isFinite(job.charged_usd) && job.charged_usd > 0
       ? job.charged_usd
@@ -1590,6 +1748,7 @@ async function handleRetry(
       chargedUsd: microsToUsd(primaryChargedMicros),
       usedZeroCogsTrial,
       usedPaidTrial,
+      usedBetaPaid,
       btcUsd: job.btc_usd ?? 0,
       invoiceRaw: job.invoice,
       credential: job.token,
@@ -1643,6 +1802,7 @@ interface HopRedeemOutcome {
   failure?: string;
   degradeCandidate: boolean;
   isCallerInputError: boolean;
+  selfRoutingBlocked: boolean;
   postRedeemProof: string | null;
   redeemMs: number;
 }
@@ -1652,13 +1812,15 @@ async function redeemAndValidateHop(
   hop: HopExecutionTarget,
   settlement: Settlement,
   timeoutMs: number,
-  secretEnv: Record<string, string | undefined>
+  secretEnv: Record<string, string | undefined>,
+  excludedHost: string | null
 ): Promise<HopRedeemOutcome> {
   const route = deps.routes.find((r) => r.name === hop.route);
   let text: string | undefined;
   let failure: string | undefined;
   let degradeCandidate = true;
   let isCallerInputError = false;
+  let selfRoutingBlocked = false;
   let postRedeemProof: string | null = null;
   const t = Date.now();
 
@@ -1678,7 +1840,7 @@ async function redeemAndValidateHop(
           wrapper_params: hop.wrapperParams ?? null
         },
         { proof: settlement.proof },
-        { timeoutMs, fetchImpl: deps.fetchImpl }
+        { timeoutMs, fetchImpl: deps.fetchImpl, excludedHost }
       );
       if (hop.rail === 'x402') {
         const txHash = extractX402SettlementTxHash(upstreamRes.headers);
@@ -1717,10 +1879,17 @@ async function redeemAndValidateHop(
         }
       }
     } catch (err) {
-      isCallerInputError = isCallerInputRedeemError(err);
-      degradeCandidate = !isCallerInputError && shouldDegradeOnRedeemError(err);
-      const rawMsg = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
-      failure = sanitizeBackupText(rawMsg, secretEnv);
+      if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
+        selfRoutingBlocked = true;
+        isCallerInputError = true;
+        degradeCandidate = false;
+        failure = sanitizeBackupText(err.message, secretEnv);
+      } else {
+        isCallerInputError = isCallerInputRedeemError(err);
+        degradeCandidate = !isCallerInputError && shouldDegradeOnRedeemError(err);
+        const rawMsg = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
+        failure = sanitizeBackupText(rawMsg, secretEnv);
+      }
     }
   }
 
@@ -1730,6 +1899,7 @@ async function redeemAndValidateHop(
     failure: failure ? sanitizeBackupText(failure, secretEnv) : undefined,
     degradeCandidate,
     isCallerInputError,
+    selfRoutingBlocked,
     postRedeemProof,
     redeemMs: Date.now() - t
   };
@@ -1751,6 +1921,7 @@ async function executeJob(
   }
 ) {
   const secretEnv = secretEnvFromConfig(deps.config);
+  const betaPolicy = loadAccountBetaPolicy(deps.routerDb, opts.principal);
   const totalAuthorizedMicros = m.reservedMicros + m.overageAuthorizedMicros;
   const reservedCeilingUsd = totalAuthorizedMicros > 0 ? microsToUsd(totalAuthorizedMicros) : m.chargedUsd;
   const effectiveMaxPriceUsd = m.maxUsd;
@@ -2053,6 +2224,7 @@ async function executeJob(
           failure: string;
           degradeCandidate: boolean;
           isCallerInputError: boolean;
+          selfRoutingBlocked: boolean;
           failedReceiptSummary: AppendedReceiptSummary | null;
           credentialId: number | null;
         }
@@ -2123,7 +2295,7 @@ async function executeJob(
               appTitle: attr?.appTitle ?? null
             });
           }
-          if (m.usedPaidTrial && uncertainCogsUsd > 0) {
+          if ((m.usedPaidTrial || m.usedBetaPaid) && uncertainCogsUsd > 0) {
             const uncertainCogsMicros = usdToMicros(uncertainCogsUsd, { allowZero: true });
             if (uncertainCogsMicros > 0) {
               deps.billingLedger.recordPaidTrialCogsLoss({
@@ -2158,6 +2330,7 @@ async function executeJob(
             failure: safeDetail,
             degradeCandidate: true,
             isCallerInputError: false,
+            selfRoutingBlocked: false,
             failedReceiptSummary,
             credentialId: null
           };
@@ -2243,7 +2416,14 @@ async function executeJob(
 
       const remainingMs = deadlineMs - currentNowMs(deps);
       const hopTimeoutMs = remainingMs > 0 ? Math.min(remainingMs, perHopTimeoutMs) : 0;
-      const redeemOut = await redeemAndValidateHop(deps, hop, settlement, hopTimeoutMs, secretEnv);
+      const redeemOut = await redeemAndValidateHop(
+        deps,
+        hop,
+        settlement,
+        hopTimeoutMs,
+        secretEnv,
+        betaPolicy.excludedHost
+      );
       m.stageTimings.redeem_ms = (m.stageTimings.redeem_ms ?? 0) + redeemOut.redeemMs;
 
       if (redeemOut.ok && redeemOut.text !== undefined) {
@@ -2260,7 +2440,7 @@ async function executeJob(
       }
 
       const safeFailure = redeemOut.failure ?? 'unknown';
-      if (m.usedPaidTrial && hopCogsUsd > 0) {
+      if ((m.usedPaidTrial || m.usedBetaPaid) && hopCogsUsd > 0) {
         const hopCogsMicros = usdToMicros(hopCogsUsd, { allowZero: true });
         if (hopCogsMicros > 0) {
           deps.billingLedger.recordPaidTrialCogsLoss({
@@ -2300,10 +2480,21 @@ async function executeJob(
         failure: safeFailure,
         degradeCandidate: redeemOut.degradeCandidate,
         isCallerInputError: redeemOut.isCallerInputError,
+        selfRoutingBlocked: redeemOut.selfRoutingBlocked,
         failedReceiptSummary,
         credentialId
       };
     };
+
+    // Pre-settlement account-level excluded_host check on primary upstream & redeemUrl
+    if (
+      betaPolicy.excludedHost &&
+      (isUrlExcluded(m.upstream, betaPolicy.excludedHost) || isUrlExcluded(m.redeemUrl, betaPolicy.excludedHost))
+    ) {
+      return await abortBeforeSettlement(
+        `SELF_ROUTING_BLOCKED: target host matches excluded_host "${betaPolicy.excludedHost}" — hold voided, you were charged $0.`
+      );
+    }
 
     if (primaryPr.rail === 'l402') {
       const resolvedBtc = await ensureBtcUsdForL402();
@@ -2372,6 +2563,8 @@ async function executeJob(
     let lastFailure = primaryRes.failure;
     let lastFailedReceiptSummary = primaryRes.failedReceiptSummary;
     let lastDegradeCandidate = primaryRes.degradeCandidate;
+    let lastSelfRoutingBlocked = primaryRes.selfRoutingBlocked;
+    let hadSelfRoutingBlockedFailover = false;
     let lastCredentialId = primaryRes.credentialId;
 
     const failoverChain = m.failoverCandidates ?? [];
@@ -2403,6 +2596,11 @@ async function executeJob(
           break;
         }
 
+        if (betaPolicy.excludedHost && isUrlExcluded(fb.url, betaPolicy.excludedHost)) {
+          hadSelfRoutingBlockedFailover = true;
+          lastFailure = `failover host matches excluded_host "${betaPolicy.excludedHost}"`;
+          continue;
+        }
         const fbCaveat = checkCandidateCaveats(opts.auth, fb.capabilities, fb.supplyTier);
         if (!fbCaveat.ok) continue;
 
@@ -2478,6 +2676,12 @@ async function executeJob(
           }
         }
 
+        if (betaPolicy.excludedHost && isUrlExcluded(fbUpstream.url, betaPolicy.excludedHost)) {
+          hadSelfRoutingBlockedFailover = true;
+          lastFailure = `failover upstream matches excluded_host "${betaPolicy.excludedHost}"`;
+          continue;
+        }
+
         let fbDirectProbePromise: Promise<DirectProbeResult> | null = null;
         const fbDirectProbe = (): Promise<DirectProbeResult> => {
           if (!fbDirectProbePromise) {
@@ -2485,7 +2689,8 @@ async function executeJob(
             fbDirectProbePromise = probeDirect402(fbUpstream, {
               fetchImpl: deps.fetchImpl,
               resolveDns: deps.resolveDns,
-              timeoutMs: Math.max(1, Math.min(rem, perHopTimeoutMs))
+              timeoutMs: Math.max(1, Math.min(rem, perHopTimeoutMs)),
+              excludedHost: betaPolicy.excludedHost
             });
           }
           return fbDirectProbePromise;
@@ -2506,9 +2711,15 @@ async function executeJob(
               fetchImpl: deps.fetchImpl,
               directProbe: fbDirectProbe,
               nowMs: () => currentNowMs(deps),
-              timeoutMs: Math.min(remForQuote, perHopTimeoutMs)
+              timeoutMs: Math.min(remForQuote, perHopTimeoutMs),
+              excludedHost: betaPolicy.excludedHost
             });
           } catch (err) {
+            if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
+              hadSelfRoutingBlockedFailover = true;
+              lastFailure = sanitizeBackupText(err.message, secretEnv);
+              continue;
+            }
             if (shouldDegradeOnQuoteError(err)) {
               recordDegradedCandidate(deps.routerDb, {
                 serviceId: fbCandidate.id,
@@ -2517,6 +2728,12 @@ async function executeJob(
                 nowMs: currentNowMs(deps)
               });
             }
+            continue;
+          }
+
+          if (betaPolicy.excludedHost && isUrlExcluded(fbQuote.redeemUrl, betaPolicy.excludedHost)) {
+            hadSelfRoutingBlockedFailover = true;
+            lastFailure = `failover redeemUrl matches excluded_host "${betaPolicy.excludedHost}"`;
             continue;
           }
 
@@ -2563,6 +2780,14 @@ async function executeJob(
               cogsMicros: fbPriced.cogsMicros
             });
             if (!fbPaidCheck.allowed) continue;
+          }
+          if (
+            m.usedBetaPaid &&
+            betaPolicy.maxPriceMicros !== null &&
+            (fbPriced.buyerPriceMicros > betaPolicy.maxPriceMicros ||
+              fbPriced.cogsMicros > betaPolicy.maxPriceMicros)
+          ) {
+            continue;
           }
           if (!(fbPriced.buyerPriceMicros <= totalAuthorizedMicros && fbPriced.buyerPriceMicros <= effectiveMaxPriceMicros)) {
             continue;
@@ -2655,7 +2880,7 @@ async function executeJob(
           break;
         }
         if (
-          m.usedPaidTrial &&
+          (m.usedPaidTrial || m.usedBetaPaid) &&
           deps.billingLedger.isDailyPaidTrialCapExceeded({ nowMs: currentNowMs(deps) })
         ) {
           lastFailure = 'TRIAL_DAILY_COGS_CAP_REACHED';
@@ -2693,6 +2918,7 @@ async function executeJob(
         lastFailure = fbRes.failure;
         lastFailedReceiptSummary = fbRes.failedReceiptSummary;
         lastDegradeCandidate = fbRes.degradeCandidate;
+        lastSelfRoutingBlocked = lastSelfRoutingBlocked || fbRes.selfRoutingBlocked;
         lastCredentialId = fbRes.credentialId;
         if (fbRes.credentialId !== null) priorL402CredentialIds.push(fbRes.credentialId);
         if (fbRes.isCallerInputError) break;
@@ -2713,12 +2939,14 @@ async function executeJob(
 
     const releasePhrase = `reservation ${m.paymentIntentId} was released and you were charged $0.`;
     const failText =
-      `UPSTREAM_FAILED (${sanitizeBackupText(lastFailure, secretEnv)}) — ${releasePhrase}` +
-      (lastDegradeCandidate
-        ? lastCredentialId !== null
-          ? ' The candidate was marked degraded; the paid credential is retained for retry.'
-          : ' The candidate was marked degraded.'
-        : '');
+      lastSelfRoutingBlocked || hadSelfRoutingBlockedFailover
+        ? `SELF_ROUTING_BLOCKED: ${sanitizeBackupText(lastFailure, secretEnv)} — ${releasePhrase}`
+        : `UPSTREAM_FAILED (${sanitizeBackupText(lastFailure, secretEnv)}) — ${releasePhrase}` +
+          (lastDegradeCandidate
+            ? lastCredentialId !== null
+              ? ' The candidate was marked degraded; the paid credential is retained for retry.'
+              : ' The candidate was marked degraded.'
+            : '');
     return {
       content: [{ type: 'text' as const, text: failText }],
       isError: true,
@@ -2756,6 +2984,8 @@ function parseErrorCodeAndStatus(rawError: string): { code: string; status: numb
     case 'CAPABILITY_DENIED':
     case 'TIER_DENIED':
     case 'TRIAL_ENDPOINT_NOT_ALLOWED':
+    case 'BETA_PRICE_CAP_EXCEEDED':
+    case 'SELF_ROUTING_BLOCKED':
     case 'ACCOUNT_FROZEN':
     case 'SPEND_CAP_EXCEEDED':
     case 'PER_RUN_CAP_EXCEEDED':
@@ -3034,6 +3264,7 @@ export async function executeDirectLedgerCall(
     primaryAmountMicros: m.chargedMicros,
     allowZeroCogsTrial: m.allowZeroCogsTrial,
     allowPaidTrial: m.allowPaidTrial,
+    allowBetaPaid: m.allowBetaPaid,
     ttlMs: execTtlMs,
     nowMs: reserveNowMs
   });
@@ -3060,8 +3291,22 @@ export async function executeDirectLedgerCall(
         };
       }
       if (finalErr.code === 'INSUFFICIENT_BALANCE') {
+        const bal = effectiveDeps.billingLedger.getBalance(principal, { nowMs: errNowMs });
+        if (!m.allowBetaPaid && bal && bal.paidMicros === 0 && bal.betaPaidMicros > 0) {
+          return {
+            ok: false,
+            code: 'BETA_PRICE_CAP_EXCEEDED',
+            status: 403,
+            error:
+              'BETA_PRICE_CAP_EXCEEDED: call exceeds the closed-beta per-call cap; add paid balance to invoke higher-priced endpoints.',
+            details: {
+              'io.402index/error': {
+                code: 'BETA_PRICE_CAP_EXCEEDED'
+              }
+            }
+          };
+        }
         if (!m.allowZeroCogsTrial && !m.allowPaidTrial) {
-          const bal = effectiveDeps.billingLedger.getBalance(principal, { nowMs: errNowMs });
           if (bal && bal.paidMicros === 0 && bal.trialPaidMicros > 0) {
             return {
               ok: false,
@@ -3089,6 +3334,7 @@ export async function executeDirectLedgerCall(
   const overageAuthorizedMicros = ledgerAttempt.overageAuthorizedMicros;
   let usedZeroCogsTrial = false;
   let usedPaidTrial = false;
+  let usedBetaPaid = false;
 
   const finalTotalAuthorizedMicros = reservedMicros + overageAuthorizedMicros;
   if (finalTotalAuthorizedMicros < targetReserveMicros) {
@@ -3120,6 +3366,7 @@ export async function executeDirectLedgerCall(
   const paymentIntentId = `ledger:${runId}`;
   usedZeroCogsTrial = ledgerRes?.usedZeroCogsTrial ?? false;
   usedPaidTrial = ledgerRes?.usedPaidTrial ?? false;
+  usedBetaPaid = ledgerRes?.usedBetaPaid ?? false;
   m.stageTimings.authorize_ms = Date.now() - authStart;
 
   const execRes = await executeJob(
@@ -3132,6 +3379,7 @@ export async function executeDirectLedgerCall(
       overageAuthorizedMicros,
       usedZeroCogsTrial,
       usedPaidTrial,
+      usedBetaPaid,
       paymentIntentId,
       args
     },

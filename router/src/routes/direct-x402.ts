@@ -41,7 +41,12 @@ export function createDirectX402Route(routeOpts?: DirectX402RouteOptions): Route
     async quote(_candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
       const probe = ctx.directProbe
         ? await ctx.directProbe()
-        : await probeDirect402(req, { fetchImpl: ctx.fetchImpl, resolveDns, timeoutMs: ctx.timeoutMs });
+        : await probeDirect402(req, {
+            fetchImpl: ctx.fetchImpl,
+            resolveDns,
+            timeoutMs: ctx.timeoutMs,
+            excludedHost: ctx.excludedHost
+          });
       if (probe.status !== 402) {
         throw new Error(`direct-x402 quote: upstream answered ${probe.status}, not 402`);
       }
@@ -90,7 +95,8 @@ export function createDirectX402Route(routeOpts?: DirectX402RouteOptions): Route
         signal: AbortSignal.timeout(opts.timeoutMs),
         fetchImpl: opts.fetchImpl,
         resolveDns,
-        blockCrossOriginRedirects: true
+        blockCrossOriginRedirects: true,
+        excludedHost: opts.excludedHost
       });
       return res;
     }

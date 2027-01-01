@@ -164,6 +164,28 @@ export function consoleLoginPage({ githubEnabled = false, error = null, notice =
         </div>
         <div class="console-divider">or start with a $1.00 free trial</div>
         ${githubBlock}
+        <div class="console-divider">or redeem $5.00 closed-beta credit</div>
+        <form method="POST" action="/console/beta/redeem" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <div class="console-field">
+            <label for="beta-invite-code">Closed-Beta Invite Code (<code>beta_...</code>)</label>
+            <input id="beta-invite-code" type="text" name="code" placeholder="beta_..." required autocomplete="off" spellcheck="false">
+          </div>
+          <button type="submit" class="console-btn console-btn-secondary">Redeem $5 Invite Code</button>
+        </form>
+        <div class="console-divider">or claim $5.00 verified-provider credit</div>
+        <form method="POST" action="/console/beta/claim-provider-credit" class="console-form">
+          <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+          <div class="console-field">
+            <label for="beta-provider-domain">Verified Domain</label>
+            <input id="beta-provider-domain" type="text" name="domain" placeholder="api.example.com" required autocomplete="off" spellcheck="false">
+          </div>
+          <div class="console-field">
+            <label for="beta-provider-token">Domain Verification Token</label>
+            <input id="beta-provider-token" type="password" name="verification_token" placeholder="Verification token" required autocomplete="off" spellcheck="false">
+          </div>
+          <button type="submit" class="console-btn console-btn-secondary">Claim $5 Provider Credit</button>
+        </form>
       </div>
     </div>`
   )
@@ -185,13 +207,28 @@ function renderTrialAndBillingBlock({ trial, billing, liveBillingEnabled, csrfTo
   const grantMethod = trial?.grant_method || null
 
   if (isTrialGranted) {
-    const methodSuffix = grantMethod ? ` via ${escConsoleHtml(grantMethod)}` : ''
-    parts.push(
-      `<div style="margin-top:12px;">
-        <span class="console-pill console-pill-ok">Free Trial Active</span>
-        <span class="console-sub" style="margin-left:6px;">$1.00 split grant ($0.25 Paid Trial + $0.75 Zero-COGS Trial${methodSuffix}).</span>
-      </div>`
-    )
+    const isBetaGrant = grantMethod === 'beta_invite' || grantMethod === 'provider_domain'
+    if (isBetaGrant) {
+      const methodSuffix = grantMethod ? ` via ${escConsoleHtml(grantMethod)}` : ''
+      const maxCallText = trial?.max_price_micros ? formatMicrosUsd(trial.max_price_micros) : '$0.25'
+      const excludedSuffix = trial?.excluded_host
+        ? ` · excluded host: <code>${escConsoleHtml(trial.excluded_host)}</code>`
+        : ''
+      parts.push(
+        `<div style="margin-top:12px;">
+          <span class="console-pill console-pill-ok">Closed-Beta Credit Active</span>
+          <span class="console-sub" style="margin-left:6px;">$5.00 closed-beta grant (up to ${escConsoleHtml(maxCallText)}/call${methodSuffix}${excludedSuffix}).</span>
+        </div>`
+      )
+    } else {
+      const methodSuffix = grantMethod ? ` via ${escConsoleHtml(grantMethod)}` : ''
+      parts.push(
+        `<div style="margin-top:12px;">
+          <span class="console-pill console-pill-ok">Free Trial Active</span>
+          <span class="console-sub" style="margin-left:6px;">$1.00 split grant ($0.25 Paid Trial + $0.75 Zero-COGS Trial${methodSuffix}).</span>
+        </div>`
+      )
+    }
   } else {
     parts.push(
       `<div style="margin-top:12px;">
@@ -457,6 +494,10 @@ export function consoleDashboardPage({
           <span class="console-kv-label">Privacy Model</span>
           <span class="console-kv-val">Zero-PII (token-only)</span>
         </div>
+        ${trial?.excluded_host ? `<div class="console-kv">
+          <span class="console-kv-label">Excluded Host</span>
+          <span class="console-kv-val">${escConsoleHtml(trial.excluded_host)}</span>
+        </div>` : ''}
         <p class="console-sub" style="margin-top:12px;">Keep your <code>402a_</code> account token saved safely. Lost unpaid <code>402a_</code> tokens are non-recoverable.</p>
       </section>
 
@@ -469,6 +510,10 @@ export function consoleDashboardPage({
         <div class="console-kv">
           <span class="console-kv-label">Paid Balance</span>
           <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.paid_micros ?? 0))}</span>
+        </div>
+        <div class="console-kv">
+          <span class="console-kv-label">Closed-Beta Credit (&le; $0.25/call)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(balance?.beta_paid_micros ?? 0))}</span>
         </div>
         <div class="console-kv">
           <span class="console-kv-label">Paid Trial (curated non-LLM &le; $0.05/call)</span>

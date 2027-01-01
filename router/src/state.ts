@@ -26,6 +26,7 @@ export interface StatePayload {
   overageAuthorizedMicros?: number;
   usedZeroCogsTrial?: boolean;
   usedPaidTrial?: boolean;
+  usedBetaPaid?: boolean;
 }
 
 export type StateErrorCode = 'INTEGRITY' | 'EXPIRED' | 'PRINCIPAL' | 'DIGEST' | 'REPLAY';
@@ -128,6 +129,9 @@ function isStatePayload(value: unknown): value is StatePayload {
     return false;
   }
   if (p.usedPaidTrial !== undefined && typeof p.usedPaidTrial !== 'boolean') {
+    return false;
+  }
+  if (p.usedBetaPaid !== undefined && typeof p.usedBetaPaid !== 'boolean') {
     return false;
   }
   return (

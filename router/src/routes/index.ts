@@ -75,6 +75,7 @@ export interface RouteQuoteContext {
   directProbe?: () => Promise<DirectProbeResult>;
   nowMs?: () => number;
   timeoutMs?: number;
+  excludedHost?: string | null;
 }
 
 export interface Route {
@@ -84,7 +85,7 @@ export interface Route {
   redeem(
     job: RedeemJob,
     settlement: { proof: string },
-    opts: { timeoutMs: number; fetchImpl: typeof fetch }
+    opts: { timeoutMs: number; fetchImpl: typeof fetch; excludedHost?: string | null }
   ): Promise<Response>;
 }
 

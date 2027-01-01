@@ -38,7 +38,7 @@ const SINGLE_COLON_SEG_RE = /^:([A-Za-z_][A-Za-z0-9_-]*)$/;
 const CATCHALL_COLON_SEG_RE = /^:([A-Za-z_][A-Za-z0-9_-]*)\+$/;
 const BRACED_SEG_RE = /^(?:\{|%7[Bb])([A-Za-z_][A-Za-z0-9_-]*)(?:\}|%7[Dd])$/;
 
-export type RequestBuildErrorCode = 'VALIDATION_ERROR' | 'SSRF_BLOCKED';
+export type RequestBuildErrorCode = 'VALIDATION_ERROR' | 'SSRF_BLOCKED' | 'SELF_ROUTING_BLOCKED';
 
 export class RequestBuildError extends Error {
   readonly code: RequestBuildErrorCode;

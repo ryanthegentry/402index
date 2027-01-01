@@ -103,6 +103,7 @@ function assertAccountNotFrozen(account: { frozen_at_ms: number | null; frozen_r
 export interface SerializedAccountBalance {
   account_id: string;
   paid_micros: number;
+  beta_paid_micros: number;
   trial_paid_micros: number;
   trial_zero_cogs_micros: number;
   total_micros: number;
@@ -438,6 +439,7 @@ function serializeBalance(bal: AccountBalance | null, accountId: string): Serial
     return {
       account_id: accountId,
       paid_micros: 0,
+      beta_paid_micros: 0,
       trial_paid_micros: 0,
       trial_zero_cogs_micros: 0,
       total_micros: 0
@@ -446,6 +448,7 @@ function serializeBalance(bal: AccountBalance | null, accountId: string): Serial
   return {
     account_id: bal.accountId,
     paid_micros: bal.paidMicros,
+    beta_paid_micros: bal.betaPaidMicros,
     trial_paid_micros: bal.trialPaidMicros,
     trial_zero_cogs_micros: bal.trialZeroCogsMicros,
     total_micros: bal.totalMicros
@@ -836,6 +839,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
         balance: {
           account_id: accountId,
           paid_micros: 0,
+          beta_paid_micros: 0,
           trial_paid_micros: TRIAL_PAID_GRANT_MICROS,
           trial_zero_cogs_micros: TRIAL_ZERO_COGS_GRANT_MICROS,
           total_micros: TRIAL_PAID_GRANT_MICROS + TRIAL_ZERO_COGS_GRANT_MICROS

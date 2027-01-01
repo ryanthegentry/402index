@@ -11,6 +11,7 @@ import { validateServicesQueryParams } from './routes/api/services.js'
 import v2Routes from './routes/api/v2.js'
 import pageRoutes from './routes/pages.js'
 import { consoleRouter, deviceAuthRouter } from './routes/console.js'
+import { betaProviderClaimRouter } from './routes/api/beta.js'
 import { createRouterProxy } from './routes/router-proxy.js'
 import { startScheduler, shutdown } from './scheduler.js'
 import { installProcessGuards } from './util/process-guards.js'
@@ -179,6 +180,7 @@ app.use('/api/v1', apiRoutes)
 app.use('/api/v2', v2Routes)
 app.use('/console', express.urlencoded({ extended: false, limit: '16kb' }), express.json({ limit: '16kb' }), consoleRouter)
 app.use('/v1/auth/device', express.json({ limit: '16kb' }), deviceAuthRouter)
+app.use('/v1/beta/claim-provider-credit', betaProviderClaimRouter)
 const routerProxy = createRouterProxy()
 app.use('/v1', routerProxy)
 app.use('/mcp', routerProxy)

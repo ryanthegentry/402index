@@ -437,9 +437,10 @@ export function sanitizeBackupText(
     '$1[REDACTED]'
   );
 
-  // Redact 402index bearer credentials (402a_* master tokens, 402r_* legacy tokens, vk_* verification keys/macaroons)
+  // Redact 402index bearer credentials and closed-beta invite codes (402a_* master tokens, 402r_* legacy tokens, beta_* invites, vk_* verification keys/macaroons)
   text = text.replace(/\b402a_[A-Za-z0-9_-]+/g, '[REDACTED]');
   text = text.replace(/\b402r_[A-Za-z0-9_-]+/g, '[REDACTED]');
+  text = text.replace(/\bbeta_[A-Za-z0-9_-]+/g, '[REDACTED]');
   text = text.replace(/\bvk_[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_=-]+)*/g, '[REDACTED]');
 
   // Collapse control whitespace for clean single-line logs/details and truncate

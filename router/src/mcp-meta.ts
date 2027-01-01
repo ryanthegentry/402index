@@ -1913,6 +1913,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       const bal = billingLedger.getBalance(verifiedAuth.principal, { nowMs }) ?? {
         accountId: verifiedAuth.principal,
         paidMicros: 0,
+        betaPaidMicros: 0,
         trialPaidMicros: 0,
         trialZeroCogsMicros: 0,
         totalMicros: 0
@@ -1999,10 +2000,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         account_id: verifiedAuth.principal,
         balance: {
           paid_usd: microsToUsd(bal.paidMicros),
+          beta_paid_usd: microsToUsd(bal.betaPaidMicros),
           trial_paid_usd: microsToUsd(bal.trialPaidMicros),
           trial_zero_cogs_usd: microsToUsd(bal.trialZeroCogsMicros),
           total_usd: microsToUsd(bal.totalMicros),
           paid_micros: bal.paidMicros,
+          beta_paid_micros: bal.betaPaidMicros,
           trial_paid_micros: bal.trialPaidMicros,
           trial_zero_cogs_micros: bal.trialZeroCogsMicros,
           total_micros: bal.totalMicros

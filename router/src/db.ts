@@ -100,6 +100,7 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['reserved_micros', 'INTEGER'],
   ['used_zero_cogs_trial', 'INTEGER'],
   ['used_paid_trial', 'INTEGER'],
+  ['used_beta_paid', 'INTEGER'],
   ['overage_authorized_micros', 'INTEGER NOT NULL DEFAULT 0']
 ];
 
@@ -143,11 +144,6 @@ export function stripUrlQueryAndFragment(raw: string): string {
     return raw.slice(0, cut);
   }
 }
-
-const BILLING_RESERVATION_COLUMNS: [string, string][] = [
-  ['allow_paid_trial', 'INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1))'],
-  ['trial_paid_committed_micros', 'INTEGER']
-];
 
 // Canonical SQLite UTC format (`YYYY-MM-DD HH:MM:SS`) matching SQLite datetime('now').
 export function formatSqliteUtc(ms: number): string {
@@ -484,35 +480,176 @@ function migrateTrialGrants(db: Database.Database): void {
     DROP INDEX IF EXISTS idx_trial_grants_card_fingerprint;
     CREATE INDEX IF NOT EXISTS idx_trial_grants_method
       ON trial_grants (grant_method);
+    CREATE TABLE IF NOT EXISTS beta_invite_codes (
+      code_hash TEXT PRIMARY KEY,
+      credit_micros INTEGER NOT NULL DEFAULT 5000000 CHECK (credit_micros > 0),
+      max_price_micros INTEGER NOT NULL DEFAULT 250000 CHECK (max_price_micros > 0),
+      excluded_host TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER,
+      redeemed_at_ms INTEGER,
+      redeemed_account_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_beta_invite_codes_redeemed
+      ON beta_invite_codes (redeemed_at_ms, expires_at_ms);
   `);
 }
 
-function migrateBillingLedgerEntries(db: Database.Database): void {
+function migrateAccountBalances(db: Database.Database): void {
   const existing = new Set(
-    (db.prepare('PRAGMA table_info(billing_ledger_entries)').all() as { name: string }[]).map((c) => c.name)
+    (db.prepare('PRAGMA table_info(account_balances)').all() as { name: string }[]).map((c) => c.name)
   );
-  if (!existing.has('created_at_ms')) {
-    db.exec('ALTER TABLE billing_ledger_entries ADD COLUMN created_at_ms INTEGER');
+  if (!existing.has('beta_paid_micros')) {
+    db.exec('ALTER TABLE account_balances ADD COLUMN beta_paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (beta_paid_micros >= 0)');
   }
+}
+
+function migrateBillingLedgerEntries(db: Database.Database): void {
+  const cols = (db.prepare('PRAGMA table_info(billing_ledger_entries)').all() as { name: string }[]).map((c) => c.name);
+  const existing = new Set(cols);
+  const tableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'billing_ledger_entries'")
+    .get() as { sql?: string } | undefined;
+  const tableSql = tableRow?.sql ?? '';
+  const needsRebuild =
+    !existing.has('created_at_ms') ||
+    !tableSql.includes("'beta_grant'") ||
+    !tableSql.includes("'beta_paid'");
+
+  if (needsRebuild) {
+    const createdAtMsExpr = existing.has('created_at_ms') ? 'created_at_ms' : 'NULL';
+    const rebuild = db.transaction(() => {
+      db.exec(`
+        DROP TABLE IF EXISTS billing_ledger_entries_v2;
+        CREATE TABLE billing_ledger_entries_v2 (
+          entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          account_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('trial_grant','beta_grant','plan_allowance','credit_pack','x402_topup','reserve','commit','release','overage_meter')),
+          bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial','beta_paid')),
+          amount_micros INTEGER NOT NULL,
+          ref_id TEXT NOT NULL CHECK (length(trim(ref_id)) > 0),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          created_at_ms INTEGER
+        );
+        INSERT INTO billing_ledger_entries_v2 (
+          entry_id, account_id, kind, bucket, amount_micros, ref_id, created_at, created_at_ms
+        )
+        SELECT
+          entry_id, account_id, kind, bucket, amount_micros, ref_id, created_at, ${createdAtMsExpr}
+        FROM billing_ledger_entries;
+        DROP TABLE billing_ledger_entries;
+        ALTER TABLE billing_ledger_entries_v2 RENAME TO billing_ledger_entries;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_ledger_ref_kind_bucket
+          ON billing_ledger_entries (ref_id, kind, bucket);
+        CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_time
+          ON billing_ledger_entries (account_id, created_at, entry_id);
+        CREATE INDEX IF NOT EXISTS idx_billing_ledger_ref
+          ON billing_ledger_entries (ref_id);
+        CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_kind_time_ms
+          ON billing_ledger_entries (account_id, kind, created_at_ms);
+      `);
+    });
+    rebuild.immediate();
+  }
+
   db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_ledger_ref_kind_bucket
+      ON billing_ledger_entries (ref_id, kind, bucket);
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_time
+      ON billing_ledger_entries (account_id, created_at, entry_id);
+    CREATE INDEX IF NOT EXISTS idx_billing_ledger_ref
+      ON billing_ledger_entries (ref_id);
     CREATE INDEX IF NOT EXISTS idx_billing_ledger_account_kind_time_ms
-      ON billing_ledger_entries (account_id, kind, created_at_ms)
+      ON billing_ledger_entries (account_id, kind, created_at_ms);
   `);
 }
 
 function migrateBillingReservations(db: Database.Database): void {
-  const existing = new Set(
-    (db.prepare('PRAGMA table_info(billing_reservations)').all() as { name: string }[]).map((c) => c.name)
-  );
-  for (const [name, type] of BILLING_RESERVATION_COLUMNS) {
-    if (!existing.has(name)) {
-      db.exec(`ALTER TABLE billing_reservations ADD COLUMN ${name} ${type}`);
-    }
+  const cols = (db.prepare('PRAGMA table_info(billing_reservations)').all() as { name: string }[]).map((c) => c.name);
+  const existing = new Set(cols);
+  const tableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'billing_reservations'")
+    .get() as { sql?: string } | undefined;
+  const tableSql = tableRow?.sql ?? '';
+  const needsRebuild =
+    !existing.has('allow_paid_trial') ||
+    !existing.has('trial_paid_committed_micros') ||
+    !existing.has('beta_paid_debited_micros') ||
+    !existing.has('allow_beta_paid') ||
+    !existing.has('beta_paid_committed_micros') ||
+    !tableSql.includes('beta_paid_debited_micros');
+
+  if (needsRebuild) {
+    const betaDebitedExpr = existing.has('beta_paid_debited_micros') ? 'beta_paid_debited_micros' : '0';
+    const allowPaidTrialExpr = existing.has('allow_paid_trial') ? 'allow_paid_trial' : '1';
+    const allowBetaPaidExpr = existing.has('allow_beta_paid') ? 'allow_beta_paid' : '0';
+    const trialPaidCommittedExpr = existing.has('trial_paid_committed_micros') ? 'trial_paid_committed_micros' : 'NULL';
+    const betaPaidCommittedExpr = existing.has('beta_paid_committed_micros') ? 'beta_paid_committed_micros' : 'NULL';
+    const rebuild = db.transaction(() => {
+      db.exec(`
+        DROP TABLE IF EXISTS billing_reservations_v2;
+        CREATE TABLE billing_reservations_v2 (
+          ref_id TEXT PRIMARY KEY CHECK (length(trim(ref_id)) > 0),
+          account_id TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending','committed','released','expired')),
+          reserved_micros INTEGER NOT NULL CHECK (reserved_micros > 0),
+          actual_micros INTEGER CHECK (actual_micros IS NULL OR (actual_micros >= 0 AND actual_micros <= reserved_micros)),
+          paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_debited_micros >= 0),
+          beta_paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (beta_paid_debited_micros >= 0),
+          trial_paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_debited_micros >= 0),
+          trial_zero_cogs_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_debited_micros >= 0),
+          allow_zero_cogs_trial INTEGER NOT NULL CHECK (allow_zero_cogs_trial IN (0, 1)),
+          allow_paid_trial INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1)),
+          allow_beta_paid INTEGER NOT NULL DEFAULT 0 CHECK (allow_beta_paid IN (0, 1)),
+          trial_paid_committed_micros INTEGER,
+          beta_paid_committed_micros INTEGER,
+          created_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL,
+          finalized_at_ms INTEGER,
+          CHECK (paid_debited_micros + beta_paid_debited_micros + trial_paid_debited_micros + trial_zero_cogs_debited_micros = reserved_micros)
+        );
+        INSERT INTO billing_reservations_v2 (
+          ref_id, account_id, status, reserved_micros, actual_micros,
+          paid_debited_micros, beta_paid_debited_micros, trial_paid_debited_micros, trial_zero_cogs_debited_micros,
+          allow_zero_cogs_trial, allow_paid_trial, allow_beta_paid,
+          trial_paid_committed_micros, beta_paid_committed_micros,
+          created_at_ms, expires_at_ms, finalized_at_ms
+        )
+        SELECT
+          ref_id, account_id, status, reserved_micros, actual_micros,
+          paid_debited_micros, ${betaDebitedExpr}, trial_paid_debited_micros, trial_zero_cogs_debited_micros,
+          allow_zero_cogs_trial, ${allowPaidTrialExpr}, ${allowBetaPaidExpr},
+          ${trialPaidCommittedExpr}, ${betaPaidCommittedExpr},
+          created_at_ms, expires_at_ms, finalized_at_ms
+        FROM billing_reservations;
+        DROP TABLE billing_reservations;
+        ALTER TABLE billing_reservations_v2 RENAME TO billing_reservations;
+        CREATE INDEX IF NOT EXISTS idx_billing_reservations_status_expires
+          ON billing_reservations (status, expires_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_billing_reservations_account_status
+          ON billing_reservations (account_id, status, expires_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_billing_reservations_trial_paid_time
+          ON billing_reservations (status, created_at_ms, finalized_at_ms)
+          WHERE trial_paid_debited_micros > 0 OR beta_paid_debited_micros > 0;
+      `);
+    });
+    rebuild.immediate();
+  }
+
+  const idxRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_billing_reservations_trial_paid_time'")
+    .get() as { sql?: string } | undefined;
+  if (!idxRow?.sql || !idxRow.sql.includes('beta_paid_debited_micros')) {
+    db.exec('DROP INDEX IF EXISTS idx_billing_reservations_trial_paid_time');
   }
   db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_status_expires
+      ON billing_reservations (status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_billing_reservations_account_status
+      ON billing_reservations (account_id, status, expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_billing_reservations_trial_paid_time
       ON billing_reservations (status, created_at_ms, finalized_at_ms)
-      WHERE trial_paid_debited_micros > 0
+      WHERE trial_paid_debited_micros > 0 OR beta_paid_debited_micros > 0;
   `);
 }
 
@@ -687,6 +824,7 @@ export function openRouterDb(dataDir: string): Database.Database {
     CREATE TABLE IF NOT EXISTS account_balances (
       account_id TEXT PRIMARY KEY,
       paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_micros >= 0),
+      beta_paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (beta_paid_micros >= 0),
       trial_paid_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_micros >= 0),
       trial_zero_cogs_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_micros >= 0),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -694,8 +832,8 @@ export function openRouterDb(dataDir: string): Database.Database {
     CREATE TABLE IF NOT EXISTS billing_ledger_entries (
       entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
       account_id TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('trial_grant','plan_allowance','credit_pack','x402_topup','reserve','commit','release','overage_meter')),
-      bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial')),
+      kind TEXT NOT NULL CHECK (kind IN ('trial_grant','beta_grant','plan_allowance','credit_pack','x402_topup','reserve','commit','release','overage_meter')),
+      bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial','beta_paid')),
       amount_micros INTEGER NOT NULL,
       ref_id TEXT NOT NULL CHECK (length(trim(ref_id)) > 0),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -714,23 +852,23 @@ export function openRouterDb(dataDir: string): Database.Database {
       reserved_micros INTEGER NOT NULL CHECK (reserved_micros > 0),
       actual_micros INTEGER CHECK (actual_micros IS NULL OR (actual_micros >= 0 AND actual_micros <= reserved_micros)),
       paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (paid_debited_micros >= 0),
+      beta_paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (beta_paid_debited_micros >= 0),
       trial_paid_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_paid_debited_micros >= 0),
       trial_zero_cogs_debited_micros INTEGER NOT NULL DEFAULT 0 CHECK (trial_zero_cogs_debited_micros >= 0),
       allow_zero_cogs_trial INTEGER NOT NULL CHECK (allow_zero_cogs_trial IN (0, 1)),
       allow_paid_trial INTEGER NOT NULL DEFAULT 1 CHECK (allow_paid_trial IN (0, 1)),
+      allow_beta_paid INTEGER NOT NULL DEFAULT 0 CHECK (allow_beta_paid IN (0, 1)),
       trial_paid_committed_micros INTEGER,
+      beta_paid_committed_micros INTEGER,
       created_at_ms INTEGER NOT NULL,
       expires_at_ms INTEGER NOT NULL,
       finalized_at_ms INTEGER,
-      CHECK (paid_debited_micros + trial_paid_debited_micros + trial_zero_cogs_debited_micros = reserved_micros)
+      CHECK (paid_debited_micros + beta_paid_debited_micros + trial_paid_debited_micros + trial_zero_cogs_debited_micros = reserved_micros)
     );
     CREATE INDEX IF NOT EXISTS idx_billing_reservations_status_expires
       ON billing_reservations (status, expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_billing_reservations_account_status
       ON billing_reservations (account_id, status, expires_at_ms);
-    CREATE INDEX IF NOT EXISTS idx_billing_reservations_trial_paid_time
-      ON billing_reservations (status, created_at_ms, finalized_at_ms)
-      WHERE trial_paid_debited_micros > 0;
     CREATE TABLE IF NOT EXISTS accounts (
       account_id TEXT PRIMARY KEY,
       account_token_hash TEXT UNIQUE,
@@ -865,6 +1003,18 @@ export function openRouterDb(dataDir: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_trial_grants_method
       ON trial_grants (grant_method);
+    CREATE TABLE IF NOT EXISTS beta_invite_codes (
+      code_hash TEXT PRIMARY KEY,
+      credit_micros INTEGER NOT NULL DEFAULT 5000000 CHECK (credit_micros > 0),
+      max_price_micros INTEGER NOT NULL DEFAULT 250000 CHECK (max_price_micros > 0),
+      excluded_host TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER,
+      redeemed_at_ms INTEGER,
+      redeemed_account_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_beta_invite_codes_redeemed
+      ON beta_invite_codes (redeemed_at_ms, expires_at_ms);
     CREATE TABLE IF NOT EXISTS trial_paid_cogs_losses (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ref_id TEXT NOT NULL,
@@ -944,6 +1094,7 @@ export function openRouterDb(dataDir: string): Database.Database {
   migratePaidCredentials(db);
   migrateAccounts(db);
   migrateTrialGrants(db);
+  migrateAccountBalances(db);
   migrateBillingLedgerEntries(db);
   migrateBillingReservations(db);
   migrateRestIdempotencyKeys(db);
