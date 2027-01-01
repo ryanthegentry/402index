@@ -4,10 +4,16 @@ import type { Database } from 'better-sqlite3';
 import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import { formatChargedUsd } from './billing/pricing.js';
-import { formatSqliteUtc } from './db.js';
+import { loadDegradedRoutesForService } from './db.js';
 import { PRIVACY_TIER_RANK, type PrivacyTier } from './macaroon.js';
 import { buildAnonymizedUpstreamHeaders, UNIFORM_ROUTER_USER_AGENT } from './privacy/headers.js';
-import { isWaveASettleableCandidate, resolveApiBases, toCapabilitySlug, type Candidate } from './quote.js';
+import {
+  isWaveASettleableCandidate,
+  isWaveASettleableCatalogRow,
+  resolveApiBases,
+  toCapabilitySlug,
+  type Candidate
+} from './quote.js';
 import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
@@ -281,19 +287,6 @@ function validateServiceId(raw: string): { ok: true; value: string } | { ok: fal
   return { ok: true, value: trimmed };
 }
 
-function loadActiveDegradedRoutes(db: Database, serviceId: string, nowMs: number): string[] {
-  const nowUtc = formatSqliteUtc(nowMs);
-  const rows = db
-    .prepare(
-      `SELECT route FROM degraded_candidates
-       WHERE service_id = ?
-         AND ((expires_at IS NOT NULL AND expires_at > ?)
-           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
-    )
-    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
-  return rows.map((r) => r.route);
-}
-
 async function fetchBoundedJson(
   fetchImpl: typeof fetch,
   url: string,
@@ -403,17 +396,6 @@ function buildTelemetryFromRow(row: Record<string, unknown> | null): {
   };
 }
 
-function isWaveASettleableCatalogRow(row: Record<string, unknown>): boolean {
-  return isWaveASettleableCandidate({
-    resaleTier: normalizeSupplyTier(row.resale_tier),
-    protocol: asNullableString(row.protocol),
-    rails: normalizeRailsList(row),
-    paymentNetwork: asNullableString(row.payment_network),
-    paymentAsset: asNullableString(row.payment_asset),
-    mppIntent: asNullableString(row.mpp_intent)
-  });
-}
-
 function catalogRowToCandidate(
   row: Record<string, unknown>,
   db: Database,
@@ -428,7 +410,7 @@ function catalogRowToCandidate(
 
   const rails = normalizeRailsList(row);
   const priceSats = Math.max(0, Math.trunc(asNullableNumber(row.price_sats) ?? 0));
-  const degradedRoutes = loadActiveDegradedRoutes(db, id, nowMs);
+  const degradedRoutes = loadDegradedRoutesForService(db, id, nowMs);
   const resaleTier = normalizeSupplyTier(row.resale_tier);
   const wrapperSlug = asNullableString(row.wrapper_slug);
   const paymentNetwork = asNullableString(row.payment_network);
@@ -1062,6 +1044,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               if (isExcludedCatalogRow(row)) continue;
               if (row.health_status === 'down' || row.health_status === 'unhealthy') continue;
               if (!includeUnverified && !isCuratedOrVerifiedRow(row)) continue;
+              if (!isWaveASettleableCatalogRow(row)) continue;
 
               const caps = normalizeCapabilitiesList(row.capabilities);
               const supplyTier = normalizeSupplyTier(row.supply_tier);
@@ -1349,7 +1332,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             );
           }
 
-          const candidate = buildZeroCogsCandidate(localSpec, loadActiveDegradedRoutes(deps.routerDb, localSpec.slug, nowMs));
+          const candidate = buildZeroCogsCandidate(localSpec, loadDegradedRoutesForService(deps.routerDb, localSpec.slug, nowMs));
           const qRes = await quoteDirectCandidates(effectiveDeps, {
             capability: localSpec.capability,
             ...(args.input !== undefined ? { input: args.input } : {}),
@@ -1621,7 +1604,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       const topCandidate = topRow ? catalogRowToCandidate(topRow, deps.routerDb, nowMs) : null;
       const fallbackLocalCandidates =
         !topCandidate && eligibleLocal.length > 0
-          ? eligibleLocal.map((s) => buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs)))
+          ? eligibleLocal.map((s) => buildZeroCogsCandidate(s, loadDegradedRoutesForService(deps.routerDb, s.slug, nowMs)))
           : undefined;
       const shouldLiveQuote =
         args.params !== undefined ||
@@ -1856,7 +1839,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         let candidate: Candidate | null = null;
         const localSpec = vendorRegistry.get(serviceId);
         if (localSpec) {
-          candidate = buildZeroCogsCandidate(localSpec, loadActiveDegradedRoutes(deps.routerDb, localSpec.slug, nowMs));
+          candidate = buildZeroCogsCandidate(localSpec, loadDegradedRoutesForService(deps.routerDb, localSpec.slug, nowMs));
         } else {
           const fetched = await fetchServiceWithFallbacks(serviceId, discoverTimeoutMs, authCheck.auth.privacyTier);
           if (!fetched.ok) {
@@ -1963,7 +1946,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         const nowMs = currentNowMs();
         const directSpec = vendorRegistry.get(rawCapability);
         const candidatesOverride = directSpec
-          ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(deps.routerDb, directSpec.slug, nowMs))]
+          ? [buildZeroCogsCandidate(directSpec, loadDegradedRoutesForService(deps.routerDb, directSpec.slug, nowMs))]
           : undefined;
         const attribution = getAttribution();
 
@@ -1997,7 +1980,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               maxPriceUsd: effectiveMaxPriceUsd,
               auth: authCheck.auth,
               candidatesOverride: fallbackSpecs.map((s) =>
-                buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs))
+                buildZeroCogsCandidate(s, loadDegradedRoutesForService(deps.routerDb, s.slug, nowMs))
               ),
               extraRoutes,
               attribution

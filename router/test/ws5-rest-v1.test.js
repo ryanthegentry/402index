@@ -805,7 +805,8 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
       return new Response('not found', { status: 404 });
     };
 
-    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
+    let nowMs = Date.now();
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch, nowMs: () => nowMs } });
     const acct = seedAccountAndKey(router, { accountId: 'acct_' + '40'.repeat(16), email: 'idem@example.com' });
     const headers = {
       Authorization: `Bearer ${acct.token}`,
@@ -826,6 +827,8 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(inFlightRows.length, 0, 'Failed $0-charged call must release idempotency key');
 
     // 2. Retry with same Idempotency-Key now succeeds in single round-trip (no inputRequired, no mandate!)
+    // Advance clock past the 5-minute degraded_candidates backoff recorded by Step 1's upstream 502.
+    nowMs += 6 * 60 * 1000;
     shouldFailMempool = false;
     const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
     const ok1 = await fetch(`${router.baseUrl}/v1/invoke`, {
