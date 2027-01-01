@@ -317,11 +317,15 @@ describe('GET /api/v1/services — Edge Cases', () => {
     assert.equal(r.body.total, 0)
   })
 
-  it('very large offset → should return empty services array', async () => {
-    const r = await api('/services?offset=9999999')
-    assert.equal(r.status, 200)
-    assert.equal(r.body.services.length, 0)
-    assert.ok(r.body.total > 0, 'total should still reflect unfiltered count')
+  it('large offset within cap → returns empty services array; offset above cap → returns 400', async () => {
+    const withinCap = await api('/services?offset=9999')
+    assert.equal(withinCap.status, 200)
+    assert.equal(withinCap.body.services.length, 0)
+    assert.ok(withinCap.body.total > 0, 'total should still reflect unfiltered count')
+
+    const aboveCap = await api('/services?offset=9999999')
+    assert.equal(aboveCap.status, 400)
+    assert.match(aboveCap.body.error, /\?cursor=/)
   })
 })
 
@@ -409,19 +413,35 @@ describe('GET /api/v1/services — Sort & Order', () => {
     assert.deepEqual(defaultIds, bogusIds, 'invalid sort should use default ordering')
   })
 
-  it('featured services always appear first regardless of sort', async () => {
-    const r = await api('/services?sort=name&order=desc&limit=20')
+  it('explicit sort orders strictly by requested column (not overridden by featured) and sort=reliability defaults DESC', async () => {
+    const r = await api('/services?sort=reliability&limit=20')
     assert.equal(r.status, 200)
-    // Find where featured services end
+    const scores = r.body.services.map(s => s.reliability_score)
+    const nonNull = scores.filter(v => v !== null)
+    assert.ok(nonNull.length >= 2, 'need multiple reliability scores')
+    for (let i = 1; i < nonNull.length; i++) {
+      assert.ok(
+        nonNull[i] <= nonNull[i - 1],
+        `reliability_score ${nonNull[i]} should be <= ${nonNull[i - 1]} in default DESC order`
+      )
+    }
+    const firstNullIdx = scores.indexOf(null)
+    if (firstNullIdx !== -1) {
+      assert.ok(scores.slice(firstNullIdx).every(v => v === null), 'NULL reliability_score rows must sort last')
+    }
+
+    // Default (unsorted) listing still ranks featured services first
+    const def = await api('/services?limit=20')
+    assert.equal(def.status, 200)
     let lastFeatured = -1
     let firstNonFeatured = -1
-    r.body.services.forEach((s, i) => {
+    def.body.services.forEach((s, i) => {
       if (s.featured) lastFeatured = i
       if (!s.featured && firstNonFeatured === -1) firstNonFeatured = i
     })
     if (lastFeatured >= 0 && firstNonFeatured >= 0) {
       assert.ok(lastFeatured < firstNonFeatured,
-        'All featured services should come before non-featured')
+        'Default unsorted listing should place featured services before non-featured')
     }
   })
 

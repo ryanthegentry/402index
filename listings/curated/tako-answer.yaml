@@ -1,0 +1,30 @@
+slug: tako-answer
+name: Tako Verified Answer
+description: Synthesized, cited answers backed by authoritative structured datasets and web sources via Tako MPP.
+url: https://tako.com/api/mpp/v1/answer
+protocol: MPP
+http_method: POST
+provider: Tako
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.018
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: fact-verification
+capabilities:
+  - fact-verification
+  - data-api
+probe_body: '{"query":"What is the current Bitcoin block subsidy?"}'
+input_schema:
+  type: object
+  properties:
+    query:
+      type: string
+  required:
+    - query
+fallback_for:
+  - target: perplexity-chat
+    capability: fact-verification
+    priority: 30

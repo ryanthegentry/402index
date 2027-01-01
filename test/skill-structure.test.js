@@ -1,123 +1,125 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/\/$/, '')
-const skill = readFileSync(`${ROOT}/SKILL.md`, 'utf8')
+const ROOT_SKILL_PATH = join(ROOT, 'SKILL.md')
+const STAGED_V2_SKILL_PATH = join(ROOT, 'docs', 'SKILL.v2.md')
+const MIRROR_SKILL_PATH = join(ROOT, 'skills', '402index', 'SKILL.md')
+const CLI_SKILL_PATH = join(ROOT, 'packages', 'cli', 'SKILL.md')
+const MARKETPLACE_PATH = join(ROOT, '.claude-plugin', 'marketplace.json')
+
+const skill = readFileSync(STAGED_V2_SKILL_PATH, 'utf8')
 const lines = skill.split('\n')
 
-describe('SKILL.md structure', () => {
-  it('frontmatter contains version: 0.1.0 between name: and description:', () => {
+describe('SKILL.md v2 structure & 3-way parity', () => {
+  it('uses agentskills.io frontmatter with name, description, metadata.version "2.0.0", and metadata.homepage', () => {
     const fmStart = lines.indexOf('---')
     const fmEnd = lines.indexOf('---', fmStart + 1)
-    const fm = lines.slice(fmStart + 1, fmEnd)
-    const nameIdx = fm.findIndex(l => l.startsWith('name:'))
-    const descIdx = fm.findIndex(l => l.startsWith('description:'))
-    const versionIdx = fm.findIndex(l => l.trim() === 'version: 0.1.0')
-    assert.ok(versionIdx !== -1, 'version: 0.1.0 must exist in frontmatter')
-    assert.ok(versionIdx > nameIdx, 'version must come after name:')
-    assert.ok(versionIdx < descIdx, 'version must come before description:')
+    assert.equal(fmStart, 0, 'SKILL.md must start with YAML frontmatter ---')
+    assert.ok(fmEnd > fmStart, 'SKILL.md frontmatter must be closed with ---')
+    const fm = lines.slice(fmStart + 1, fmEnd).join('\n')
+
+    assert.match(fm, /^name:\s*402index\s*$/m, 'frontmatter must declare name: 402index')
+    assert.match(fm, /^description:\s*.+/m, 'frontmatter must declare description')
+    assert.match(fm, /^metadata:\s*$/m, 'frontmatter must include metadata: block')
+    assert.match(fm, /^\s+version:\s*"2\.0\.0"\s*$/m, 'metadata.version must be "2.0.0"')
+    assert.match(fm, /^\s+homepage:\s*https:\/\/402index\.io\s*$/m, 'metadata.homepage must be https://402index.io')
   })
 
-  it('### Known-good endpoints (fallback) exists between ## Quick Start and ## Step 1', () => {
-    const quickStartIdx = lines.findIndex(l => l.trim() === '## Quick Start')
-    const step1Idx = lines.findIndex(l => l.trim() === '## Step 1: Discover — Find the Right Endpoint')
-    const fallbackIdx = lines.findIndex(l => l.trim() === '### Known-good endpoints (fallback)')
-    assert.ok(fallbackIdx !== -1, '### Known-good endpoints (fallback) heading must exist')
-    assert.ok(fallbackIdx > quickStartIdx, 'fallback heading must be after ## Quick Start')
-    assert.ok(fallbackIdx < step1Idx, 'fallback heading must be before ## Step 1')
+  it('leads with npx 402index init and https://402index.io/mcp rather than wallet setup', () => {
+    const initIdx = skill.indexOf('npx 402index init')
+    const mcpIdx = skill.indexOf('https://402index.io/mcp')
+    const fallbackIdx = skill.indexOf('## Self-Custody Fallback')
+    assert.ok(initIdx !== -1, 'SKILL.md must document npx 402index init')
+    assert.ok(mcpIdx !== -1, 'SKILL.md must document https://402index.io/mcp')
+    assert.ok(fallbackIdx !== -1, 'SKILL.md must include ## Self-Custody Fallback appendix')
+    assert.ok(initIdx < fallbackIdx, 'npx 402index init must appear before Self-Custody Fallback')
+    assert.ok(mcpIdx < fallbackIdx, 'https://402index.io/mcp must appear before Self-Custody Fallback')
   })
 
-  it('fallback sub-section contains a last_verified date in YYYY-MM-DD format', () => {
-    const fallbackIdx = lines.findIndex(l => l.trim() === '### Known-good endpoints (fallback)')
-    assert.ok(fallbackIdx !== -1, 'fallback heading must exist')
-    // Scan from fallback heading to next ## heading
-    const nextH2 = lines.findIndex((l, i) => i > fallbackIdx && /^## /.test(l))
-    const section = lines.slice(fallbackIdx, nextH2 === -1 ? undefined : nextH2).join('\n')
-    assert.match(section, /\d{4}-\d{2}-\d{2}/, 'must contain a YYYY-MM-DD date')
-  })
+  it('documents all CLI commands and the 5 canonical failover routes', () => {
+    for (const cmd of [
+      '402index search',
+      '402index quote',
+      '402index route',
+      '402index invoke',
+      '402index balance',
+      '402index verify-receipt',
+    ]) {
+      assert.ok(skill.includes(cmd), `SKILL.md must document "${cmd}"`)
+    }
 
-  it('fallback table contains all four required URLs', () => {
-    const urls = [
-      'faucet.mutinynet.com/api/l402',
-      'api.nansen.ai/api/v1/tgm/who-bought-sold',
-      'llm402.ai/v1/chat/completions/Kimi-K2.6',
-      'mpp.api.agentmail.to/v0/inboxes',
-    ]
-    const fallbackIdx = lines.findIndex(l => l.trim() === '### Known-good endpoints (fallback)')
-    assert.ok(fallbackIdx !== -1)
-    const nextH2 = lines.findIndex((l, i) => i > fallbackIdx && /^## /.test(l))
-    const section = lines.slice(fallbackIdx, nextH2 === -1 ? undefined : nextH2).join('\n')
-    for (const url of urls) {
-      assert.ok(section.includes(url), `fallback section must contain ${url}`)
+    for (const slug of [
+      'web-search',
+      'web-scrape',
+      'company-filings',
+      'compliance-check',
+      'crypto-market',
+    ]) {
+      assert.ok(skill.includes(slug), `SKILL.md must document canonical route "${slug}"`)
     }
   })
 
-  it('fallback table covers all three protocols: L402, x402, MPP', () => {
-    const fallbackIdx = lines.findIndex(l => l.trim() === '### Known-good endpoints (fallback)')
-    assert.ok(fallbackIdx !== -1)
-    const nextH2 = lines.findIndex((l, i) => i > fallbackIdx && /^## /.test(l))
-    const section = lines.slice(fallbackIdx, nextH2 === -1 ? undefined : nextH2).join('\n')
-    // Check protocol column cells — look for these strings in table rows
-    const tableRows = lines.slice(fallbackIdx, nextH2 === -1 ? undefined : nextH2)
-      .filter(l => l.startsWith('|') && !l.includes('---'))
-    const protocolCells = tableRows.map(r => {
-      const cells = r.split('|').map(c => c.trim())
-      return cells[2] || '' // Protocol(s) column
-    }).join(' ')
-    assert.ok(protocolCells.includes('L402'), 'must cover L402 protocol')
-    assert.ok(protocolCells.includes('x402'), 'must cover x402 protocol')
-    assert.ok(protocolCells.includes('MPP'), 'must cover MPP protocol')
+  it('contains zero @402index/mcp-server install snippets and does not reference legacy v1 wording', () => {
+    assert.equal(
+      skill.includes('@402index/mcp-server'),
+      false,
+      'SKILL.md v2 must contain zero @402index/mcp-server snippets'
+    )
+    assert.equal(
+      skill.includes('Claude Code (or any agent)'),
+      false,
+      'SKILL.md must not contain "Claude Code (or any agent)"'
+    )
   })
 
-  it('llm402 Kimi-K2.6 row is marked as dual-rail with both L402 and x402', () => {
-    const fallbackIdx = lines.findIndex(l => l.trim() === '### Known-good endpoints (fallback)')
-    assert.ok(fallbackIdx !== -1)
-    const nextH2 = lines.findIndex((l, i) => i > fallbackIdx && /^## /.test(l))
-    const tableRows = lines.slice(fallbackIdx, nextH2 === -1 ? undefined : nextH2)
-      .filter(l => l.startsWith('|') && /kimi/i.test(l))
-    assert.ok(tableRows.length > 0, 'must have a Kimi-K2.6 row')
-    const kimiRow = tableRows[0]
-    assert.ok(/dual.?rail/i.test(kimiRow), 'Kimi row must contain "dual-rail"')
-    const cells = kimiRow.split('|').map(c => c.trim())
-    const protocolCell = cells[2] || ''
-    assert.ok(protocolCell.includes('L402') && protocolCell.includes('x402'),
-      'Kimi protocol cell must list both L402 and x402')
+  it('keeps docs/SKILL.v2.md, skills/402index/SKILL.md, and packages/cli/SKILL.md byte-for-byte identical while keeping live SKILL.md intact', () => {
+    assert.ok(existsSync(ROOT_SKILL_PATH), 'live root SKILL.md must exist')
+    assert.ok(readFileSync(ROOT_SKILL_PATH, 'utf8').trim().length > 0, 'live root SKILL.md must be non-empty')
+    assert.ok(existsSync(STAGED_V2_SKILL_PATH), 'docs/SKILL.v2.md must exist')
+    assert.ok(existsSync(MIRROR_SKILL_PATH), 'skills/402index/SKILL.md must exist')
+    assert.ok(existsSync(CLI_SKILL_PATH), 'packages/cli/SKILL.md must exist')
+
+    const stagedBuf = readFileSync(STAGED_V2_SKILL_PATH)
+    const mirrorBuf = readFileSync(MIRROR_SKILL_PATH)
+    const cliBuf = readFileSync(CLI_SKILL_PATH)
+
+    assert.ok(stagedBuf.equals(mirrorBuf), 'skills/402index/SKILL.md must be byte-for-byte identical to docs/SKILL.v2.md')
+    assert.ok(stagedBuf.equals(cliBuf), 'packages/cli/SKILL.md must be byte-for-byte identical to docs/SKILL.v2.md')
   })
 
-  it('llm402 row shows pricing for both rails', () => {
-    const fallbackIdx = lines.findIndex(l => l.trim() === '### Known-good endpoints (fallback)')
-    assert.ok(fallbackIdx !== -1)
-    const nextH2 = lines.findIndex((l, i) => i > fallbackIdx && /^## /.test(l))
-    const tableRows = lines.slice(fallbackIdx, nextH2 === -1 ? undefined : nextH2)
-      .filter(l => l.startsWith('|') && /kimi/i.test(l))
-    assert.ok(tableRows.length > 0)
-    const kimiRow = tableRows[0]
-    assert.ok(kimiRow.includes('21 sats'), 'Kimi row must show 21 sats for L402 rail')
-    assert.ok(kimiRow.includes('0.0079') || kimiRow.includes('42 sats'),
-      'Kimi row must show x402 price (0.0079 or 42 sats)')
+  it('documents account_status (not account_and_receipts) and publish-cli.yml checks docs/SKILL.v2.md parity', () => {
+    assert.ok(skill.includes('`account_status`'), 'docs/SKILL.v2.md must document `account_status`')
+    assert.equal(skill.includes('account_and_receipts'), false, 'docs/SKILL.v2.md must not reference account_and_receipts')
+
+    const publishCliPath = join(ROOT, '.github', 'workflows', 'publish-cli.yml')
+    const workflow = readFileSync(publishCliPath, 'utf8')
+    assert.ok(
+      workflow.includes('cmp -s docs/SKILL.v2.md skills/402index/SKILL.md'),
+      'publish-cli.yml must compare docs/SKILL.v2.md against skills/402index/SKILL.md'
+    )
+    assert.ok(
+      workflow.includes('cmp -s docs/SKILL.v2.md packages/cli/SKILL.md'),
+      'publish-cli.yml must compare docs/SKILL.v2.md against packages/cli/SKILL.md'
+    )
   })
 
-  it('prose explains dual-rail concept', () => {
-    const fallbackIdx = lines.findIndex(l => l.trim() === '### Known-good endpoints (fallback)')
-    assert.ok(fallbackIdx !== -1)
-    const nextH2 = lines.findIndex((l, i) => i > fallbackIdx && /^## /.test(l))
-    const section = lines.slice(fallbackIdx, nextH2 === -1 ? undefined : nextH2).join('\n')
-    const hasDualRailExplanation =
-      section.includes('registered twice') ||
-      section.includes('both rails') ||
-      section.includes('dual-rail coverage')
-    assert.ok(hasDualRailExplanation,
-      'must contain "registered twice", "both rails", or "dual-rail coverage"')
-  })
+  it('validates .claude-plugin/marketplace.json referencing ./skills/402index', () => {
+    assert.ok(existsSync(MARKETPLACE_PATH), '.claude-plugin/marketplace.json must exist')
+    const manifest = JSON.parse(readFileSync(MARKETPLACE_PATH, 'utf8'))
+    assert.equal(manifest.name, '402index')
+    assert.ok(Array.isArray(manifest.plugins) && manifest.plugins.length >= 1, 'plugins array must be non-empty')
 
-  it('does NOT contain "Claude Code (or any agent)"', () => {
-    assert.ok(!skill.includes('Claude Code (or any agent)'),
-      'SKILL.md must not contain "Claude Code (or any agent)"')
-  })
+    const plugin = manifest.plugins.find((p) => p.name === '402index')
+    assert.ok(plugin, 'marketplace.json must include plugin named "402index"')
+    assert.ok(Array.isArray(plugin.skills), 'plugin.skills must be an array')
+    assert.ok(plugin.skills.includes('./skills/402index'), 'plugin.skills must reference ./skills/402index')
 
-  it('contains "An agent cannot generate images on its own"', () => {
-    assert.ok(skill.includes('An agent cannot generate images on its own'),
-      'SKILL.md must contain "An agent cannot generate images on its own"')
+    for (const skillDir of plugin.skills) {
+      const skillFile = resolve(ROOT, skillDir, 'SKILL.md')
+      assert.ok(existsSync(skillFile), `Referenced skill file must exist: ${skillFile}`)
+    }
   })
 })

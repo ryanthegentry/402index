@@ -15,10 +15,13 @@
 // Storage is one integer per row plus one row per pass. A presence table appending ~85k URLs a
 // pass would add ~120 MB a day to a 4.6 GB volume.
 
+import { notifyVecWorkerDeleteBatch } from '../services/vec-worker.js'
+
 export const RETIRE_AFTER = 7
 const COMPLETE_SHARE = 0.9
-const CHUNK = 20000
-const VEC_DELETE_CHUNK = 2000
+const CHUNK = 2000
+const VEC_DELETE_CHUNK = 500
+const defaultPause = () => new Promise(r => setImmediate(r))
 
 function addColumn(database, sql) {
   try { database.exec(sql) } catch { /* column exists */ }
@@ -59,6 +62,20 @@ function chunkedUpdate(database, sql, params) {
   }
 }
 
+async function chunkedUpdateAsync(database, sql, params, { signal = null, heartbeat = null, pause = defaultPause } = {}) {
+  const stmt = database.prepare(`${sql} WHERE rowid IN (SELECT rowid FROM services WHERE ${params.where} LIMIT ${CHUNK})`)
+  let total = 0
+  for (;;) {
+    if (!database?.open || signal?.aborted) return { total, aborted: true }
+    const n = database.transaction(() => stmt.run(params.args).changes).immediate()
+    total += n
+    heartbeat?.()
+    if (n < CHUNK) return { total, aborted: false }
+    await pause()
+    if (!database?.open || signal?.aborted) return { total, aborted: true }
+  }
+}
+
 /**
  * Remove retired rows' vectors from vec_service_embeddings in bounded transactions.
  * Checks sqlite_master directly so handles without sqlite-vec / the vec table are safe no-ops.
@@ -83,6 +100,9 @@ export function pruneRetiredVectors(database, batch) {
     for (let i = 0; i < ids.length; i += VEC_DELETE_CHUNK) {
       const slice = ids.slice(i, i + VEC_DELETE_CHUNK)
       deleted += database.transaction(chunk => chunk.reduce((acc, id) => acc + del.run(id).changes, 0)).immediate(slice)
+      if (!database.inTransaction) {
+        notifyVecWorkerDeleteBatch(database, slice)
+      }
       try {
         if (database.pragma('freelist_count', { simple: true }) > 0) {
           database.pragma('incremental_vacuum(1000)')
@@ -96,7 +116,68 @@ export function pruneRetiredVectors(database, batch) {
   }
 }
 
-/** Close the current pass. Called when a poll reaches the end of the catalog. */
+/**
+ * Cooperative async variant of pruneRetiredVectors: yields between bounded transactions,
+ * checks database?.open && !signal?.aborted after every yield, and invokes heartbeat.
+ */
+export async function pruneRetiredVectorsAsync(database, batch, { signal = null, heartbeat = null, pause = defaultPause } = {}) {
+  if (!database?.open || signal?.aborted) return { deleted: 0, aborted: true }
+
+  let hasVec = false
+  try {
+    hasVec = database.prepare(
+      "SELECT COUNT(*) AS c FROM sqlite_master WHERE name = 'vec_service_embeddings'"
+    ).get().c > 0
+  } catch {
+    return { deleted: 0, aborted: false }
+  }
+  if (!hasVec) return { deleted: 0, aborted: false }
+
+  try {
+    const ids = database.prepare('SELECT id FROM services WHERE retired_batch = ?').pluck().all(batch)
+    if (ids.length === 0) return { deleted: 0, aborted: false }
+
+    const del = database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+    const delBatch = database.transaction((chunk) => {
+      let count = 0
+      const deletedIds = []
+      for (const id of chunk) {
+        const changes = del.run(id).changes
+        if (changes > 0) {
+          count += changes
+          deletedIds.push(id)
+        }
+      }
+      return { count, deletedIds }
+    })
+    let deleted = 0
+    for (let i = 0; i < ids.length; i += VEC_DELETE_CHUNK) {
+      if (!database?.open || signal?.aborted) return { deleted, aborted: true }
+      const slice = ids.slice(i, i + VEC_DELETE_CHUNK)
+      const { count, deletedIds } = delBatch.immediate(slice)
+      deleted += count
+      if (deletedIds.length > 0 && !database.inTransaction) {
+        notifyVecWorkerDeleteBatch(database, deletedIds)
+      }
+      try {
+        if (database.pragma('freelist_count', { simple: true }) > 0) {
+          database.pragma('incremental_vacuum(1000)')
+        }
+      } catch { /* ignore if not incremental */ }
+      heartbeat?.()
+      if (i + VEC_DELETE_CHUNK < ids.length) {
+        await pause()
+        if (!database?.open || signal?.aborted) return { deleted, aborted: true }
+      }
+    }
+    return { deleted, aborted: false }
+  } catch (err) {
+    console.warn(`[bazaar-presence] pruneRetiredVectorsAsync failed for batch ${batch}: ${err.message}`)
+    return { deleted: 0, aborted: false }
+  }
+}
+
+/** Close the current pass synchronously (kept for backward compatibility). */
 export function completePass(database, upstreamTotal) {
   const passId = currentPassId(database)
   const seen = database.prepare('SELECT COUNT(*) AS c FROM services WHERE bazaar_seen_pass = ?').get(passId).c
@@ -129,6 +210,70 @@ export function completePass(database, upstreamTotal) {
   database.prepare(`INSERT INTO sync_state (key, value) VALUES ('bazaar_pass_id', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`).run(String(passId + 1))
   return { passId, upstreamTotal, seen, complete, markedMissing, retired, vecDeleted }
+}
+
+/**
+ * Cooperative async variant of completePass: yields between bounded UPDATE/vec0-DELETE chunks,
+ * checks database?.open && !signal?.aborted after every yield, invokes heartbeat between chunks,
+ * and skips bazaar_passes / bazaar_pass_id finalization when aborted.
+ */
+export async function completePassAsync(database, upstreamTotal, { signal = null, heartbeat = null, pause = defaultPause } = {}) {
+  if (!database?.open || signal?.aborted) {
+    return { passId: null, upstreamTotal, seen: 0, complete: 0, markedMissing: 0, retired: 0, vecDeleted: 0, aborted: true }
+  }
+
+  const passId = currentPassId(database)
+  const seen = database.prepare('SELECT COUNT(*) AS c FROM services WHERE bazaar_seen_pass = ?').get(passId).c
+  const complete = upstreamTotal > 0 && seen >= upstreamTotal * COMPLETE_SHARE ? 1 : 0
+  let markedMissing = 0, retired = 0, vecDeleted = 0
+
+  if (complete) {
+    const unverifiedBazaar = `source = 'bazaar' AND (status = 'active' OR status IS NULL) AND (domain_verified = 0 OR domain_verified IS NULL)`
+    const absent = `${unverifiedBazaar} AND (bazaar_seen_pass IS NULL OR bazaar_seen_pass < @pass)`
+    const missingRes = await chunkedUpdateAsync(
+      database,
+      "UPDATE services SET upstream_missing_since = datetime('now')",
+      { where: `${absent} AND upstream_missing_since IS NULL`, args: { pass: passId } },
+      { signal, heartbeat, pause },
+    )
+    markedMissing = missingRes.total
+    if (missingRes.aborted || !database?.open || signal?.aborted) {
+      return { passId, upstreamTotal, seen, complete, markedMissing, retired, vecDeleted, aborted: true }
+    }
+
+    const horizon = database.prepare('SELECT pass_id FROM bazaar_passes WHERE complete = 1 ORDER BY pass_id DESC LIMIT 1 OFFSET ?')
+      .get(RETIRE_AFTER - 2)?.pass_id
+    if (horizon) {
+      const batch = `auto-pass-${passId}`
+      const retireRes = await chunkedUpdateAsync(
+        database,
+        "UPDATE services SET status = 'retired', retired_batch = @batch, retired_at = datetime('now')",
+        { where: `${unverifiedBazaar} AND (bazaar_seen_pass IS NULL OR bazaar_seen_pass < @horizon)`, args: { horizon, batch } },
+        { signal, heartbeat, pause },
+      )
+      retired = retireRes.total
+      if (retireRes.aborted || !database?.open || signal?.aborted) {
+        return { passId, upstreamTotal, seen, complete, markedMissing, retired, vecDeleted, aborted: true }
+      }
+      if (retired > 0) {
+        const vecRes = await pruneRetiredVectorsAsync(database, batch, { signal, heartbeat, pause })
+        vecDeleted = vecRes.deleted
+        if (vecRes.aborted || !database?.open || signal?.aborted) {
+          return { passId, upstreamTotal, seen, complete, markedMissing, retired, vecDeleted, aborted: true }
+        }
+      }
+    }
+  }
+
+  if (!database?.open || signal?.aborted) {
+    return { passId, upstreamTotal, seen, complete, markedMissing, retired, vecDeleted, aborted: true }
+  }
+
+  database.prepare('INSERT INTO bazaar_passes (pass_id, upstream_total, seen, complete, marked_missing, retired) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(passId, upstreamTotal, seen, complete, markedMissing, retired)
+  database.prepare(`INSERT INTO sync_state (key, value) VALUES ('bazaar_pass_id', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`).run(String(passId + 1))
+  return { passId, upstreamTotal, seen, complete, markedMissing, retired, vecDeleted, aborted: false }
 }
 
 /** Latest completed pass + poller offset metadata (two PK/index lookups, no services scan). */

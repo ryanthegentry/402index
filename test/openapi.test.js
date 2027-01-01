@@ -353,8 +353,338 @@ describe('OpenAPI route — cache headers', async () => {
   // Verify the route source sets Cache-Control
   const docsRouteSource = readFileSync(join(__dirname, '../src/routes/api/docs.js'), 'utf-8')
 
-  it('openapi.json route sets Cache-Control public max-age=86400', () => {
+  it('openapi.json and docs.md routes set Cache-Control public max-age=300 stale-while-revalidate=3600', () => {
     assert.ok(docsRouteSource.includes('openapi.json'), 'Missing openapi.json route')
-    assert.ok(docsRouteSource.includes('86400'), 'Missing 86400 max-age for openapi.json route')
+    assert.ok(docsRouteSource.includes('public, max-age=300, stale-while-revalidate=3600'), 'Expected 5m SWR Cache-Control on docs routes')
+    assert.ok(!docsRouteSource.includes('86400'), 'Must not retain 24h max-age=86400 on docs routes')
+  })
+})
+
+// ─── Issue #587: Public OpenAPI hygiene, detail 39-key schema, sort & 50/hr docs ─
+
+describe('OpenAPI & api-docs hygiene, 39-key detail schema, sort defaults, and 50/hr register limit (#587)', async () => {
+  const { openapiSpec, generateMarkdownDocs } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+
+  const REMOVED_ADMIN_SCHEMAS = [
+    'PublicBackupStatus',
+    'LossLedgerSummary',
+    'LossLedgerSync',
+    'LossLedgerRouteRow',
+    'LossLedgerServiceRow',
+    'MerkleReceiptsSummary',
+    'KillSwitchRecord',
+    'JanitorUndoBatch',
+    'JanitorProposal',
+  ]
+
+  it('contains zero /api/v1/admin/* paths in openapiSpec and docs.md', () => {
+    const adminPaths = Object.keys(openapiSpec.paths).filter(p => p.startsWith('/api/v1/admin'))
+    assert.deepEqual(adminPaths, [], `Public OpenAPI must not expose admin paths: ${adminPaths.join(', ')}`)
+    const md = generateMarkdownDocs(openapiSpec)
+    assert.equal(md.includes('/api/v1/admin/'), false, 'docs.md must not expose /api/v1/admin/ paths')
+  })
+
+  it('contains zero orphaned admin-only schemas in components.schemas', () => {
+    const schemas = openapiSpec.components.schemas
+    for (const name of REMOVED_ADMIN_SCHEMAS) {
+      assert.equal(Object.prototype.hasOwnProperty.call(schemas, name), false, `Admin schema ${name} must be removed`)
+    }
+  })
+
+  it('documents 50 registrations per hour per IP in OpenAPI and /api-docs', () => {
+    const desc429 = openapiSpec.paths['/api/v1/register'].post.responses['429'].description
+    assert.match(desc429, /50 registrations per hour per IP/)
+    assert.doesNotMatch(desc429, /10 registrations per hour per IP/)
+
+    const html = apiDocsPage()
+    assert.match(html, /50 registrations per hour per IP/)
+    assert.doesNotMatch(html, /10 registrations per hour per IP/)
+  })
+
+  it('documents per-column sort default directions and NULLS LAST in OpenAPI and /api-docs', () => {
+    const params = openapiSpec.paths['/api/v1/services'].get.parameters
+    const sortDesc = params.find(p => p.name === 'sort').description
+    const orderDesc = params.find(p => p.name === 'order').description
+    const combined = `${sortDesc} ${orderDesc}`
+    assert.match(combined, /reliability.*desc|desc.*reliability/i)
+    assert.match(combined, /NULL/i)
+
+    const html = apiDocsPage()
+    const servicesSection = html.slice(html.indexOf('/api/v1/services</span>'), html.indexOf('/api/v1/services/:id</span>'))
+    assert.match(servicesSection, /NULL/i)
+    assert.match(servicesSection, /reliability/i)
+  })
+
+  it('GET /api/v1/services/{id} 200 schema declares exact 41 public keys via allOf', () => {
+    const schema200 = openapiSpec.paths['/api/v1/services/{id}'].get.responses['200'].content['application/json'].schema
+    assert.equal(schema200.allOf.length, 2)
+    assert.equal(schema200.allOf[0].$ref, '#/components/schemas/Service')
+    const baseKeys = Object.keys(openapiSpec.components.schemas.Service.properties)
+    const extraKeys = Object.keys(schema200.allOf[1].properties)
+    const combined = new Set([...baseKeys, ...extraKeys])
+    assert.equal(combined.size, 41, `Expected 41 detail keys, got ${combined.size}`)
+    for (const k of ['input_schema', 'output_schema', 'agent_spec_url', 'verified', 'resale_tier', 'mpp_intent', 'health_checks', 'related_services']) {
+      assert.ok(extraKeys.includes(k), `Detail schema missing ${k}`)
+    }
+    assert.deepEqual(openapiSpec.components.schemas.Service.properties.privacy_tier, {
+      type: ['string', 'null'],
+      enum: ['green', 'yellow', 'red', null],
+    })
+  })
+
+  it('Service, DiscoveryCandidate, FallbackCandidate, and CapabilityRoute declare privacy_tier enum (#613)', () => {
+    const { DiscoveryCandidate, FallbackCandidate, CapabilityRoute, Service } = openapiSpec.components.schemas
+    assert.deepEqual(
+      Service.properties.privacy_tier,
+      { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+      'Service schema must declare privacy_tier enum (33 keys)'
+    )
+    for (const [name, schema] of [
+      ['DiscoveryCandidate', DiscoveryCandidate],
+      ['FallbackCandidate', FallbackCandidate],
+      ['CapabilityRoute', CapabilityRoute],
+    ]) {
+      assert.deepEqual(
+        schema.properties.privacy_tier,
+        { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+        `${name} must declare privacy_tier enum`
+      )
+    }
+  })
+})
+
+// ─── Issue #336: Services query validation, source enum, UUID docs parity ───
+
+describe('OpenAPI & api-docs parity for GET /api/v1/services and UUID IDs (#336)', async () => {
+  const { openapiSpec } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+  const { SUPPORTED_SERVICE_QUERY_PARAMS, VALID_SOURCE } = await import('../src/queries/service-params.js')
+
+  it('GET /api/v1/services documents exactly all 24 supported query params', () => {
+    const paramNames = openapiSpec.paths['/api/v1/services'].get.parameters.map(p => p.name).sort()
+    assert.deepEqual(paramNames, [...SUPPORTED_SERVICE_QUERY_PARAMS].sort())
+  })
+
+  it('GET /api/v1/services source enum equals VALID_SOURCE and sort enum includes registered_at', () => {
+    const params = openapiSpec.paths['/api/v1/services'].get.parameters
+    const sourceParam = params.find(p => p.name === 'source')
+    assert.deepEqual(sourceParam.schema.enum, [...VALID_SOURCE].sort())
+
+    const sortParam = params.find(p => p.name === 'sort')
+    assert.ok(sortParam.schema.enum.includes('registered_at'), 'sort enum must include registered_at')
+  })
+
+  it('GET /api/v1/services documents structured 400 response', () => {
+    const resp400 = openapiSpec.paths['/api/v1/services'].get.responses['400']
+    assert.ok(resp400, 'GET /api/v1/services must document 400 response')
+    const props = resp400.content?.['application/json']?.schema?.properties
+    assert.deepEqual(Object.keys(props || {}).sort(), ['error', 'supported_params', 'unsupported_params'])
+  })
+
+  it('/api/v1/services/{id} (get, patch, delete) documents full UUID requirement', () => {
+    const pathSpec = openapiSpec.paths['/api/v1/services/{id}']
+    for (const method of ['get', 'patch', 'delete']) {
+      const idParam = pathSpec[method].parameters.find(p => p.name === 'id' && p.in === 'path')
+      assert.ok(idParam, `Missing id path param on ${method.toUpperCase()} /api/v1/services/{id}`)
+      assert.match(idParam.description, /uuid/i, `${method.toUpperCase()} /api/v1/services/{id} id description should mention full UUID`)
+    }
+  })
+
+  it('apiDocsPage documents 400, all 13 VALID_SOURCE values, MPP, and full UUID examples', () => {
+    const html = apiDocsPage()
+    const servicesStart = html.indexOf('/api/v1/services</span>')
+    const detailStart = html.indexOf('/api/v1/services/:id</span>')
+    assert.ok(servicesStart !== -1 && detailStart !== -1, 'Expected services and services/:id sections in api-docs')
+
+    const servicesSection = html.slice(servicesStart, detailStart)
+    assert.ok(servicesSection.includes('MPP'), 'services section should mention MPP protocol')
+    assert.ok(servicesSection.includes('<code>400</code>'), 'services section should document 400 response code')
+    assert.ok(servicesSection.includes('registered_at'), 'services section should document registered_at sort')
+    for (const src of VALID_SOURCE) {
+      assert.ok(servicesSection.includes(`<code>${src}</code>`), `services section missing source: ${src}`)
+    }
+    for (const param of ['l402_compliant', 'exclude_templates', 'quarantined', 'l402', 'search', 'health_status']) {
+      assert.ok(servicesSection.includes(param), `services section missing param: ${param}`)
+    }
+
+    const categoriesStart = html.indexOf('/api/v1/categories</span>', detailStart)
+    const detailSection = html.slice(detailStart, categoriesStart)
+    assert.match(detailSection, /uuid/i, 'services/:id section should document full UUID requirement')
+    assert.ok(!html.includes('GET /api/v1/services/1'), 'api-docs must not use integer ID example GET /api/v1/services/1')
+    assert.ok(!html.includes('&quot;id&quot;: 1,'), 'api-docs response sample must not use integer id: 1')
+  })
+})
+
+// ─── Issue #335: Service schema 32-key parity, SQLite 0/1 flags, null semantics ─
+
+describe('OpenAPI & api-docs parity for Service schema and flag/null semantics (#335)', async () => {
+  const { openapiSpec, generateMarkdownDocs } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+
+  const SQLITE_FLAGS = [
+    'featured',
+    'domain_verified',
+    'x402_payment_valid',
+    'x402_asset_known',
+    'x402_facilitator_reachable',
+    'l402_compliant',
+    'lnget_compatible',
+  ]
+
+  it('Service schema declares 33 properties including privacy_tier, l402_compliant, probe_status, and l402_degrade_reason', () => {
+    const props = openapiSpec.components.schemas.Service.properties
+    assert.equal(Object.keys(props).length, 33, `Expected 33 Service properties, got ${Object.keys(props).length}`)
+
+    assert.ok(props.l402_compliant, 'Service schema missing l402_compliant')
+    assert.ok(props.probe_status, 'Service schema missing probe_status')
+    assert.deepEqual(props.probe_status.type, ['string', 'null'])
+    assert.deepEqual(props.probe_status.enum, ['probeable', 'unprobeable', null])
+
+    assert.ok(props.l402_degrade_reason, 'Service schema missing l402_degrade_reason')
+    assert.deepEqual(props.l402_degrade_reason.type, ['string', 'null'])
+  })
+
+  it('all 7 SQLite integer flags on Service use type ["integer", "null"], enum [0, 1, null], and accurate descriptions', () => {
+    const props = openapiSpec.components.schemas.Service.properties
+    for (const flag of SQLITE_FLAGS) {
+      const prop = props[flag]
+      assert.ok(prop, `Service schema missing flag: ${flag}`)
+      assert.deepEqual(prop.type, ['integer', 'null'], `${flag} must have type ['integer', 'null']`)
+      assert.deepEqual(prop.enum, [0, 1, null], `${flag} must have enum [0, 1, null]`)
+      assert.equal(typeof prop.description, 'string', `${flag} must have a description`)
+      assert.match(prop.description, /0\/1|SQLite/i, `${flag} description should note SQLite 0/1 encoding`)
+    }
+
+    assert.match(props.l402_compliant.description, /l402_format/, 'l402_compliant must mention derivation from l402_format')
+    assert.match(props.l402_compliant.description, /lnget_compatible/, 'l402_compliant should advise preferring l402_format and lnget_compatible')
+    assert.match(props.l402_compliant.description, /l402_degrade_reason|payment[- ]hash/i, 'l402_compliant must clarify format-only vs payment-hash mismatch')
+
+    assert.match(props.x402_facilitator_reachable.description, /facilitator URL/i, 'x402_facilitator_reachable must mention declared facilitator URL')
+    assert.match(props.x402_facilitator_reachable.description, /unmeasured|not unreachable/i, 'x402_facilitator_reachable must explain null means unmeasured, not unreachable')
+  })
+
+  it('DiscoveryCandidate, FallbackCandidate, and CapabilityRoute preserve boolean schemas', () => {
+    const { DiscoveryCandidate, FallbackCandidate, CapabilityRoute } = openapiSpec.components.schemas
+    for (const [name, schema, boolFields] of [
+      ['DiscoveryCandidate', DiscoveryCandidate, ['featured', 'domain_verified', 'verified', 'x402_payment_valid', 'lnget_compatible']],
+      ['FallbackCandidate', FallbackCandidate, ['lnget_compatible', 'delivery_verified']],
+      ['CapabilityRoute', CapabilityRoute, ['featured', 'domain_verified', 'verified', 'x402_payment_valid', 'lnget_compatible']],
+    ]) {
+      for (const field of boolFields) {
+        const type = schema.properties[field].type
+        const isBool = type === 'boolean' || (Array.isArray(type) && type.includes('boolean'))
+        assert.ok(isBool, `${name}.${field} must remain boolean, got ${JSON.stringify(type)}`)
+      }
+    }
+  })
+
+  it('/api/v1/docs.md markdown output documents SQLite 0/1 flag encoding, l402_compliant, and x402_facilitator_reachable null semantics', () => {
+    const md = generateMarkdownDocs(openapiSpec)
+    assert.match(md, /SQLite.*0\/1|0\/1.*SQLite/i, 'docs.md must mention SQLite 0/1 flag encoding')
+    assert.match(md, /l402_compliant/, 'docs.md must mention l402_compliant')
+    assert.match(md, /x402_facilitator_reachable/, 'docs.md must mention x402_facilitator_reachable')
+    assert.match(md, /unmeasured.*not unreachable|no facilitator URL/i, 'docs.md must explain x402_facilitator_reachable null semantics')
+  })
+
+  it('apiDocsPage response sample includes all 32 keys and documents SQLite 0/1 flags and null semantics', () => {
+    const html = apiDocsPage()
+    const serviceKeys = Object.keys(openapiSpec.components.schemas.Service.properties)
+    for (const key of serviceKeys) {
+      assert.ok(html.includes(`&quot;${key}&quot;`), `api-docs response sample missing key: ${key}`)
+    }
+    assert.match(html, /0\/1/, 'api-docs must document SQLite 0/1 flag encoding')
+    assert.match(html, /\/api\/v2\/discover/, 'api-docs must contrast v1 integer flags with /api/v2/discover booleans')
+    assert.match(html, /\/api\/v1\/capabilities\/:slug\/routes/, 'api-docs must contrast v1 integer flags with /api/v1/capabilities/:slug/routes booleans')
+    assert.match(html, /x402_facilitator_reachable/, 'api-docs must document x402_facilitator_reachable')
+    assert.match(html, /unmeasured|not unreachable/i, 'api-docs must explain x402_facilitator_reachable null means unmeasured, not unreachable')
+  })
+})
+
+// ─── Issue #516: bulk-delete OpenAPI, api-docs, and verify page parity ──────
+
+describe('OpenAPI, api-docs, and verify page parity for POST /api/v1/services/bulk-delete (#516)', async () => {
+  const { openapiSpec } = await import('../src/openapi.js')
+  const { apiDocsPage } = await import('../src/views/api-docs.js')
+  const { verifyPage } = await import('../src/views/verify.js')
+
+  it('OpenAPI schema uses anyOf (service_ids/ids) and string items on request and response', () => {
+    const op = openapiSpec.paths['/api/v1/services/bulk-delete']?.post
+    assert.ok(op, 'POST /api/v1/services/bulk-delete missing from OpenAPI spec')
+    const reqSchema = op.requestBody.content['application/json'].schema
+    assert.deepEqual([...reqSchema.required].sort(), ['domain', 'verification_token'])
+    assert.deepEqual(reqSchema.anyOf, [{ required: ['service_ids'] }, { required: ['ids'] }])
+    assert.equal(reqSchema.properties.service_ids?.items?.type, 'string')
+    assert.equal(reqSchema.properties.ids?.items?.type, 'string')
+
+    const resProps = op.responses['200'].content['application/json'].schema.properties
+    assert.equal(resProps.deleted?.items?.type, 'string')
+    assert.equal(resProps.skipped?.items?.type, 'string')
+  })
+
+  it('apiDocsPage and verifyPage document service_ids primary, ids alias, and string UUIDs (not integer IDs)', () => {
+    const docsHtml = apiDocsPage()
+    const bulkStart = docsHtml.indexOf('/api/v1/services/bulk-delete')
+    assert.ok(bulkStart !== -1, 'bulk-delete section missing from api-docs')
+    const bulkSection = docsHtml.slice(bulkStart, bulkStart + 2500)
+    assert.ok(bulkSection.includes('service_ids'), 'api-docs bulk-delete must document service_ids')
+    assert.ok(bulkSection.includes('ids'), 'api-docs bulk-delete must document ids alias')
+    assert.ok(!bulkSection.includes('[101, 102, 103]'), 'api-docs bulk-delete must not use integer ID example')
+
+    const verifyHtml = verifyPage()
+    const vStart = verifyHtml.indexOf('/api/v1/services/bulk-delete')
+    assert.ok(vStart !== -1, 'bulk-delete section missing from verify page')
+    const vSection = verifyHtml.slice(vStart, vStart + 1200)
+    assert.ok(vSection.includes('service_ids'), 'verify page bulk-delete must document service_ids')
+    assert.ok(vSection.includes('ids'), 'verify page bulk-delete must document ids alias')
+    assert.ok(!vSection.includes('[101, 102, 103]'), 'verify page bulk-delete must not use integer ID example')
+  })
+})
+
+// ─── Issue #535: WS5-1 REST Execution Gateway /v1/* OpenAPI 3.1 parity ──────
+
+describe('OpenAPI spec — WS5-1 /v1/* execution gateway routes (#535)', async () => {
+  const { openapiSpec } = await import('../src/openapi.js')
+
+  const expectedPaths = [
+    ['/v1/invoke', 'post'],
+    ['/v1/route/web-search', 'post'],
+    ['/v1/route/web-scrape', 'post'],
+    ['/v1/route/company-filings', 'post'],
+    ['/v1/route/compliance-check', 'post'],
+    ['/v1/route/crypto-market', 'post'],
+    ['/v1/discover', 'get'],
+    ['/v1/quote', 'post'],
+    ['/v1/account/balance', 'get'],
+    ['/v1/receipts/{seq}/proof', 'get'],
+  ]
+
+  it('documents all 10 /v1/* execution gateway paths with bearerAuth security', () => {
+    assert.ok(openapiSpec.components?.securitySchemes?.bearerAuth)
+    for (const [pathKey, method] of expectedPaths) {
+      const op = openapiSpec.paths[pathKey]?.[method]
+      assert.ok(op, `Missing OpenAPI operation ${method.toUpperCase()} ${pathKey}`)
+      assert.deepEqual(op.security, [{ bearerAuth: [] }], `${method.toUpperCase()} ${pathKey} must require bearerAuth`)
+      assert.ok(op.responses['200'], `${pathKey} must document 200`)
+      assert.ok(op.responses['401'], `${pathKey} must document 401`)
+      assert.ok(op.responses['403'], `${pathKey} must document 403`)
+      assert.ok(op.responses['429'], `${pathKey} must document 429`)
+    }
+  })
+
+  it('documents optional attribution and Idempotency-Key headers on execution routes', () => {
+    for (const pathKey of ['/v1/invoke', '/v1/route/web-search', '/v1/route/company-filings']) {
+      const params = openapiSpec.paths[pathKey].post.parameters || []
+      const names = params.map(p => p.name)
+      assert.ok(names.includes('Idempotency-Key'), `${pathKey} must document Idempotency-Key header`)
+      assert.ok(names.includes('X-402-Referer'), `${pathKey} must document X-402-Referer header`)
+      assert.ok(names.includes('X-402-Title'), `${pathKey} must document X-402-Title header`)
+    }
+  })
+
+  it('does not falsely claim UK Companies House or $0-COGS Financial Datasets', () => {
+    const raw = JSON.stringify(openapiSpec)
+    assert.equal(/UK Companies House/i.test(raw), false, 'OpenAPI must not claim UK Companies House')
+    assert.equal(/Financial Datasets/i.test(raw), false, 'OpenAPI must not claim Financial Datasets')
   })
 })

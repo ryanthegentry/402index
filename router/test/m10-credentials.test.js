@@ -78,7 +78,7 @@ test('M10d: retryUnredeemed recovers the value and repairs the ledger row', asyn
     calls.push({ url: String(url), auth: init.headers?.Authorization });
     return new Response(JSON.stringify({ choices: [{ message: { content: 'recovered' } }] }), { status: 200 });
   };
-  const results = await retryUnredeemed({ db, ledger, creds, routes: buildRoutes(['direct-l402']), fetchImpl, timeoutMs: 5000 });
+  const results = await retryUnredeemed({ db, ledger, creds, routes: buildRoutes(['direct-l402'], { resolveDns: async () => [{ address: '93.184.216.34', family: 4 }] }), fetchImpl, timeoutMs: 5000 });
 
   assert.equal(results.length, 1);
   assert.equal(results[0].delivered, true);
@@ -100,7 +100,7 @@ test('M10e: a still-failing retry leaves the loss booked and counts the attempt'
   ledger.recordDelivery(ledgerId, { delivered: false, failureReason: '502' });
   const credId = creds.record({ ...REC, ledgerId });
   const fetchImpl = async () => new Response('still broken', { status: 502 });
-  const results = await retryUnredeemed({ db, ledger, creds, routes: buildRoutes(['direct-l402']), fetchImpl, timeoutMs: 5000 });
+  const results = await retryUnredeemed({ db, ledger, creds, routes: buildRoutes(['direct-l402'], { resolveDns: async () => [{ address: '93.184.216.34', family: 4 }] }), fetchImpl, timeoutMs: 5000 });
   assert.equal(results[0].delivered, false);
   assert.equal(db.prepare('SELECT loss_sats FROM spend_ledger WHERE id = ?').get(ledgerId).loss_sats, 1026);
   assert.equal(creds.get(credId).attempts, 1);

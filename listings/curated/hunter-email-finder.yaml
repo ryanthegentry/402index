@@ -1,0 +1,38 @@
+slug: hunter-email-finder
+name: Hunter Email Finder (MPP)
+description: Find the most likely business email address from a person name and company domain via Hunter over Locus MPP.
+url: https://hunter.mpp.paywithlocus.com/hunter/email-finder
+protocol: MPP
+http_method: POST
+provider: Hunter
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.013
+payment_asset: USDC
+payment_network: Tempo
+category: enrichment
+capabilities:
+  - enrichment
+probe_body: "{\"domain\":\"example.com\",\"first_name\":\"Jane\",\"last_name\":\"Doe\"}"
+input_schema:
+  type: object
+  properties:
+    domain:
+      type: string
+    company:
+      type: string
+    first_name:
+      type: string
+    last_name:
+      type: string
+fallback_for:
+  - target: stableenrich-hunter
+    capability: enrichment
+    priority: 50
+  - target: apollo-people-enrichment
+    capability: enrichment
+    priority: 10
+  - target: clado-contacts
+    capability: enrichment
+    priority: 10

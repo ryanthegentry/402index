@@ -369,4 +369,119 @@ describe('resolveProbeUrl for Bazaar template rows', () => {
       'https://filingdelta.xyz/cpi/:missing',
     )
   })
+
+  it('substitutes hyphenated {param-name}, %7Bparam-name%7D, and :param-name path parameters', () => {
+    const schema = JSON.stringify({
+      method: 'GET',
+      pathParams: {
+        'ip-address': '8.8.8.8',
+        'cik-number': '0000320193',
+      },
+    })
+    assert.equal(
+      resolveProbeUrl('https://ipinfo.mpp.paywithlocus.com/v1/{ip-address}', schema),
+      'https://ipinfo.mpp.paywithlocus.com/v1/8.8.8.8',
+    )
+    assert.equal(
+      resolveProbeUrl('https://ipinfo.mpp.paywithlocus.com/v1/%7Bip-address%7D', schema),
+      'https://ipinfo.mpp.paywithlocus.com/v1/8.8.8.8',
+    )
+    assert.equal(
+      resolveProbeUrl('https://edgar.mpp.paywithlocus.com/v1/submissions/:cik-number', schema),
+      'https://edgar.mpp.paywithlocus.com/v1/submissions/0000320193',
+    )
+  })
+
+  it('appends scalar input_schema.queryParams without mutating existing URL params or adding JSON-Schema descriptors', () => {
+    const braveSchema = JSON.stringify({
+      type: 'object',
+      properties: { q: { type: 'string' } },
+      required: ['q'],
+      queryParams: { q: 'bitcoin' },
+    })
+    assert.equal(
+      resolveProbeUrl('https://search.agent.s.brave.app/res/v1/web/search', braveSchema),
+      'https://search.agent.s.brave.app/res/v1/web/search?q=bitcoin',
+    )
+
+    // Preserves query key already present on URL, appends scalar number/boolean, ignores descriptor objects/null/empty
+    const mixedSchema = JSON.stringify({
+      queryParams: {
+        q: 'bitcoin',
+        limit: 5,
+        safe: true,
+        descriptor: { type: 'string', description: 'not a scalar value' },
+        empty: '   ',
+        nil: null,
+        arr: ['a', 'b'],
+      },
+    })
+    assert.equal(
+      resolveProbeUrl('https://api.example.com/search?q=ethereum', mixedSchema),
+      'https://api.example.com/search?q=ethereum&limit=5&safe=true',
+    )
+
+    // Descriptor-only queryParams leaves URL completely unchanged
+    const descriptorOnly = JSON.stringify({
+      queryParams: { ticker: { type: 'string', required: true } },
+    })
+    assert.equal(
+      resolveProbeUrl('https://api.financialdatasets.ai/financials/income-statements', descriptorOnly),
+      'https://api.financialdatasets.ai/financials/income-statements',
+    )
+
+    // Works alongside input_schema.pathParams
+    const combinedSchema = JSON.stringify({
+      pathParams: { region: 'us' },
+      queryParams: { ticker: 'AAPL', period: 'annual' },
+    })
+    assert.equal(
+      resolveProbeUrl('https://api.example.com/v1/:region/filings', combinedSchema),
+      'https://api.example.com/v1/us/filings?ticker=AAPL&period=annual',
+    )
+  })
+
+  it('resolves :key+ catch-all templates, rejects traversal/control chars, and leaves mid-segment colons untouched (#594)', () => {
+    // Single-segment catch-all consumes trailing +
+    assert.equal(
+      resolveProbeUrl('https://storage.mpp.tempo.xyz/:key+', JSON.stringify({ pathParams: { key: 'probe-test' } })),
+      'https://storage.mpp.tempo.xyz/probe-test',
+    )
+
+    // Multi-segment catch-all preserves / while encoding individual segments
+    assert.equal(
+      resolveProbeUrl('https://storage.mpp.tempo.xyz/:key+', JSON.stringify({ pathParams: { key: 'dir/sub dir/file.json' } })),
+      'https://storage.mpp.tempo.xyz/dir/sub%20dir/file.json',
+    )
+
+    // Reject traversal, empty segments, leading/trailing slash, backslash, and control chars on catch-all & single params
+    for (const badVal of ['..', '.', '../secret', 'dir/../secret', 'dir//file', '/leading', 'trailing/', 'dir\\file', 'bad\nkey']) {
+      assert.equal(
+        resolveProbeUrl('https://storage.mpp.tempo.xyz/:key+', JSON.stringify({ pathParams: { key: badVal } })),
+        'https://storage.mpp.tempo.xyz/:key+',
+        `catch-all must reject unsafe pathParam ${JSON.stringify(badVal)}`,
+      )
+    }
+    for (const badSingle of ['..', '.', 'a/b', 'a\\b', 'bad\nval']) {
+      assert.equal(
+        resolveProbeUrl('https://api.example.com/v1/:id', JSON.stringify({ pathParams: { id: badSingle } })),
+        'https://api.example.com/v1/:id',
+        `single :param must reject unsafe pathParam ${JSON.stringify(badSingle)}`,
+      )
+      assert.equal(
+        resolveProbeUrl('https://api.example.com/v1/{id}', JSON.stringify({ pathParams: { id: badSingle } })),
+        'https://api.example.com/v1/{id}',
+        `{param} must reject unsafe pathParam ${JSON.stringify(badSingle)}`,
+      )
+    }
+
+    // Literal mid-segment colons like coingecko:bitcoin are untouched even when pathParams has matching key
+    assert.equal(
+      resolveProbeUrl(
+        'https://coins.llama.fi/prices/current/coingecko:bitcoin',
+        JSON.stringify({ pathParams: { bitcoin: 'should-not-replace' } }),
+      ),
+      'https://coins.llama.fi/prices/current/coingecko:bitcoin',
+    )
+  })
 })

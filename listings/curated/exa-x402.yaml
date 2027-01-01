@@ -1,0 +1,33 @@
+slug: exa-x402
+name: Exa Search (x402)
+description: Neural and keyword web search API for AI agents paying natively per query over x402 on Base.
+url: https://api.exa.ai/search
+protocol: x402
+http_method: POST
+provider: Exa
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: web-search
+capabilities:
+  - web-search
+probe_body: '{"query":"bitcoin"}'
+input_schema:
+  type: object
+  properties:
+    query:
+      type: string
+    numResults:
+      type: integer
+  required:
+    - query
+fallback_for:
+  - target: parallel
+    capability: web-search
+    priority: 60
+  - target: brave-search
+    capability: web-search
+    priority: 60

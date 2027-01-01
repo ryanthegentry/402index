@@ -1,0 +1,30 @@
+slug: financial-datasets-prices-snapshot
+name: Financial Datasets Price Snapshot
+description: Real-time US equity price snapshots with volume and day-change metrics over x402.
+url: https://api.financialdatasets.ai/prices/snapshot
+protocol: x402
+http_method: GET
+provider: Financial Datasets
+supply_tier: tier1_curated
+resale_tier: commercial_self_serve
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    ticker:
+      type: string
+  required:
+    - ticker
+  queryParams:
+    ticker: AAPL
+fallback_for:
+  - target: massive-tickers
+    capability: finance-pricing
+    priority: 10

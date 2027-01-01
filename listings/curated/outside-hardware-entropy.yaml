@@ -1,0 +1,25 @@
+slug: outside-hardware-entropy
+name: Outside Hardware Entropy Bytes
+description: True hardware random byte generation sourced from physical entropy generators via Outside API MPP.
+url: https://outside-api.com/hardware/bytes
+protocol: MPP
+http_method: GET
+provider: Outside
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: utilities
+capabilities:
+  - utilities
+input_schema:
+  type: object
+  properties:
+    n:
+      type: integer
+  required:
+    - n
+  queryParams:
+    n: 32

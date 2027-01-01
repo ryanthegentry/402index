@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { startInvokeRouter, callInvoke, UPSTREAM_TEXT } from './helpers/invoke-harness.js';
 
 const ARGS = { capability: 'llm-completion claude-fable', input: 'Reply with exactly: pong', max_price_usd: 1.0 };
+const SEEDED_MICROS = 100_000_000;
+const EXPECTED_CHARGED_MICROS = 304_500; // 580 sats @ $50k/BTC ($0.29) + 5% spread = $0.3045
 
 test('T7a: cold call returns input_required with a form consent and opaque requestState', async (t) => {
   const r = await startInvokeRouter();
@@ -12,15 +14,16 @@ test('T7a: cold call returns input_required with a form consent and opaque reque
   const consent = res.result.inputRequests.consent;
   assert.equal(consent.method, 'elicitation/create');
   assert.equal(consent.params.mode, 'form');
-  assert.match(consent.params.message, /\$0\.50/, 'consent shows the floored card charge');
+  assert.match(consent.params.message, /\$0\.3045/, 'consent shows the ledger-priced charge');
   assert.match(consent.params.message, /llm402\.ai/, 'consent names the upstream host');
   assert.deepEqual(consent.params.requestedSchema.required, ['approve']);
   assert.ok(typeof res.result.requestState === 'string' && res.result.requestState.length > 50);
-  assert.equal(r.billing.calls.authorize.length, 1, 'card hold authorized at quote time');
-  assert.equal(r.billing.calls.capture.length, 0, 'nothing captured before consent');
+  const pendingCount = r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'pending'").get().n;
+  assert.equal(pendingCount, 1, 'ledger reservation held at quote time');
+  assert.equal(r.billingLedger.getBalance('wire-test-agent').paidMicros, SEEDED_MICROS - EXPECTED_CHARGED_MICROS);
 });
 
-test('T7b: approved retry settles, captures, and returns the receipt', async (t) => {
+test('T7b: approved retry settles, commits ledger reservation, and returns the receipt', async (t) => {
   const r = await startInvokeRouter();
   t.after(r.close);
   const first = await callInvoke(r.baseUrl, ARGS);
@@ -34,15 +37,16 @@ test('T7b: approved retry settles, captures, and returns the receipt', async (t)
   const receipt = res.result._meta['io.402index/receipt'];
   assert.equal(receipt.rail, 'l402');
   assert.equal(receipt.paid_sats, 580, 'sats from the firm quote fixture');
-  assert.equal(receipt.charged_usd, 0.5, 'card charge floored at $0.50');
-  assert.match(receipt.payment_intent, /^pi_test_/);
+  assert.equal(receipt.charged_usd, 0.3045, 'ledger charge is COGS + 5% spread');
+  assert.match(receipt.payment_intent, /^ledger:/);
   assert.ok(receipt.latency_ms >= 0);
   assert.ok(receipt.candidates_considered >= 1);
-  assert.equal(r.billing.calls.capture.length, 1, 'captured exactly once');
-  assert.equal(r.billing.calls.void.length, 0);
+  const committed = r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'committed'").get().n;
+  assert.equal(committed, 1, 'committed exactly once');
+  assert.equal(r.billingLedger.getBalance('wire-test-agent').paidMicros, SEEDED_MICROS - EXPECTED_CHARGED_MICROS);
 });
 
-test('T7c: tampered requestState is rejected and nothing is captured', async (t) => {
+test('T7c: tampered requestState is rejected and nothing is committed', async (t) => {
   const r = await startInvokeRouter();
   t.after(r.close);
   const first = await callInvoke(r.baseUrl, ARGS);
@@ -55,7 +59,7 @@ test('T7c: tampered requestState is rejected and nothing is captured', async (t)
   });
   assert.ok(res.result.isError, JSON.stringify(res).slice(0, 300));
   assert.match(res.result.content[0].text, /INTEGRITY/);
-  assert.equal(r.billing.calls.capture.length, 0);
+  assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'committed'").get().n, 0);
 });
 
 test('T7d: a replayed requestState is refused the second time', async (t) => {
@@ -71,10 +75,10 @@ test('T7d: a replayed requestState is refused the second time', async (t) => {
   const replay = await callInvoke(r.baseUrl, ARGS, retry);
   assert.ok(replay.result.isError, 'replay refused');
   assert.match(replay.result.content[0].text, /REPLAY/);
-  assert.equal(r.billing.calls.capture.length, 1, 'captured exactly once across both attempts');
+  assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'committed'").get().n, 1);
 });
 
-test('T7e: declined consent voids the hold and charges nothing', async (t) => {
+test('T7e: declined consent releases the reservation and charges nothing', async (t) => {
   const r = await startInvokeRouter();
   t.after(r.close);
   const first = await callInvoke(r.baseUrl, ARGS);
@@ -84,15 +88,14 @@ test('T7e: declined consent voids the hold and charges nothing', async (t) => {
   });
   assert.ok(res.result.isError);
   assert.match(res.result.content[0].text, /declined|charged \$0/i);
-  assert.equal(r.billing.calls.void.length, 1, 'hold voided');
-  assert.equal(r.billing.calls.capture.length, 0);
+  assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'released'").get().n, 1);
+  assert.equal(r.billingLedger.getBalance('wire-test-agent').paidMicros, SEEDED_MICROS);
 });
 
 test('T7f: wrong principal on retry is rejected (state bound to the caller)', async (t) => {
   const r = await startInvokeRouter();
   t.after(r.close);
   const first = await callInvoke(r.baseUrl, ARGS);
-  // same blob, different clientInfo name → PRINCIPAL
   const rpc = {
     jsonrpc: '2.0', id: 999, method: 'tools/call',
     params: {
@@ -113,10 +116,10 @@ test('T7f: wrong principal on retry is rejected (state bound to the caller)', as
   }).then((x) => x.json());
   assert.ok(res.result.isError, JSON.stringify(res).slice(0, 300));
   assert.match(res.result.content[0].text, /PRINCIPAL/);
-  assert.equal(r.billing.calls.capture.length, 0);
+  assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'committed'").get().n, 0);
 });
 
-test('T7g: upstream 5xx after settlement voids the hold and degrades the candidate', async (t) => {
+test('T7g: upstream 5xx after settlement releases the reservation and degrades the candidate', async (t) => {
   const r = await startInvokeRouter({ behavior: { redeemStatus: 500 } });
   t.after(r.close);
   const first = await callInvoke(r.baseUrl, ARGS);
@@ -126,8 +129,8 @@ test('T7g: upstream 5xx after settlement voids the hold and degrades the candida
   });
   assert.ok(res.result.isError);
   assert.match(res.result.content[0].text, /charged \$0/i, 'the guarantee is stated to the agent');
-  assert.equal(r.billing.calls.void.length, 1, 'hold voided on upstream failure');
-  assert.equal(r.billing.calls.capture.length, 0);
+  assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'released'").get().n, 1);
+  assert.equal(r.billingLedger.getBalance('wire-test-agent').paidMicros, SEEDED_MICROS);
   const degraded = r.routerDb.prepare('SELECT service_id FROM degraded_candidates').all();
   assert.equal(degraded.length, 1, 'candidate marked degraded locally');
 });
@@ -154,5 +157,5 @@ test('T7h: a firm quote under the settlement floor skips the candidate instead o
   assert.ok(res.result.isError, JSON.stringify(res.result).slice(0, 300));
   assert.match(res.result.content[0].text, /ALL_CANDIDATES_FAILED/);
   assert.match(res.result.content[0].text, /under the settlement floor/);
-  assert.equal(r.billing.calls.authorize.length, 0, 'no hold for an unsettleable quote');
+  assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS n FROM billing_reservations').get().n, 0);
 });

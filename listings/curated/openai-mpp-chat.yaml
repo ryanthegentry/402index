@@ -1,0 +1,42 @@
+slug: openai-mpp-chat
+name: OpenAI Chat Completions (MPP)
+description: Pay-per-token GPT chat completions routed over Tempo MPP without pre-provisioned API keys.
+url: https://openai.mpp.tempo.xyz/v1/chat/completions
+protocol: MPP
+http_method: POST
+provider: OpenAI
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":16}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    messages:
+      type: array
+    max_completion_tokens:
+      type: integer
+  required:
+    - model
+    - messages
+    - max_completion_tokens
+fallback_for:
+  - target: anthropic-mpp
+    capability: ai-inference
+    priority: 10
+  - target: openrouter-mpp
+    capability: ai-inference
+    priority: 10
+  - target: blockrun-chat
+    capability: ai-inference
+    priority: 10
+  - target: sats4ai-text
+    capability: ai-inference
+    priority: 10

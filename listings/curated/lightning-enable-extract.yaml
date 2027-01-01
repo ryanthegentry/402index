@@ -1,0 +1,31 @@
+slug: lightning-enable-extract
+name: Lightning Enable URL to Markdown Extract (L402)
+description: Extract cleaned Markdown, title, byline, excerpt, and word count from any web URL using Mozilla Readability over Bitcoin Lightning (L402).
+url: https://api.lightningenable.com/l402/proxy/lightning-enable-tools/extract
+protocol: L402
+http_method: POST
+provider: Lightning Enable
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 5
+payment_asset: BTC
+payment_network: Lightning
+category: web-scraping
+capabilities:
+  - web-scraping
+probe_body: "{\"url\":\"https://example.com\"}"
+input_schema:
+  type: object
+  properties:
+    url:
+      type: string
+  required:
+    - url
+fallback_for:
+  - target: firecrawl
+    capability: web-scraping
+    priority: 60
+  - target: apify
+    capability: web-scraping
+    priority: 60

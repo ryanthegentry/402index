@@ -1,0 +1,27 @@
+slug: parallel-task
+name: Parallel Deep Research Task
+description: Execute structured multi-step web research and synthesis tasks with configurable processors over Parallel MPP.
+url: https://parallelmpp.dev/api/task
+protocol: MPP
+http_method: POST
+provider: Parallel
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: ai-inference
+capabilities:
+  - ai-inference
+  - data-api
+probe_body: '{"input":"Summarize recent Bitcoin protocol updates","processor":"base"}'
+input_schema:
+  type: object
+  properties:
+    input:
+      type: string
+    processor:
+      type: string
+  required:
+    - input

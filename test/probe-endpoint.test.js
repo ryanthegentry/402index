@@ -171,6 +171,50 @@ describe('probeEndpoint — core fetch', () => {
     assert.equal(capturedOpts.body, '{"test":1}')
   })
 
+  it('sends PUT with Content-Type and body directly without HEAD/GET fallback', async () => {
+    const calls = []
+    globalThis.fetch = async (_url, opts) => {
+      calls.push({ method: opts?.method, headers: opts?.headers, body: opts?.body })
+      return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH }, '{"put":true}')
+    }
+
+    const result = await probeEndpoint('https://example.com/api', { method: 'PUT', body: '{"a":1}' })
+    assert.equal(calls.length, 1, 'PUT must not attempt HEAD or GET fallback')
+    assert.equal(calls[0].method, 'PUT')
+    assert.equal(calls[0].headers['Content-Type'], 'application/json')
+    assert.equal(calls[0].headers['Idempotency-Key'], undefined)
+    assert.equal(calls[0].body, '{"a":1}')
+    assert.equal(result.httpStatus, 402)
+    assert.equal(result.methodUsed, 'PUT')
+    assert.equal(result.responseBody, '{"put":true}')
+    assert.equal(result.detection[0]?.protocol, 'MPP')
+    assert.equal(result.detection[0]?.valid, true)
+  })
+
+  it('sends DELETE directly without HEAD/GET fallback and normalizes lowercase methods', async () => {
+    const calls = []
+    globalThis.fetch = async (_url, opts) => {
+      calls.push({ method: opts?.method, headers: opts?.headers, body: opts?.body })
+      return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
+    }
+
+    const delRes = await probeEndpoint('https://example.com/api/item', { method: 'DELETE' })
+    assert.equal(calls.length, 1, 'DELETE must not attempt HEAD or GET fallback')
+    assert.equal(calls[0].method, 'DELETE')
+    assert.equal(calls[0].headers['Content-Type'], undefined)
+    assert.equal(calls[0].headers['Idempotency-Key'], undefined)
+    assert.equal(calls[0].body, undefined)
+    assert.equal(delRes.httpStatus, 402)
+    assert.equal(delRes.methodUsed, 'DELETE')
+
+    const lowerPutRes = await probeEndpoint('https://example.com/api/item', { method: 'put', body: '{"ok":true}' })
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].method, 'PUT')
+    assert.equal(calls[1].headers['Content-Type'], 'application/json')
+    assert.equal(calls[1].body, '{"ok":true}')
+    assert.equal(lowerPutRes.methodUsed, 'PUT')
+  })
+
   it('sends a fresh Idempotency-Key on every POST probe and omits it on GET/HEAD', async () => {
     const seen = []
     globalThis.fetch = async (_url, opts) => {

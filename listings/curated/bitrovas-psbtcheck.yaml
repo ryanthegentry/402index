@@ -1,0 +1,37 @@
+slug: bitrovas-psbtcheck
+name: Bitrovas PSBT Security Check (L402)
+description: Deterministic Bitcoin PSBT v0 inspection and safety verification for outputs, fees, and expected addresses over Bitcoin Lightning (L402).
+url: https://api.bitrovas.ch/v1/psbtcheck
+protocol: L402
+http_method: POST
+provider: Bitrovas
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 21
+payment_asset: BTC
+payment_network: Lightning
+category: token-security
+capabilities:
+  - token-security
+probe_body: "{\"psbt\":\"cHNidP8BAFICAAAAARERERERERERERERERERERERERERERERERERERERERERAAAAAAD/////AegDAAAAAAAAFgAUdR526BmRltRUlBxF0bOjI/FDO9YAAAAAAAAA\"}"
+input_schema:
+  type: object
+  properties:
+    psbt:
+      type: string
+    expected_address:
+      type: string
+    expected_amount_sats:
+      type: integer
+    network:
+      type: string
+  required:
+    - psbt
+fallback_for:
+  - target: satsentry-utxo-hygiene
+    capability: token-security
+    priority: 10
+  - target: satsentry-tx-privacy
+    capability: token-security
+    priority: 20

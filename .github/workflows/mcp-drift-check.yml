@@ -75,7 +75,6 @@ jobs:
   live-smoke:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@v7

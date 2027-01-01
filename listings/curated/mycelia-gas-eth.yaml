@@ -1,0 +1,29 @@
+slug: mycelia-gas-eth
+name: Mycelia Signal Ethereum Gas Oracle (L402)
+description: Cryptographically signed real-time Ethereum gas fee measurements paid per query over Bitcoin Lightning (L402).
+url: https://api.myceliasignal.com/l402/oracle/gas/ethereum
+protocol: L402
+http_method: GET
+provider: Mycelia Signal
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 10
+payment_asset: BTC
+payment_network: Lightning
+category: onchain-data
+capabilities:
+  - onchain-data
+input_schema:
+  type: object
+  properties: {}
+fallback_for:
+  - target: alchemy-mpp-rpc
+    capability: onchain-data
+    priority: 60
+  - target: alchemy-rpc-base
+    capability: onchain-data
+    priority: 40
+  - target: raikiri-btc-fee
+    capability: onchain-data
+    priority: 30

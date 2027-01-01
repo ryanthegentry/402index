@@ -1,0 +1,27 @@
+slug: financial-datasets-metrics
+name: Financial Datasets Financial Metrics Snapshot
+description: Point-in-time valuation ratios, margins, ROE, and fundamental financial metrics snapshot for public equities over x402.
+url: https://api.financialdatasets.ai/financial-metrics/snapshot
+protocol: x402
+http_method: GET
+provider: Financial Datasets
+supply_tier: tier1_curated
+resale_tier: commercial_self_serve
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: financial-filings
+capabilities:
+  - financial-filings
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    ticker:
+      type: string
+  required:
+    - ticker
+  queryParams:
+    ticker: AAPL

@@ -1,0 +1,30 @@
+slug: kernel-browsers
+name: KERNEL Stealth Cloud Browsers
+description: Provision stealth headful cloud browser sessions for AI agents paid per session over MPP.
+url: https://api.onkernel.com/mpp/browsers
+protocol: MPP
+http_method: POST
+provider: KERNEL
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.5
+payment_asset: USD
+payment_network: Stripe
+mpp_intent: session
+category: cloud-browser
+capabilities:
+  - cloud-browser
+probe_body: "{}"
+input_schema:
+  type: object
+  properties:
+    stealth:
+      type: boolean
+fallback_for:
+  - target: browserbase
+    capability: cloud-browser
+    priority: 10
+  - target: screenshotone-take
+    capability: cloud-browser
+    priority: 10

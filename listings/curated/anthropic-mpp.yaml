@@ -1,0 +1,40 @@
+slug: anthropic-mpp
+name: Anthropic Claude Messages (MPP)
+description: Anthropic Messages API for Claude models billed per token session over Tempo MPP.
+url: https://anthropic.mpp.tempo.xyz/v1/messages
+protocol: MPP
+http_method: POST
+provider: Anthropic
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+mpp_intent: session
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    max_tokens:
+      type: integer
+    messages:
+      type: array
+  required:
+    - model
+    - max_tokens
+    - messages
+fallback_for:
+  - target: openai-mpp-chat
+    capability: ai-inference
+    priority: 10
+  - target: openrouter-mpp
+    capability: ai-inference
+    priority: 20
+  - target: blockrun-chat
+    capability: ai-inference
+    priority: 20

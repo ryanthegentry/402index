@@ -1,0 +1,35 @@
+slug: financial-datasets-filings
+name: Financial Datasets SEC Filings
+description: SEC EDGAR 10-K, 10-Q, and 8-K corporate filing metadata and document links over x402.
+url: https://api.financialdatasets.ai/filings
+protocol: x402
+http_method: GET
+provider: Financial Datasets
+supply_tier: tier1_curated
+resale_tier: commercial_self_serve
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: financial-filings
+capabilities:
+  - financial-filings
+input_schema:
+  type: object
+  properties:
+    ticker:
+      type: string
+    filing_type:
+      type: string
+  required:
+    - ticker
+  queryParams:
+    ticker: AAPL
+fallback_for:
+  - target: massive-10k-sections
+    capability: financial-filings
+    priority: 10
+  - target: massive-8k-disclosures
+    capability: financial-filings
+    priority: 10

@@ -1,0 +1,373 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_RESPONSE_MAX_BYTES,
+  validateResponseBody,
+  readAndValidateResponse
+} from '../dist/response-validator.js';
+import { openRouterDb } from '../dist/db.js';
+import { loadConfig } from '../dist/config.js';
+import { createLedger } from '../dist/ledger.js';
+import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
+import { buildRoutes } from '../dist/routes/index.js';
+import { createRouterApp } from '../dist/index.js';
+import { issueVerificationKey } from '../dist/auth.js';
+import { fakeBilling } from './helpers/invoke-harness.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const fxDirect = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'direct-l402-token.json'), 'utf8'));
+const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
+
+describe('1. readAndValidateResponse: size caps, media types, empty/HTML/JSON checks', () => {
+  test('DEFAULT_RESPONSE_MAX_BYTES is 2 MiB and rejects upfront Content-Length and streaming chunk overflow', async () => {
+    assert.equal(DEFAULT_RESPONSE_MAX_BYTES, 2 * 1024 * 1024);
+
+    // Upfront Content-Length overflow
+    const bigHeaderRes = new Response('small', {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(DEFAULT_RESPONSE_MAX_BYTES + 1)
+      }
+    });
+    const r1 = await readAndValidateResponse(bigHeaderRes);
+    assert.equal(r1.ok, false);
+    assert.equal(r1.code, 'response_too_large');
+    assert.equal(r1.isClientInputError, false);
+
+    // Streaming chunk overflow (no Content-Length header)
+    let cancelled = false;
+    const chunk = new Uint8Array(64 * 1024).fill(65);
+    let sent = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (sent >= 10) {
+          controller.close();
+          return;
+        }
+        sent += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      }
+    });
+    const streamRes = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/plain' }
+    });
+    const r2 = await readAndValidateResponse(streamRes, { maxBytes: 128 * 1024 });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.code, 'response_too_large');
+    assert.equal(cancelled, true, 'oversized stream must be cancelled');
+  });
+
+  test('rejects binary/media Content-Types before reading body', async () => {
+    for (const ct of [
+      'image/png',
+      'image/jpeg; charset=binary',
+      'audio/mpeg',
+      'video/mp4',
+      'application/octet-stream',
+      'application/pdf',
+      'application/zip',
+      'application/gzip',
+      'font/woff2'
+    ]) {
+      const res = new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'content-type': ct }
+      });
+      const r = await readAndValidateResponse(res);
+      assert.equal(r.ok, false, `expected reject for ${ct}`);
+      assert.equal(r.code, 'unsupported_media_type');
+    }
+  });
+
+  test('rejects empty/whitespace bodies, HTML error pages, and invalid JSON', async () => {
+    for (const empty of ['', '   \n\t  ']) {
+      const r = await readAndValidateResponse(new Response(empty, { status: 200, headers: { 'content-type': 'application/json' } }));
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'upstream_empty_response');
+    }
+
+    const htmlRes = new Response('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' }
+    });
+    const rHtml = await readAndValidateResponse(htmlRes);
+    assert.equal(rHtml.ok, false);
+    assert.equal(rHtml.code, 'upstream_html_error_page');
+
+    const badJson = new Response('{not-valid-json', {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+    const rBadJson = await readAndValidateResponse(badJson);
+    assert.equal(rBadJson.ok, false);
+    assert.equal(rBadJson.code, 'upstream_invalid_json');
+  });
+});
+
+describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & client input classification', () => {
+  test('detects unambiguous HTTP 200 soft-error JSON shapes (including JSON sent under text/plain)', () => {
+    const softErrors = [
+      { body: JSON.stringify({ error: 'Upstream quota exceeded' }), ct: 'application/json', clientErr: false },
+      { body: JSON.stringify({ error: { code: 500, message: 'Internal failure' } }), ct: 'application/json', clientErr: false },
+      { body: JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'Server error' } }), ct: 'application/json', clientErr: false },
+      { body: JSON.stringify({ data: null, errors: [{ message: 'Unauthorized' }] }), ct: 'application/json', clientErr: false },
+      { body: JSON.stringify({ ok: false, message: 'Service degraded' }), ct: 'application/json', clientErr: false },
+      { body: JSON.stringify({ success: false, detail: 'Backend failed' }), ct: 'application/json', clientErr: false },
+      { body: JSON.stringify({ error: 'Something went wrong' }), ct: 'text/plain', clientErr: false },
+      // Client input errors -> isClientInputError: true
+      { body: JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'Invalid params' } }), ct: 'application/json', clientErr: true },
+      { body: JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32600, message: 'Invalid Request' } }), ct: 'application/json', clientErr: true },
+      { body: JSON.stringify({ error: { code: 'invalid_params', message: 'q is required' } }), ct: 'application/json', clientErr: true },
+      { body: JSON.stringify({ ok: false, error: 'validation_error' }), ct: 'application/json', clientErr: true },
+      { body: JSON.stringify({ success: false, code: 'missing_required_param', message: 'missing ticker' }), ct: 'application/json', clientErr: true }
+    ];
+
+    for (const tc of softErrors) {
+      const res = validateResponseBody(tc.body, { contentType: tc.ct });
+      assert.equal(res.ok, false, `expected soft-error rejection for ${tc.body}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.isClientInputError, tc.clientErr, `clientErr mismatch for ${tc.body}`);
+    }
+  });
+
+  test('preserves valid responses without false positives', () => {
+    const validCases = [
+      { body: JSON.stringify({ error: null, status: 'ok' }), ct: 'application/json' },
+      { body: JSON.stringify({ error: false, value: 42 }), ct: 'application/json' },
+      { body: JSON.stringify({ error: '', items: [] }), ct: 'application/json' },
+      { body: JSON.stringify({ errors: [], status: 'healthy' }), ct: 'application/json' },
+      { body: JSON.stringify({ found: false }), ct: 'application/json' },
+      { body: JSON.stringify({ data: { price: 100 }, errors: [{ message: 'partial warning' }] }), ct: 'application/json' },
+      { body: JSON.stringify({ results: [{ title: 'Bitcoin' }], error: 'non-fatal warning' }), ct: 'application/json' },
+      { body: JSON.stringify({ choices: [{ message: { content: 'pong' } }] }), ct: 'application/json' },
+      { body: 'recovered body', ct: 'text/plain' },
+      { body: 'plain text answer without content type', ct: '' }
+    ];
+
+    for (const tc of validCases) {
+      const res = validateResponseBody(tc.body, { contentType: tc.ct });
+      assert.equal(res.ok, true, `false positive rejection for ${tc.body} (${tc.ct}): ${JSON.stringify(res)}`);
+    }
+  });
+});
+
+describe('3. End-to-end invoke & retryUnredeemed response validation integration', () => {
+  test('HTTP 200 soft-error voids hold ($0), releases spendCapStore, writes #439 receipt with canonical reason, and retryUnredeemed rejects soft-errors', async (t) => {
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const kpPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const dataDir = mkdtempSync(join(tmpdir(), 'resp-val-e2e-'));
+    const config = loadConfig({
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_STATE_KEY: 'ab'.repeat(32),
+      ROUTER_AUTH_MODE: 'off',
+      ROUTER_ROUTE_ORDER: 'direct-l402',
+      SETTLEMENT_ADAPTER: 'mock',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kpPem,
+      ROUTER_MAX_SATS_PER_JOB: '2000',
+      ROUTER_MAX_TOTAL_SATS: '20000'
+    });
+
+    const billing = fakeBilling();
+    const realAdapter = {
+      name: 'fake-real',
+      minSats: 333,
+      movesRealFunds: true,
+      payInvoice: async () => ({
+        proof: 'ef'.repeat(32),
+        proofKind: 'preimage',
+        preimage: 'ef'.repeat(32),
+        paidSats: 500,
+        paidAmount: '500',
+        feeSats: 1,
+        durationMs: 5
+      })
+    };
+
+    let redeemPayload = JSON.stringify({ error: 'SECRET_UPSTREAM_STACK_TRACE_XYZ' });
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-soft-1',
+                name: 'Soft Error API',
+                url: 'https://soft.example.com/v1/search',
+                protocol: 'L402',
+                rails: ['L402'],
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_sats: 500,
+                lnget_compatible: true,
+                input_schema: {
+                  type: 'object',
+                  properties: { q: { type: 'string' } },
+                  required: ['q']
+                },
+                fallbacks: []
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://soft.example.com/')) {
+        const auth = init.headers?.Authorization ?? init.headers?.authorization;
+        if (!auth) {
+          return new Response(JSON.stringify(fxDirect.body), {
+            status: 402,
+            headers: { 'www-authenticate': fxDirect.wwwAuthenticate, 'content-type': 'application/json' }
+          });
+        }
+        return new Response(redeemPayload, {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      throw new Error(`unexpected URL ${u}`);
+    };
+
+    const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(config, {
+      fetchImpl,
+      adapter: realAdapter,
+      btcUsd: async () => 50000,
+      resolveDns: PUBLIC_DNS
+    });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    const accountId = 'acct_' + 'cc'.repeat(16);
+    const nowMs = Date.now();
+    routerDb
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(accountId, nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 50_000_000,
+      refId: 'seed:agent-1',
+      nowMs
+    });
+    const { token } = issueVerificationKey(routerDb, accountId, { encryptionKeyHex: config.stateKeyHex });
+
+    const res = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'invoke'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'invoke',
+          arguments: { capability: 'web-search', params: { q: 'bitcoin' }, max_price_usd: 1.0 },
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+            'io.modelcontextprotocol/clientInfo': { name: 'agent-1', version: '1.0.0' }
+          }
+        }
+      })
+    }).then((r) => r.json());
+
+    assert.equal(res.result.isError, true);
+    assert.match(res.result.content[0].text, /upstream_soft_error/);
+    assert.equal(res.result.content[0].text.includes('SECRET_UPSTREAM_STACK_TRACE_XYZ'), false);
+    assert.equal(billingLedger.getBalance(accountId).paidMicros, 50_000_000, 'ledger reservation released on HTTP 200 soft-error');
+
+    // Spend cap refund event recorded
+    const refund = routerDb.prepare('SELECT refunded_micros, reason FROM refund_events').get();
+    assert.ok(refund, 'spendCapStore.release recorded refund_event');
+    assert.equal(refund.reason, 'upstream_soft_error');
+    assert.ok(refund.refunded_micros > 0, 'refunded_micros recorded for ledger-priced call');
+
+    // Merkle receipt #1 has canonical failureReason and zero raw upstream text
+    const proof = receiptStore.getProof(1);
+    assert.equal(proof.payload.delivered, false);
+    assert.equal(proof.payload.refund_reason, 'upstream_soft_error');
+    assert.equal(JSON.stringify(proof).includes('SECRET_UPSTREAM_STACK_TRACE_XYZ'), false);
+
+    // Candidate degraded
+    const deg = routerDb.prepare('SELECT service_id, route, failure_count, expires_at FROM degraded_candidates').get();
+    assert.equal(deg.service_id, 'svc-soft-1');
+    assert.equal(deg.route, 'direct-l402');
+    assert.equal(deg.failure_count, 1);
+    assert.ok(deg.expires_at);
+
+    // retryUnredeemed MUST also reject repeated HTTP 200 soft-error
+    const ledger = createLedger(routerDb, { receiptStore });
+    const creds = createCredentials(routerDb);
+    const routes = buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS });
+    const retry1 = await retryUnredeemed({ db: routerDb, ledger, creds, routes, fetchImpl, timeoutMs: 5000 });
+    assert.equal(retry1.length, 1);
+    assert.equal(retry1[0].delivered, false);
+    assert.equal(retry1[0].detail, 'upstream_soft_error');
+    assert.equal(creds.unredeemed().length, 1);
+
+    // When upstream recovers with valid JSON, retryUnredeemed succeeds and clears degraded_candidates
+    redeemPayload = JSON.stringify({ results: [{ title: 'Bitcoin whitepaper' }] });
+    const retry2 = await retryUnredeemed({ db: routerDb, ledger, creds, routes, fetchImpl, timeoutMs: 5000 });
+    assert.equal(retry2[0].delivered, true);
+    assert.equal(creds.unredeemed().length, 0);
+    assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 0);
+
+    // Client input error (JSON-RPC -32602) voids hold ($0) and does NOT degrade candidate
+    redeemPayload = JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'Invalid params' } });
+    const clientErrRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'invoke'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'invoke',
+          arguments: { capability: 'web-search', params: { q: 'bad' }, max_price_usd: 1.0 },
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+            'io.modelcontextprotocol/clientInfo': { name: 'agent-1', version: '1.0.0' }
+          }
+        }
+      })
+    }).then((r) => r.json());
+    assert.equal(clientErrRes.result.isError, true);
+    assert.match(clientErrRes.result.content[0].text, /upstream_soft_error/);
+    assert.equal(billingLedger.getBalance(accountId).paidMicros, 50_000_000, 'ledger reservation released on client input soft-error');
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c,
+      0,
+      'client input soft-error must NOT degrade candidate'
+    );
+  });
+});

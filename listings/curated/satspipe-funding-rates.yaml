@@ -1,0 +1,23 @@
+slug: satspipe-funding-rates
+name: Satspipe Crypto Perpetual Funding Rates (L402)
+description: Cross-exchange perpetual futures funding rates analytics feed paid per request over Bitcoin Lightning (L402).
+url: https://api.satspipe.com/v1/crypto/funding-rates
+protocol: L402
+http_method: GET
+provider: Satspipe
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 50
+payment_asset: BTC
+payment_network: Lightning
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties: {}
+fallback_for:
+  - target: heurist-funding
+    capability: finance-pricing
+    priority: 20

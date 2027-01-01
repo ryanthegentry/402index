@@ -6,9 +6,10 @@ MCP server for AI agent service discovery via the [402 Index](https://402index.i
 
 | Tool | Description |
 |------|-------------|
-| `search_services` | Search/filter paid API services (protocol, category, health, price, etc.) |
-| `get_service_detail` | Get full details for a single service including health check history |
-| `list_categories` | List all categories with service counts |
+| `search_services` | Search/filter paid API services (protocol, category, health, price, cursor, etc.) |
+| `discover_services` | Graph-backed ranked multi-rail discovery via `GET /api/v2/discover` (excludes templates by default) |
+| `get_service_detail` | Get full details for a single service UUID including health check history |
+| `list_categories` | List top service categories sorted by count (bounded, with `min_count` and `limit`) |
 | `get_directory_stats` | Directory health, totals, sync timestamps |
 
 ## Setup
@@ -72,5 +73,5 @@ Add to `.cursor/mcp.json`:
 
 - "Find healthy L402 weather APIs under $0.01"
 - "What categories of paid APIs are available?"
-- "Show me details for service 42"
+- "Show me details for service 550e8400-e29b-41d4-a716-446655440000"
 - "How many services are in the directory?"

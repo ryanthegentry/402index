@@ -1,0 +1,30 @@
+slug: bitrovas-markdown
+name: Bitrovas Document to Markdown (L402)
+description: Deterministic conversion of PDF, DOCX, XLSX, PPTX, HTML, and CSV documents into clean Markdown over Bitcoin Lightning (L402).
+url: https://api.bitrovas.ch/v1/markdown
+protocol: L402
+http_method: POST
+provider: Bitrovas
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 100
+payment_asset: BTC
+payment_network: Lightning
+category: doc-parse
+capabilities:
+  - doc-parse
+probe_body: "{\"content_base64\":\"PGgxPkhlbGxvPC9oMT4=\",\"filename\":\"probe.html\"}"
+input_schema:
+  type: object
+  properties:
+    content_base64:
+      type: string
+    filename:
+      type: string
+  required:
+    - content_base64
+fallback_for:
+  - target: mathpix-ocr
+    capability: doc-parse
+    priority: 10

@@ -1,105 +1,141 @@
 import db from '../db.js'
 import { LISTED } from './visibility.js'
+import { runStepsSync, runStepsAsync } from './stats-cache.js'
 
 const ACTIVE_FILTER = LISTED
+const DEFAULT_SNAPSHOT_CHUNK_ROWS = 20_000
 
 /**
- * Capture a daily snapshot of ecosystem metrics.
- * Upserts on snapshot_date — safe to call multiple times per day.
+ * Generator that computes and upserts a daily snapshot in a single chunked rowid scan,
+ * yielding between chunks so async callers give HTTP requests turns on the event loop.
  */
-export function captureSnapshot(database = db) {
+export function* computeDailySnapshotSteps(database = db, { chunkRows = DEFAULT_SNAPSHOT_CHUNK_ROWS, shouldAbort } = {}) {
+  const isAborted = () => Boolean(shouldAbort?.() || database?.open === false)
+  if (isAborted()) return { aborted: true }
+
+  const effectiveChunkRows = Number.isFinite(chunkRows) && chunkRows >= 1
+    ? Math.trunc(chunkRows)
+    : DEFAULT_SNAPSHOT_CHUNK_ROWS
   const today = new Date().toISOString().slice(0, 10)
 
-  // Aggregate counts
-  const totalEndpoints = database.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER}`).get().c
-  const verifiedEndpoints = database.prepare(
-    `SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} AND ((protocol = 'x402' AND x402_payment_valid = 1) OR (protocol = 'L402' AND health_status = 'healthy') OR (protocol = 'MPP' AND health_status = 'healthy'))`
-  ).get().c
-
-  // Health breakdown
-  const healthRows = database.prepare(`SELECT health_status, COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} GROUP BY health_status`).all()
+  let totalEndpoints = 0
+  let verifiedEndpoints = 0
   const healthMap = { healthy: 0, degraded: 0, down: 0, unknown: 0 }
-  for (const row of healthRows) {
-    if (healthMap[row.health_status] !== undefined) healthMap[row.health_status] = row.c
+  const protocolStats = {
+    L402: { total: 0, verified: 0, healthy: 0 },
+    x402: { total: 0, verified: 0, healthy: 0 },
+    MPP: { total: 0, verified: 0, healthy: 0 },
   }
-
-  // Per-protocol endpoint counts
-  const protocols = ['L402', 'x402', 'MPP']
-  const protocolStats = {}
-  for (const proto of protocols) {
-    const total = database.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} AND protocol = ?`).get(proto).c
-    const healthy = database.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} AND protocol = ? AND health_status = 'healthy'`).get(proto).c
-    let verified
-    if (proto === 'x402') {
-      verified = database.prepare(`SELECT COUNT(*) as c FROM services WHERE ${ACTIVE_FILTER} AND protocol = 'x402' AND x402_payment_valid = 1`).get().c
-    } else {
-      verified = healthy
-    }
-    protocolStats[proto] = { total, verified, healthy }
-  }
-
-  // Provider counts (hostname dedup, excluding templates/demos)
-  const allUrls = database.prepare(`SELECT url, protocol, is_template, is_demo, x402_payment_valid, health_status FROM services WHERE ${ACTIVE_FILTER}`).all()
   const providerSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
   const allProviderSets = { total: new Set(), L402: new Set(), x402: new Set(), MPP: new Set() }
-  for (const svc of allUrls) {
-    if (svc.is_template || svc.is_demo) continue
-    let host
-    try { host = new URL(svc.url).hostname } catch { continue }
-    allProviderSets.total.add(host)
-    allProviderSets[svc.protocol]?.add(host)
-    if ((svc.protocol === 'L402' && svc.health_status === 'healthy') ||
+
+  let reliabilitySum = 0
+  let reliabilityCount = 0
+  const latencyRows = []
+  const categories = {}
+  const providerMap = new Map()
+
+  const bounds = database.prepare('SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM services').get()
+  const chunkStmt = database.prepare(`
+    SELECT url, protocol, category, health_status, x402_payment_valid,
+           is_template, is_demo, reliability_score, latency_p50_ms
+    FROM services NOT INDEXED
+    WHERE rowid > ? AND rowid <= ? AND ${ACTIVE_FILTER}
+  `)
+
+  for (let from = (bounds?.lo ?? 1) - 1; bounds?.hi != null && from < bounds.hi; from += effectiveChunkRows) {
+    if (isAborted()) return { aborted: true }
+    const rows = chunkStmt.all(from, from + effectiveChunkRows)
+    for (const svc of rows) {
+      totalEndpoints++
+
+      const isVerified =
         (svc.protocol === 'x402' && svc.x402_payment_valid === 1) ||
-        (svc.protocol === 'MPP' && svc.health_status === 'healthy')) {
-      providerSets.total.add(host)
-      providerSets[svc.protocol]?.add(host)
+        (svc.protocol === 'L402' && svc.health_status === 'healthy') ||
+        (svc.protocol === 'MPP' && svc.health_status === 'healthy')
+      if (isVerified) verifiedEndpoints++
+
+      if (healthMap[svc.health_status] !== undefined) {
+        healthMap[svc.health_status]++
+      }
+
+      const protoStat = protocolStats[svc.protocol]
+      if (protoStat) {
+        protoStat.total++
+        if (svc.health_status === 'healthy') {
+          protoStat.healthy++
+          if (svc.protocol !== 'x402') protoStat.verified++
+        }
+        if (svc.protocol === 'x402' && svc.x402_payment_valid === 1) {
+          protoStat.verified++
+        }
+      }
+
+      let parsedHost
+      let hostParsed = false
+      const getHost = () => {
+        if (!hostParsed) {
+          hostParsed = true
+          try { parsedHost = new URL(svc.url).hostname } catch { parsedHost = null }
+        }
+        return parsedHost
+      }
+
+      // Provider sets preserve JS truthiness predicate (!svc.is_template && !svc.is_demo)
+      if (!svc.is_template && !svc.is_demo) {
+        const host = getHost()
+        if (host !== null) {
+          allProviderSets.total.add(host)
+          allProviderSets[svc.protocol]?.add(host)
+          if (isVerified) {
+            providerSets.total.add(host)
+            providerSets[svc.protocol]?.add(host)
+          }
+        }
+      }
+
+      // SQL-parity predicate (is_template = 0 AND is_demo = 0 excludes NULL flags)
+      if (svc.is_template === 0 && svc.is_demo === 0) {
+        if (svc.reliability_score != null) {
+          reliabilitySum += svc.reliability_score
+          reliabilityCount++
+
+          const host = getHost()
+          if (host !== null) {
+            if (!providerMap.has(host)) {
+              providerMap.set(host, { provider: host, protocols: new Set(), scores: [], latencies: [], healthyCount: 0, totalCount: 0 })
+            }
+            const p = providerMap.get(host)
+            p.protocols.add(svc.protocol)
+            p.scores.push(svc.reliability_score)
+            if (svc.latency_p50_ms != null) p.latencies.push(svc.latency_p50_ms)
+            if (svc.health_status === 'healthy') p.healthyCount++
+            p.totalCount++
+          }
+        }
+
+        if (svc.health_status === 'healthy') {
+          if (svc.latency_p50_ms != null) {
+            latencyRows.push(svc.latency_p50_ms)
+          }
+          if (svc.category != null) {
+            if (!categories[svc.category]) categories[svc.category] = {}
+            categories[svc.category][svc.protocol] = (categories[svc.category][svc.protocol] || 0) + 1
+          }
+        }
+      }
     }
+    yield
   }
 
-  // Reliability & latency aggregates
-  const reliabilityRow = database.prepare(
-    `SELECT AVG(reliability_score) as avg_rel FROM services WHERE ${ACTIVE_FILTER} AND reliability_score IS NOT NULL AND is_template = 0 AND is_demo = 0`
-  ).get()
-
-  const latencyRows = database.prepare(
-    `SELECT latency_p50_ms FROM services WHERE ${ACTIVE_FILTER} AND health_status = 'healthy' AND latency_p50_ms IS NOT NULL AND is_template = 0 AND is_demo = 0 ORDER BY latency_p50_ms`
-  ).all().map(r => r.latency_p50_ms)
+  if (isAborted()) return { aborted: true }
 
   let medianLatency = null
   let p90Latency = null
   if (latencyRows.length > 0) {
+    latencyRows.sort((a, b) => a - b)
     medianLatency = latencyRows[Math.floor(latencyRows.length / 2)]
     p90Latency = latencyRows[Math.floor(latencyRows.length * 0.9)]
-  }
-
-  // Category counts (healthy endpoints per category per protocol)
-  const categoryRows = database.prepare(
-    `SELECT category, protocol, COUNT(*) as count FROM services WHERE ${ACTIVE_FILTER} AND health_status = 'healthy' AND category IS NOT NULL AND is_template = 0 AND is_demo = 0 GROUP BY category, protocol`
-  ).all()
-  const categories = {}
-  for (const row of categoryRows) {
-    if (!categories[row.category]) categories[row.category] = {}
-    categories[row.category][row.protocol] = row.count
-  }
-
-  // Top providers by reliability (min 2 endpoints, exclude templates/demos)
-  const providerRows = database.prepare(
-    `SELECT url, name, protocol, reliability_score, latency_p50_ms, health_status FROM services WHERE ${ACTIVE_FILTER} AND reliability_score IS NOT NULL AND is_template = 0 AND is_demo = 0`
-  ).all()
-
-  const providerMap = new Map()
-  for (const svc of providerRows) {
-    let host
-    try { host = new URL(svc.url).hostname } catch { continue }
-    if (!providerMap.has(host)) {
-      providerMap.set(host, { provider: host, protocols: new Set(), scores: [], latencies: [], healthyCount: 0, totalCount: 0 })
-    }
-    const p = providerMap.get(host)
-    p.protocols.add(svc.protocol)
-    p.scores.push(svc.reliability_score)
-    if (svc.latency_p50_ms != null) p.latencies.push(svc.latency_p50_ms)
-    if (svc.health_status === 'healthy') p.healthyCount++
-    p.totalCount++
   }
 
   const topProviders = [...providerMap.values()]
@@ -115,7 +151,10 @@ export function captureSnapshot(database = db) {
     .sort((a, b) => b.avg_reliability - a.avg_reliability)
     .slice(0, 20)
 
-  // Upsert
+  if (isAborted()) return { aborted: true }
+
+  const avgReliability = reliabilityCount > 0 ? Math.round((reliabilitySum / reliabilityCount) * 10) / 10 : null
+
   database.prepare(`
     INSERT OR REPLACE INTO daily_snapshots (
       snapshot_date, total_endpoints, verified_endpoints, total_providers, verified_providers,
@@ -155,7 +194,7 @@ export function captureSnapshot(database = db) {
     mpp_verified: protocolStats.MPP.verified,
     mpp_healthy: protocolStats.MPP.healthy,
     mpp_providers: providerSets.MPP.size,
-    avg_reliability_score: reliabilityRow.avg_rel != null ? Math.round(reliabilityRow.avg_rel * 10) / 10 : null,
+    avg_reliability_score: avgReliability,
     median_latency_ms: medianLatency,
     p90_latency_ms: p90Latency,
     categories_json: JSON.stringify(categories),
@@ -163,6 +202,28 @@ export function captureSnapshot(database = db) {
   })
 
   return { snapshot_date: today, total_endpoints: totalEndpoints }
+}
+
+/**
+ * Capture a daily snapshot of ecosystem metrics (synchronous API preserved).
+ * Upserts on snapshot_date — safe to call multiple times per day.
+ */
+export function captureSnapshot(database = db) {
+  return runStepsSync(computeDailySnapshotSteps(database))
+}
+
+/**
+ * Capture a daily snapshot asynchronously, yielding between bounded rowid chunks
+ * and supporting cooperative cancellation via shouldAbort().
+ */
+export async function captureSnapshotAsync(database = db, { chunkRows = DEFAULT_SNAPSHOT_CHUNK_ROWS, shouldAbort } = {}) {
+  const isAborted = () => Boolean(shouldAbort?.() || database?.open === false)
+  if (isAborted()) return { aborted: true }
+  const result = await runStepsAsync(
+    computeDailySnapshotSteps(database, { chunkRows, shouldAbort: isAborted }),
+    { shouldAbort: isAborted },
+  )
+  return result ?? { aborted: true }
 }
 
 /**

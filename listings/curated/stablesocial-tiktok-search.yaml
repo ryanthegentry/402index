@@ -1,0 +1,31 @@
+slug: stablesocial-tiktok-search
+name: StableSocial TikTok Search
+description: Search TikTok posts and creator engagement metrics by keyword via StableSocial MPP.
+url: https://stablesocial.dev/api/tiktok/search
+protocol: MPP
+http_method: POST
+provider: StableSocial
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.06
+payment_asset: USDC
+payment_network: Tempo
+category: social-news
+capabilities:
+  - social-news
+probe_body: "{\"query\":\"bitcoin\"}"
+input_schema:
+  type: object
+  properties:
+    query:
+      type: string
+  required:
+    - query
+fallback_for:
+  - target: neynar-cast-search
+    capability: social-news
+    priority: 40
+  - target: stableenrich-reddit
+    capability: social-news
+    priority: 10

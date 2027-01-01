@@ -1,0 +1,40 @@
+slug: grok-x-search
+name: xAI Grok Live X Social Search (MPP)
+description: Grok chat grounded with real-time X (Twitter) posts, threads, and breaking social news search over Locus MPP.
+url: https://grok.mpp.paywithlocus.com/grok/x-search
+protocol: MPP
+http_method: POST
+provider: xAI
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: social-news
+capabilities:
+  - social-news
+  - ai-inference
+probe_body: "{\"model\":\"grok-4.5\",\"messages\":[{\"role\":\"user\",\"content\":\"bitcoin news\"}],\"max_tokens\":32,\"max_tool_calls\":1}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    messages:
+      type: array
+    max_tokens:
+      type: integer
+    max_tool_calls:
+      type: integer
+  required:
+    - model
+    - messages
+    - max_tokens
+    - max_tool_calls
+fallback_for:
+  - target: neynar-cast-search
+    capability: social-news
+    priority: 50
+  - target: serper-mpp-news
+    capability: social-news
+    priority: 20

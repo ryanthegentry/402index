@@ -1,0 +1,29 @@
+slug: coingecko-onchain-token-price
+name: CoinGecko Onchain Token Price
+description: DEX-derived onchain token prices by network and contract address via CoinGecko x402.
+url: >-
+  https://pro-api.coingecko.com/api/v3/x402/onchain/simple/networks/eth/token_price/0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2
+protocol: x402
+http_method: GET
+provider: CoinGecko
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.005
+payment_asset: USDC
+payment_network: Base
+category: finance-pricing
+capabilities:
+  - finance-pricing
+input_schema:
+  type: object
+  properties:
+    include_market_cap:
+      type: boolean
+fallback_for:
+  - target: birdeye-price
+    capability: finance-pricing
+    priority: 30
+  - target: blockrun-defillama-prices
+    capability: finance-pricing
+    priority: 20

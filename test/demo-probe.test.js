@@ -264,11 +264,14 @@ describe('health checker service filter (regression guard)', () => {
         consecutive_latency_spikes INTEGER DEFAULT 0,
         registered_at TEXT NOT NULL DEFAULT (datetime('now')),
         x402_payment_valid INTEGER,
+        x402_facilitator_reachable INTEGER,
+        x402_asset_known INTEGER,
         status TEXT DEFAULT 'active',
         provider_deleted INTEGER DEFAULT 0,
         probe_status TEXT DEFAULT 'probeable',
         source TEXT DEFAULT 'test',
         domain_verified INTEGER DEFAULT 0,
+        supply_tier TEXT,
         last_checked TEXT
       )
     `)

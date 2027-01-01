@@ -4,12 +4,18 @@ import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { createRequire } from 'module'
 import { createHash } from 'crypto'
-import { ensureQueryLogDaily, rollupQueryLog, QUERY_LOG_RETENTION_DAYS } from './services/query-log-rollup.js'
+import { ensureQueryLogDaily, ensureQueryLogMcpIndexes, rollupQueryLog, QUERY_LOG_RETENTION_DAYS } from './services/query-log-rollup.js'
 import { ensureQuarantineSchema } from './services/visibility.js'
 import { ensureBazaarPresenceSchema } from './aggregators/bazaar-presence.js'
 import { ensureSchedulerEvents, pruneSchedulerEvents } from './services/scheduler-events.js'
 import { instrumentDatabase, runJob } from './util/diag.js'
 import { normalizeUrl } from './services/url-normalize.js'
+import { MAX_PRICE_USD } from './services/detect-protocol.js'
+import {
+  notifyVecWorkerUpsert,
+  notifyVecWorkerDelete,
+  notifyVecWorkerDeleteBatch,
+} from './services/vec-worker.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 export const DB_PATH = process.env.DB_PATH || join(__dirname, '..', 'data', '402index.db')
@@ -510,9 +516,9 @@ try {
   console.warn(`[db] Hostname index note: ${err.message}`)
 }
 
-// DEPRECATED: l402_compliant is no longer written by the health checker (since f3d9a1a relaxation).
-// Kept for backward-compat reads. Format data lives in l402_format column.
-// Payment hash issues tracked via health_status='degraded' + l402_degrade_reason.
+// l402_compliant is derived from l402_format (1 = binary v2_tlv/v1_binary, 0 = legacy/non-binary
+// v0_text/json/unknown, NULL = non-L402 or unprobed). Format-only metadata does not degrade
+// health_status (per BLIP-0026); payment-hash mismatches degrade health_status + l402_degrade_reason.
 // Migration: L402 spec compliance columns
 try {
   db.exec('ALTER TABLE services ADD COLUMN l402_compliant INTEGER')
@@ -553,6 +559,34 @@ try {
   }
 } catch (e) {
   console.warn('[db] l402_format backfill skipped:', e.message)
+}
+
+export const BACKFILL_L402_COMPLIANT_SQL = `
+  UPDATE services SET l402_compliant = CASE
+    WHEN l402_format IN ('v2_tlv', 'v1_binary') THEN 1
+    WHEN l402_format IN ('v0_text', 'json', 'unknown') THEN 0
+  END
+  WHERE protocol = 'L402'
+    AND l402_format IN ('v2_tlv', 'v1_binary', 'v0_text', 'json', 'unknown')
+    AND l402_compliant IS NULL
+`
+
+/**
+ * Idempotent, indexed startup backfill deriving l402_compliant from l402_format for L402 rows.
+ * Uses idx_services_protocol and performs zero writes once rows are populated.
+ */
+export function backfillL402Compliant(database = db) {
+  const result = database.prepare(BACKFILL_L402_COMPLIANT_SQL).run()
+  if (result.changes > 0) {
+    console.log(`[db] Backfilled l402_compliant for ${result.changes} L402 services`)
+  }
+  return result
+}
+
+try {
+  backfillL402Compliant(db)
+} catch (e) {
+  console.warn('[db] l402_compliant backfill skipped:', e.message)
 }
 
 // Migration: consecutive latency spike counter (buffer before degrading on slow 402s)
@@ -613,6 +647,7 @@ try {
       CREATE INDEX IF NOT EXISTS idx_services_category ON services(category);
       CREATE INDEX IF NOT EXISTS idx_services_source ON services(source);
       CREATE INDEX IF NOT EXISTS idx_services_health ON services(health_status);
+      CREATE INDEX IF NOT EXISTS idx_services_hostname ON services(hostname);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_services_url_protocol ON services(url, protocol);
       COMMIT;
     `)
@@ -648,12 +683,75 @@ try {
   console.warn(`[db] Soft-delete index note: ${err.message}`)
 }
 
-// Reclaim space after bulk deletions
+// Partial index for loadFeatured() unfeature UPDATE ("featured = 1 AND url NOT IN (...)").
+// Holds only the ~10 featured rows, so writes to normal rows pay nothing and loadFeatured()
+// runs in <1ms instead of scanning the full services table. Built once pre-listen under
+// healthcheckTimeout so it never takes an exclusive write lock during live traffic.
 try {
-  db.pragma('incremental_vacuum')
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_featured'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec('CREATE INDEX IF NOT EXISTS idx_services_featured ON services(featured) WHERE featured = 1')
+    console.log(`[db] Created index idx_services_featured in ${Date.now() - started}ms`)
+  }
 } catch (err) {
-  console.warn(`[db] Incremental vacuum note: ${err.message}`)
+  console.warn(`[db] Featured index note: ${err.message}`)
 }
+
+// Partial index for syncCuratedManifests() listCuratedTaggedServices ("source_id GLOB 'curated/*'").
+// Holds only the ~192 curated rows, avoiding a full-table scan post-listen during boot.listings.
+// Built once pre-listen under healthcheckTimeout after table-rebuild migrations.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_curated_source_id'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_curated_source_id ON services(source_id) WHERE source_id GLOB 'curated/*'")
+    console.log(`[db] Created index idx_services_curated_source_id in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Curated source_id index note: ${err.message}`)
+}
+
+// Partial indexes matching ACTIVE in src/services/visibility.js literally, so
+// GET /api/v1/services?protocol=... and keyset ?cursor= queries use indexed scans
+// over only active rows (skipping ~345k retired rows) with zero temp B-tree sorts.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_active_protocol_id'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_active_protocol_id ON services(protocol, id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
+    console.log(`[db] Created index idx_services_active_protocol_id in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Active protocol+id index note: ${err.message}`)
+}
+
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_active_id'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_active_id ON services(id) WHERE (status = 'active' OR status IS NULL) AND (provider_deleted = 0 OR provider_deleted IS NULL)")
+    console.log(`[db] Created index idx_services_active_id in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Active id index note: ${err.message}`)
+}
+
+// Partial composite index for POST /api/v1/register hourly per-host rate-limit counting
+// (source = 'self-registered' AND hostname = @host AND registered_at > datetime('now', '-1 hour')).
+// Strictly partial so aggregator rows pay zero write overhead.
+try {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_selfreg_host_registered_at'").get()
+  if (!exists) {
+    const started = Date.now()
+    db.exec("CREATE INDEX IF NOT EXISTS idx_services_selfreg_host_registered_at ON services(hostname, registered_at) WHERE source = 'self-registered'")
+    console.log(`[db] Created index idx_services_selfreg_host_registered_at in ${Date.now() - started}ms`)
+  }
+} catch (err) {
+  console.warn(`[db] Self-registered rate-limit index note: ${err.message}`)
+}
+
+// Deferred post-listen freelist draining runs via runDeferredBootTasks() in src/scheduler.js.
 
 // ─── FTS5 Full-Text Search Index (DISABLED — corrupt vtab recovery) ────────
 // Dropped during the 2026-04-15 outage and never rebuilt: no code path queries FTS5,
@@ -739,7 +837,14 @@ export function syncVecEmbedding(serviceId, blob, database = db) {
   try {
     const del = database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
     const ins = database.prepare('INSERT INTO vec_service_embeddings(service_id, embedding) VALUES (?, ?)')
-    database.transaction(() => { del.run(serviceId); ins.run(serviceId, blob) })()
+    let rowid = 0
+    database.transaction(() => {
+      del.run(serviceId)
+      rowid = Number(ins.run(serviceId, blob).lastInsertRowid)
+    })()
+    if (!database.inTransaction) {
+      notifyVecWorkerUpsert(database, serviceId, blob, rowid)
+    }
     return true
   } catch (err) {
     console.warn(`[db] syncVecEmbedding failed for ${serviceId}: ${err.message}`)
@@ -747,10 +852,13 @@ export function syncVecEmbedding(serviceId, blob, database = db) {
   }
 }
 
-export function deleteVecEmbedding(serviceId, database = db) {
+export function deleteVecEmbedding(serviceId, database = db, { notifyWorker = true } = {}) {
   if (!SQLITE_VEC_AVAILABLE) return false
   try {
     database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?').run(serviceId)
+    if (notifyWorker && !database.inTransaction) {
+      notifyVecWorkerDelete(database, serviceId)
+    }
     return true
   } catch (err) {
     console.warn(`[db] deleteVecEmbedding failed for ${serviceId}: ${err.message}`)
@@ -938,22 +1046,20 @@ for (const col of ['rotation_token TEXT', 'rotation_expires_at TEXT']) {
   }
 }
 
-/**
- * Sync domain_verified=1 onto active services whose hostname has a verified claim,
- * and restore healthy verified rows that Bazaar presence churn auto-retired.
- * Indexed via idx_services_hostname and idx_domain_claims_status.
- */
-export function syncVerifiedDomainFlags(database = db) {
-  const flagged = database.prepare(`
+export const SYNC_VERIFIED_DOMAIN_SQL = Object.freeze({
+  verifiedDomains: "SELECT domain FROM domain_claims WHERE status = 'verified' ORDER BY domain ASC",
+  domainRowidChunk: 'SELECT rowid FROM services WHERE hostname = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?',
+  flagByRowid: `
     UPDATE services
     SET domain_verified = 1, updated_at = datetime('now')
-    WHERE (domain_verified = 0 OR domain_verified IS NULL)
+    WHERE rowid = ?
+      AND (domain_verified = 0 OR domain_verified IS NULL)
       AND (status = 'active' OR status IS NULL)
       AND (provider_deleted = 0 OR provider_deleted IS NULL)
-      AND hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified')
-  `).run().changes
-
-  const restored = database.prepare(`
+  `,
+  // Unary + on health_status disqualifies low-selectivity idx_services_health while preserving
+  // primary-key rowid seek semantics.
+  restoreByRowid: `
     UPDATE services
     SET status = 'active',
         domain_verified = 1,
@@ -961,12 +1067,122 @@ export function syncVerifiedDomainFlags(database = db) {
         retired_at = NULL,
         upstream_missing_since = NULL,
         updated_at = datetime('now')
-    WHERE status = 'retired'
+    WHERE rowid = ?
+      AND status = 'retired'
       AND retired_batch LIKE 'auto-pass-%'
-      AND health_status = 'healthy'
+      AND +health_status = 'healthy'
       AND (provider_deleted = 0 OR provider_deleted IS NULL)
-      AND (domain_verified = 1 OR hostname IN (SELECT domain FROM domain_claims WHERE status = 'verified'))
-  `).run().changes
+  `,
+})
+
+function prepareVerifiedDomainSync(database) {
+  const verifiedDomainsStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.verifiedDomains)
+  const domainRowidChunkStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.domainRowidChunk)
+  const flagByRowidStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.flagByRowid)
+  const restoreByRowidStmt = database.prepare(SYNC_VERIFIED_DOMAIN_SQL.restoreByRowid)
+  const applyChunk = database.transaction((rowids) => {
+    let flagged = 0
+    let restored = 0
+    for (const rowid of rowids) {
+      flagged += flagByRowidStmt.run(rowid).changes
+      restored += restoreByRowidStmt.run(rowid).changes
+    }
+    return { flagged, restored }
+  })
+  return { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk }
+}
+
+/**
+ * Sync domain_verified=1 onto active services whose hostname has a verified claim,
+ * and restore healthy verified rows that Bazaar presence churn auto-retired.
+ * Iterates verified domains in bounded rowid chunks using COVERING INDEX idx_services_hostname
+ * and INTEGER PRIMARY KEY (rowid=?) updates.
+ */
+export function syncVerifiedDomainFlags(database = db, { chunkRows = 500 } = {}) {
+  if (!database?.open) return { flagged: 0, restored: 0 }
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 500
+  const { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk } = prepareVerifiedDomainSync(database)
+  const domains = verifiedDomainsStmt.pluck().all()
+  let flagged = 0
+  let restored = 0
+
+  for (const domain of domains) {
+    let lastRowid = 0
+    while (true) {
+      const rowids = domainRowidChunkStmt.pluck().all(domain, lastRowid, chunkSize)
+      if (rowids.length > 0) {
+        const res = applyChunk(rowids)
+        flagged += res.flagged
+        restored += res.restored
+        lastRowid = rowids[rowids.length - 1]
+      }
+      if (rowids.length < chunkSize) break
+    }
+  }
+
+  if (flagged > 0 || restored > 0) {
+    console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
+  }
+  return { flagged, restored }
+}
+
+/**
+ * Async yielding variant of syncVerifiedDomainFlags for deferred boot maintenance.
+ * Yields via `pause()` after every rowid chunk and between verified domains whenever more work
+ * remains, and exits cleanly without throwing if `shouldAbort()` trips or `database` closes.
+ */
+export async function syncVerifiedDomainFlagsAsync(
+  database = db,
+  {
+    chunkRows = 500,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { flagged: 0, restored: 0 }
+
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 500
+  let flagged = 0
+  let restored = 0
+
+  try {
+    const { verifiedDomainsStmt, domainRowidChunkStmt, applyChunk } = prepareVerifiedDomainSync(database)
+    const domains = verifiedDomainsStmt.pluck().all()
+
+    for (let di = 0; di < domains.length; di++) {
+      if (stopped()) break
+      const domain = domains[di]
+      let lastRowid = 0
+
+      while (true) {
+        if (stopped()) break
+        const rowids = domainRowidChunkStmt.pluck().all(domain, lastRowid, chunkSize)
+        if (rowids.length > 0) {
+          const res = applyChunk(rowids)
+          flagged += res.flagged
+          restored += res.restored
+          lastRowid = rowids[rowids.length - 1]
+        }
+
+        const hasMoreChunksInDomain = rowids.length >= chunkSize
+        const hasMoreDomains = di + 1 < domains.length
+        if (hasMoreChunksInDomain) {
+          await pause()
+          if (stopped()) break
+          continue
+        }
+        if (hasMoreDomains) {
+          await pause()
+          if (stopped()) break
+        }
+        break
+      }
+    }
+  } catch (err) {
+    if (!database?.open) return { flagged, restored }
+    throw err
+  }
 
   if (flagged > 0 || restored > 0) {
     console.log(`[db] Synced verified domain flags: flagged=${flagged}, restored_retired=${restored}`)
@@ -1073,6 +1289,102 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_reg_attempts_date ON registration_attempts(attempted_at);
 `)
 
+/**
+ * Idempotently scrub historical PII columns (`registration_attempts.ip_address`,
+ * `registration_attempts.contact_email`, `protocol_changes.contact_email`) in
+ * bounded rowid chunks. Skips gracefully on minimal test fixtures missing those
+ * tables or columns.
+ */
+export function scrubHistoricalPii(database = db, { chunkRows = 5000 } = {}) {
+  const result = { registrationAttemptsScrubbed: 0, protocolChangesScrubbed: 0 }
+  if (!database?.open) return result
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1 ? Math.floor(chunkRows) : 5000
+
+  try {
+    const hasRegTable = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registration_attempts'"
+    ).get())
+    if (hasRegTable) {
+      const regCols = new Set(database.prepare('PRAGMA table_info(registration_attempts)').all().map(c => c.name))
+      const setParts = []
+      const whereParts = []
+      if (regCols.has('ip_address')) {
+        setParts.push('ip_address = NULL')
+        whereParts.push('ip_address IS NOT NULL')
+      }
+      if (regCols.has('contact_email')) {
+        setParts.push('contact_email = NULL')
+        whereParts.push('contact_email IS NOT NULL')
+      }
+      if (setParts.length > 0) {
+        const whereSql = whereParts.join(' OR ')
+        const hasPending = Boolean(database.prepare(
+          `SELECT 1 FROM registration_attempts WHERE ${whereSql} LIMIT 1`
+        ).get())
+        if (hasPending) {
+          const stmt = database.prepare(`
+            UPDATE registration_attempts
+            SET ${setParts.join(', ')}
+            WHERE rowid IN (
+              SELECT rowid FROM registration_attempts
+              WHERE ${whereSql}
+              LIMIT ?
+            )
+          `)
+          while (database.open) {
+            const changes = stmt.run(chunkSize).changes
+            result.registrationAttemptsScrubbed += changes
+            if (changes < chunkSize) break
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (database?.open) console.warn(`[db] registration_attempts PII scrub note: ${err.message}`)
+  }
+
+  try {
+    const hasPcTable = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'protocol_changes'"
+    ).get())
+    if (hasPcTable) {
+      const pcCols = new Set(database.prepare('PRAGMA table_info(protocol_changes)').all().map(c => c.name))
+      if (pcCols.has('contact_email')) {
+        const hasPending = Boolean(database.prepare(
+          'SELECT 1 FROM protocol_changes WHERE contact_email IS NOT NULL LIMIT 1'
+        ).get())
+        if (hasPending) {
+          const stmt = database.prepare(`
+            UPDATE protocol_changes
+            SET contact_email = NULL
+            WHERE rowid IN (
+              SELECT rowid FROM protocol_changes
+              WHERE contact_email IS NOT NULL
+              LIMIT ?
+            )
+          `)
+          while (database.open) {
+            const changes = stmt.run(chunkSize).changes
+            result.protocolChangesScrubbed += changes
+            if (changes < chunkSize) break
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (database?.open) console.warn(`[db] protocol_changes PII scrub note: ${err.message}`)
+  }
+
+  if (result.registrationAttemptsScrubbed > 0 || result.protocolChangesScrubbed > 0) {
+    console.log(
+      `[db] Scrubbed historical PII: registration_attempts=${result.registrationAttemptsScrubbed}, protocol_changes=${result.protocolChangesScrubbed}`
+    )
+  }
+  return result
+}
+
+scrubHistoricalPii(db)
+
 // ─── Query Log ──────────────────────────────────────────────────────────────
 
 db.exec(`
@@ -1087,11 +1399,183 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_query_log_timestamp ON query_log(timestamp);
 `)
+export function ensureRouterOutcomesSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS router_outcomes (
+      id INTEGER PRIMARY KEY,
+      resolution_seq INTEGER,
+      service_id TEXT,
+      upstream TEXT,
+      rail TEXT,
+      network TEXT,
+      route TEXT,
+      delivered INTEGER NOT NULL CHECK(delivered IN (0, 1)),
+      latency_ms INTEGER,
+      settled_sats INTEGER,
+      charged_usd REAL,
+      loss_sats INTEGER NOT NULL DEFAULT 0,
+      failure_reason TEXT,
+      resolved_at TEXT,
+      app_referer TEXT,
+      app_title TEXT,
+      synced_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_service_id ON router_outcomes(service_id);
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolved_at ON router_outcomes(resolved_at);
+    CREATE INDEX IF NOT EXISTS idx_router_outcomes_resolution_seq ON router_outcomes(resolution_seq);
+  `)
+  const cols = new Set(database.prepare('PRAGMA table_info(router_outcomes)').all().map(c => c.name))
+  if (!cols.has('app_referer')) {
+    database.exec('ALTER TABLE router_outcomes ADD COLUMN app_referer TEXT')
+  }
+  if (!cols.has('app_title')) {
+    database.exec('ALTER TABLE router_outcomes ADD COLUMN app_title TEXT')
+  }
+}
+
+export function ensureGraphTablesSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS endpoint_capabilities (
+      service_id TEXT NOT NULL,
+      capability_slug TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 1.0,
+      source TEXT NOT NULL DEFAULT 'category',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (service_id, capability_slug)
+    );
+    CREATE INDEX IF NOT EXISTS idx_endpoint_capabilities_slug ON endpoint_capabilities(capability_slug);
+
+    CREATE TABLE IF NOT EXISTS fallback_edges (
+      from_service_id TEXT NOT NULL,
+      to_service_id TEXT NOT NULL,
+      capability_slug TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 100,
+      source TEXT NOT NULL DEFAULT 'derived',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (from_service_id, to_service_id, capability_slug)
+    );
+    CREATE INDEX IF NOT EXISTS idx_fallback_edges_from_cap ON fallback_edges(from_service_id, capability_slug);
+
+    CREATE TABLE IF NOT EXISTS graph_endpoint_scores (
+      service_id TEXT PRIMARY KEY,
+      authority_score REAL NOT NULL DEFAULT 0,
+      host_fanout_score REAL NOT NULL DEFAULT 0,
+      is_template_cluster INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    DROP INDEX IF EXISTS idx_graph_scores_cluster_auth;
+  `)
+}
+
+export function ensureAggregatorHealthSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS aggregator_health (
+      source TEXT PRIMARY KEY,
+      last_run_at TEXT,
+      last_success_at TEXT,
+      last_error TEXT,
+      last_http_status INTEGER,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      backoff_until TEXT,
+      last_api_count INTEGER,
+      last_db_count INTEGER,
+      last_drift_pct REAL,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+  `)
+}
+
+export function ensureEndpointVerificationsSchema(database = db) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS endpoint_verifications (
+      service_id TEXT PRIMARY KEY,
+      checked_at TEXT NOT NULL,
+      claims_json TEXT NOT NULL,
+      checks_json TEXT NOT NULL,
+      pass_score REAL NOT NULL,
+      evidence_hash TEXT NOT NULL,
+      error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_endpoint_verifications_checked_at
+      ON endpoint_verifications(checked_at);
+  `)
+}
+
+export function ensureJanitorSchema(database = db) {
+  const hasTable = Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+  ).get())
+  const cols = database.prepare('PRAGMA table_info(services)').all()
+  const needsCol = cols.length > 0 && !cols.some(c => c.name === 'janitor_flagged_template')
+  if (hasTable && !needsCol) return
+
+  database.transaction(() => {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS janitor_proposals (
+        id TEXT PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        service_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        reason TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        reviewed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_janitor_proposals_status_created
+        ON janitor_proposals(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_janitor_proposals_service_id
+        ON janitor_proposals(service_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_janitor_proposals_pending_dedup
+        ON janitor_proposals(service_id, action) WHERE status = 'pending';
+    `)
+    if (needsCol) {
+      database.exec('ALTER TABLE services ADD COLUMN janitor_flagged_template INTEGER DEFAULT 0')
+    }
+  })()
+}
+
+export function ensureCuratedColumnsSchema(database = db) {
+  const cols = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+  if (cols.size === 0) return
+  if (!cols.has('supply_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+    console.log('[db] Added column: supply_tier')
+  }
+  if (!cols.has('resale_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN resale_tier TEXT')
+    console.log('[db] Added column: resale_tier')
+  }
+  if (!cols.has('mpp_intent')) {
+    database.exec('ALTER TABLE services ADD COLUMN mpp_intent TEXT')
+    console.log('[db] Added column: mpp_intent')
+  }
+  if (!cols.has('privacy_tier')) {
+    database.exec('ALTER TABLE services ADD COLUMN privacy_tier TEXT')
+    console.log('[db] Added column: privacy_tier')
+  }
+  database.exec('CREATE INDEX IF NOT EXISTS idx_services_privacy_tier ON services (privacy_tier) WHERE privacy_tier IS NOT NULL')
+  if (cols.has('source_id')) {
+    database.exec("CREATE INDEX IF NOT EXISTS idx_services_curated_source_id ON services(source_id) WHERE source_id GLOB 'curated/*'")
+  }
+}
+
+export function ensureJanitorCursorIndex(database = db) {
+  database.exec('CREATE INDEX IF NOT EXISTS idx_services_janitor_tree ON services(hostname, url, id)')
+}
+
 ensureQueryLogDaily(db)
+ensureQueryLogMcpIndexes(db)
 ensureQuarantineSchema(db)
 ensureBazaarPresenceSchema(db)
-syncVerifiedDomainFlags(db)
+ensureCuratedColumnsSchema(db)
 ensureSchedulerEvents(db)
+ensureRouterOutcomesSchema(db)
+ensureGraphTablesSchema(db)
+ensureAggregatorHealthSchema(db)
+ensureEndpointVerificationsSchema(db)
+ensureJanitorSchema(db)
 
 // Migration: add degraded_reason column for hybrid search degradation tracking
 try {
@@ -1101,13 +1585,88 @@ try {
   // Column already exists
 }
 
-const logQueryStmt = db.prepare(
-  'INSERT INTO query_log (query_text, filters, result_count, response_time_ms, user_agent, degraded_reason) VALUES (@queryText, @filters, @resultCount, @responseTimeMs, @userAgent, @degradedReason)'
-)
+const LOG_QUERY_INSERT_SQL =
+  'INSERT INTO query_log (timestamp, query_text, filters, result_count, response_time_ms, user_agent, degraded_reason) VALUES (@timestamp, @queryText, @filters, @resultCount, @responseTimeMs, @userAgent, @degradedReason)'
+const logQueryStmt = db.prepare(LOG_QUERY_INSERT_SQL)
+
+export const MAX_QUERY_LOG_BUFFER = 5000
+const QUERY_LOG_FLUSH_INTERVAL_MS = 5000
+const QUERY_LOG_WATERMARK = 100
+
+let queryLogBuffer = []
+let queryLogFlushTimer = null
+let queryLogImmediate = null
+
+function formatSqliteUtcNow() {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ')
+}
+
+export function stopQueryLogFlusher() {
+  if (queryLogFlushTimer) {
+    clearInterval(queryLogFlushTimer)
+    queryLogFlushTimer = null
+  }
+  if (queryLogImmediate) {
+    clearImmediate(queryLogImmediate)
+    queryLogImmediate = null
+  }
+}
+
+export function flushQueryLog(database = db) {
+  if (queryLogImmediate) {
+    clearImmediate(queryLogImmediate)
+    queryLogImmediate = null
+  }
+  if (queryLogBuffer.length === 0) return 0
+  if (!database?.open) return 0
+
+  const batch = queryLogBuffer
+  queryLogBuffer = []
+
+  try {
+    const stmt = database === db ? logQueryStmt : database.prepare(LOG_QUERY_INSERT_SQL)
+    const insertAll = database.transaction((rows) => {
+      for (const row of rows) {
+        stmt.run(row)
+      }
+    })
+    insertAll(batch)
+    return batch.length
+  } catch (err) {
+    console.warn(`[db] flushQueryLog failed (dropped ${batch.length} entries): ${err.message}`)
+    return 0
+  }
+}
 
 export function logQuery({ queryText = null, filters = null, resultCount = null, responseTimeMs = null, userAgent = null, degradedReason = null } = {}) {
   try {
-    logQueryStmt.run({ queryText, filters, resultCount, responseTimeMs, userAgent, degradedReason })
+    if (queryLogBuffer.length >= MAX_QUERY_LOG_BUFFER) {
+      queryLogBuffer.shift()
+    }
+    queryLogBuffer.push({
+      timestamp: formatSqliteUtcNow(),
+      queryText,
+      filters,
+      resultCount,
+      responseTimeMs,
+      userAgent,
+      degradedReason,
+    })
+
+    if (!queryLogFlushTimer) {
+      queryLogFlushTimer = setInterval(() => {
+        flushQueryLog()
+      }, QUERY_LOG_FLUSH_INTERVAL_MS)
+      queryLogFlushTimer.unref?.()
+    }
+
+    if (queryLogBuffer.length >= QUERY_LOG_WATERMARK && !queryLogImmediate) {
+      queryLogImmediate = setImmediate(() => {
+        queryLogImmediate = null
+        flushQueryLog()
+      })
+      queryLogImmediate.unref?.()
+    }
   } catch (err) {
     console.warn(`[db] logQuery failed: ${err.message}`)
   }
@@ -1118,12 +1677,13 @@ export function logQuery({ queryText = null, filters = null, resultCount = null,
  * Bounded to 10 chunks of 20k rows per call so one hourly run stays short; a backlog drains
  * over successive runs or through scripts/ops/rollup-query-log.mjs.
  */
-export function pruneQueryLog() {
+export function pruneQueryLog(database = db, { maxVacuumSteps = 10 } = {}) {
+  if (!database?.open) return
   try {
-    const { rolled } = rollupQueryLog(db, { maxChunks: 10 })
+    const { rolled } = rollupQueryLog(database, { maxChunks: 10 })
     if (rolled > 0) {
       console.log(`[db] Rolled up ${rolled} query log entries older than ${QUERY_LOG_RETENTION_DAYS} days into query_log_daily`)
-      drainFreelist(db)
+      drainFreelist(database, 1000, { maxSteps: maxVacuumSteps })
     }
   } catch (err) {
     console.warn(`[db] Query log rollup failed: ${err.message}`)
@@ -1135,26 +1695,478 @@ export function pruneQueryLog() {
  * incremental_vacuum after a large delete is a single big transaction, and in journal_mode=delete
  * its rollback journal needs disk the volume may not have.
  */
-export function drainFreelist(database = db, pages = 1000) {
-  while (database.pragma('freelist_count', { simple: true }) > 0) database.pragma(`incremental_vacuum(${pages})`)
+export function drainFreelist(database = db, pages = 1000, { maxSteps = Infinity } = {}) {
+  if (!database?.open) return 0
+  const stepPages = Number.isFinite(pages) && pages >= 1 ? Math.floor(pages) : 1000
+  const limit = maxSteps === Infinity ? Infinity : (Number.isFinite(maxSteps) && maxSteps >= 0 ? Math.floor(maxSteps) : 10)
+  let steps = 0
+  while (steps < limit && database.open) {
+    const before = database.pragma('freelist_count', { simple: true })
+    if (before <= 0) break
+    database.pragma(`incremental_vacuum(${stepPages})`)
+    steps++
+    const after = database.pragma('freelist_count', { simple: true })
+    if (after >= before) break
+  }
+  return steps
+}
+
+/**
+ * Post-listen async freelist drainer: yields between bounded incremental_vacuum(pages) steps
+ * and stops cleanly if shouldAbort() triggers or the database closes mid-yield.
+ */
+export async function drainFreelistAsync(
+  database = db,
+  { pages = 1000, maxSteps = 20, pause = () => new Promise(r => setImmediate(r)), shouldAbort = null } = {},
+) {
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return 0
+  const stepPages = Number.isFinite(pages) && pages >= 1 ? Math.floor(pages) : 1000
+  const limit = Number.isFinite(maxSteps) && maxSteps >= 0 ? Math.floor(maxSteps) : 20
+  let steps = 0
+  try {
+    while (steps < limit && !stopped()) {
+      const before = database.pragma('freelist_count', { simple: true })
+      if (before <= 0) break
+      database.pragma(`incremental_vacuum(${stepPages})`)
+      steps++
+      const after = database.pragma('freelist_count', { simple: true })
+      if (after >= before) break
+      if (steps < limit && after > 0) {
+        await pause()
+      }
+    }
+  } catch (err) {
+    if (!database?.open) return steps
+    console.warn(`[db] drainFreelistAsync note: ${err.message}`)
+  }
+  return steps
+}
+
+/**
+ * O(1) disk & page-count diagnostics (no full-table COUNT(*) scans).
+ * Safely skips statSync for :memory: or non-existent paths.
+ */
+export function logDiskDiagnostics(database = db) {
+  if (!database?.open) return null
+  try {
+    const dbPath = typeof database.name === 'string' ? database.name : ''
+    const isFile = Boolean(dbPath && dbPath !== ':memory:' && existsSync(dbPath))
+    const fileSize = (p) => (existsSync(p) ? statSync(p).size : 0)
+    const dbSize = isFile ? fileSize(dbPath) : 0
+    const walSize = isFile ? fileSize(dbPath + '-wal') : 0
+    const shmSize = isFile ? fileSize(dbPath + '-shm') : 0
+    const journalSize = isFile ? fileSize(dbPath + '-journal') : 0
+    const pageCount = database.pragma('page_count', { simple: true })
+    const pageSize = database.pragma('page_size', { simple: true })
+    const freelistCount = database.pragma('freelist_count', { simple: true })
+    if (isFile) {
+      console.log(`[db] Disk usage: db=${(dbSize / 1024 / 1024).toFixed(1)}MB, wal=${(walSize / 1024 / 1024).toFixed(1)}MB, shm=${(shmSize / 1024 / 1024).toFixed(1)}MB, journal=${(journalSize / 1024 / 1024).toFixed(1)}MB`)
+    }
+    console.log(`[db] Pages: ${pageCount} x ${pageSize}B = ${(pageCount * pageSize / 1024 / 1024).toFixed(1)}MB (freelist=${freelistCount})`)
+    return { dbSize, walSize, shmSize, journalSize, pageCount, pageSize, freelistCount }
+  } catch (err) {
+    if (!database?.open) return null
+    console.warn(`[db] Disk diagnostics failed: ${err.message}`)
+    return null
+  }
+}
+
+const SERVICES_ANALYZE_LAST_AT_KEY = 'services_analyze_last_at'
+const SERVICES_ANALYZE_INTERVAL_MS = 24 * 60 * 60 * 1000
+export const MPP_PRICE_CLEANUP_VERSION = '2'
+const MPP_PRICE_CLEANUP_KEY = 'mpp_price_cleanup_version'
+const MPP_PRICE_CLEANUP_REQUIRED_COLS = [
+  'id',
+  'protocol',
+  'source',
+  'price_usd',
+  'payment_asset',
+  'payment_network',
+  'supply_tier',
+  'updated_at',
+]
+const MPP_PRICE_CLEANUP_V1_MAX_RAW = MAX_PRICE_USD * 1e6
+const MPP_PRICE_CLEANUP_V1_CANDIDATES_SQL = `
+  SELECT id FROM services
+  WHERE protocol = 'MPP'
+    AND (
+      instr(',' || COALESCE(source, '') || ',', ',self-registered,') > 0
+      OR instr(',' || COALESCE(source, '') || ',', ',mppscan,') > 0
+    )
+    AND COALESCE(supply_tier, '') != 'tier1_curated'
+    AND (
+      payment_asset IN ('USDC', 'USDT', 'USDC.e', 'OUSD', 'pathUSD')
+      OR (payment_asset IS NULL AND payment_network = 'Tempo')
+    )
+    AND typeof(price_usd) IN ('integer', 'real')
+    AND price_usd >= 100
+    AND price_usd <= ${MPP_PRICE_CLEANUP_V1_MAX_RAW}
+    AND price_usd = CAST(price_usd AS INTEGER)
+    AND lower(COALESCE(payment_network, '')) NOT IN ('nano', 'kaspa', 'lightning')
+    AND lower(COALESCE(payment_network, '')) NOT LIKE 'nano:%'
+    AND lower(COALESCE(payment_network, '')) NOT LIKE 'kaspa:%'
+`
+const V2_NANO_USD_ASSETS = new Set(['usdc', 'usdt', 'usdc.e', 'ousd', 'pathusd', 'usd'])
+
+export function mppPriceCleanupNeeded(database = db) {
+  if (!database?.open) return false
+  try {
+    const hasSyncState = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'"
+    ).get())
+    if (!hasSyncState) return false
+
+    const hasServices = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'services'"
+    ).get())
+    if (!hasServices) return false
+
+    const colSet = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+    for (const col of MPP_PRICE_CLEANUP_REQUIRED_COLS) {
+      if (!colSet.has(col)) return false
+    }
+
+    const marker = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(MPP_PRICE_CLEANUP_KEY)
+    return (Number(marker?.value) || 0) < Number(MPP_PRICE_CLEANUP_VERSION)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * One-time versioned post-listen cleanup:
+ * - Phase v1 (prevVersion < 1 only): normalizes unscaled micro-USDC MPP rows
+ *   (self-registered / mppscan) via idx_services_protocol in bounded PK chunks,
+ *   then checkpoints marker '1' before Phase v2 so v1 never re-runs.
+ * - Phase v2 (prevVersion < 2): repairs Nano rail and astronomical/negative
+ *   price_usd rows across MPP and self-registered rows via rowid-paginated
+ *   idx_services_protocol and idx_services_source scans in bounded <= 500 chunks.
+ * Advances updated_at so incremental graph.sync picks up repaired rows.
+ * Never throws; honors shouldAbort() and database.open without advancing marker on abort.
+ */
+export async function runMppPriceCleanup(
+  database = db,
+  {
+    chunkRows = 500,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { updated: 0, skipped: true, aborted: true }
+  if (!mppPriceCleanupNeeded(database)) return { updated: 0, skipped: true, aborted: false }
+
+  const chunkSize = Number.isFinite(chunkRows) && chunkRows >= 1
+    ? Math.min(500, Math.floor(chunkRows))
+    : 500
+
+  let updated = 0
+  try {
+    const marker = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(MPP_PRICE_CLEANUP_KEY)
+    const prevVersion = Number(marker?.value) || 0
+
+    const writeMarkerStmt = database.prepare(`
+      INSERT INTO sync_state (key, value, updated_at)
+      VALUES (?, ?, datetime('now'))
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `)
+
+    // Phase v1: ONLY when prevVersion < 1 (skipped on '1' -> '2' upgrades to prevent double-division)
+    if (prevVersion < 1) {
+      const ids = database.prepare(MPP_PRICE_CLEANUP_V1_CANDIDATES_SQL).pluck().all()
+      if (ids.length > 0) {
+        const updateV1Stmt = database.prepare(`
+          UPDATE services
+          SET price_usd = price_usd / 1000000.0,
+              updated_at = datetime('now')
+          WHERE id = ?
+            AND typeof(price_usd) IN ('integer', 'real')
+            AND price_usd >= 100
+            AND price_usd <= ${MPP_PRICE_CLEANUP_V1_MAX_RAW}
+            AND price_usd = CAST(price_usd AS INTEGER)
+        `)
+        const applyV1Chunk = database.transaction((chunk) => {
+          let count = 0
+          for (const id of chunk) {
+            count += updateV1Stmt.run(id).changes
+          }
+          return count
+        })
+
+        for (let i = 0; i < ids.length; i += chunkSize) {
+          if (stopped()) return { updated, skipped: false, aborted: true }
+          updated += applyV1Chunk(ids.slice(i, i + chunkSize))
+          if (i + chunkSize < ids.length) {
+            await pause()
+          }
+        }
+      }
+
+      if (stopped()) return { updated, skipped: false, aborted: true }
+
+      writeMarkerStmt.run(MPP_PRICE_CLEANUP_KEY, '1')
+      await pause()
+      if (stopped()) return { updated, skipped: false, aborted: true }
+    }
+
+    // Phase v2: rowid-paginated scans via idx_services_protocol and idx_services_source
+    if (prevVersion < 2) {
+      const scanV2MppStmt = database.prepare(`
+        SELECT rowid, id, price_usd, payment_asset, payment_network, supply_tier
+        FROM services
+        WHERE protocol = 'MPP' AND rowid > ?
+        ORDER BY rowid
+        LIMIT ?
+      `)
+      const scanV2SelfRegStmt = database.prepare(`
+        SELECT rowid, id, protocol, price_usd, payment_asset, payment_network, supply_tier
+        FROM services
+        WHERE source = 'self-registered' AND rowid > ?
+        ORDER BY rowid
+        LIMIT ?
+      `)
+      const updateV2NanoStmt = database.prepare(`
+        UPDATE services
+        SET price_usd = NULL,
+            payment_asset = CASE
+              WHEN lower(COALESCE(payment_asset, '')) IN ('usdc', 'usdt', 'usdc.e', 'ousd', 'pathusd', 'usd') THEN 'XNO'
+              ELSE payment_asset
+            END,
+            updated_at = datetime('now')
+        WHERE id = ?
+      `)
+      const updateV2BoundsStmt = database.prepare(`
+        UPDATE services
+        SET price_usd = NULL,
+            updated_at = datetime('now')
+        WHERE id = ?
+          AND typeof(price_usd) IN ('integer', 'real')
+          AND (price_usd > ? OR price_usd < 0)
+      `)
+
+      const applyV2Chunk = database.transaction((rows, skipMpp) => {
+        let count = 0
+        for (const row of rows) {
+          if (skipMpp && row.protocol === 'MPP') continue
+          if (row.supply_tier === 'tier1_curated') continue
+
+          const netLower = typeof row.payment_network === 'string'
+            ? row.payment_network.trim().toLowerCase()
+            : ''
+          const assetLower = typeof row.payment_asset === 'string'
+            ? row.payment_asset.trim().toLowerCase()
+            : ''
+
+          // Mutually exclusive branch 1: Nano rail
+          if (netLower === 'nano' || netLower.startsWith('nano:')) {
+            if (row.price_usd !== null || V2_NANO_USD_ASSETS.has(assetLower)) {
+              count += updateV2NanoStmt.run(row.id).changes
+            }
+            continue
+          }
+
+          // Mutually exclusive branch 2: Astronomical or negative numeric price_usd
+          if (
+            typeof row.price_usd === 'number' &&
+            (!Number.isFinite(row.price_usd) || row.price_usd > MAX_PRICE_USD || row.price_usd < 0)
+          ) {
+            count += updateV2BoundsStmt.run(row.id, MAX_PRICE_USD).changes
+          }
+        }
+        return count
+      })
+
+      for (const [scanStmt, skipMpp] of [[scanV2MppStmt, false], [scanV2SelfRegStmt, true]]) {
+        let lastRowid = 0
+        while (true) {
+          if (stopped()) return { updated, skipped: false, aborted: true }
+          const rows = scanStmt.all(lastRowid, chunkSize)
+          if (rows.length === 0) break
+          updated += applyV2Chunk(rows, skipMpp)
+          lastRowid = rows[rows.length - 1].rowid
+          if (rows.length < chunkSize) break
+          await pause()
+        }
+      }
+
+      if (stopped()) return { updated, skipped: false, aborted: true }
+
+      writeMarkerStmt.run(MPP_PRICE_CLEANUP_KEY, MPP_PRICE_CLEANUP_VERSION)
+    }
+
+    if (updated > 0) {
+      console.log(`[db] MPP micro-USDC price cleanup v${MPP_PRICE_CLEANUP_VERSION} normalized ${updated} row(s)`)
+    }
+    return { updated, skipped: false, aborted: false }
+  } catch (err) {
+    if (!database?.open) return { updated, skipped: false, aborted: true }
+    console.warn(`[db] runMppPriceCleanup failed: ${err.message}`)
+    return { updated, skipped: false, aborted: false }
+  }
+}
+
+/**
+ * Populate sqlite_stat1 and sqlite_stat4 for `services` indexes one index at a time
+ * with PRAGMA analysis_limit = 0, cooperative event-loop yields, and abort/close safety.
+ * Skips empty or tiny (< minRows) tables via a bounded O(1) probe so degenerate stats are
+ * never written. Never throws (protects against SQLITE_FULL or mid-yield shutdown).
+ */
+export async function analyzeServicesIndexesAsync(
+  database = db,
+  {
+    force = false,
+    minRows = 100,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const analyzed = []
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return { analyzed, skipped: true }
+
+  try {
+    const rowFloor = Number.isFinite(minRows) && minRows >= 0 ? Math.floor(minRows) : 100
+    if (rowFloor > 0) {
+      const { c } = database
+        .prepare('SELECT COUNT(*) AS c FROM (SELECT 1 FROM services LIMIT ?)')
+        .get(rowFloor)
+      if (c < rowFloor) return { analyzed, skipped: true }
+    }
+
+    const allIndexes = database
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'services' ORDER BY name")
+      .pluck()
+      .all()
+    if (allIndexes.length === 0) return { analyzed, skipped: true }
+
+    const hasStat4Table = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat4'"
+    ).get())
+    const hasStat1Table = Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+    ).get())
+    const hasServicesStat4 = hasStat4Table && Boolean(database.prepare(
+      "SELECT 1 FROM sqlite_stat4 WHERE tbl = 'services' LIMIT 1"
+    ).get())
+
+    let targetIndexes
+    let isFullPass
+    if (force === true || !hasServicesStat4) {
+      targetIndexes = allIndexes
+      isFullPass = true
+    } else {
+      const existingStat1 = hasStat1Table
+        ? new Set(database.prepare("SELECT idx FROM sqlite_stat1 WHERE tbl = 'services'").pluck().all())
+        : new Set()
+      targetIndexes = allIndexes.filter(idx => !existingStat1.has(idx))
+      isFullPass = targetIndexes.length === allIndexes.length
+    }
+
+    if (targetIndexes.length === 0) return { analyzed, skipped: true }
+
+    let aborted = false
+    for (let i = 0; i < targetIndexes.length; i++) {
+      if (stopped()) {
+        aborted = true
+        break
+      }
+      const idx = targetIndexes[i]
+      database.pragma('analysis_limit = 0')
+      database.exec(`ANALYZE "${idx.replace(/"/g, '""')}"`)
+      analyzed.push(idx)
+      if (i < targetIndexes.length - 1) {
+        await pause()
+      }
+    }
+
+    const completedFullPass = !aborted && !stopped() && analyzed.length > 0 && analyzed.length === targetIndexes.length && isFullPass
+    if (completedFullPass) {
+      const hasSyncState = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'"
+      ).get())
+      if (hasSyncState) {
+        database.prepare(`
+          INSERT INTO sync_state (key, value) VALUES (?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+        `).run(SERVICES_ANALYZE_LAST_AT_KEY, new Date().toISOString())
+      }
+    }
+
+    if (analyzed.length > 0) {
+      console.log(`[db] Analyzed ${analyzed.length} services index(es) (fullPass=${completedFullPass})`)
+    }
+    return { analyzed, skipped: false }
+  } catch (err) {
+    if (!database?.open) return { analyzed, skipped: analyzed.length === 0 }
+    console.warn(`[db] analyzeServicesIndexesAsync failed: ${err.message}`)
+    return { analyzed, skipped: analyzed.length === 0 }
+  }
+}
+
+/**
+ * Heavy boot maintenance deferred until after HTTP app.listen() so cold boots never 502.
+ * Yields via setImmediate and exits cooperatively on shouldAbort() or database close.
+ */
+export async function runDeferredBootTasks(
+  database = db,
+  {
+    vacuumPages = 1000,
+    maxVacuumSteps = 20,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const result = {
+    diagnostics: null,
+    verifiedSync: { flagged: 0, restored: 0 },
+    vacuumSteps: 0,
+  }
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return result
+  try {
+    result.diagnostics = logDiskDiagnostics(database)
+
+    await pause()
+    if (stopped()) return result
+
+    result.verifiedSync = await syncVerifiedDomainFlagsAsync(database, { pause, shouldAbort })
+
+    await pause()
+    if (stopped()) return result
+
+    result.vacuumSteps = await drainFreelistAsync(database, {
+      pages: vacuumPages,
+      maxSteps: maxVacuumSteps,
+      pause,
+      shouldAbort,
+    })
+
+    await pause()
+    if (stopped()) return result
+
+    await analyzeServicesIndexesAsync(database, {
+      force: false,
+      pause,
+      shouldAbort,
+    })
+
+    await pause()
+    if (stopped()) return result
+
+    await runMppPriceCleanup(database, {
+      pause,
+      shouldAbort,
+    })
+  } catch (err) {
+    if (database?.open) {
+      console.warn(`[db] Deferred boot tasks failed: ${err.message}`)
+    }
+  }
+  return result
 }
 
 // ─── Pruning ────────────────────────────────────────────────────────────────
-
-// Prune health_checks older than 3 days (aligned with HEALTH_CHECK_RETENTION_DAYS in checker.js)
-function pruneHealthChecks() {
-  try {
-    const result = db.prepare(
-      "DELETE FROM health_checks WHERE checked_at < datetime('now', '-3 days')"
-    ).run()
-    if (result.changes > 0) {
-      console.log(`[db] Pruned ${result.changes} health checks older than 3 days`)
-      db.pragma('incremental_vacuum')
-    }
-  } catch (err) {
-    console.warn(`[db] Prune failed: ${err.message}`)
-  }
-}
 
 /**
  * Hard-delete services soft-deleted more than `retentionDays` ago.
@@ -1165,87 +2177,460 @@ function pruneHealthChecks() {
  *
  * @returns {number} count of services hard-deleted.
  */
-export function purgeSoftDeleted(database = db, retentionDays = 30) {
+export function purgeSoftDeleted(database = db, retentionDays = 30, { maxVacuumSteps = 10 } = {}) {
+  if (!database?.open) return 0
   const cutoff = `-${retentionDays} days`
   try {
     const purge = database.transaction(() => {
       const doomed = database.prepare(
         "SELECT id FROM services WHERE provider_deleted = 1 AND deleted_at < datetime('now', ?)"
       ).all(cutoff).map(r => r.id)
-      if (doomed.length === 0) return 0
+      if (doomed.length === 0) return []
 
-      const placeholders = doomed.map(() => '?').join(', ')
-      database.prepare(`DELETE FROM health_checks WHERE service_id IN (${placeholders})`).run(...doomed)
-      database.prepare(`DELETE FROM service_embeddings WHERE service_id IN (${placeholders})`).run(...doomed)
-      // vec_service_embeddings is a virtual table and cannot carry a foreign key, so
-      // its rows would otherwise outlive the services they describe and keep scoring
-      // in KNN results. Same id list, same transaction as the blob store.
-      if (hasVecIndex(database)) {
-        database.prepare(`DELETE FROM vec_service_embeddings WHERE service_id IN (${placeholders})`).run(...doomed)
+      const hasVerifications = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'endpoint_verifications'"
+      ).get())
+      const hasJanitorProposals = Boolean(database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
+      ).get())
+      const vecExists = hasVecIndex(database)
+      const CHUNK_SIZE = 900
+      for (let i = 0; i < doomed.length; i += CHUNK_SIZE) {
+        const chunk = doomed.slice(i, i + CHUNK_SIZE)
+        const placeholders = chunk.map(() => '?').join(', ')
+        database.prepare(`DELETE FROM health_checks WHERE service_id IN (${placeholders})`).run(...chunk)
+        database.prepare(`DELETE FROM service_embeddings WHERE service_id IN (${placeholders})`).run(...chunk)
+        // vec_service_embeddings is a virtual table and cannot carry a foreign key, so
+        // its rows would otherwise outlive the services they describe and keep scoring
+        // in KNN results. Same id list, same transaction as the blob store.
+        if (vecExists) {
+          database.prepare(`DELETE FROM vec_service_embeddings WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        if (hasVerifications) {
+          database.prepare(`DELETE FROM endpoint_verifications WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        if (hasJanitorProposals) {
+          database.prepare(`DELETE FROM janitor_proposals WHERE service_id IN (${placeholders})`).run(...chunk)
+        }
+        database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...chunk)
       }
-      database.prepare(`DELETE FROM services WHERE id IN (${placeholders})`).run(...doomed)
-      return doomed.length
+      return doomed
     })
 
-    const removed = purge()
+    const doomed = purge()
+    const removed = doomed.length
     if (removed > 0) {
+      if (!database.inTransaction) {
+        notifyVecWorkerDeleteBatch(database, doomed)
+      }
       console.log(`[db] Hard-deleted ${removed} soft-deleted services older than ${retentionDays} days`)
-      database.pragma('incremental_vacuum')
+      if (maxVacuumSteps > 0) drainFreelist(database, 1000, { maxSteps: maxVacuumSteps })
     }
     return removed
   } catch (err) {
-    console.warn(`[db] Soft-delete purge failed: ${err.message}`)
+    if (database?.open) console.warn(`[db] Soft-delete purge failed: ${err.message}`)
     return 0
   }
 }
 
-function pruneRegistrationAttempts() {
-  try {
-    const result = db.prepare(
-      "DELETE FROM registration_attempts WHERE attempted_at < datetime('now', '-7 days')"
-    ).run()
-    if (result.changes > 0) {
-      console.log(`[db] Pruned ${result.changes} registration attempts older than 7 days`)
-      db.pragma('incremental_vacuum')
-    }
-  } catch (err) {
-    console.warn(`[db] Registration attempts prune failed: ${err.message}`)
-  }
+/** Unified yielding prune entry point (delegates to pruneAllAsync). */
+export function pruneAll({ boot = false, database = db, ...rest } = {}) {
+  return pruneAllAsync(database, { boot, ...rest })
 }
 
-/** Hourly from this module; once after listen from the scheduler (boot: true). */
-export function pruneAll({ boot = false } = {}) {
-  pruneHealthChecks()
-  // Not at boot: a deploy must never start deleting query_log rows before an operator has
-  // taken a snapshot, and boot work delays the listener (the site 502s until it is up).
-  if (!boot) pruneQueryLog()
-  purgeSoftDeleted()
-  pruneRegistrationAttempts()
-  try { pruneSchedulerEvents(db) } catch (err) { console.warn(`[db] Scheduler events prune failed: ${err.message}`) }
+/**
+ * Yielding prune for both boot (db.prune-boot) and hourly maintenance (db.prune):
+ * yields between bounded delete and vacuum chunks, aborts cooperatively on shouldAbort(),
+ * and guards every step with database.open so SIGTERM shutdown never rejects.
+ */
+export async function pruneAllAsync(databaseOrOptions = db, maybeOptions) {
+  let database = db
+  let options = {}
+  if (databaseOrOptions && typeof databaseOrOptions.prepare === 'function') {
+    database = databaseOrOptions
+    options = maybeOptions || {}
+  } else if (databaseOrOptions && typeof databaseOrOptions === 'object') {
+    options = databaseOrOptions
+  }
+
+  const {
+    boot = false,
+    deleteChunkSize = 20000,
+    maxDeleteChunks = 25,
+    vacuumPages = 1000,
+    maxVacuumSteps = 10,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = options
+
+  const summary = {
+    healthChecksDeleted: 0,
+    queryLogRolled: 0,
+    softDeletedPurged: 0,
+    registrationAttemptsDeleted: 0,
+  }
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) return summary
+
+  const chunkLimit = Number.isFinite(deleteChunkSize) && deleteChunkSize >= 1 ? Math.floor(deleteChunkSize) : 20000
+  const maxChunks = Number.isFinite(maxDeleteChunks) && maxDeleteChunks >= 1 ? Math.floor(maxDeleteChunks) : 25
+
+  try {
+    // 1. Prune health_checks in bounded chunks
+    try {
+      const delHealthStmt = database.prepare(`
+        DELETE FROM health_checks
+        WHERE id IN (
+          SELECT id FROM health_checks
+          WHERE checked_at < datetime('now', '-3 days')
+          LIMIT ?
+        )
+      `)
+      for (let i = 0; i < maxChunks && !stopped(); i++) {
+        const changes = delHealthStmt.run(chunkLimit).changes
+        summary.healthChecksDeleted += changes
+        if (changes < chunkLimit) break
+        await pause()
+      }
+      if (summary.healthChecksDeleted > 0 && !stopped()) {
+        console.log(`[db] Pruned ${summary.healthChecksDeleted} health checks older than 3 days`)
+        await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
+      }
+    } catch (err) {
+      if (stopped()) return summary
+      console.warn(`[db] Prune failed: ${err.message}`)
+    }
+
+    await pause()
+    if (stopped()) return summary
+
+    // 2. Roll up query_log (skipped when boot: true)
+    if (!boot) {
+      try {
+        for (let i = 0; i < 10 && !stopped(); i++) {
+          const { rolled } = rollupQueryLog(database, { maxChunks: 1 })
+          summary.queryLogRolled += rolled
+          if (rolled === 0) break
+          await pause()
+        }
+        if (summary.queryLogRolled > 0 && !stopped()) {
+          console.log(`[db] Rolled up ${summary.queryLogRolled} query log entries older than ${QUERY_LOG_RETENTION_DAYS} days into query_log_daily`)
+          await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
+        }
+      } catch (err) {
+        if (stopped()) return summary
+        console.warn(`[db] Query log rollup failed: ${err.message}`)
+      }
+
+      await pause()
+      if (stopped()) return summary
+    }
+
+    // 3. Purge soft-deleted services (skipping sync vacuum so drainFreelistAsync can yield)
+    summary.softDeletedPurged = purgeSoftDeleted(database, 30, { maxVacuumSteps: 0 })
+    if (summary.softDeletedPurged > 0 && !stopped()) {
+      await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
+    }
+
+    await pause()
+    if (stopped()) return summary
+
+    // 4. Prune registration_attempts in bounded chunks
+    try {
+      const delRegStmt = database.prepare(`
+        DELETE FROM registration_attempts
+        WHERE rowid IN (
+          SELECT rowid FROM registration_attempts
+          WHERE attempted_at < datetime('now', '-7 days')
+          LIMIT ?
+        )
+      `)
+      for (let i = 0; i < maxChunks && !stopped(); i++) {
+        const changes = delRegStmt.run(chunkLimit).changes
+        summary.registrationAttemptsDeleted += changes
+        if (changes < chunkLimit) break
+        await pause()
+      }
+      if (summary.registrationAttemptsDeleted > 0 && !stopped()) {
+        console.log(`[db] Pruned ${summary.registrationAttemptsDeleted} registration attempts older than 7 days`)
+        await drainFreelistAsync(database, { pages: vacuumPages, maxSteps: maxVacuumSteps, pause, shouldAbort })
+      }
+    } catch (err) {
+      if (stopped()) return summary
+      console.warn(`[db] Registration attempts prune failed: ${err.message}`)
+    }
+
+    await pause()
+    if (stopped()) return summary
+
+    // 5. Prune scheduler_events
+    try {
+      pruneSchedulerEvents(database)
+    } catch (err) {
+      if (database?.open) console.warn(`[db] Scheduler events prune failed: ${err.message}`)
+    }
+
+    // 6. Refresh services index statistics at most once every 24h (skipped on boot prune)
+    if (!boot) {
+      await pause()
+      if (stopped()) return summary
+
+      let shouldAnalyze = true
+      try {
+        const hasSyncState = Boolean(database.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_state'"
+        ).get())
+        if (hasSyncState) {
+          const row = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(SERVICES_ANALYZE_LAST_AT_KEY)
+          if (row?.value) {
+            const lastAtMs = Date.parse(row.value)
+            if (Number.isFinite(lastAtMs) && (Date.now() - lastAtMs) < SERVICES_ANALYZE_INTERVAL_MS) {
+              shouldAnalyze = false
+            }
+          }
+        }
+      } catch (err) {
+        if (stopped()) return summary
+        console.warn(`[db] services_analyze_last_at check failed: ${err.message}`)
+      }
+
+      if (shouldAnalyze && !stopped()) {
+        await analyzeServicesIndexesAsync(database, {
+          force: true,
+          pause,
+          shouldAbort,
+        })
+      }
+    }
+  } catch (err) {
+    if (database?.open) {
+      console.warn(`[db] pruneAllAsync failed: ${err.message}`)
+    }
+  }
+
+  return summary
+}
+
+const VEC_PRUNE_CURSOR_KEY = 'vec_prune_last_rowid'
+
+/**
+ * Chunked, cooperative stale-vector pruner for vec_service_embeddings (#555, #569).
+ * Scans vec_service_embeddings_rowids in yielded rowid-cursored sub-batches (never scanning
+ * vec_service_embeddings directly), deletes vectors whose service is missing, non-active
+ * (pending/rejected/retired), provider-deleted, or flagged is_template_cluster=1 via
+ * DELETE FROM vec_service_embeddings, persists the exact last-processed rowid in sync_state
+ * (resetting to '0' only on EOF), and drains freed pages via drainFreelistAsync.
+ */
+export async function pruneStaleVecEmbeddingsAsync(
+  database = db,
+  {
+    scanBatchSize = 500,
+    maxScanRows = 5000,
+    maxDeletes = 500,
+    deleteTxSize = 50,
+    vacuumPages = 1000,
+    maxVacuumSteps = 10,
+    pause = () => new Promise(r => setImmediate(r)),
+    shouldAbort = null,
+  } = {},
+) {
+  const summary = {
+    scanned: 0,
+    deleted: 0,
+    vacuumSteps: 0,
+    resetCursor: false,
+    aborted: false,
+  }
+  const stopped = () => Boolean(shouldAbort?.() || !database?.open)
+  if (stopped()) {
+    summary.aborted = Boolean(shouldAbort?.())
+    return summary
+  }
+  if (!hasVecIndex(database)) return summary
+
+  const hasRowids = Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_service_embeddings_rowids'"
+  ).get())
+  if (!hasRowids) return summary
+
+  const scanBatch = Number.isFinite(scanBatchSize) && scanBatchSize >= 1 ? Math.floor(scanBatchSize) : 500
+  const maxScan = Number.isFinite(maxScanRows) && maxScanRows >= 1 ? Math.floor(maxScanRows) : 5000
+  const maxDel = Number.isFinite(maxDeletes) && maxDeletes >= 1 ? Math.floor(maxDeletes) : 500
+  const delTx = Number.isFinite(deleteTxSize) && deleteTxSize >= 1 ? Math.floor(deleteTxSize) : 50
+
+  const hasGraphScores = Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_endpoint_scores'"
+  ).get())
+
+  const cursorRow = database.prepare('SELECT value FROM sync_state WHERE key = ?').get(VEC_PRUNE_CURSOR_KEY)
+  const parsedCursor = cursorRow ? parseInt(cursorRow.value, 10) : 0
+  let cursorRowid = Number.isFinite(parsedCursor) && parsedCursor >= 0 ? parsedCursor : 0
+  const initialCursorRowid = cursorRowid
+
+  const saveCursor = (val) => {
+    if (!database?.open) return
+    database.prepare(`
+      INSERT INTO sync_state (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+    `).run(VEC_PRUNE_CURSOR_KEY, String(val))
+  }
+
+  const selectRowidsStmt = database.prepare(
+    'SELECT rowid, id FROM vec_service_embeddings_rowids WHERE rowid > ? ORDER BY rowid ASC LIMIT ?'
+  )
+  const deleteVecStmt = database.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+  const deleteBatchTx = database.transaction((ids) => {
+    for (const id of ids) {
+      deleteVecStmt.run(id)
+    }
+  })
+
+  let eof = false
+  try {
+    while (!stopped() && summary.scanned < maxScan && summary.deleted < maxDel) {
+      const batchLimit = Math.min(scanBatch, maxScan - summary.scanned)
+      if (batchLimit <= 0) break
+
+      const batch = selectRowidsStmt.all(cursorRowid, batchLimit)
+      if (batch.length === 0) {
+        eof = true
+        break
+      }
+
+      const ids = batch.map((r) => r.id)
+      const serviceById = new Map()
+      const templateClusterIds = new Set()
+      const IN_CHUNK = 900
+      for (let i = 0; i < ids.length; i += IN_CHUNK) {
+        const chunk = ids.slice(i, i + IN_CHUNK)
+        const placeholders = chunk.map(() => '?').join(', ')
+        const svcRows = database
+          .prepare(`SELECT id, status, provider_deleted FROM services WHERE id IN (${placeholders})`)
+          .all(...chunk)
+        for (const r of svcRows) {
+          serviceById.set(r.id, r)
+        }
+        if (hasGraphScores) {
+          const tplRows = database
+            .prepare(`SELECT service_id FROM graph_endpoint_scores WHERE service_id IN (${placeholders}) AND is_template_cluster = 1`)
+            .all(...chunk)
+          for (const r of tplRows) {
+            templateClusterIds.add(r.service_id)
+          }
+        }
+      }
+
+      let staleChunkIds = []
+      let pendingRowid = cursorRowid
+      let hitDeleteLimit = false
+      let completedFullBatch = true
+
+      const flushStaleChunk = async () => {
+        if (staleChunkIds.length === 0) return true
+        if (stopped()) return false
+        const flushedIds = staleChunkIds
+        deleteBatchTx(flushedIds)
+        if (!database.inTransaction) {
+          notifyVecWorkerDeleteBatch(database, flushedIds)
+        }
+        summary.deleted += flushedIds.length
+        cursorRowid = pendingRowid
+        staleChunkIds = []
+        await pause()
+        return !stopped()
+      }
+
+      for (let i = 0; i < batch.length; i++) {
+        if (stopped()) {
+          completedFullBatch = false
+          break
+        }
+        const entry = batch[i]
+        const svc = serviceById.get(entry.id)
+        const isStale = !svc || (svc.status !== 'active' && svc.status !== null) || svc.provider_deleted === 1 || templateClusterIds.has(entry.id)
+
+        if (!isStale) {
+          summary.scanned++
+          pendingRowid = entry.rowid
+          if (staleChunkIds.length === 0) {
+            cursorRowid = pendingRowid
+          }
+          continue
+        }
+
+        if (summary.deleted + staleChunkIds.length >= maxDel) {
+          hitDeleteLimit = true
+          completedFullBatch = false
+          break
+        }
+
+        summary.scanned++
+        staleChunkIds.push(entry.id)
+        pendingRowid = entry.rowid
+
+        if (staleChunkIds.length >= delTx || summary.deleted + staleChunkIds.length >= maxDel) {
+          const ok = await flushStaleChunk()
+          if (!ok) {
+            completedFullBatch = false
+            break
+          }
+          if (summary.deleted >= maxDel) {
+            hitDeleteLimit = i < batch.length - 1
+            completedFullBatch = i === batch.length - 1
+            break
+          }
+        }
+      }
+
+      if (staleChunkIds.length > 0 && !stopped()) {
+        await flushStaleChunk()
+      } else if (staleChunkIds.length === 0 && !stopped() && pendingRowid > cursorRowid) {
+        cursorRowid = pendingRowid
+      }
+
+      if (completedFullBatch && !hitDeleteLimit && !stopped() && batch.length < batchLimit) {
+        eof = true
+        break
+      }
+      if (hitDeleteLimit || summary.deleted >= maxDel || summary.scanned >= maxScan || stopped()) {
+        break
+      }
+      await pause()
+    }
+
+    if (eof && !stopped()) {
+      saveCursor(0)
+      summary.resetCursor = true
+    } else if (cursorRowid !== initialCursorRowid && database?.open) {
+      saveCursor(cursorRowid)
+    }
+
+    if (summary.deleted > 0 && !stopped()) {
+      console.log(`[db] Pruned ${summary.deleted} stale vec_service_embeddings entries (scanned=${summary.scanned}, eof=${eof})`)
+      summary.vacuumSteps = await drainFreelistAsync(database, {
+        pages: vacuumPages,
+        maxSteps: maxVacuumSteps,
+        pause,
+        shouldAbort,
+      })
+    }
+    summary.aborted = Boolean(shouldAbort?.())
+  } catch (err) {
+    if (database?.open) {
+      console.warn(`[db] pruneStaleVecEmbeddingsAsync failed: ${err.message}`)
+    }
+  }
+
+  return summary
 }
 
 // The boot prune runs from startScheduler() after listen (src/scheduler.js), not at import.
-setInterval(() => runJob('db.prune', () => pruneAll()), 60 * 60 * 1000).unref()
+setInterval(() => {
+  Promise.resolve(runJob('db.prune', () => pruneAllAsync()))
+    .catch(err => console.warn(`[db] Hourly prune failed: ${err.message}`))
+}, 60 * 60 * 1000).unref()
 
-// Disk usage diagnostics
-try {
-  const dbSize = statSync(DB_PATH).size
-  const walSize = existsSync(DB_PATH + '-wal') ? statSync(DB_PATH + '-wal').size : 0
-  const shmSize = existsSync(DB_PATH + '-shm') ? statSync(DB_PATH + '-shm').size : 0
-  const journalSize = existsSync(DB_PATH + '-journal') ? statSync(DB_PATH + '-journal').size : 0
-  const healthCount = db.prepare('SELECT COUNT(*) as c FROM health_checks').get().c
-  const serviceCount = db.prepare('SELECT COUNT(*) as c FROM services').get().c
-  const pageCount = db.pragma('page_count', { simple: true })
-  const pageSize = db.pragma('page_size', { simple: true })
-  console.log(`[db] Disk usage: db=${(dbSize / 1024 / 1024).toFixed(1)}MB, wal=${(walSize / 1024 / 1024).toFixed(1)}MB, shm=${(shmSize / 1024 / 1024).toFixed(1)}MB, journal=${(journalSize / 1024 / 1024).toFixed(1)}MB`)
-  console.log(`[db] Rows: ${serviceCount} services, ${healthCount} health_checks`)
-  console.log(`[db] Pages: ${pageCount} x ${pageSize}B = ${(pageCount * pageSize / 1024 / 1024).toFixed(1)}MB`)
-} catch (err) {
-  console.warn(`[db] Disk diagnostics failed: ${err.message}`)
-}
-
-// Graceful shutdown
-process.on('SIGTERM', () => { db.close(); process.exit(0) })
-process.on('SIGINT', () => { db.close(); process.exit(0) })
+// SQLite closure is coordinated by src/scheduler.js shutdown() so SIGTERM/SIGINT
+// drains HTTP and in-flight jobs before closing the database.
 
 export default db

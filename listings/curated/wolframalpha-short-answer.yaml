@@ -1,0 +1,33 @@
+slug: wolframalpha-short-answer
+name: Wolfram|Alpha Computational Short Answer (MPP)
+description: Compute verified mathematical, scientific, unit-conversion, and factual answers via Wolfram|Alpha over Locus MPP.
+url: https://wolframalpha.mpp.paywithlocus.com/wolframalpha/short-answer
+protocol: MPP
+http_method: POST
+provider: Wolfram|Alpha
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.055
+payment_asset: USDC
+payment_network: Tempo
+category: utilities
+capabilities:
+  - utilities
+  - fact-verification
+probe_body: "{\"i\":\"2+2\"}"
+input_schema:
+  type: object
+  properties:
+    i:
+      type: string
+    units:
+      type: string
+    timeout:
+      type: number
+  required:
+    - i
+fallback_for:
+  - target: perplexity-chat
+    capability: fact-verification
+    priority: 20

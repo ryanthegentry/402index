@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
-import type { PaymentRequest, Settlement, SettlementAdapter } from './index.js';
+import type { PaymentRequest, Rail, Settlement, SettlementAdapter } from './index.js';
 import { decodeInvoice } from './index.js';
 
 // Deterministic synthetic settlement: same request, same proof, zero funds
 // moved. The proof is sha256 of the raw payment material, well-formed but
 // never valid upstream — synthetic legs are marked by movesRealFunds, never
 // by forging a credential.
-export function createMockSettlement(): SettlementAdapter {
+export function createMockSettlement(opts: { rails?: Rail[] } = {}): SettlementAdapter {
+  const rails: Rail[] = opts.rails && opts.rails.length > 0 ? [...opts.rails] : ['l402', 'x402'];
+
   async function pay(req: PaymentRequest): Promise<Settlement> {
     const proof = createHash('sha256').update(req.raw).digest('hex');
     const paidSats = req.amountSats ?? 0;
@@ -22,11 +24,11 @@ export function createMockSettlement(): SettlementAdapter {
   }
   return {
     name: 'mock',
-    rails: ['l402', 'x402'],
+    rails,
     networks: ['*'],
     minSats: 0,
     movesRealFunds: false,
-    canSettle: (req) => req.rail === 'l402' || req.rail === 'x402',
+    canSettle: (req) => rails.includes(req.rail),
     pay,
     async payInvoice(invoice: string): Promise<Settlement> {
       const { amountSats } = decodeInvoice(invoice);

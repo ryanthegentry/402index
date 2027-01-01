@@ -111,18 +111,22 @@ export async function startInvokeRouter(overrides = {}) {
   const { loadConfig } = await import('../../dist/config.js');
   const billing = overrides.billing ?? fakeBilling();
   const fetchImpl = overrides.fetchImpl ?? routingFetch(overrides.behavior);
-  const { app, shutdown, routerDb } = createRouterApp(loadConfig(), {
-    billing,
+  const resolveDns = overrides.resolveDns ?? (async () => [{ address: '93.184.216.34', family: 4 }]);
+  const { app, shutdown, routerDb, billingLedger } = createRouterApp(loadConfig(), {
     fetchImpl,
+    resolveDns,
     adapter: overrides.adapter,
     btcUsd: async () => 50000,
-    redeemTimeoutMs: overrides.redeemTimeoutMs,
-    checkoutUrlFactory: overrides.checkoutUrlFactory,
-    registrationStripeImpl: overrides.registrationStripeImpl,
-    setupStripeImpl: overrides.setupStripeImpl
+    redeemTimeoutMs: overrides.redeemTimeoutMs
   });
-  // the wire-test principal has a card on file; cold-start tests use other principals
-  routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+  // Seed a funded ledger balance for the wire-test principal (ledger-only billing)
+  billingLedger.creditAccount({
+    accountId: 'wire-test-agent',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'test-seed:wire-test-agent'
+  });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -130,6 +134,7 @@ export async function startInvokeRouter(overrides = {}) {
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     billing,
+    billingLedger,
     fetchImpl,
     routerDb,
     close: async () => {
@@ -168,7 +173,7 @@ export async function callInvokeAs(baseUrl, principal, args, extra = {}) {
 }
 
 // Speaks the PRD section 7 wire shapes verbatim.
-export async function callInvoke(baseUrl, args, { inputResponses, requestState } = {}) {
+export async function callInvoke(baseUrl, args, { inputResponses, requestState, token } = {}) {
   rpcId += 1;
   const params = {
     name: 'invoke',
@@ -181,14 +186,16 @@ export async function callInvoke(baseUrl, args, { inputResponses, requestState }
   };
   if (inputResponses) params.inputResponses = inputResponses;
   if (requestState) params.requestState = requestState;
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    'mcp-method': 'tools/call',
+    'mcp-name': 'invoke'
+  };
+  if (token) headers.authorization = `Bearer ${token}`;
   const res = await fetch(`${baseUrl}/mcp`, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-      'mcp-method': 'tools/call',
-      'mcp-name': 'invoke'
-    },
+    headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method: 'tools/call', params })
   });
   const ctype = res.headers.get('content-type') ?? '';

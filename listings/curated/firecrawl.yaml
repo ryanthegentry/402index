@@ -1,0 +1,31 @@
+slug: firecrawl
+name: "Firecrawl Scrape"
+description: "Convert any URL into clean LLM-ready markdown and structured page data via native Firecrawl x402."
+url: "https://api.firecrawl.dev/v1/x402/scrape"
+protocol: "x402"
+http_method: "POST"
+provider: "Firecrawl"
+supply_tier: "tier1_curated"
+resale_tier: "open_x402"
+probe_status: "probeable"
+payment_asset: "USDC"
+payment_network: "Base"
+privacy_tier: "green"
+category: "web-scraping"
+capabilities:
+  - web-scraping
+probe_body: '{"url":"https://example.com"}'
+input_schema:
+  type: object
+  properties:
+    url:
+      type: string
+  required:
+    - url
+fallback_for:
+  - target: apify
+    capability: web-scraping
+    priority: 10
+  - target: lightning-enable-extract
+    capability: web-scraping
+    priority: 10

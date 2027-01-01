@@ -1,5 +1,5 @@
 import { isPrivateIp, classifyHealthStatus, resolveProbeBody } from '../health/checker.js'
-import { decodeMppRequest, getPrimaryDetection } from './detect-protocol.js'
+import { extractMppPaymentDetails, getPrimaryDetection } from './detect-protocol.js'
 import { probeEndpoint } from './probe-endpoint.js'
 import { liveProbeWithThrottle } from './live-probe-cache.js'
 
@@ -131,11 +131,9 @@ export const formatProbeSteps = {
     if (valid) {
       const parts = [`${details.method || '?'}/${details.intent || '?'}`]
       if (details.request) {
-        const decoded = decodeMppRequest(details.request)
-        if (decoded?.amount) {
-          const decimals = decoded.methodDetails?.decimals ?? (decoded.currency?.toLowerCase() === 'usd' ? 2 : 6)
-          parts.push(`$${(parseFloat(decoded.amount) / Math.pow(10, decimals)).toFixed(4)}`)
-        }
+        const parsed = extractMppPaymentDetails(details)
+        if (parsed.formattedAmount) parts.push(parsed.formattedAmount)
+        if (parsed.methodDetailsNetwork) parts.push(parsed.methodDetailsNetwork)
       }
       return {
         step: 'mpp_validation',

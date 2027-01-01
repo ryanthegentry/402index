@@ -1,0 +1,23 @@
+slug: sats4ai-remove-bg
+name: Sats4AI Background Removal (L402)
+description: Remove backgrounds from photos and return transparent PNG assets priced by image size over Bitcoin Lightning (L402).
+url: https://sats4ai.com/api/l402/remove-background
+protocol: L402
+http_method: POST
+provider: Sats4AI
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=\"}"
+input_schema:
+  type: object
+  properties:
+    image:
+      type: string
+  required:
+    - image

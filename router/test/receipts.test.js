@@ -1,0 +1,1101 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import http from 'node:http';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
+
+import { openRouterDb } from '../dist/db.js';
+import { loadConfig } from '../dist/config.js';
+import { sanitizeBackupText, secretEnvFromConfig } from '../dist/backup.js';
+import { createLedger } from '../dist/ledger.js';
+import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
+import { buildRoutes } from '../dist/routes/index.js';
+import { issueToken, issueVerificationKey } from '../dist/auth.js';
+import { createRouterApp } from '../dist/index.js';
+import { fakeBilling, UPSTREAM_TEXT } from './helpers/invoke-harness.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const fx402 = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'l402space-402.json'), 'utf8'));
+
+const STATE_KEY = 'ab'.repeat(32);
+const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
+
+const MIN_ENV = {
+  ROUTER_STATE_KEY: STATE_KEY,
+  SETTLEMENT_ADAPTER: 'mock',
+  ROUTER_ROUTE_ORDER: 'l402space',
+  ROUTER_MAX_SATS_PER_JOB: '2000',
+  ROUTER_MAX_TOTAL_SATS: '20000'
+};
+
+function makeEd25519Keypair() {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  return {
+    privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    privateKeyDerB64: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString()
+  };
+}
+
+function freshDb(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'receipts-db-'));
+  const db = openRouterDb(dir);
+  t.after(() => {
+    if (db.open) db.close();
+  });
+  return { db, dir };
+}
+
+function makeSettlement(overrides = {}) {
+  return {
+    principal: 'alice-secret-principal',
+    vkId: 'vk_buyer_001',
+    serviceId: 'svc-llm-1',
+    upstream: 'https://api.example.com/v1/chat?prompt=secret-query#frag',
+    rail: 'l402',
+    network: 'lightning',
+    route: 'direct-l402',
+    adapter: 'golem-http',
+    quotedSats: 580,
+    settledSats: 580,
+    feeSats: 4,
+    chargedUsd: 0.5,
+    btcUsd: 80000,
+    paymentIntent: 'pi_secret_999',
+    jobNonce: 'nonce_secret_123',
+    upstreamPaymentProof: createHash('sha256').update(Buffer.from('aa'.repeat(32), 'hex')).digest('hex'),
+    toolSchemaHash: '11'.repeat(32),
+    ...overrides
+  };
+}
+
+function makeV2Route(overrides = {}) {
+  return {
+    id: overrides.id ?? 'svc-v2-receipt-1',
+    name: overrides.name ?? 'Receipt Test LLM',
+    description: overrides.description ?? 'Receipt test LLM',
+    url: overrides.url ?? 'https://llm402.ai/v1/chat/completions',
+    protocol: overrides.protocol ?? 'L402',
+    rails: overrides.rails ?? ['L402'],
+    category: overrides.category ?? 'ai/llm',
+    capabilities: 'capabilities' in overrides ? overrides.capabilities : ['ai-llm', 'chat'],
+    supply_tier: 'supply_tier' in overrides ? overrides.supply_tier : 'verified',
+    health_status: overrides.health_status ?? 'healthy',
+    http_method: overrides.http_method ?? 'POST',
+    price_usd: 'price_usd' in overrides ? overrides.price_usd : null,
+    price_sats: 'price_sats' in overrides ? overrides.price_sats : 580,
+    latency_p50_ms: 120,
+    lnget_compatible: true,
+    authority_score: 0.9,
+    delivery_verified: true,
+    delivery_rate: 1.0,
+    fallbacks: []
+  };
+}
+
+function makeV2Fetch({ routes = [makeV2Route()], redeemStatus = 200, redeemError = null } = {}) {
+  return async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('/api/v1/capabilities/') && u.includes('/routes')) {
+      return new Response(JSON.stringify({ routes }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (u.includes('/api/v2/discover')) {
+      return new Response(JSON.stringify({ candidates: routes }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (u.includes('/api/v1/services')) {
+      return new Response(JSON.stringify({ services: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (u.startsWith('https://l402.space/l402/')) {
+      const auth = init.headers?.Authorization ?? init.headers?.authorization;
+      if (!auth) {
+        return new Response(JSON.stringify(fx402.body), {
+          status: 402,
+          headers: { 'www-authenticate': fx402.wwwAuthenticate, 'content-type': 'application/json' }
+        });
+      }
+      if (redeemError) {
+        throw redeemError;
+      }
+      if (redeemStatus !== 200) {
+        return new Response('upstream exploded', { status: redeemStatus });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: UPSTREAM_TEXT } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    throw new Error(`makeV2Fetch: unexpected URL ${u}`);
+  };
+}
+
+let rpcSeq = 9000;
+async function callMcp(baseUrl, args, { token, inputResponses, requestState, clientName = 'receipt-client' } = {}) {
+  rpcSeq += 1;
+  const params = {
+    name: 'invoke',
+    arguments: args,
+    _meta: {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {}, url: {} } },
+      'io.modelcontextprotocol/clientInfo': { name: clientName, version: '1.0.0' }
+    }
+  };
+  if (inputResponses) params.inputResponses = inputResponses;
+  if (requestState) params.requestState = requestState;
+  const res = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'mcp-method': 'tools/call',
+      'mcp-name': 'invoke',
+      ...(token ? { authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: rpcSeq, method: 'tools/call', params })
+  });
+  const rawText = await res.text();
+  const ctype = res.headers.get('content-type') ?? '';
+  let body;
+  if (ctype.includes('text/event-stream')) {
+    const dataLines = rawText.split('\n').filter((l) => l.startsWith('data:'));
+    body = JSON.parse(dataLines[dataLines.length - 1].slice(5));
+  } else {
+    body = JSON.parse(rawText);
+  }
+  return { status: res.status, body };
+}
+
+function rawHttpGet({ port, path, headers = {} }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: '127.0.0.1', port, path, method: 'GET', headers },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => {
+          let body = data;
+          try { body = JSON.parse(data); } catch { /* raw string */ }
+          resolve({ status: res.statusCode, headers: res.headers, body });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// =========================================================================
+// 1. Config & Boot-Guard Matrix
+// =========================================================================
+describe('1. Receipts config & boot-guard matrix', () => {
+  test('defaults to receiptsEnabled: false when both env vars are unset (even in NODE_ENV=production)', () => {
+    const devCfg = loadConfig({ ...MIN_ENV });
+    assert.equal(devCfg.receiptsEnabled, false);
+    assert.equal(devCfg.receiptSigningKey, '');
+
+    const prodCfg = loadConfig({ ...MIN_ENV, NODE_ENV: 'production' });
+    assert.equal(prodCfg.receiptsEnabled, false);
+    assert.equal(prodCfg.receiptSigningKey, '');
+  });
+
+  test('explicit ROUTER_RECEIPTS_ENABLED=false overrides a set signing key', () => {
+    const kp = makeEd25519Keypair();
+    const cfg = loadConfig({
+      ...MIN_ENV,
+      NODE_ENV: 'production',
+      ROUTER_RECEIPTS_ENABLED: 'false',
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
+    });
+    assert.equal(cfg.receiptsEnabled, false);
+  });
+
+  test('rejects invalid ROUTER_RECEIPTS_ENABLED values', () => {
+    for (const bad of ['1', '0', 'yes', 'no', 'TRUE', 'on']) {
+      assert.throws(
+        () => loadConfig({ ...MIN_ENV, ROUTER_RECEIPTS_ENABLED: bad }),
+        /ROUTER_RECEIPTS_ENABLED must be "true" or "false"/
+      );
+    }
+  });
+
+  test('refuses to boot in NODE_ENV=production when enabled without ROUTER_RECEIPT_SIGNING_KEY', () => {
+    assert.throws(
+      () =>
+        loadConfig({
+          ...MIN_ENV,
+          NODE_ENV: 'production',
+          ROUTER_RECEIPTS_ENABLED: 'true'
+        }),
+      /ROUTER_RECEIPT_SIGNING_KEY/
+    );
+
+    // Non-production allows ephemeral key when enabled without signing key,
+    // even if global process.env.NODE_ENV were 'production' (must inspect env arg)
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const devEnabled = loadConfig({
+        ...MIN_ENV,
+        NODE_ENV: 'development',
+        ROUTER_RECEIPTS_ENABLED: 'true'
+      });
+      assert.equal(devEnabled.receiptsEnabled, true);
+      assert.equal(devEnabled.receiptSigningKey, '');
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
+  });
+
+  test('rejects malformed or non-Ed25519 keys in BOTH dev and prod without echoing key material', () => {
+    const rsaPem = generateKeyPairSync('rsa', { modulusLength: 2048 })
+      .privateKey.export({ type: 'pkcs8', format: 'pem' })
+      .toString();
+    const ecPem = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+      .privateKey.export({ type: 'pkcs8', format: 'pem' })
+      .toString();
+    const edPubPem = makeEd25519Keypair().publicKeyPem;
+    const garbage = 'not-a-valid-key-secret-marker-xyz123';
+
+    for (const nodeEnv of ['development', 'production']) {
+      for (const badKey of [rsaPem, ecPem, edPubPem, garbage]) {
+        const bodySnippet = badKey
+          .split('\n')
+          .find((l) => l.trim().length > 10 && !l.startsWith('-----'))
+          ?.trim()
+          .slice(0, 16);
+        assert.throws(
+          () =>
+            loadConfig({
+              ...MIN_ENV,
+              NODE_ENV: nodeEnv,
+              ROUTER_RECEIPTS_ENABLED: 'true',
+              ROUTER_RECEIPT_SIGNING_KEY: badKey
+            }),
+          (err) => {
+            assert.ok(err instanceof Error);
+            assert.equal(err.message.includes(badKey), false, 'must not echo full key');
+            if (bodySnippet) {
+              assert.equal(err.message.includes(bodySnippet), false, 'must not echo key body fragment');
+            }
+            return true;
+          }
+        );
+      }
+    }
+  });
+
+  test('accepts real-newline PEM, \\n-escaped PEM, and base64 PKCS8 DER', async () => {
+    const { parseEd25519PrivateKey } = await import('../dist/receipts.js');
+    const kp = makeEd25519Keypair();
+    const escapedPem = kp.privateKeyPem.replace(/\n/g, '\\n');
+
+    for (const keyFormat of [kp.privateKeyPem, escapedPem, kp.privateKeyDerB64]) {
+      const cfg = loadConfig({
+        ...MIN_ENV,
+        NODE_ENV: 'production',
+        ROUTER_RECEIPT_SIGNING_KEY: keyFormat
+      });
+      assert.equal(cfg.receiptsEnabled, true);
+      const parsed = parseEd25519PrivateKey(cfg.receiptSigningKey);
+      assert.equal(parsed.type, 'private');
+      assert.equal(parsed.asymmetricKeyType, 'ed25519');
+    }
+  });
+});
+
+// =========================================================================
+// 2. Backup Redaction of ROUTER_RECEIPT_SIGNING_KEY
+// =========================================================================
+describe('2. backup.ts redacts ROUTER_RECEIPT_SIGNING_KEY', () => {
+  test('sanitizeBackupText redacts raw PEM, \\n-escaped PEM, and PEM body lines', () => {
+    const kp = makeEd25519Keypair();
+    const escapedPem = kp.privateKeyPem.replace(/\n/g, '\\n');
+    const bodyLine = kp.privateKeyPem
+      .split('\n')
+      .find((l) => l.trim().length > 10 && !l.startsWith('-----'))
+      .trim();
+
+    const cfgFromEscaped = loadConfig({
+      ...MIN_ENV,
+      ROUTER_RECEIPT_SIGNING_KEY: escapedPem
+    });
+    const envFromEscaped = secretEnvFromConfig(cfgFromEscaped);
+    assert.equal(envFromEscaped.ROUTER_RECEIPT_SIGNING_KEY, escapedPem);
+
+    const logWithEscaped = sanitizeBackupText(`err key=${escapedPem} end`, envFromEscaped);
+    assert.equal(logWithEscaped.includes(bodyLine), false);
+    assert.ok(logWithEscaped.includes('[REDACTED]'));
+
+    const logWithRaw = sanitizeBackupText(`err key=${kp.privateKeyPem} end`, envFromEscaped);
+    assert.equal(logWithRaw.includes(bodyLine), false);
+    assert.ok(logWithRaw.includes('[REDACTED]'));
+
+    const logWithBodyLine = sanitizeBackupText(`leaked fragment ${bodyLine} oops`, envFromEscaped);
+    assert.equal(logWithBodyLine.includes(bodyLine), false);
+    assert.ok(logWithBodyLine.includes('[REDACTED]'));
+
+    const cfgFromRaw = loadConfig({
+      ...MIN_ENV,
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
+    });
+    const envFromRaw = secretEnvFromConfig(cfgFromRaw);
+    const logEscapedAgainstRawCfg = sanitizeBackupText(`err key=${escapedPem} end`, envFromRaw);
+    assert.equal(logEscapedAgainstRawCfg.includes(bodyLine), false);
+    assert.ok(logEscapedAgainstRawCfg.includes('[REDACTED]'));
+  });
+});
+
+// =========================================================================
+// 3. Schema, RFC 6962 Merkle Tree & Offline Verification across 1, 2, 3, 7, 16
+// =========================================================================
+describe('3. SQLite schema & RFC 6962 O(log N) Merkle proofs', () => {
+  test('openRouterDb creates merkle_receipts, merkle_nodes, receipt_signing_keys, and migrates columns idempotently with 0 triggers', (t) => {
+    const { db, dir } = freshDb(t);
+    assert.equal(db.pragma('journal_mode', { simple: true }), 'delete');
+    assert.equal(db.pragma('busy_timeout', { simple: true }), 5000);
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get().c, 0);
+
+    const ledgerCols = new Set(db.prepare('PRAGMA table_info(spend_ledger)').all().map((c) => c.name));
+    assert.ok(ledgerCols.has('upstream_payment_proof'));
+    assert.ok(ledgerCols.has('tool_schema_hash'));
+
+    const pendingCols = new Set(db.prepare('PRAGMA table_info(pending_jobs)').all().map((c) => c.name));
+    assert.ok(pendingCols.has('tool_schema_hash'));
+
+    const receiptCols = new Set(db.prepare('PRAGMA table_info(merkle_receipts)').all().map((c) => c.name));
+    for (const col of [
+      'seq',
+      'ledger_id',
+      'buyer_vk_id',
+      'service_id',
+      'leaf_hash',
+      'tree_root',
+      'signature',
+      'public_key_id',
+      'payload_json',
+      'created_at'
+    ]) {
+      assert.ok(receiptCols.has(col), `merkle_receipts missing ${col}`);
+    }
+
+    const nodeCols = new Set(db.prepare('PRAGMA table_info(merkle_nodes)').all().map((c) => c.name));
+    for (const col of ['level', 'node_index', 'hash']) {
+      assert.ok(nodeCols.has(col), `merkle_nodes missing ${col}`);
+    }
+
+    const keyCols = new Set(db.prepare('PRAGMA table_info(receipt_signing_keys)').all().map((c) => c.name));
+    for (const col of ['public_key_id', 'public_key_pem', 'first_seen_at']) {
+      assert.ok(keyCols.has(col), `receipt_signing_keys missing ${col}`);
+    }
+
+    // Reopen idempotently
+    const db2 = openRouterDb(dir);
+    db2.close();
+  });
+
+  test('every leaf 1..N verifies offline across real SQLite trees of sizes 1, 2, 3, 7, and 16', async (t) => {
+    const { createReceiptStore, verifyReceiptProof } = await import('../dist/receipts.js');
+    const kp = makeEd25519Keypair();
+
+    for (const N of [1, 2, 3, 7, 16]) {
+      const { db } = freshDb(t);
+      const store = createReceiptStore(db, { signingKey: kp.privateKeyPem });
+      const ledger = createLedger(db, { receiptStore: store });
+
+      let latestSummary = null;
+      for (let i = 1; i <= N; i++) {
+        const lid = ledger.recordSettlement(
+          makeSettlement({
+            serviceId: `svc-${i}`,
+            vkId: i % 2 === 0 ? `vk_${i}` : null,
+            chargedUsd: 0.5 + i * 0.01
+          })
+        );
+        latestSummary = ledger.recordDelivery(lid, { delivered: true, latencyMs: 100 + i });
+        assert.equal(latestSummary.receipt_seq, i);
+
+        // Verify spend_ledger.resolved_at === payload.resolved_at
+        const ledgerRow = db.prepare('SELECT resolved_at FROM spend_ledger WHERE id = ?').get(lid);
+        const receiptRow = db.prepare('SELECT payload_json FROM merkle_receipts WHERE seq = ?').get(i);
+        const payload = JSON.parse(receiptRow.payload_json);
+        assert.equal(payload.resolved_at, ledgerRow.resolved_at);
+      }
+
+      // Check O(log N) merkle_nodes population:
+      // Number of complete binary subtrees in a tree of size N is sum_{k=0..} floor(N / 2^k)
+      let expectedNodes = 0;
+      for (let size = 1; size <= N; size *= 2) {
+        expectedNodes += Math.floor(N / size);
+      }
+      const actualNodes = db.prepare('SELECT COUNT(*) AS c FROM merkle_nodes').get().c;
+      assert.equal(actualNodes, expectedNodes, `merkle_nodes count mismatch for N=${N}`);
+
+      let sawLeft = false;
+      let sawRight = false;
+      for (let seq = 1; seq <= N; seq++) {
+        const proofObj = store.getProof(seq);
+        assert.ok(proofObj, `proof missing for seq=${seq} in N=${N}`);
+        assert.equal(proofObj.seq, seq);
+        assert.equal(proofObj.tree_size, N);
+        assert.equal(proofObj.tree_root, latestSummary.tree_root);
+        for (const step of proofObj.proof) {
+          if (step.position === 'left') sawLeft = true;
+          if (step.position === 'right') sawRight = true;
+        }
+        const check = verifyReceiptProof(proofObj);
+        assert.equal(check.valid, true, `N=${N} seq=${seq} failed offline verification: ${check.reason}`);
+      }
+      if (N >= 2) {
+        assert.ok(sawLeft && sawRight, `N=${N} must exercise both left and right proof siblings`);
+      }
+    }
+  });
+
+  test('RFC 6962 exact domain separation (0x00 leaf, 0x01 raw 32-byte internal, no odd-leaf duplication) and scrubber helpers', async (t) => {
+    const {
+      canonicalJson,
+      createReceiptStore,
+      deriveUpstreamPaymentProof,
+      normalizeReceiptUpstream,
+      normalizeRefundReason
+    } = await import('../dist/receipts.js');
+
+    // canonicalJson edge cases
+    assert.equal(canonicalJson({ b: -0, a: [1, -0, true, null, 'x'] }), '{"a":[1,0,true,null,"x"],"b":0}');
+    assert.throws(() => canonicalJson(undefined));
+    assert.throws(() => canonicalJson({ a: undefined }));
+    assert.throws(() => canonicalJson(NaN));
+    assert.throws(() => canonicalJson(Infinity));
+
+    // deriveUpstreamPaymentProof edge cases
+    const hexPreimage = 'ab'.repeat(32);
+    assert.equal(
+      deriveUpstreamPaymentProof({ proof: hexPreimage, proofKind: 'preimage' }),
+      createHash('sha256').update(Buffer.from(hexPreimage, 'hex')).digest('hex')
+    );
+    assert.equal(
+      deriveUpstreamPaymentProof({ proof: 'synthetic-mock-preimage', proofKind: 'preimage' }),
+      createHash('sha256').update(Buffer.from('synthetic-mock-preimage', 'utf8')).digest('hex')
+    );
+    const validTx = '0x' + '12'.repeat(32);
+    assert.equal(deriveUpstreamPaymentProof({ proof: validTx, proofKind: 'txhash' }), validTx);
+    assert.equal(deriveUpstreamPaymentProof({ proof: 'mpp_rcpt_001.abc', proofKind: 'mpp' }), 'mpp_rcpt_001.abc');
+    const invoiceRef = 'lnbc-test-invoice';
+    assert.equal(
+      deriveUpstreamPaymentProof({ proof: invoiceRef, proofKind: 'txhash' }),
+      createHash('sha256').update(Buffer.from(invoiceRef, 'utf8')).digest('hex')
+    );
+
+    // normalizeReceiptUpstream & normalizeRefundReason
+    assert.equal(normalizeReceiptUpstream('https://u:p@host.io:8443/v1/x?prompt=hi#h'), 'https://host.io:8443/v1/x');
+    assert.equal(normalizeReceiptUpstream('not-a-url'), null);
+    assert.equal(normalizeRefundReason(true, 'upstream returned 500'), null);
+    assert.equal(normalizeRefundReason(false, 'upstream returned 502'), 'upstream_http_502');
+    assert.equal(normalizeRefundReason(false, 'upstream unreachable: The operation was aborted'), 'upstream_timeout');
+    assert.equal(
+      normalizeRefundReason(false, 'upstream unreachable: https://api.example.com/v1?prompt=timeout-500'),
+      'upstream_unreachable'
+    );
+    assert.equal(normalizeRefundReason(false, 'custom_reason_code'), 'custom_reason_code');
+    assert.equal(normalizeRefundReason(false, 'Weird raw error with private text'), 'upstream_failed');
+
+    // Exact RFC 6962 root check for N = 3:
+    // MTH({d0, d1, d2}) = SHA256(0x01 || SHA256(0x01 || L0 || L1) || L2)
+    const { db } = freshDb(t);
+    const store = createReceiptStore(db, { signingKey: makeEd25519Keypair().privateKeyPem });
+    const ledger = createLedger(db, { receiptStore: store });
+    for (let i = 1; i <= 3; i++) {
+      const lid = ledger.recordSettlement(makeSettlement({ serviceId: `rfc-${i}` }));
+      ledger.recordDelivery(lid, { delivered: true, latencyMs: i * 10 });
+    }
+    const rows = db.prepare('SELECT seq, leaf_hash, tree_root, payload_json FROM merkle_receipts ORDER BY seq ASC').all();
+    const l0 = createHash('sha256').update(Buffer.from([0x00])).update(Buffer.from(rows[0].payload_json, 'utf8')).digest();
+    const l1 = createHash('sha256').update(Buffer.from([0x00])).update(Buffer.from(rows[1].payload_json, 'utf8')).digest();
+    const l2 = createHash('sha256').update(Buffer.from([0x00])).update(Buffer.from(rows[2].payload_json, 'utf8')).digest();
+    assert.equal(rows[0].leaf_hash, l0.toString('hex'));
+    assert.equal(rows[1].leaf_hash, l1.toString('hex'));
+    assert.equal(rows[2].leaf_hash, l2.toString('hex'));
+
+    const h01 = createHash('sha256').update(Buffer.from([0x01])).update(l0).update(l1).digest();
+    const expectedRoot3 = createHash('sha256').update(Buffer.from([0x01])).update(h01).update(l2).digest('hex');
+    assert.equal(rows[1].tree_root, h01.toString('hex'));
+    assert.equal(rows[2].tree_root, expectedRoot3);
+  });
+});
+
+// =========================================================================
+// 4. Tamper Rejection
+// =========================================================================
+describe('4. Offline verification tamper rejection', () => {
+  test('rejects 1-byte tamper to every payload field, leaf_hash, tree_root, signature, seq, tree_size, proof hash/dir, and public_key_id substitution', async (t) => {
+    const { createReceiptStore, verifyReceiptProof } = await import('../dist/receipts.js');
+    const kpA = makeEd25519Keypair();
+    const kpB = makeEd25519Keypair();
+    const { db } = freshDb(t);
+    const store = createReceiptStore(db, { signingKey: kpA.privateKeyPem });
+    const ledger = createLedger(db, { receiptStore: store });
+
+    for (let i = 1; i <= 5; i++) {
+      const lid = ledger.recordSettlement(makeSettlement({ serviceId: `svc-${i}` }));
+      ledger.recordDelivery(lid, { delivered: i !== 3, latencyMs: 50 * i, failureReason: i === 3 ? 'upstream returned 502' : undefined });
+    }
+
+    const base = store.getProof(3);
+    assert.equal(verifyReceiptProof(base).valid, true);
+
+    const flipHexChar = (hex) => (hex[0] === 'a' ? 'b' : 'a') + hex.slice(1);
+
+    // Every single one of the 13 payload fields
+    const payloadMutations = [
+      { buyer_vk_id: 'vk_tampered' },
+      { charged_usd: base.payload.charged_usd + 0.01 },
+      { delivered: !base.payload.delivered },
+      { latency_ms: (base.payload.latency_ms ?? 0) + 1 },
+      { ledger_id: base.payload.ledger_id + 1 },
+      { loss_sats: base.payload.loss_sats + 1 },
+      { rail: 'x402' },
+      { refund_reason: 'upstream_timeout' },
+      { resolved_at: '2099-01-01 00:00:00' },
+      { service_id: 'svc-evil' },
+      { tool_schema_hash: flipHexChar(base.payload.tool_schema_hash) },
+      { upstream: 'https://evil.example.com/v1' },
+      { upstream_payment_proof: flipHexChar(base.payload.upstream_payment_proof) }
+    ];
+    assert.equal(Object.keys(base.payload).length, 13, 'exact 13-field payload');
+    for (const patch of payloadMutations) {
+      const tampered = { ...base, payload: { ...base.payload, ...patch } };
+      assert.equal(
+        verifyReceiptProof(tampered).valid,
+        false,
+        `tampering payload ${Object.keys(patch).join(',')} must fail`
+      );
+    }
+
+    // leaf_hash, tree_root, seq, tree_size
+    assert.equal(verifyReceiptProof({ ...base, leaf_hash: flipHexChar(base.leaf_hash) }).valid, false);
+    assert.equal(verifyReceiptProof({ ...base, tree_root: flipHexChar(base.tree_root) }).valid, false);
+    assert.equal(verifyReceiptProof({ ...base, seq: base.seq + 1 }).valid, false);
+    assert.equal(verifyReceiptProof({ ...base, tree_size: base.tree_size + 1 }).valid, false);
+
+    // signature tamper (flip 1 byte)
+    const sigBytes = Buffer.from(base.signature, 'base64');
+    sigBytes[0] ^= 0x01;
+    assert.equal(verifyReceiptProof({ ...base, signature: sigBytes.toString('base64') }).valid, false);
+
+    // proof sibling hash tamper
+    assert.ok(base.proof.length > 0);
+    const tamperedHashProof = base.proof.map((s, idx) => (idx === 0 ? { ...s, hash: flipHexChar(s.hash) } : s));
+    assert.equal(verifyReceiptProof({ ...base, proof: tamperedHashProof }).valid, false);
+
+    // proof sibling direction tamper
+    const tamperedDirProof = base.proof.map((s, idx) =>
+      idx === 0 ? { ...s, position: s.position === 'left' ? 'right' : 'left' } : s
+    );
+    assert.equal(verifyReceiptProof({ ...base, proof: tamperedDirProof }).valid, false);
+
+    // public_key_id substitution against a different public_key_pem
+    assert.equal(verifyReceiptProof({ ...base, public_key_pem: kpB.publicKeyPem }).valid, false);
+    assert.equal(verifyReceiptProof({ ...base, public_key_id: flipHexChar(base.public_key_id) }).valid, false);
+
+    // Malformed / non-object inputs never throw
+    for (const bad of [null, undefined, 'str', 123, {}, { ...base, payload: { a: NaN } }]) {
+      const res = verifyReceiptProof(bad);
+      assert.equal(res.valid, false);
+    }
+  });
+});
+
+// =========================================================================
+// 5. Credential Recovery (retryUnredeemed) & PII Scrubbing
+// =========================================================================
+describe('5. Credential recovery preserves single immutable receipt per ledger_id & scrubs PII', () => {
+  test('retryUnredeemed repairs spend_ledger without duplicating merkle_receipts for same ledger_id and signs crash-orphaned rows', async (t) => {
+    const { createReceiptStore, verifyReceiptProof } = await import('../dist/receipts.js');
+    const kp = makeEd25519Keypair();
+    const { db } = freshDb(t);
+    const store = createReceiptStore(db, { signingKey: kp.privateKeyPem });
+    const ledger = createLedger(db, { receiptStore: store });
+    const creds = createCredentials(db);
+
+    const ledgerId = ledger.recordSettlement(
+      makeSettlement({
+        upstream: 'https://user:pass@api.example.com/v1?prompt=secret-user-input#frag',
+        settledSats: 1024,
+        feeSats: 2
+      })
+    );
+    const r1 = ledger.recordDelivery(ledgerId, {
+      delivered: false,
+      latencyMs: 3200,
+      failureReason: 'upstream unreachable: https://api.example.com/v1?prompt=secret-user-input'
+    });
+    assert.equal(r1.receipt_seq, 1);
+
+    const row1 = db.prepare('SELECT payload_json FROM merkle_receipts WHERE seq = 1').get();
+    const p1 = JSON.parse(row1.payload_json);
+    assert.equal(p1.delivered, false);
+    assert.equal(p1.loss_sats, 1026);
+    assert.equal(p1.refund_reason, 'upstream_unreachable');
+    assert.equal(p1.upstream, 'https://api.example.com/v1');
+    assert.equal(row1.payload_json.includes('secret-user-input'), false);
+    assert.equal(row1.payload_json.includes('user:pass'), false);
+
+    creds.record({
+      ledgerId,
+      serviceId: 'svc-llm-1',
+      upstream: 'https://api.example.com/v1',
+      route: 'direct-l402',
+      redeemUrl: 'https://api.example.com/v1',
+      httpMethod: 'POST',
+      body: '{"messages":[]}',
+      credential: 'MDAxOWxvY2F0aW9uFAKEMACAROON',
+      proof: 'ab'.repeat(32),
+      settledSats: 1026
+    });
+
+    const results = await retryUnredeemed({
+      db,
+      ledger,
+      creds,
+      routes: buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS }),
+      fetchImpl: async () => new Response('recovered ok', { status: 200 }),
+      timeoutMs: 5000
+    });
+    assert.equal(results.length, 1);
+    assert.equal(results[0].delivered, true);
+
+    // spend_ledger repaired and original latency_ms preserved via COALESCE
+    const ledgerRow = db.prepare('SELECT delivered, loss_sats, latency_ms FROM spend_ledger WHERE id = ?').get(ledgerId);
+    assert.equal(ledgerRow.delivered, 1);
+    assert.equal(ledgerRow.loss_sats, 0);
+    assert.equal(ledgerRow.latency_ms, 3200);
+
+    // merkle_receipts retains single immutable seq=1 for same ledger_id (no duplicate row)
+    const allReceipts = db.prepare('SELECT seq, ledger_id, payload_json FROM merkle_receipts ORDER BY seq ASC').all();
+    assert.equal(allReceipts.length, 1);
+    assert.equal(allReceipts[0].seq, 1);
+    assert.equal(allReceipts[0].ledger_id, ledgerId);
+
+    const proof1 = store.getProof(1);
+    assert.equal(proof1.tree_size, 1);
+    assert.equal(verifyReceiptProof(proof1).valid, true);
+
+    // Crash-orphaned delivered IS NULL row gets 1 signed receipt on recovery (seq=2)
+    const orphanLedgerId = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-orphan', settledSats: 500, feeSats: 0 }));
+    creds.record({
+      ledgerId: orphanLedgerId,
+      serviceId: 'svc-orphan',
+      upstream: 'https://api.example.com/v1',
+      route: 'direct-l402',
+      redeemUrl: 'https://api.example.com/v1',
+      httpMethod: 'GET',
+      body: null,
+      credential: 'MDAxOWxvY2F0aW9uFAKEMACAROON2',
+      proof: 'cd'.repeat(32),
+      settledSats: 500
+    });
+    const orphanRes = await retryUnredeemed({
+      db,
+      ledger,
+      creds,
+      routes: buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS }),
+      fetchImpl: async () => new Response('orphan recovered', { status: 200 }),
+      timeoutMs: 5000
+    });
+    assert.equal(orphanRes.length, 1);
+    assert.equal(orphanRes[0].delivered, true);
+    const proof2 = store.getProof(2);
+    assert.equal(proof2.tree_size, 2);
+    assert.equal(verifyReceiptProof(proof2).valid, true);
+  });
+});
+
+// =========================================================================
+// 6. Key Rotation
+// =========================================================================
+describe('6. Key rotation via receipt_signing_keys', () => {
+  test('rotating from Key A to Key B keeps both latest STH proofs and historical Key A lookup verifiable offline', async (t) => {
+    const { createReceiptStore, verifyReceiptProof } = await import('../dist/receipts.js');
+    const kpA = makeEd25519Keypair();
+    const kpB = makeEd25519Keypair();
+    const { db } = freshDb(t);
+
+    const storeA = createReceiptStore(db, { signingKey: kpA.privateKeyPem });
+    const ledgerA = createLedger(db, { receiptStore: storeA });
+    const lid1 = ledgerA.recordSettlement(makeSettlement({ serviceId: 'svc-rot-1' }));
+    ledgerA.recordDelivery(lid1, { delivered: true, latencyMs: 100 });
+    const historicalProof1 = storeA.getProof(1);
+    assert.equal(verifyReceiptProof(historicalProof1).valid, true);
+
+    // Rotate to Key B on the same DB — verify historical leaf 1 works BEFORE Key B appends anything
+    const storeB = createReceiptStore(db, { signingKey: kpB.privateKeyPem });
+    const preAppendProof1 = storeB.getProof(1);
+    assert.equal(preAppendProof1.public_key_id, storeA.publicKeyId);
+    assert.equal(verifyReceiptProof(preAppendProof1).valid, true);
+
+    const ledgerB = createLedger(db, { receiptStore: storeB });
+    const lid2 = ledgerB.recordSettlement(makeSettlement({ serviceId: 'svc-rot-2' }));
+    ledgerB.recordDelivery(lid2, { delivered: true, latencyMs: 110 });
+
+    // Proof for leaf 1 under latest STH (signed by Key B) verifies cleanly
+    const rotatedProof1 = storeB.getProof(1);
+    assert.equal(rotatedProof1.tree_size, 2);
+    assert.equal(rotatedProof1.public_key_id, storeB.publicKeyId);
+    assert.equal(verifyReceiptProof(rotatedProof1).valid, true);
+
+    // Historical Key A is still persisted in receipt_signing_keys and verifies the historical seq=1 STH
+    const keyRowA = db
+      .prepare('SELECT public_key_pem FROM receipt_signing_keys WHERE public_key_id = ?')
+      .get(storeA.publicKeyId);
+    assert.ok(keyRowA);
+    assert.equal(
+      verifyReceiptProof({ ...historicalProof1, public_key_pem: keyRowA.public_key_pem }).valid,
+      true
+    );
+  });
+});
+
+// =========================================================================
+// 7. End-to-End invoke (real-funds adapter, mandated vs consent, vk vs 402r, failure)
+// =========================================================================
+describe('7. End-to-end invoke bilateral Merkle receipts', () => {
+  test('mandated vs consent flows produce identical tool_schema_hash, hashed preimage, vk vs null buyer_vk_id, and failure _meta', async (t) => {
+    const { verifyReceiptProof } = await import('../dist/receipts.js');
+    const kp = makeEd25519Keypair();
+    const rawPreimage = 'de'.repeat(32);
+    const expectedPaymentHash = createHash('sha256').update(Buffer.from(rawPreimage, 'hex')).digest('hex');
+
+    const realAdapter = {
+      name: 'fake-golem-real',
+      minSats: 333,
+      movesRealFunds: true,
+      payInvoice: async () => ({
+        proof: rawPreimage,
+        proofKind: 'preimage',
+        preimage: rawPreimage,
+        paidSats: 580,
+        paidAmount: '580',
+        feeSats: 2,
+        durationMs: 5
+      })
+    };
+
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-e2e-'));
+    const config = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
+    });
+
+    let redeemStatus = 200;
+    const baseFetch = makeV2Fetch();
+    const dynamicFetch = async (url, init) => {
+      const u = String(url);
+      if (u.startsWith('https://l402.space/l402/') && (init?.headers?.Authorization || init?.headers?.authorization)) {
+        if (redeemStatus !== 200) return new Response('upstream exploded', { status: redeemStatus });
+      }
+      return baseFetch(url, init);
+    };
+
+    const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(config, {
+      fetchImpl: dynamicFetch,
+      resolveDns: PUBLIC_DNS,
+      adapter: realAdapter,
+      btcUsd: async () => 50000
+    });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    // Seed ledger balances for both principals
+    const aliceAcct = 'acct_' + 'a1'.repeat(16);
+    const nowMs = Date.now();
+    routerDb
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(aliceAcct, nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId: aliceAcct,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:alice'
+    });
+    billingLedger.creditAccount({
+      accountId: 'bob-legacy',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:bob'
+    });
+
+    // Issue vk_macaroon for alice-delegated (1-RT account-backed) and legacy 402r_ for bob-legacy (2-RT consent)
+    const { vkId, token: vkToken } = issueVerificationKey(routerDb, aliceAcct, {
+      encryptionKeyHex: STATE_KEY
+    });
+    const legacyToken = issueToken(routerDb, 'bob-legacy');
+
+    const invokeArgs = { capability: 'ai-llm', input: 'hello secret prompt', max_price_usd: 1.0 };
+
+    // A) Legacy 402r_ caller — two-round-trip consent flow
+    const bobFirst = await callMcp(baseUrl, invokeArgs, { token: legacyToken });
+    assert.ok(bobFirst.body.result.requestState, 'expected consent elicitation for legacy 402r_ caller');
+    const bobRes = await callMcp(baseUrl, invokeArgs, {
+      token: legacyToken,
+      requestState: bobFirst.body.result.requestState,
+      inputResponses: { consent: { action: 'accept', content: { approve: true } } }
+    });
+    assert.ok(!bobRes.body.result.isError, JSON.stringify(bobRes.body));
+    const bobStruct = bobRes.body.result.structuredContent;
+    const bobMeta = bobRes.body.result._meta['io.402index/receipt'];
+    assert.deepEqual(bobStruct, bobMeta, 'T11a parity: structuredContent === _meta receipt');
+    assert.ok(bobStruct.receipt, 'receipt summary present');
+    assert.equal(bobStruct.receipt.receipt_seq, 1);
+    assert.equal(bobStruct.receipt.buyer_vk_id, null, 'legacy 402r_ caller MUST have buyer_vk_id: null (never principal)');
+    assert.match(bobStruct.receipt.tool_schema_hash, /^[0-9a-f]{64}$/);
+
+    // B) Delegated vk_macaroon caller — single-round-trip ledger flow
+    const aliceSecond = await callMcp(baseUrl, invokeArgs, { token: vkToken });
+    assert.ok(!aliceSecond.body.result.isError, JSON.stringify(aliceSecond.body));
+    const aliceStruct = aliceSecond.body.result.structuredContent;
+    const aliceMeta = aliceSecond.body.result._meta['io.402index/receipt'];
+    assert.deepEqual(aliceStruct, aliceMeta);
+    assert.equal(aliceStruct.receipt.receipt_seq, 2);
+    assert.equal(aliceStruct.receipt.buyer_vk_id, vkId);
+    assert.equal(
+      aliceStruct.receipt.tool_schema_hash,
+      bobStruct.receipt.tool_schema_hash,
+      'tool_schema_hash must match across direct-ledger and consent flows'
+    );
+
+    // C) Post-settlement UPSTREAM_FAILED — isError: true, NO structuredContent, _meta carries receipt summary
+    redeemStatus = 502;
+    const failRes = await callMcp(baseUrl, invokeArgs, { token: vkToken });
+    assert.equal(failRes.body.result.isError, true);
+    assert.equal(failRes.body.result.structuredContent, undefined, 'failed invoke MUST omit structuredContent');
+    assert.ok(failRes.body.result._meta?.['io.402index/receipt']?.receipt, 'failed invoke attaches receipt in _meta');
+    assert.equal(failRes.body.result._meta['io.402index/receipt'].receipt.receipt_seq, 3);
+
+    // Root public GET /receipts/:seq/proof is removed (404); verify all 3 receipts via receiptStore
+    // and check zero raw preimage/principal/prompt leakage
+    for (const seq of [1, 2, 3]) {
+      const removedRes = await fetch(`${baseUrl}/receipts/${seq}/proof`);
+      assert.equal(removedRes.status, 404);
+      const proofBody = receiptStore.getProof(seq);
+      assert.ok(proofBody, `expected proof for seq=${seq}`);
+      assert.equal(verifyReceiptProof(proofBody).valid, true);
+      assert.equal(proofBody.payload.upstream_payment_proof, expectedPaymentHash);
+      const serialized = JSON.stringify(proofBody);
+      assert.equal(serialized.includes(rawPreimage), false, 'raw preimage must NEVER appear');
+      assert.equal(serialized.includes(aliceAcct), false, 'principal must NEVER appear');
+      assert.equal(serialized.includes('bob-legacy'), false, 'principal must NEVER appear');
+      assert.equal(serialized.includes('hello secret prompt'), false, 'buyer input must NEVER appear');
+    }
+  });
+});
+
+// =========================================================================
+// 8. HTTP Endpoints: GET /receipts/:seq/proof & GET /internal/receipts/root
+// =========================================================================
+describe('8. HTTP endpoints (removed root proof + internal root)', () => {
+  test('disabled mode returns 404 on removed /receipts/:seq/proof and 200 { ok: true, enabled: false } on /internal/receipts/root', async (t) => {
+    const internalSecret = 'test-receipts-internal-secret';
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-http-disabled-'));
+    const config = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_INTERNAL_SECRET: internalSecret
+    });
+    const { app, shutdown } = createRouterApp(config);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const proofRes = await fetch(`${baseUrl}/receipts/1/proof`);
+    assert.equal(proofRes.status, 404);
+
+    // /internal/receipts/root fails closed on missing/wrong auth
+    const noAuth = await fetch(`${baseUrl}/internal/receipts/root`);
+    assert.equal(noAuth.status, 401);
+    assert.equal(noAuth.headers.get('cache-control'), 'no-store');
+
+    const rootRes = await fetch(`${baseUrl}/internal/receipts/root`, {
+      headers: { Authorization: `Bearer ${internalSecret}` }
+    });
+    assert.equal(rootRes.status, 200);
+    assert.equal(rootRes.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await rootRes.json(), {
+      ok: true,
+      enabled: false,
+      count: 0,
+      latest_seq: null,
+      tree_root: null,
+      public_key_id: null,
+      recent_receipts: []
+    });
+  });
+
+  test('/internal/receipts/root returns 503 when neither admin nor internal secret is configured', async (t) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-http-nosecret-'));
+    const config = loadConfig({ ...MIN_ENV, ROUTER_DATA_DIR: dataDir });
+    const { app, shutdown } = createRouterApp(config);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const res = await fetch(`http://127.0.0.1:${port}/internal/receipts/root`);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+  });
+
+  test('enabled mode removes public /receipts/:seq/proof (404), produces offline-verifiable proofs, and serves non-PII internal root', async (t) => {
+    const { verifyReceiptProof } = await import('../dist/receipts.js');
+    const kp = makeEd25519Keypair();
+    const internalSecret = 'test-receipts-internal-secret-enabled';
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-http-enabled-'));
+    const config = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_INTERNAL_SECRET: internalSecret,
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
+    });
+
+    const { app, shutdown, routerDb, receiptStore } = createRouterApp(config);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    // Seed 2 receipts using ledger wired to the same receiptStore
+    const ledger = createLedger(routerDb, { receiptStore });
+    const lid1 = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-http-1', principal: 'secret-principal-name' }));
+    ledger.recordDelivery(lid1, { delivered: true, latencyMs: 80 });
+    const lid2 = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-http-2', principal: 'secret-principal-name' }));
+    ledger.recordDelivery(lid2, { delivered: false, latencyMs: 200, failureReason: 'upstream returned 503' });
+
+    // Unauthenticated root /receipts/:seq/proof is removed (404)
+    const removedProof = await rawHttpGet({
+      port,
+      path: '/receipts/1/proof',
+      headers: { 'X-Forwarded-For': '198.51.100.60' }
+    });
+    assert.equal(removedProof.status, 404);
+
+    // Offline proof verification via receiptStore
+    const proof1 = receiptStore.getProof(1);
+    assert.ok(proof1);
+    assert.equal(verifyReceiptProof(proof1).valid, true);
+
+    // /internal/receipts/root returns non-PII summary matching proof's tree_root
+    const badQuery = await fetch(`${baseUrl}/internal/receipts/root?foo[bar]=1`, {
+      headers: { Authorization: `Bearer ${internalSecret}` }
+    });
+    assert.equal(badQuery.status, 400);
+
+    const rootRes = await fetch(`${baseUrl}/internal/receipts/root`, {
+      headers: { Authorization: `Bearer ${internalSecret}` }
+    });
+    assert.equal(rootRes.status, 200);
+    assert.equal(rootRes.headers.get('cache-control'), 'no-store');
+    const rootBody = await rootRes.json();
+    assert.equal(rootBody.ok, true);
+    assert.equal(rootBody.enabled, true);
+    assert.equal(rootBody.count, 2);
+    assert.equal(rootBody.latest_seq, 2);
+    assert.equal(rootBody.tree_root, proof1.tree_root);
+    assert.equal(rootBody.public_key_id, proof1.public_key_id);
+    assert.equal(rootBody.recent_receipts.length, 2);
+    assert.equal(rootBody.recent_receipts[0].seq, 2);
+    assert.equal(rootBody.recent_receipts[0].delivered, false);
+    assert.equal(rootBody.recent_receipts[0].refund_reason, 'upstream_http_503');
+    assert.equal(rootBody.recent_receipts[1].seq, 1);
+    assert.equal(rootBody.recent_receipts[1].delivered, true);
+    assert.equal(JSON.stringify(rootBody).includes('secret-principal-name'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rootBody.recent_receipts[0], 'principal'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rootBody.recent_receipts[0], 'payment_intent'), false);
+  });
+
+  test('ROUTER_ALLOWED_HOSTS protects mcpApp while /internal/receipts/root bypasses it', async (t) => {
+    const kp = makeEd25519Keypair();
+    const internalSecret = 'test-receipts-host-secret';
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-http-hosts-'));
+    const config = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_INTERNAL_SECRET: internalSecret,
+      ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
+    });
+
+    const { app, shutdown } = createRouterApp(config);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    // Disallowed Host -> /receipts/1/proof rejected (403), /internal/receipts/root allowed (200)
+    const blockedProof = await rawHttpGet({ port, path: '/receipts/1/proof', headers: { Host: `127.0.0.1:${port}` } });
+    assert.equal(blockedProof.status, 403);
+
+    const internalRoot = await rawHttpGet({
+      port,
+      path: '/internal/receipts/root',
+      headers: { Host: `router.railway.internal:${port}`, Authorization: `Bearer ${internalSecret}` }
+    });
+    assert.equal(internalRoot.status, 200);
+    assert.equal(internalRoot.body.enabled, true);
+
+    // Allowed Host -> removed route returns 404
+    const r = await rawHttpGet({
+      port,
+      path: '/receipts/1/proof',
+      headers: { Host: 'router.402index.io', 'X-Forwarded-For': '198.51.100.1' }
+    });
+    assert.equal(r.status, 404);
+  });
+});

@@ -9,11 +9,13 @@
  *   PATCH /api/v1/services/:id — listing edits by verified domain owner
  */
 
-import { describe, it, before, after } from 'node:test'
+import { describe, it, before, after, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID, createHash } from 'node:crypto'
+import dns from 'node:dns'
 import { readFileSync } from 'node:fs'
 import { startServer, stopServer } from './helpers/server.js'
+import { discoverServicesV2, clearDiscoveryCache } from '../src/queries/graph-search.js'
 
 /** Hash a raw token for storage (mirrors production: SHA-256 at rest). */
 function hashToken(raw) { return createHash('sha256').update(raw).digest('hex') }
@@ -1323,6 +1325,147 @@ describe('POST /api/v1/services/bulk-delete — Bulk Soft Delete', () => {
     assert.ok(r.body.deleted.length > 0, 'should have some deleted')
     assert.ok(r.body.skipped.includes('nonexistent-id-xyz'))
   })
+
+  it('60a. Bulk delete accepts ids alias and deletes matching domain services (#516)', async (t) => {
+    if (skipAll) return t.skip('test setup failed')
+
+    const aliasId = `dv-test-bulk-alias-${randomUUID().slice(0, 8)}`
+    db.prepare(
+      "INSERT INTO services (id, name, url, protocol, source, category, status) VALUES (?, ?, ?, ?, ?, ?, 'active')"
+    ).run(aliasId, 'Alias Service', `https://${DOMAIN}/api/${aliasId}`, 'L402', 'self-registered', 'uncategorized')
+    try {
+      const r = await apiBulkDelete({ domain: DOMAIN, verification_token: TOKEN, ids: [aliasId] })
+      assert.equal(r.status, 200)
+      assert.deepEqual(r.body.deleted, [aliasId])
+      assert.deepEqual(r.body.skipped, [])
+      const row = db.prepare('SELECT provider_deleted FROM services WHERE id = ?').get(aliasId)
+      assert.equal(row.provider_deleted, 1)
+    } finally {
+      try { db.prepare('DELETE FROM services WHERE id = ?').run(aliasId) } catch {}
+    }
+  })
+
+  it('60b. Bulk delete gives service_ids precedence over ids and does not fall back when service_ids is invalid (#516)', async (t) => {
+    if (skipAll) return t.skip('test setup failed')
+
+    const primaryId = `dv-test-bulk-pri-${randomUUID().slice(0, 8)}`
+    const aliasOnlyId = `dv-test-bulk-sec-${randomUUID().slice(0, 8)}`
+    for (const id of [primaryId, aliasOnlyId]) {
+      db.prepare(
+        "INSERT INTO services (id, name, url, protocol, source, category, status) VALUES (?, ?, ?, ?, ?, ?, 'active')"
+      ).run(id, `Svc ${id}`, `https://${DOMAIN}/api/${id}`, 'L402', 'self-registered', 'uncategorized')
+    }
+    try {
+      // Both valid -> service_ids wins, aliasOnlyId stays untouched
+      const rBoth = await apiBulkDelete({
+        domain: DOMAIN,
+        verification_token: TOKEN,
+        service_ids: [primaryId],
+        ids: [aliasOnlyId],
+      })
+      assert.equal(rBoth.status, 200)
+      assert.deepEqual(rBoth.body.deleted, [primaryId])
+      const untouched = db.prepare('SELECT provider_deleted FROM services WHERE id = ?').get(aliasOnlyId)
+      assert.equal(untouched.provider_deleted, 0, 'ids must not be deleted when service_ids takes precedence')
+
+      // Invalid service_ids with valid ids -> 400 (must NOT fall back to ids)
+      for (const badPrimary of ['bad', null, []]) {
+        const rBad = await apiBulkDelete({
+          domain: DOMAIN,
+          verification_token: TOKEN,
+          service_ids: badPrimary,
+          ids: [aliasOnlyId],
+        })
+        assert.equal(rBad.status, 400, `expected 400 when service_ids=${JSON.stringify(badPrimary)}`)
+      }
+      const stillUntouched = db.prepare('SELECT provider_deleted FROM services WHERE id = ?').get(aliasOnlyId)
+      assert.equal(stillUntouched.provider_deleted, 0)
+    } finally {
+      for (const id of [primaryId, aliasOnlyId]) {
+        try { db.prepare('DELETE FROM services WHERE id = ?').run(id) } catch {}
+      }
+    }
+  })
+
+  it('60c. Bulk delete rejects non-string/empty array items with 400 and handles __proto__ safely (#516)', async (t) => {
+    if (skipAll) return t.skip('test setup failed')
+
+    for (const badItems of [[{}], [true], [123], [''], ['   ']]) {
+      const r = await apiBulkDelete({
+        domain: DOMAIN,
+        verification_token: TOKEN,
+        service_ids: badItems,
+      })
+      assert.equal(r.status, 400, `expected 400 (never 500) for service_ids=${JSON.stringify(badItems)}`)
+    }
+
+    // __proto__ must be reported safely without mutating Object.prototype
+    const rProto = await apiBulkDelete({
+      domain: DOMAIN,
+      verification_token: TOKEN,
+      service_ids: ['__proto__'],
+    })
+    assert.equal(rProto.status, 200)
+    assert.deepEqual(rProto.body.skipped, ['__proto__'])
+    assert.equal(({}).notFoundPolluted, undefined)
+
+    // Direct service call returns null-prototype reasons object
+    const { bulkDeleteServices } = await import('../src/services/domain-verify.js')
+    const direct = bulkDeleteServices(['__proto__'], { domain: DOMAIN, verification_token: TOKEN })
+    assert.equal(direct.status, 200)
+    assert.equal(Object.getPrototypeOf(direct.data.reasons), null)
+    assert.equal(direct.data.reasons['__proto__'], 'not found')
+  })
+
+  it('60d. Verified-provider PATCH, DELETE, and bulk-delete invalidate the discovery cache (#516)', async (t) => {
+    if (skipAll) return t.skip('test setup failed')
+    const { discoverServicesV2, clearDiscoveryCache } = await import('../src/queries/graph-search.js')
+
+    const s1 = `dv-test-cache-1-${randomUUID().slice(0, 8)}`
+    const s2 = `dv-test-cache-2-${randomUUID().slice(0, 8)}`
+    for (const id of [s1, s2]) {
+      db.prepare(
+        "INSERT INTO services (id, name, description, url, protocol, source, category, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')"
+      ).run(id, `CacheTest ${id}`, 'Cache invalidation test', `https://${DOMAIN}/api/${id}`, 'L402', 'self-registered', 'utilities')
+    }
+    const cacheEnv = { GRAPH_SEARCH_ENABLED: 'false', DISCOVERY_CACHE_TTL_MS: '30000' }
+    clearDiscoveryCache()
+
+    try {
+      // Warm cache
+      const beforePatch = await discoverServicesV2({ graphStore: null, db, q: s1, env: cacheEnv })
+      assert.equal(beforePatch.candidates[0]?.description, 'Cache invalidation test')
+
+      // PATCH must invalidate discovery cache
+      const patchRes = await apiPatch(s1, {
+        domain: DOMAIN,
+        verification_token: TOKEN,
+        description: 'Updated description for cache check',
+      })
+      assert.equal(patchRes.status, 200)
+      const afterPatch = await discoverServicesV2({ graphStore: null, db, q: s1, env: cacheEnv })
+      assert.equal(afterPatch.candidates[0]?.description, 'Updated description for cache check')
+
+      // DELETE must invalidate discovery cache
+      const delRes = await apiDelete(s1, { domain: DOMAIN, verification_token: TOKEN })
+      assert.equal(delRes.status, 200)
+      const afterDel = await discoverServicesV2({ graphStore: null, db, q: s1, env: cacheEnv })
+      assert.equal(afterDel.candidates.length, 0)
+
+      // Bulk delete must invalidate discovery cache when deleted.length > 0
+      const beforeBulk = await discoverServicesV2({ graphStore: null, db, q: s2, env: cacheEnv })
+      assert.equal(beforeBulk.candidates.length, 1)
+      const bulkRes = await apiBulkDelete({ domain: DOMAIN, verification_token: TOKEN, ids: [s2] })
+      assert.equal(bulkRes.status, 200)
+      const afterBulk = await discoverServicesV2({ graphStore: null, db, q: s2, env: cacheEnv })
+      assert.equal(afterBulk.candidates.length, 0)
+    } finally {
+      clearDiscoveryCache()
+      for (const id of [s1, s2]) {
+        try { db.prepare('DELETE FROM services WHERE id = ?').run(id) } catch {}
+      }
+    }
+  })
 })
 
 // ─── 11. Poller Tombstone Protection ────────────────────────────────────
@@ -1882,6 +2025,89 @@ describe('domain-verify timing-leak migration (#156)', () => {
       assert.equal(result.error, 'Invalid verification token')
     } finally {
       try { db.prepare("DELETE FROM domain_claims WHERE domain = ?").run(domain) } catch {}
+    }
+  })
+})
+
+// ─── POST /api/v1/claim/verify discovery cache invalidation (#562) ──────────
+
+describe('POST /api/v1/claim/verify discovery cache invalidation (#562)', () => {
+  it('clears discovery cache on 200 so a previously template-flagged active service appears immediately', async (t) => {
+    if (process.env.API_BASE) return t.skip('requires in-process server')
+    if (!db) return t.skip('requires DB access')
+
+    const tag = randomUUID().slice(0, 8)
+    const domain = `verify-cache-${tag}.example.com`
+    const svcId = `dv-test-cache-${tag}`
+    const uniqueName = `OrionCacheVerify ${tag}`
+    const rawToken = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    const expectedHash = hashToken(rawToken)
+    const verifyUrl = `https://${domain}/.well-known/402index-verify.txt`
+    const discoverEnv = {
+      ...process.env,
+      GRAPH_SEARCH_ENABLED: 'false',
+      DISCOVERY_CACHE_TTL_MS: '30000',
+    }
+
+    const origFetch = globalThis.fetch
+    let dnsMock
+
+    try {
+      clearDiscoveryCache()
+      db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain)
+      db.prepare('DELETE FROM services WHERE id = ?').run(svcId)
+
+      db.prepare(`
+        INSERT INTO domain_claims (id, domain, verification_token, token_hashed, status, expires_at)
+        VALUES (?, ?, ?, 1, 'pending', datetime('now', '+72 hours'))
+      `).run(randomUUID(), domain, expectedHash)
+
+      db.prepare(`
+        INSERT INTO services (
+          id, name, description, url, hostname, protocol, source, status,
+          domain_verified, is_template, janitor_flagged_template
+        ) VALUES (?, ?, ?, ?, ?, 'x402', 'bazaar', 'active', 0, 1, 1)
+      `).run(
+        svcId,
+        uniqueName,
+        `Template-flagged service ${tag}`,
+        `https://${domain}/v1/web/extract`,
+        domain,
+      )
+
+      // Warm discovery cache with 30s TTL — service is hidden while is_template=1
+      const before = await discoverServicesV2({ db, q: uniqueName, env: discoverEnv })
+      assert.equal(before.candidates.length, 0, 'template-flagged service should be hidden before verify')
+
+      dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
+      globalThis.fetch = async (url, init) => {
+        if (String(url) === verifyUrl) {
+          return {
+            status: 200,
+            headers: new Map(),
+            text: async () => `${expectedHash}\n`,
+          }
+        }
+        return origFetch(url, init)
+      }
+
+      const verifyRes = await apiVerify({ domain })
+      assert.equal(verifyRes.status, 200)
+      assert.equal(verifyRes.body.status, 'verified')
+
+      // Immediately query discoverServicesV2 without waiting for cache TTL expiry
+      const after = await discoverServicesV2({ db, q: uniqueName, env: discoverEnv })
+      assert.equal(after.candidates.length, 1, 'discovery cache must be invalidated on 200 so verified service appears immediately')
+      assert.equal(after.candidates[0].id, svcId)
+      assert.equal(after.candidates[0].domain_verified, true)
+      const persisted = db.prepare('SELECT domain_verified, is_template, janitor_flagged_template FROM services WHERE id = ?').get(svcId)
+      assert.deepEqual(persisted, { domain_verified: 1, is_template: 0, janitor_flagged_template: 0 })
+    } finally {
+      globalThis.fetch = origFetch
+      dnsMock?.mock.restore()
+      clearDiscoveryCache()
+      try { db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain) } catch {}
+      try { db.prepare('DELETE FROM services WHERE id = ?').run(svcId) } catch {}
     }
   })
 })

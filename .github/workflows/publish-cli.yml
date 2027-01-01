@@ -1,0 +1,114 @@
+name: Publish CLI
+
+on:
+  push:
+    tags:
+      - 'cli-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: cli-publish
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify SKILL.md 3-way byte-for-byte parity
+        run: |
+          cmp -s docs/SKILL.v2.md skills/402index/SKILL.md || { echo "::error::docs/SKILL.v2.md and skills/402index/SKILL.md differ"; exit 1; }
+          cmp -s docs/SKILL.v2.md packages/cli/SKILL.md || { echo "::error::docs/SKILL.v2.md and packages/cli/SKILL.md differ"; exit 1; }
+
+      - name: Run CLI tests
+        run: npm --prefix packages/cli test
+
+      - name: Assert tag version is valid semver and matches packages/cli/package.json
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/cli-v}"
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Tag version ($VERSION) is not valid semver."
+            exit 1
+          fi
+          PKG_VERSION=$(jq -r '.version' packages/cli/package.json)
+          if [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag version ($VERSION) does not match packages/cli/package.json version ($PKG_VERSION). Bump the version, commit, then re-tag."
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Check if version already on npm
+        id: npm_check
+        run: |
+          if npm view "402index@${VERSION}" version 2>/dev/null | grep -qxF "$VERSION"; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::402index@${VERSION} already on npm — publish + propagation wait will be skipped."
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pack tarball
+        working-directory: packages/cli
+        run: npm pack
+
+      - name: Verify tarball contents against allowlist
+        working-directory: packages/cli
+        run: |
+          npm pack --dry-run --json \
+            | jq -r '.[0].files[].path' \
+            | sed 's|^package/||' \
+            | sort > /tmp/cli-actual.txt
+          sort .tarball-allowlist.txt > /tmp/cli-expected.txt
+          if ! diff -u /tmp/cli-expected.txt /tmp/cli-actual.txt; then
+            echo "::error::Tarball contents differ from .tarball-allowlist.txt. Update the allowlist or remove unexpected files."
+            exit 1
+          fi
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ env.VERSION }}
+          path: packages/cli/402index-${{ env.VERSION }}.tgz
+          retention-days: 90
+
+      - name: Publish to npm (OIDC trusted publisher)
+        if: steps.npm_check.outputs.already_published != 'true'
+        working-directory: packages/cli
+        run: npm publish --access public
+
+      - name: Wait for npm registry propagation
+        if: steps.npm_check.outputs.already_published != 'true'
+        run: |
+          MAX_ATTEMPTS=10
+          ATTEMPT=0
+          DELAY=5
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            if npm view "402index@${VERSION}" version 2>/dev/null | grep -qxF "$VERSION"; then
+              echo "Package 402index@${VERSION} is available on npm"
+              exit 0
+            fi
+            ATTEMPT=$((ATTEMPT + 1))
+            if [ $ATTEMPT -lt $MAX_ATTEMPTS ]; then
+              if [ $((DELAY * 2)) -gt 60 ]; then
+                DELAY=60
+              else
+                DELAY=$((DELAY * 2))
+              fi
+              echo "Attempt $ATTEMPT/$MAX_ATTEMPTS: not yet visible, retrying in ${DELAY}s..."
+              sleep "$DELAY"
+            fi
+          done
+          echo "::error::402index@${VERSION} not found on npm after $MAX_ATTEMPTS attempts (5 min timeout)"
+          exit 1

@@ -1,0 +1,30 @@
+slug: stableupload-slot
+name: StableUpload File Hosting Slot
+description: Purchase temporary file hosting upload slots with size-tiered pricing over StableUpload MPP.
+url: https://stableupload.dev/api/upload
+protocol: MPP
+http_method: POST
+provider: StableUpload
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: utilities
+capabilities:
+  - utilities
+probe_body: "{\"size\":\"10MB\"}"
+input_schema:
+  type: object
+  properties:
+    size:
+      type: string
+  required:
+    - size
+fallback_for:
+  - target: pinata-mpp-pin
+    capability: utilities
+    priority: 20
+  - target: tempo-storage-put
+    capability: utilities
+    priority: 20
