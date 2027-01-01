@@ -129,7 +129,24 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
       { body: JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32600, message: 'Invalid Request' } }), ct: 'application/json', clientErr: true },
       { body: JSON.stringify({ error: { code: 'invalid_params', message: 'q is required' } }), ct: 'application/json', clientErr: true },
       { body: JSON.stringify({ ok: false, error: 'validation_error' }), ct: 'application/json', clientErr: true },
-      { body: JSON.stringify({ success: false, code: 'missing_required_param', message: 'missing ticker' }), ct: 'application/json', clientErr: true }
+      { body: JSON.stringify({ success: false, code: 'missing_required_param', message: 'missing ticker' }), ct: 'application/json', clientErr: true },
+      // All-error statuses envelopes (e.g. Exa /contents crawl failure) -> isClientInputError: false
+      {
+        body: JSON.stringify({
+          results: [],
+          statuses: [{ id: 'https://example.com', status: 'error', error: { tag: 'CRAWL_NOT_FOUND', httpStatusCode: 404 } }]
+        }),
+        ct: 'application/json',
+        clientErr: false
+      },
+      {
+        body: JSON.stringify({
+          results: [],
+          statuses: [{ id: 'https://example.com', status: 'FAILED' }]
+        }),
+        ct: 'application/json',
+        clientErr: false
+      }
     ];
 
     for (const tc of softErrors) {
@@ -149,6 +166,9 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
       { body: JSON.stringify({ found: false }), ct: 'application/json' },
       { body: JSON.stringify({ data: { price: 100 }, errors: [{ message: 'partial warning' }] }), ct: 'application/json' },
       { body: JSON.stringify({ results: [{ title: 'Bitcoin' }], error: 'non-fatal warning' }), ct: 'application/json' },
+      { body: JSON.stringify({ results: [{ url: 'https://example.com', text: 'ok' }], statuses: [{ status: 'success' }, { status: 'error' }] }), ct: 'application/json' },
+      { body: JSON.stringify({ results: [], statuses: [{ status: 'success' }] }), ct: 'application/json' },
+      { body: JSON.stringify({ results: [], statuses: [{ status: 'error' }, { status: 'success' }] }), ct: 'application/json' },
       { body: JSON.stringify({ choices: [{ message: { content: 'pong' } }] }), ct: 'application/json' },
       { body: 'recovered body', ct: 'text/plain' },
       { body: 'plain text answer without content type', ct: '' }

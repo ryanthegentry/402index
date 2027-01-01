@@ -198,6 +198,20 @@ function detectJsonSoftError(parsed: unknown): { isSoftError: boolean; isClientI
     }
   }
 
+  // 5. All-error `statuses` array (e.g. Exa `/contents` `{ results: [], statuses: [{ status: "error", ... }] }`)
+  if (
+    !softError &&
+    Array.isArray(parsed.statuses) &&
+    parsed.statuses.length > 0 &&
+    parsed.statuses.every((entry) => {
+      if (!isPlainObject(entry) || typeof entry.status !== 'string') return false;
+      const st = entry.status.trim().toLowerCase();
+      return st === 'error' || st === 'failed';
+    })
+  ) {
+    softError = true;
+  }
+
   if (!softError) {
     return { isSoftError: false, isClientInputError: false };
   }

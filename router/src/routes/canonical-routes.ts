@@ -8,6 +8,7 @@ import { usdToMicros } from '../spend-caps.js';
 import type { AuthPrincipal } from '../auth.js';
 import type { PrivacyTier } from '../macaroon.js';
 import type { VendorRegistry, VendorWrapperSpec } from '../vendors/registry.js';
+import { DEFAULT_USER_AGENT, safeFetch } from '../vendors/safe-fetch.js';
 import {
   computeWholesaleBuyerPriceMicros,
   isWholesaleSpecConfigured
@@ -223,9 +224,147 @@ const EU_VIES_COUNTRIES = new Set([
   'SE', 'SI', 'SK', 'XI'
 ]);
 
-const LEI_RE = /^[0-9A-Z]{20}$/;
+const LEI_RE = /^[0-9A-Z]{18}\d{2}$/;
 const CIK_RE = /^\d{1,10}$/;
 const ALL_ZEROS_RE = /^0+$/;
+const TICKER_RE = /^[A-Za-z]{1,5}(?:[.-][A-Za-z]{1,2})?$/;
+
+const SEC_TICKERS_URL = 'https://www.sec.gov/files/company_tickers.json';
+const SEC_TICKERS_BASE_URL = 'https://www.sec.gov';
+const SEC_TICKERS_TTL_MS = 24 * 60 * 60 * 1000;
+const SEC_TICKERS_RETRY_BACKOFF_MS = 60_000;
+const SEC_TICKERS_TIMEOUT_MS = 5_000;
+const SEC_TICKERS_MAX_BYTES = 4 * 1024 * 1024;
+
+const WEB_SEARCH_FRESHNESS_DELTA_MS: Readonly<Record<'day' | 'week' | 'month' | 'year', number>> = Object.freeze({
+  day: 86_400_000,
+  week: 7 * 86_400_000,
+  month: 30 * 86_400_000,
+  year: 365 * 86_400_000
+});
+
+const PROVIDER_HOST_ALIASES = new Map<string, readonly string[]>([
+  ['parallel', ['parallelmpp.dev']]
+]);
+
+interface SecTickerCacheState {
+  map: Map<string, string> | null;
+  fetchedAtMs: number;
+  retryAfterMs: number | null;
+  inFlight: Promise<Map<string, string> | null> | null;
+}
+
+const secTickerCacheByDb = new WeakMap<Database, SecTickerCacheState>();
+
+function normalizeTickerSymbol(raw: string): string {
+  return raw.trim().toUpperCase().replace(/\./g, '-');
+}
+
+function parseSecTickerMap(rawText: string): Map<string, string> | null {
+  const parsed = parseJsonSafe(rawText);
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : isPlainObject(parsed)
+      ? Object.values(parsed)
+      : null;
+  if (!entries) return null;
+
+  const map = new Map<string, string>();
+  for (const item of entries) {
+    if (!isPlainObject(item)) continue;
+    if (typeof item.ticker !== 'string') continue;
+    const normTicker = normalizeTickerSymbol(item.ticker);
+    if (!normTicker || map.has(normTicker)) continue;
+
+    let rawCik: string | null = null;
+    if (typeof item.cik_str === 'number') {
+      if (Number.isSafeInteger(item.cik_str) && item.cik_str > 0) {
+        rawCik = String(item.cik_str);
+      }
+    } else if (typeof item.cik_str === 'string') {
+      const trimmed = item.cik_str.trim();
+      if (trimmed.length > 0) {
+        rawCik = trimmed;
+      }
+    }
+    if (!rawCik || !CIK_RE.test(rawCik) || ALL_ZEROS_RE.test(rawCik)) continue;
+    map.set(normTicker, rawCik.padStart(10, '0'));
+  }
+
+  return map.size > 0 ? map : null;
+}
+
+async function resolveSecTickerToCik(
+  rawTicker: string,
+  ctx: {
+    deps: InvokeDeps;
+    nowMs: number;
+  }
+): Promise<string | null> {
+  const normTicker = normalizeTickerSymbol(rawTicker);
+  if (!normTicker) return null;
+
+  let state = secTickerCacheByDb.get(ctx.deps.routerDb);
+  if (!state) {
+    state = {
+      map: null,
+      fetchedAtMs: 0,
+      retryAfterMs: null,
+      inFlight: null
+    };
+    secTickerCacheByDb.set(ctx.deps.routerDb, state);
+  }
+
+  if (state.map !== null && ctx.nowMs - state.fetchedAtMs < SEC_TICKERS_TTL_MS) {
+    return state.map.get(normTicker) ?? null;
+  }
+
+  if (state.retryAfterMs !== null && ctx.nowMs < state.retryAfterMs) {
+    return state.map?.get(normTicker) ?? null;
+  }
+
+  if (!state.inFlight) {
+    const cacheState = state;
+    const refreshNowMs = ctx.nowMs;
+    cacheState.inFlight = (async (): Promise<Map<string, string> | null> => {
+      try {
+        const res = await safeFetch(SEC_TICKERS_URL, {
+          baseUrl: SEC_TICKERS_BASE_URL,
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          userAgent: DEFAULT_USER_AGENT,
+          fetchImpl: ctx.deps.fetchImpl,
+          resolveDns: ctx.deps.resolveDns,
+          maxRedirects: 0,
+          allowCrossOriginRedirects: false,
+          timeoutMs: SEC_TICKERS_TIMEOUT_MS,
+          maxBytes: SEC_TICKERS_MAX_BYTES
+        });
+        if (!res.ok) {
+          cacheState.retryAfterMs = refreshNowMs + SEC_TICKERS_RETRY_BACKOFF_MS;
+          return cacheState.map;
+        }
+        const parsedMap = parseSecTickerMap(res.bodyText);
+        if (!parsedMap) {
+          cacheState.retryAfterMs = refreshNowMs + SEC_TICKERS_RETRY_BACKOFF_MS;
+          return cacheState.map;
+        }
+        cacheState.map = parsedMap;
+        cacheState.fetchedAtMs = refreshNowMs;
+        cacheState.retryAfterMs = null;
+        return cacheState.map;
+      } catch {
+        cacheState.retryAfterMs = refreshNowMs + SEC_TICKERS_RETRY_BACKOFF_MS;
+        return cacheState.map;
+      } finally {
+        cacheState.inFlight = null;
+      }
+    })();
+  }
+
+  const resolvedMap = await state.inFlight;
+  return resolvedMap?.get(normTicker) ?? null;
+}
 const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BTC_BASE58_RE = /^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/;
@@ -484,8 +623,13 @@ export function matchesProvider(candidate: Candidate, keyword: string): boolean 
   const target = keyword.trim().toLowerCase();
   if (!target) return false;
   try {
-    const hostLabels = new URL(candidate.url).hostname.toLowerCase().split('.');
+    const hostname = new URL(candidate.url).hostname.toLowerCase().replace(/\.+$/, '');
+    const hostLabels = hostname.split('.');
     if (hostLabels.includes(target)) return true;
+    const aliases = PROVIDER_HOST_ALIASES.get(target);
+    if (aliases && aliases.some((alias) => hostname === alias || hostname.endsWith(`.${alias}`))) {
+      return true;
+    }
   } catch {
     // ignore unparseable URL
   }
@@ -541,7 +685,11 @@ function normalizeWebSearchResponse(rawText: string, query: string) {
         snippet = item.excerpts.filter((x): x is string => typeof x === 'string').join(' ').trim();
       }
       if (!snippet && Array.isArray(item.highlights)) {
-        snippet = item.highlights.filter((x): x is string => typeof x === 'string').join(' ').trim();
+        snippet = item.highlights
+          .filter((x): x is string => typeof x === 'string')
+          .map((x) => x.trim())
+          .filter(Boolean)
+          .join(' … ');
       }
       const publishedAt =
         asNullableString(item.published_at) ??
@@ -566,37 +714,76 @@ function normalizeWebSearchResponse(rawText: string, query: string) {
 
 function normalizeWebScrapeResponse(rawText: string, requestedUrl: string) {
   const parsed = parseJsonSafe(rawText);
+  const isEmptyResultsEnvelope =
+    isPlainObject(parsed) && Array.isArray(parsed.results) && parsed.results.length === 0;
+
   let target: Record<string, unknown> | null = null;
   if (Array.isArray(parsed) && parsed.length > 0 && isPlainObject(parsed[0])) {
     target = parsed[0];
-  } else if (isPlainObject(parsed)) {
-    target = isPlainObject(parsed.data) ? parsed.data : parsed;
+  } else if (isPlainObject(parsed) && !isEmptyResultsEnvelope) {
+    if (Array.isArray(parsed.results) && parsed.results.length > 0 && isPlainObject(parsed.results[0])) {
+      target = parsed.results[0];
+    } else if (isPlainObject(parsed.data)) {
+      target = parsed.data;
+    } else {
+      target = parsed;
+    }
   }
 
   const metaObj = target && isPlainObject(target.metadata) ? target.metadata : {};
+  const contentObj = target && isPlainObject(target.content) ? target.content : null;
+  const joinedExcerpts =
+    target && Array.isArray(target.excerpts)
+      ? asNullableString(
+          target.excerpts
+            .filter((x): x is string => typeof x === 'string')
+            .map((x) => x.trim())
+            .filter(Boolean)
+            .join('\n\n')
+        )
+      : null;
+
   const markdown =
     (target &&
       (asNullableString(target.markdown) ??
+        asNullableString(target.full_content) ??
         asNullableString(target.text) ??
         asNullableString(target.content) ??
+        (contentObj ? asNullableString(contentObj.text) : null) ??
+        joinedExcerpts ??
         asNullableString(target.html))) ??
-    rawText;
+    (isEmptyResultsEnvelope ? '' : rawText);
+
   const sourceUrl =
     asNullableString(metaObj.source_url) ??
     asNullableString(metaObj.sourceURL) ??
     (target ? asNullableString(target.url) : null) ??
     requestedUrl;
-  const status =
-    asNullableNumber(metaObj.statusCode) ??
-    asNullableNumber(metaObj.status) ??
-    (target ? asNullableNumber(target.status) : null) ??
-    200;
+
+  let status: number;
+  if (isEmptyResultsEnvelope) {
+    const firstStatus =
+      Array.isArray(parsed.statuses) && parsed.statuses.length > 0 && isPlainObject(parsed.statuses[0])
+        ? parsed.statuses[0]
+        : null;
+    const statusErr = firstStatus && isPlainObject(firstStatus.error) ? firstStatus.error : null;
+    status = (statusErr ? asNullableNumber(statusErr.httpStatusCode) : null) ?? 200;
+  } else {
+    status =
+      asNullableNumber(metaObj.statusCode) ??
+      asNullableNumber(metaObj.status) ??
+      (target ? asNullableNumber(target.status) : null) ??
+      200;
+  }
 
   return {
     url: requestedUrl,
     markdown,
     metadata: {
-      title: asNullableString(metaObj.title) ?? (target ? asNullableString(target.title) : null),
+      title:
+        asNullableString(metaObj.title) ??
+        (target ? asNullableString(target.title) : null) ??
+        (contentObj ? asNullableString(contentObj.title) : null),
       description:
         asNullableString(metaObj.description) ?? (target ? asNullableString(target.description) : null),
       source_url: sourceUrl
@@ -608,7 +795,8 @@ function normalizeWebScrapeResponse(rawText: string, requestedUrl: string) {
 function normalizeCompanyFilingsResponse(
   rawText: string,
   winningSlug: string,
-  query: string
+  query: string,
+  effectiveCik: string | null = null
 ) {
   const parsed = parseJsonSafe(rawText);
   const obj = isPlainObject(parsed) ? parsed : {};
@@ -623,7 +811,7 @@ function normalizeCompanyFilingsResponse(
       provider_slug: winningSlug,
       entity: {
         name: entityName,
-        identifier: asNullableString(obj.cik) ?? query.padStart(10, '0'),
+        identifier: asNullableString(obj.cik) ?? effectiveCik ?? (isCik ? query.padStart(10, '0') : query),
         identifier_type: 'cik' as const,
         jurisdiction: asNullableString(obj.stateOfIncorporation) ?? 'US',
         status: null
@@ -959,7 +1147,8 @@ function computeCatalogReserveFloorMicros(
   ranked: Candidate[],
   maxPriceUsd: number,
   btcUsd: number,
-  spreadBps: number
+  spreadBps: number,
+  extraBaseMicros?: (candidate: Candidate) => number
 ): number {
   const maxPriceMicros = usdToMicros(maxPriceUsd);
   let maxCatalogMicros = 0;
@@ -976,7 +1165,8 @@ function computeCatalogReserveFloorMicros(
       baseMicros = satsToMicrosCeil(c.priceSats, btcUsd);
     }
     if (baseMicros > 0) {
-      const withSpread = computeSpreadPriceMicros(baseMicros, spreadBps);
+      const extra = extraBaseMicros ? Math.max(0, Math.trunc(extraBaseMicros(c))) : 0;
+      const withSpread = computeSpreadPriceMicros(baseMicros + extra, spreadBps);
       if (withSpread > maxCatalogMicros) maxCatalogMicros = withSpread;
     }
   };
@@ -1172,16 +1362,37 @@ export async function planCanonicalRoute(
       };
     }
     const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
+    const startPublishedDate = freshness
+      ? new Date(ctx.nowMs - WEB_SEARCH_FRESHNESS_DELTA_MS[freshness]).toISOString()
+      : undefined;
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
       if (matchesProvider(candidate, 'exa')) {
+        if (
+          hasIncompatibleRequiredSchema(candidate.inputSchema, [
+            'query',
+            'numResults',
+            'contents',
+            ...(startPublishedDate ? ['startPublishedDate'] : [])
+          ])
+        ) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ query, numResults: num_results })
+          body: JSON.stringify({
+            query,
+            numResults: num_results,
+            ...(startPublishedDate ? { startPublishedDate } : {}),
+            contents: { highlights: { maxCharacters: 400 } }
+          })
         };
       }
       if (matchesProvider(candidate, 'parallel')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['objective', 'max_results'])) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
@@ -1190,6 +1401,15 @@ export async function planCanonicalRoute(
         };
       }
       if (matchesProvider(candidate, 'brave')) {
+        if (
+          hasIncompatibleRequiredSchema(candidate.inputSchema, [
+            'q',
+            'count',
+            ...(freshness ? ['freshness'] : [])
+          ])
+        ) {
+          return null;
+        }
         const u = new URL(candidate.url);
         u.searchParams.set('q', query);
         u.searchParams.set('count', String(num_results));
@@ -1234,7 +1454,8 @@ export async function planCanonicalRoute(
         ranked,
         maxPriceUsd,
         btcUsd,
-        ctx.deps.config.spreadBps
+        ctx.deps.config.spreadBps,
+        (candidate) => (matchesProvider(candidate, 'exa') ? num_results * 1_000 : 0)
       ),
       normalizeResponse: (rawText) => normalizeWebSearchResponse(rawText, query)
     };
@@ -1326,6 +1547,9 @@ export async function planCanonicalRoute(
     const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
       if (matchesProvider(candidate, 'firecrawl')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['url', 'formats'])) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
@@ -1334,6 +1558,9 @@ export async function planCanonicalRoute(
         };
       }
       if (matchesProvider(candidate, 'apify')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['actorId', 'input'])) {
+          return null;
+        }
         return {
           url: candidate.url,
           method: 'POST',
@@ -1342,6 +1569,42 @@ export async function planCanonicalRoute(
             actorId: 'apify/website-content-crawler',
             input: { startUrls: [{ url }], maxCrawlPages: 1 }
           })
+        };
+      }
+      if (matchesProvider(candidate, 'exa')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['urls', 'text'])) {
+          return null;
+        }
+        return {
+          url: candidate.url,
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({
+            urls: [url],
+            text: format === 'html' ? { includeHtmlTags: true } : true
+          })
+        };
+      }
+      if (matchesProvider(candidate, 'parallel')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['urls'])) {
+          return null;
+        }
+        return {
+          url: candidate.url,
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ urls: [url] })
+        };
+      }
+      if (matchesProvider(candidate, 'tako')) {
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['urls'])) {
+          return null;
+        }
+        return {
+          url: candidate.url,
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ urls: [url] })
         };
       }
       if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['url', 'format', 'formats'])) {
@@ -1396,11 +1659,29 @@ export async function planCanonicalRoute(
     const isLei = LEI_RE.test(compactLei);
     const isCik = CIK_RE.test(ticker_or_lei) && !ALL_ZEROS_RE.test(ticker_or_lei);
 
+    if (isLei && Boolean(filing_type)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        error: 'filing_type is not supported with a 20-character LEI; supply a ticker, SEC CIK, or company name'
+      };
+    }
+
+    let resolvedCik: string | null = null;
+    if (!isLei && !isCik && TICKER_RE.test(ticker_or_lei)) {
+      resolvedCik = await resolveSecTickerToCik(ticker_or_lei, ctx);
+    }
+
+    const effectiveCik = isCik ? ticker_or_lei.padStart(10, '0') : resolvedCik;
+
     const chain = isLei
-      ? ['gleif-lei-lookup', 'gleif-lei-search', 'sec-edgar-fulltext-search']
-      : isCik
-        ? ['sec-edgar-submissions', 'sec-edgar-fulltext-search', 'gleif-lei-search']
-        : ['sec-edgar-fulltext-search', 'gleif-lei-search', 'fr-annuaire-entreprises'];
+      ? ['gleif-lei-lookup', 'gleif-lei-search']
+      : effectiveCik
+        ? ['sec-edgar-submissions', 'sec-edgar-fulltext-search']
+        : filing_type
+          ? ['sec-edgar-fulltext-search']
+          : ['sec-edgar-fulltext-search', 'gleif-lei-search', 'fr-annuaire-entreprises'];
 
     return buildZeroCogsPlan(
       'financial-filings',
@@ -1414,8 +1695,8 @@ export async function planCanonicalRoute(
           return { query: ticker_or_lei, limit };
         }
         if (wrapperSlug === 'sec-edgar-submissions') {
-          return isCik
-            ? { cik: ticker_or_lei, ...(filing_type ? { forms: filing_type } : {}), limit }
+          return effectiveCik
+            ? { cik: effectiveCik, ...(filing_type ? { forms: filing_type } : {}), limit }
             : null;
         }
         if (wrapperSlug === 'sec-edgar-fulltext-search') {
@@ -1427,7 +1708,7 @@ export async function planCanonicalRoute(
         return null;
       },
       (rawText, winningServiceId) =>
-        normalizeCompanyFilingsResponse(rawText, winningServiceId, ticker_or_lei)
+        normalizeCompanyFilingsResponse(rawText, winningServiceId, ticker_or_lei, effectiveCik)
     );
   }
 
