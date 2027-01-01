@@ -16,8 +16,9 @@ import {
   sanitizePrivacyErrorText,
   UNIFORM_ROUTER_USER_AGENT
 } from '../privacy/headers.js';
+import { loadDegradedRoutesForService } from '../db.js';
 import { microsToUsd } from '../spend-caps.js';
-import { resolveApiBases, toCapabilitySlug } from '../quote.js';
+import { isWaveASettleableCatalogRow, resolveApiBases, toCapabilitySlug } from '../quote.js';
 import {
   isPrivacyTierAllowed,
   normalizePrivacyTier,
@@ -1077,7 +1078,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           }
           // Direct wrapper slug lookup on in-process registry, else live discovery
           const directSpec = vendorRegistry.get(capability);
-          const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+          const candidatesOverride = directSpec
+            ? [buildZeroCogsCandidate(directSpec, loadDegradedRoutesForService(db, directSpec.slug, currentNowMs()))]
+            : undefined;
 
           const res1 = await executeDirectLedgerCall(invokeDeps, {
             capability,
@@ -1108,7 +1111,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
                 ...(paramsVal !== undefined ? { params: paramsVal } : {}),
                 maxPriceUsd,
                 auth: ctx.auth,
-                candidatesOverride: fallbackSpecs.map((s) => buildZeroCogsCandidate(s)),
+                candidatesOverride: fallbackSpecs.map((s) =>
+                  buildZeroCogsCandidate(s, loadDegradedRoutesForService(db, s.slug, currentNowMs()))
+                ),
                 extraRoutes,
                 attribution: ctx.attribution
               });
@@ -1569,6 +1574,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
             const id = typeof row.id === 'string' ? row.id : '';
             if (!id || localIds.has(id) || seenUpstreamIds.has(id)) continue;
             if (isExcludedDiscoverRow(row)) continue;
+            if (!isWaveASettleableCatalogRow(row)) continue;
             const caps = Array.isArray(row.capabilities)
               ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
               : [];
@@ -1754,7 +1760,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         );
       } else {
         const directSpec = vendorRegistry.get(capability);
-        const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+        const candidatesOverride = directSpec
+          ? [buildZeroCogsCandidate(directSpec, loadDegradedRoutesForService(db, directSpec.slug, currentNowMs()))]
+          : undefined;
         quoteRes = await authContext.run(ctx.auth, async () => {
           const q1 = await quoteDirectCandidates(invokeDeps, {
             capability,
@@ -1784,7 +1792,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
                 ...(paramsVal !== undefined ? { params: paramsVal } : {}),
                 maxPriceUsd,
                 auth: ctx.auth,
-                candidatesOverride: fallbackSpecs.map((s) => buildZeroCogsCandidate(s)),
+                candidatesOverride: fallbackSpecs.map((s) =>
+                  buildZeroCogsCandidate(s, loadDegradedRoutesForService(db, s.slug, currentNowMs()))
+                ),
                 extraRoutes
               });
             }

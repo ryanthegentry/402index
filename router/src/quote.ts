@@ -195,7 +195,7 @@ export function resolveApiBases(apiBase: string): { v1Base: string; v2Base: stri
   return { v1Base: `${cleaned}/api/v1`, v2Base: `${cleaned}/api/v2` };
 }
 
-function normalizeRails(row: V2CandidateRow): string[] {
+function normalizeRails(row: { rails?: unknown; protocol?: unknown }): string[] {
   if (Array.isArray(row.rails) && row.rails.length > 0) {
     const out: string[] = [];
     for (const r of row.rails) {
@@ -437,6 +437,26 @@ export function isWaveASettleableCandidate(candidate: WaveASettleabilityInput): 
   }
 
   return false;
+}
+
+export interface WaveACatalogRow {
+  resale_tier?: unknown;
+  protocol?: unknown;
+  rails?: unknown;
+  payment_network?: unknown;
+  payment_asset?: unknown;
+  mpp_intent?: unknown;
+}
+
+export function isWaveASettleableCatalogRow(row: WaveACatalogRow): boolean {
+  return isWaveASettleableCandidate({
+    resaleTier: normalizeSupplyTier(row.resale_tier),
+    protocol: normalizeOptionalString(row.protocol),
+    rails: normalizeRails(row),
+    paymentNetwork: normalizeOptionalString(row.payment_network),
+    paymentAsset: normalizeOptionalString(row.payment_asset),
+    mppIntent: normalizeOptionalString(row.mpp_intent)
+  });
 }
 
 function buildV2Candidate(
