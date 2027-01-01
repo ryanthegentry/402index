@@ -8,7 +8,13 @@ import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import Database from 'better-sqlite3'
 import db, { SQLITE_VEC_AVAILABLE, syncVecEmbedding, hasVecIndex } from '../src/db.js'
-import { pruneRetiredVectors } from '../src/aggregators/bazaar-presence.js'
+import {
+  pruneRetiredVectors,
+  pruneRetiredVectorsAsync,
+  completePassAsync,
+  ensureBazaarPresenceSchema,
+  currentPassId,
+} from '../src/aggregators/bazaar-presence.js'
 import { initiateClaim, deleteService, bulkDeleteServices } from '../src/services/domain-verify.js'
 
 const P = 'https://bazaar-presence-test'
@@ -213,5 +219,80 @@ describe('Vector cleanup on retirement, soft-delete, and rejection', () => {
     assert.ok(res.swept >= 1)
     assert.equal(hasVec(idStale), false, 'swept MPP row vector should be pruned')
     assert.equal(hasVec(idKeep), true, 'active MPP row vector must remain intact')
+  })
+
+  it('completePassAsync yields between <=2000-row chunks, invokes heartbeat, and aborts cleanly without advancing bazaar_pass_id or resetting bazaar_offset (#558)', async () => {
+    const mem = new Database(':memory:')
+    try {
+      mem.exec(`
+        CREATE TABLE services (
+          id TEXT PRIMARY KEY,
+          url TEXT NOT NULL,
+          protocol TEXT NOT NULL,
+          source TEXT NOT NULL,
+          status TEXT DEFAULT 'active',
+          domain_verified INTEGER DEFAULT 0
+        );
+        CREATE TABLE sync_state (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `)
+      ensureBazaarPresenceSchema(mem)
+
+      // Seed 2500 unseen bazaar rows (forces >=2 chunks at CHUNK=2000) + 1 seen row (upstreamTotal=1 => complete=1)
+      const ins = mem.prepare("INSERT INTO services (id, url, protocol, source, status, bazaar_seen_pass) VALUES (?, ?, 'x402', 'bazaar', 'active', ?)")
+      mem.transaction(() => {
+        ins.run('seen-0', 'https://seen.example.com/0', 1)
+        for (let i = 0; i < 2500; i++) {
+          ins.run(`unseen-${i}`, `https://unseen.example.com/${i}`, null)
+        }
+      })()
+
+      // 1. Normal async pass yields between chunks and calls heartbeat
+      let pauseCalls = 0
+      let heartbeats = 0
+      const ac = new AbortController()
+      const res1 = await completePassAsync(mem, 1, {
+        signal: ac.signal,
+        heartbeat: () => { heartbeats++ },
+        pause: async () => { pauseCalls++; await new Promise(r => setImmediate(r)) },
+      })
+      assert.equal(res1.aborted, false)
+      assert.equal(res1.markedMissing, 2500)
+      assert.ok(pauseCalls >= 1, `expected at least 1 yield between <=2000-row chunks, got ${pauseCalls}`)
+      assert.ok(heartbeats >= 2, `expected heartbeat calls per chunk, got ${heartbeats}`)
+      assert.equal(currentPassId(mem), 2)
+
+      // 2. Abort mid-pass skips bazaar_passes insert and bazaar_pass_id increment
+      mem.prepare('UPDATE services SET upstream_missing_since = NULL').run()
+      mem.prepare("UPDATE services SET bazaar_seen_pass = 2 WHERE id = 'seen-0'").run()
+      const ac2 = new AbortController()
+      const res2 = await completePassAsync(mem, 1, {
+        signal: ac2.signal,
+        pause: async () => {
+          ac2.abort(new Error('shutdown'))
+          await new Promise(r => setImmediate(r))
+        },
+      })
+      assert.equal(res2.aborted, true)
+      assert.equal(currentPassId(mem), 2, 'aborted completePassAsync must not advance bazaar_pass_id')
+      assert.equal(mem.prepare('SELECT COUNT(*) AS c FROM bazaar_passes WHERE pass_id = 2').get().c, 0)
+    } finally {
+      mem.close()
+    }
+  })
+
+  it('pruneRetiredVectorsAsync is exported and handles missing vec table safely (#558)', async () => {
+    const mem = new Database(':memory:')
+    try {
+      mem.exec('CREATE TABLE services (id TEXT PRIMARY KEY, retired_batch TEXT)')
+      const res = await pruneRetiredVectorsAsync(mem, 'auto-pass-1')
+      assert.equal(res.aborted, false)
+      assert.equal(res.deleted, 0)
+    } finally {
+      mem.close()
+    }
   })
 })

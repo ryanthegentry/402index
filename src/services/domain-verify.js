@@ -1,7 +1,10 @@
 import { randomBytes, randomUUID, createHash } from 'crypto'
 import { constantTimeEqual } from '../util/constant-time.js'
 import db, { suppressBazaarUrl, deleteVecEmbedding } from '../db.js'
+import { notifyVecWorkerDeleteBatch } from './vec-worker.js'
+import { generateEmbedding } from './embeddings.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
+import { MAX_PRICE_USD } from './detect-protocol.js'
 
 const TOKEN_BYTES = 32
 const CLAIM_EXPIRY_HOURS = 72
@@ -19,7 +22,9 @@ function stmt(key, sql) {
  * Constant-time token comparison to prevent timing attacks.
  * The stored value (a) is already SHA-256(token). Hash the submitted value (b) before comparing.
  */
-function tokensMatch(storedHash, submittedRaw) {
+export function tokensMatch(storedHash, submittedRaw) {
+  if (typeof storedHash !== 'string' || storedHash.length === 0) return false
+  if (typeof submittedRaw !== 'string' || submittedRaw.length === 0) return false
   const submittedHash = createHash('sha256').update(submittedRaw).digest('hex')
   return constantTimeEqual(storedHash, submittedHash)
 }
@@ -249,44 +254,53 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
       ).get(normalizedDomain)
 
       if (!current) {
-        return { error: 'No claim found for this domain', status: 404 }
+        return { response: { error: 'No claim found for this domain', status: 404 }, retroApprovedIds: [] }
       }
       if (current.status === 'verified') {
-        return { error: 'Domain already verified', status: 409 }
+        return { response: { error: 'Domain already verified', status: 409 }, retroApprovedIds: [] }
       }
       if (current.status === 'expired') {
-        return { error: 'Claim has expired. Please initiate a new claim.', status: 410 }
+        return { response: { error: 'Claim has expired. Please initiate a new claim.', status: 410 }, retroApprovedIds: [] }
       }
       if (current.status === 'revoked') {
-        return { error: 'Domain claim has been revoked. Initiate a new claim.', status: 410 }
+        return { response: { error: 'Domain claim has been revoked. Initiate a new claim.', status: 410 }, retroApprovedIds: [] }
       }
       return {
-        error: 'Domain claim changed while verification was in progress. Please retry with the latest token.',
-        status: 409,
+        response: {
+          error: 'Domain claim changed while verification was in progress. Please retry with the latest token.',
+          status: 409,
+        },
+        retroApprovedIds: [],
       }
     }
 
-    // Flag already-active, non-deleted, unflagged services without overwriting approval_reason
+    // Flag already-active, non-deleted services and clear stale template flags without overwriting approval_reason
     stmt('flagVerifiedActiveServices',
       `UPDATE services
-       SET domain_verified = 1, updated_at = datetime('now')
+       SET domain_verified = 1,
+           is_template = 0,
+           janitor_flagged_template = 0,
+           updated_at = datetime('now')
        WHERE hostname = ?
          AND (status = 'active' OR status IS NULL)
          AND (provider_deleted = 0 OR provider_deleted IS NULL)
-         AND (domain_verified = 0 OR domain_verified IS NULL)`
+         AND (domain_verified = 0 OR domain_verified IS NULL OR COALESCE(is_template, 0) = 1 OR COALESCE(janitor_flagged_template, 0) = 1)`
     ).run(normalizedDomain)
 
-    // Retroactively approve pending, non-deleted services with domain_verified = 1 directly
-    const retroApproved = stmt('retroApprovePendingServices',
+    // Retroactively approve pending, non-deleted services with domain_verified = 1 and clear template flags
+    const retroApprovedIds = stmt('retroApprovePendingServices',
       `UPDATE services
        SET status = 'active',
            approval_reason = 'domain-verified',
            domain_verified = 1,
+           is_template = 0,
+           janitor_flagged_template = 0,
            updated_at = datetime('now')
        WHERE status = 'pending'
          AND (provider_deleted = 0 OR provider_deleted IS NULL)
-         AND hostname = ?`
-    ).run(normalizedDomain)
+         AND hostname = ?
+       RETURNING id`
+    ).pluck().all(normalizedDomain)
 
     // Count active, non-deleted services under this domain
     const serviceCount = stmt('countVerifiedDomainServices',
@@ -297,20 +311,26 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
     ).get(normalizedDomain).c
 
     return {
-      status: 200,
-      data: {
-        domain: normalizedDomain,
-        status: 'verified',
-        services_count: serviceCount,
-        retroactively_approved: retroApproved.changes,
+      response: {
+        status: 200,
+        data: {
+          domain: normalizedDomain,
+          status: 'verified',
+          services_count: serviceCount,
+          retroactively_approved: retroApprovedIds.length,
+        },
       },
+      retroApprovedIds,
     }
   })
 
-  const result = commitVerify()
+  const { response: result, retroApprovedIds } = commitVerify()
 
-  if (result.status === 200 && result.data.retroactively_approved > 0) {
-    console.log(`[domain-verify] Retroactively approved ${result.data.retroactively_approved} pending services for ${normalizedDomain}`)
+  if (result.status === 200 && retroApprovedIds.length > 0) {
+    console.log(`[domain-verify] Retroactively approved ${retroApprovedIds.length} pending services for ${normalizedDomain}`)
+    for (const id of retroApprovedIds) {
+      setImmediate(() => generateEmbedding(id).catch(() => {}))
+    }
   }
 
   return result
@@ -532,6 +552,9 @@ export function editService(serviceId, { domain, verification_token, ...updates 
     if (fieldsToUpdate.price_usd < 0) {
       return { error: 'price_usd must be non-negative', status: 400 }
     }
+    if (fieldsToUpdate.price_usd > MAX_PRICE_USD) {
+      return { error: `price_usd must not exceed ${MAX_PRICE_USD}`, status: 400 }
+    }
   }
   if (fieldsToUpdate.price_sats !== undefined) {
     if (typeof fieldsToUpdate.price_sats !== 'number' || !Number.isFinite(fieldsToUpdate.price_sats)) {
@@ -714,6 +737,7 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
   }
 
   const deleted = []
+  const newlyDeletedIds = []
   const skipped = []
   const reasons = Object.create(null)
 
@@ -749,15 +773,19 @@ export function bulkDeleteServices(serviceIds, { domain, verification_token }) {
       db.prepare(
         "UPDATE services SET provider_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
       ).run(id)
-      deleteVecEmbedding(id)
+      deleteVecEmbedding(id, db, { notifyWorker: false })
       if (service.protocol === 'x402') {
         suppressBazaarUrl(service.url, 'provider-deleted')
       }
       deleted.push(id)
+      newlyDeletedIds.push(id)
     }
   })
 
   bulkDelete()
+  if (newlyDeletedIds.length > 0) {
+    notifyVecWorkerDeleteBatch(db, newlyDeletedIds)
+  }
 
   return { status: 200, data: { deleted, skipped, reasons } }
 }

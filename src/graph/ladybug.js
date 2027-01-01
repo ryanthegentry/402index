@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
-import { dirname, join, parse, resolve } from 'node:path'
+import { basename, dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { applyGraphSchema } from './schema.js'
 
@@ -19,11 +19,24 @@ const MIN_QUERY_TIMEOUT_MS = 500
 const MAX_QUERY_TIMEOUT_MS = 60_000
 const MAX_PREPARED_STMT_CACHE = 128
 
-const SIDECAR_SUFFIXES = Object.freeze(['.wal', '.shadow', '.tmp', '.lock'])
+const SIDECAR_SUFFIXES = Object.freeze([
+  '.wal',
+  '.wal.checkpoint',
+  '.shadow',
+  '.tmp',
+  '.lock',
+  '.pinned.tmp',
+  '.checkpoint.intent.lock',
+  '.checkpoint.apply.lock',
+])
 
 // Strict allowlist of filenames expected inside a LadybugDB directory if one exists on disk.
-const LADYBUG_DIR_ENTRY_PATTERN = /^(?:data\.kz|metadata\.kz|catalog\.kz|wal|\.lock|.*\.lbug(?:\.(?:wal|shadow|tmp|lock))?|.*\.(?:wal|shadow|tmp|lock))$/i
+const LADYBUG_DIR_ENTRY_PATTERN = /^(?:data\.kz|metadata\.kz|catalog\.kz|wal(?:\.checkpoint)?|\.lock|.*\.lbug(?:\.(?:wal(?:\.checkpoint)?|shadow|tmp|lock))?|.*\.(?:wal(?:\.checkpoint)?|shadow|tmp|lock))$/i
 const SQLITE_FILE_PATTERN = /\.db(?:-(?:wal|shm|journal))?$/i
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
 export function isGraphEnabled(env = process.env) {
   const raw = String(env?.GRAPH_ENABLED ?? '').trim().toLowerCase()
@@ -97,6 +110,52 @@ export function clampQueryTimeoutMs(rawValue) {
   }
   const truncated = Math.trunc(num)
   return Math.min(MAX_QUERY_TIMEOUT_MS, Math.max(MIN_QUERY_TIMEOUT_MS, truncated))
+}
+
+export function resolveGraphConcurrency({ bufferPoolMb, maxThreads, hostParallelism } = {}) {
+  const clampedMb = clampBufferPoolMb(bufferPoolMb)
+  const rawHost =
+    hostParallelism === undefined ||
+    hostParallelism === null ||
+    (typeof hostParallelism === 'string' && hostParallelism.trim() === '')
+      ? availableParallelism()
+      : Number(hostParallelism)
+  const hostDefault = Math.min(4, Math.max(1, Number.isFinite(rawHost) ? Math.trunc(rawHost) : 1))
+
+  const hasExplicitMaxThreads =
+    maxThreads !== undefined &&
+    maxThreads !== null &&
+    !(typeof maxThreads === 'string' && maxThreads.trim() === '') &&
+    Number.isFinite(Number(maxThreads))
+
+  let resolvedMaxThreads
+  if (hasExplicitMaxThreads) {
+    resolvedMaxThreads = clampMaxThreads(maxThreads)
+  } else if (clampedMb < 64) {
+    resolvedMaxThreads = 1
+  } else if (clampedMb < 128) {
+    resolvedMaxThreads = Math.min(hostDefault, 2)
+  } else {
+    resolvedMaxThreads = hostDefault
+  }
+
+  const syncReadThreads = clampedMb < 256 ? 1 : resolvedMaxThreads
+
+  let maxConcurrentReaders
+  if (clampedMb < 128) {
+    maxConcurrentReaders = 1
+  } else if (clampedMb < 256) {
+    maxConcurrentReaders = Math.max(1, Math.min(2, Math.floor(clampedMb / (resolvedMaxThreads * 16))))
+  } else {
+    maxConcurrentReaders = Math.max(1, Math.min(4, Math.floor(clampedMb / (resolvedMaxThreads * 16))))
+  }
+
+  return {
+    bufferPoolMb: clampedMb,
+    maxThreads: resolvedMaxThreads,
+    syncReadThreads,
+    maxConcurrentReaders,
+  }
 }
 
 // ─── Optional @ladybugdb/core dynamic load ───────────────────────────────────
@@ -194,8 +253,15 @@ export function createGraphStore({
   }
 
   const resolvedPath = resolveGraphDbPath(dbPath, sourceEnv)
-  const clampedMb = clampBufferPoolMb(bufferPoolMb ?? sourceEnv?.GRAPH_BUFFER_POOL_MB)
-  const clampedThreads = clampMaxThreads(maxThreads ?? sourceEnv?.GRAPH_MAX_THREADS)
+  const {
+    bufferPoolMb: clampedMb,
+    maxThreads: clampedThreads,
+    syncReadThreads,
+    maxConcurrentReaders,
+  } = resolveGraphConcurrency({
+    bufferPoolMb: bufferPoolMb ?? sourceEnv?.GRAPH_BUFFER_POOL_MB,
+    maxThreads: maxThreads ?? sourceEnv?.GRAPH_MAX_THREADS,
+  })
   const clampedQueryTimeoutMs = clampQueryTimeoutMs(queryTimeoutMs ?? sourceEnv?.GRAPH_QUERY_TIMEOUT_MS)
   const isReadOnly = Boolean(readOnly)
 
@@ -230,14 +296,19 @@ export function createGraphStore({
 
   const readConn = new lbug.Connection(db, clampedThreads)
   readConn.setQueryTimeout(clampedQueryTimeoutMs)
+  // Dedicated uncapped read connection for background graph.sync scans (no HTTP query timeout),
+  // initialized lazily on first syncQuery() inside the acquireRead() critical section.
+  let syncReadConn = null
   const writeConn = isReadOnly ? null : new lbug.Connection(db, clampedThreads)
 
   // Bounded per-connection prepared-statement caches (invalidated on applySchema() and close()).
   const readStmtCache = new Map()
+  const syncReadStmtCache = new Map()
   const writeStmtCache = new Map()
 
   function invalidatePreparedCaches() {
     readStmtCache.clear()
+    syncReadStmtCache.clear()
     writeStmtCache.clear()
   }
 
@@ -255,9 +326,6 @@ export function createGraphStore({
     cache.set(cypher, stmt)
     return stmt
   }
-
-  // Cap concurrent readers to prevent buffer-pool exhaustion under bursty HTTP read traffic.
-  const maxConcurrentReaders = clampedMb < 64 ? 1 : 4
 
   // Fair read-write foldLog barrier state
   let activeReaders = 0
@@ -417,6 +485,8 @@ export function createGraphStore({
     dbPath: resolvedPath,
     bufferPoolMb: clampedMb,
     maxThreads: clampedThreads,
+    syncReadThreads,
+    maxConcurrentReaders,
     queryTimeoutMs: clampedQueryTimeoutMs,
     readOnly: isReadOnly,
 
@@ -433,7 +503,19 @@ export function createGraphStore({
       }
     },
 
-    async withWriteBarrier(fn, { transactional = true } = {}) {
+    async syncQuery(cypher, params) {
+      await acquireRead()
+      try {
+        if (!syncReadConn) {
+          syncReadConn = new lbug.Connection(db, syncReadThreads)
+        }
+        return await executeRaw(syncReadConn, syncReadStmtCache, cypher, params, true)
+      } finally {
+        releaseRead()
+      }
+    },
+
+    async withWriteBarrier(fn, { transactional = true, checkpoint = true } = {}) {
       if (typeof fn !== 'function') {
         throw new Error('withWriteBarrier requires a callback function')
       }
@@ -453,11 +535,15 @@ export function createGraphStore({
             }
             throw err
           }
-          await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+          if (checkpoint) {
+            await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+          }
           return result
         }
         const result = await fn(txHandle)
-        await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+        if (checkpoint) {
+          await executeRaw(writeConn, writeStmtCache, 'CHECKPOINT', null, false)
+        }
         return result
       } finally {
         releaseWrite()
@@ -497,15 +583,21 @@ export function createGraphStore({
           await readConn.close()
         } finally {
           try {
-            if (writeConn) {
-              await writeConn.close()
+            if (syncReadConn) {
+              await syncReadConn.close()
             }
           } finally {
             try {
-              await db.close()
+              if (writeConn) {
+                await writeConn.close()
+              }
             } finally {
-              closed = true
-              deregisterStore(canonicalPath, store)
+              try {
+                await db.close()
+              } finally {
+                closed = true
+                deregisterStore(canonicalPath, store)
+              }
             }
           }
         }
@@ -592,6 +684,31 @@ async function performOnDiskRebuild(resolvedPath, canonicalPath, opts, env) {
 
   for (const suffix of SIDECAR_SUFFIXES) {
     unlinkIfExists(`${canonicalPath}${suffix}`)
+  }
+
+  const parentDir = dirname(canonicalPath)
+  const pkValidatorPattern = new RegExp(`^${escapeRegExp(basename(canonicalPath))}\\.pk_validator\\.[A-Za-z0-9_-]+\\.tmp$`)
+  let parentEntries = null
+  try {
+    parentEntries = readdirSync(parentDir)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+  if (parentEntries) {
+    for (const entry of parentEntries) {
+      if (!pkValidatorPattern.test(entry)) continue
+      const fullPath = join(parentDir, entry)
+      let entryStat
+      try {
+        entryStat = lstatSync(fullPath)
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue
+        throw err
+      }
+      if (entryStat.isFile()) {
+        unlinkIfExists(fullPath)
+      }
+    }
   }
 
   const fresh = createGraphStore({ ...opts, env, dbPath: resolvedPath, readOnly: false })

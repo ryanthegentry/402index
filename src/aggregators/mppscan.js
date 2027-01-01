@@ -1,14 +1,18 @@
 import { randomUUID } from 'crypto'
-import db, { deleteVecEmbedding } from '../db.js'
+import db, { hasVecIndex } from '../db.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { categorize } from './l402apps-utils.js'
 import { generateEmbedding } from '../services/embeddings.js'
+import { notifyVecWorkerDeleteBatch } from '../services/vec-worker.js'
 import { writeInBatches, yieldToEventLoop } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure, isEnvDisabled } from './watchdog.js'
+import { MAX_PRICE_USD } from '../services/detect-protocol.js'
 
 const MPPSCAN_API = 'https://mppscan.com/api/trpc/servers.list'
 const MAX_PAGES = 50
 const PAGE_TIMEOUT_MS = 15_000
+const VEC_DELETE_BATCH_SIZE = 500
+export const MPPSCAN_MIN_SWEEP_SHARE = 0.8
 
 const stmts = {}
 function stmt(key, sql) {
@@ -56,13 +60,20 @@ function getOriginKey(origin) {
   }
 }
 
-function parsePriceUsd(raw) {
+export function parsePriceUsd(raw) {
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw >= 0 ? raw : null
+    if (!Number.isFinite(raw) || raw < 0) return null
+    const normalized = Number.isSafeInteger(raw) && raw >= 100 ? raw / 1e6 : raw
+    return normalized <= MAX_PRICE_USD ? normalized : null
   }
-  if (typeof raw === 'string' && raw.trim() !== '') {
-    const parsed = Number(raw.trim())
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '') return null
+    const hasDecimalOrExp = trimmed.includes('.') || trimmed.includes('e') || trimmed.includes('E')
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed) || parsed < 0) return null
+    const normalized = !hasDecimalOrExp && Number.isSafeInteger(parsed) && parsed >= 100 ? parsed / 1e6 : parsed
+    return normalized <= MAX_PRICE_USD ? normalized : null
   }
   return null
 }
@@ -156,7 +167,28 @@ const upsertEndpoint = () => stmt('mppscanUpsert', `
     END,
     provider_deleted = 0,
     approval_reason = CASE WHEN services.provider_deleted = 1 THEN 'mppscan-relisted' ELSE services.approval_reason END,
-    updated_at = datetime('now')
+    updated_at = CASE
+      WHEN services.name IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END)
+        OR services.description IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE COALESCE(excluded.description, services.description) END)
+        OR services.price_usd IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE COALESCE(excluded.price_usd, services.price_usd) END)
+        OR services.payment_asset IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_asset ELSE COALESCE(excluded.payment_asset, services.payment_asset) END)
+        OR services.payment_network IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE COALESCE(excluded.payment_network, services.payment_network) END)
+        OR services.category IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END)
+        OR services.provider IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END)
+        OR services.http_method IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.http_method ELSE COALESCE(excluded.http_method, services.http_method) END)
+        OR services.probe_body IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.probe_body ELSE COALESCE(excluded.probe_body, services.probe_body) END)
+        OR services.hostname IS NOT COALESCE(excluded.hostname, services.hostname)
+        OR services.source IS NOT (
+          CASE
+            WHEN services.source = 'mppscan' THEN services.source
+            WHEN instr(',' || services.source || ',', ',mppscan,') > 0 THEN services.source
+            ELSE services.source || ',mppscan'
+          END
+        )
+        OR services.provider_deleted = 1
+      THEN datetime('now')
+      ELSE services.updated_at
+    END
   RETURNING *
 `)
 
@@ -183,6 +215,7 @@ async function fetchMppscanPage(input, signal) {
     signal: makePageSignal(signal),
   })
   if (!res.ok) {
+    res.body?.cancel?.().catch?.(() => {})
     return { ok: false, status: res.status, error: `HTTP ${res.status}` }
   }
   const data = await res.json()
@@ -252,6 +285,7 @@ export async function pollMppscan(ctx = {}) {
     }
 
     let paginationStoppedIncomplete = false
+    let reachedEmptyPage = false
     let page = 1
 
     while (
@@ -298,15 +332,23 @@ export async function pollMppscan(ctx = {}) {
         break
       }
 
-      const nextOrigins = nextPayload.origins
-      if (nextOrigins.length === 0) {
-        console.warn(`[mppscan] Empty page ${page} — stopping pagination and skipping sweep`)
-        paginationStoppedIncomplete = true
-        break
-      }
-
       const pageTotal = parseReportedTotal(nextPayload.total)
       if (pageTotal !== null) reportedTotal = pageTotal
+
+      const nextOrigins = nextPayload.origins
+      if (nextOrigins.length === 0) {
+        nextCursor = nextPayload.nextCursor ?? null
+        if (nextCursor != null) {
+          console.warn(`[mppscan] Empty page ${page} with non-null nextCursor — stopping pagination and skipping sweep`)
+          paginationStoppedIncomplete = true
+        } else {
+          reachedEmptyPage = true
+          if (reportedTotal !== null && seenOriginKeys.size < reportedTotal) {
+            console.warn(`[mppscan] Reached empty final page ${page} (${seenOriginKeys.size} of ${reportedTotal} reported origins)`)
+          }
+        }
+        break
+      }
 
       let addedOnPage = 0
       for (const origin of nextOrigins) {
@@ -328,12 +370,17 @@ export async function pollMppscan(ctx = {}) {
       nextCursor = nextPayload.nextCursor ?? null
     }
 
+    const meetsCompleteness = reportedTotal !== null && (
+      reachedEmptyPage
+        ? (seenOriginKeys.size >= reportedTotal * MPPSCAN_MIN_SWEEP_SHARE)
+        : (seenOriginKeys.size >= reportedTotal)
+    )
     completePass = !paginationStoppedIncomplete
       && !signal?.aborted
       && nextCursor == null
       && reportedTotal !== null
       && reportedTotal > 0
-      && seenOriginKeys.size >= reportedTotal
+      && meetsCompleteness
   } else {
     servers = []
   }
@@ -410,7 +457,8 @@ export async function pollMppscan(ctx = {}) {
     return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0 }
   }
 
-  // Sweep stale rows via temp table
+  // Sweep stale rows via temp table, dropping temp table immediately before batched vec0 deletes
+  let sweptRows = []
   try {
     createSeenTable().run()
     clearSeenTable().run()
@@ -422,17 +470,40 @@ export async function pollMppscan(ctx = {}) {
       }
     })()
 
-    const sweptRows = sweepStale().all()
+    sweptRows = sweepStale().all()
     swept = sweptRows.length
-    if (swept > 0) {
-      for (const r of sweptRows) deleteVecEmbedding(r.id)
-      console.log(`[mppscan] Swept ${swept} stale rows`)
-    }
-
     dropSeenTable().run()
   } catch (err) {
     console.error(`[mppscan] Sweep error: ${err.message}`)
     try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
+  }
+
+  if (sweptRows.length > 0) {
+    if (db?.open && hasVecIndex(db)) {
+      try {
+        const delVec = db.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+        const delBatch = db.transaction((rows) => {
+          const deletedIds = []
+          for (const r of rows) {
+            if (delVec.run(r.id).changes > 0) deletedIds.push(r.id)
+          }
+          return deletedIds
+        })
+        for (let i = 0; i < sweptRows.length; i += VEC_DELETE_BATCH_SIZE) {
+          if (!db?.open) break
+          const deletedIds = delBatch.immediate(sweptRows.slice(i, i + VEC_DELETE_BATCH_SIZE))
+          if (deletedIds.length > 0 && !db.inTransaction) {
+            notifyVecWorkerDeleteBatch(db, deletedIds)
+          }
+          if (i + VEC_DELETE_BATCH_SIZE < sweptRows.length) {
+            await yieldToEventLoop()
+          }
+        }
+      } catch (vecErr) {
+        console.warn(`[mppscan] Batched vec delete failed: ${vecErr.message}`)
+      }
+    }
+    console.log(`[mppscan] Swept ${swept} stale rows`)
   }
 
   const totalSynced = newCount + updatedCount

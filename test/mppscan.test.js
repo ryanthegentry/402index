@@ -705,4 +705,54 @@ describe('pollMppscan', () => {
       else process.env.MPPSCAN_ENABLED = prev
     }
   })
+
+  it('sweeps cleanly when pagination ends on an empty final page with >=80% (75/85) of reported total, drops temp table before vec delete, and cancels non-2xx bodies (#558)', async () => {
+    const staleId = seedRow({ url: 'https://stale-75of85.example.com/v1/old', source: 'mppscan' })
+    const { pollMppscan, MPPSCAN_MIN_SWEEP_SHARE } = await import('../src/aggregators/mppscan.js')
+    assert.equal(MPPSCAN_MIN_SWEEP_SHARE, 0.8)
+
+    // 75 origins across 3 pages of 25, then page 4 returns empty origins with nextCursor: null, total: 85 (88.2% >= 80%)
+    let pageCalls = 0
+    globalThis.fetch = async () => {
+      pageCalls++
+      if (pageCalls <= 3) {
+        const start = (pageCalls - 1) * 25
+        const origins = Array.from({ length: 25 }, (_, i) => ({
+          id: `o75-${start + i}`,
+          name: `Origin ${start + i}`,
+          url: `https://o75-${start + i}.mppscan.example.com`,
+          endpoints: [{ method: 'GET', path: '/v1/run', price: 0.01 }],
+        }))
+        return {
+          ok: true,
+          json: async () => ({ result: { data: { json: { origins, total: 85 } } } }),
+        }
+      }
+      return {
+        ok: true,
+        json: async () => ({ result: { data: { json: { origins: [], total: 85, nextCursor: null } } } }),
+      }
+    }
+
+    const res = await pollMppscan()
+    assert.equal(pageCalls, 4)
+    assert.equal(res.new, 75)
+    assert.equal(res.swept, 1, '75/85 (88.2% >= 80%) on empty final page must sweep stale rows')
+    const staleRow = db.prepare('SELECT provider_deleted FROM services WHERE id = ?').get(staleId)
+    assert.equal(staleRow.provider_deleted, 1)
+
+    // Temp table must be dropped
+    const tmpTable = db.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'table' AND name = 'mppscan_seen_urls'").get()
+    assert.equal(tmpTable, undefined, 'mppscan_seen_urls temp table must be dropped')
+
+    // Non-2xx response cancels unread body
+    let bodyCancelled = false
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 503,
+      body: { cancel: async () => { bodyCancelled = true } },
+    })
+    await pollMppscan()
+    assert.equal(bodyCancelled, true, 'mppscan must cancel unread body on non-2xx response')
+  })
 })

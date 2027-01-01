@@ -40,9 +40,6 @@ fallback_for:
   - target: brave-search
     capability: web-search
     priority: 50
-  - target: brave-mpp-answers
-    capability: fact-verification
-    priority: 10
   - target: wolframalpha-short-answer
     capability: fact-verification
     priority: 10

@@ -43,6 +43,52 @@ function parseValidEvmAddress(raw: unknown, { disallowZero = false } = {}): `0x$
   return checked;
 }
 
+const PRE_CONNECT_ERROR_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
+const UNCERTAIN_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'EPIPE',
+  'ABORT_ERR',
+  'UND_ERR_SOCKET',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT'
+]);
+const UNCERTAIN_ERROR_NAMES = new Set([
+  'TimeoutError',
+  'AbortError',
+  'HttpRequestError',
+  'WaitForTransactionReceiptTimeoutError'
+]);
+const UNCERTAIN_MSG_RE =
+  /\b(?:timed?\s*out|timeout|socket\s+hang\s+up|econnreset|epipe|network\s+error|fetch\s+failed|connection\s+(?:reset|closed)|receipt.*timeout|aborted)\b/i;
+const PRE_CONNECT_MSG_RE = /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN)\b/;
+
+function isUncertainTempoDispatchError(err: unknown): boolean {
+  let sawUncertain = false;
+  let cur: unknown = err;
+  for (let depth = 0; depth < 6 && cur && typeof cur === 'object'; depth++) {
+    const rec = cur as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof rec.code === 'string' && PRE_CONNECT_ERROR_CODES.has(rec.code)) {
+      return false;
+    }
+    if (typeof rec.message === 'string' && PRE_CONNECT_MSG_RE.test(rec.message)) {
+      return false;
+    }
+    if (typeof rec.name === 'string' && UNCERTAIN_ERROR_NAMES.has(rec.name)) {
+      sawUncertain = true;
+    }
+    if (typeof rec.code === 'string' && UNCERTAIN_ERROR_CODES.has(rec.code)) {
+      sawUncertain = true;
+    }
+    if (typeof rec.message === 'string' && UNCERTAIN_MSG_RE.test(rec.message)) {
+      sawUncertain = true;
+    }
+    cur = rec.cause;
+  }
+  return sawUncertain;
+}
+
 async function withBoundedTimeout<T>(fn: () => Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
@@ -50,7 +96,7 @@ async function withBoundedTimeout<T>(fn: () => Promise<T>, timeoutMs: number, la
     work.catch(() => {});
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(new SettlementError('PAY_FAILED', `${label} timed out after ${timeoutMs}ms`));
+        reject(new SettlementError('SETTLEMENT_UNCERTAIN', `${label} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
     });
     return await Promise.race([work, timeout]);
@@ -216,6 +262,7 @@ export function createMppTempoSettlement(options: MppTempoSettlementOptions): Se
     }
 
     let authorizationHeader: string;
+    let createCredentialStarted = false;
     try {
       const account = await signer.getViemAccount('tempo');
       const chargeMethod = tempoCharge({
@@ -228,6 +275,7 @@ export function createMppTempoSettlement(options: MppTempoSettlementOptions): Se
         maxAtomicAmount: maxMicros.toString()
       });
 
+      createCredentialStarted = true;
       authorizationHeader = await withBoundedTimeout(
         () =>
           chargeMethod.createCredential({
@@ -241,6 +289,12 @@ export function createMppTempoSettlement(options: MppTempoSettlementOptions): Se
       if (err instanceof SettlementError) throw err;
       if (err instanceof SignerError && err.code === 'SIGNER_UNCONFIGURED') {
         throw new SettlementError('RAIL_UNAVAILABLE', err.message);
+      }
+      if (createCredentialStarted && isUncertainTempoDispatchError(err)) {
+        throw new SettlementError(
+          'SETTLEMENT_UNCERTAIN',
+          `Tempo MPP settlement outcome uncertain: ${(err as Error)?.message ?? String(err)}`
+        );
       }
       throw new SettlementError('PAY_FAILED', `Tempo MPP settlement failed: ${(err as Error)?.message ?? String(err)}`);
     }

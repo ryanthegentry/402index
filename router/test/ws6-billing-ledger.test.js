@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { openRouterDb } from '../dist/db.js';
 import { loadConfig } from '../dist/config.js';
 import { createRouterApp } from '../dist/index.js';
+import { issueVerificationKey } from '../dist/auth.js';
 import { mintState, verifyState, canonicalArgsDigest } from '../dist/state.js';
 import { createVendorRegistry } from '../dist/vendors/registry.js';
 import { BASE_USDC_ADDRESS, BASE_X402_NETWORK } from '../dist/challenge-x402.js';
@@ -54,7 +55,7 @@ function assertReconciled(db, accountId) {
 }
 
 let rpcSeq = 0;
-async function mcpInvoke(baseUrl, args, { principal = 'ledger-agent', inputResponses, requestState } = {}) {
+async function mcpInvoke(baseUrl, args, { principal = 'ledger-agent', authHeader, inputResponses, requestState } = {}) {
   rpcSeq += 1;
   const params = {
     name: 'invoke',
@@ -67,14 +68,16 @@ async function mcpInvoke(baseUrl, args, { principal = 'ledger-agent', inputRespo
   };
   if (inputResponses) params.inputResponses = inputResponses;
   if (requestState) params.requestState = requestState;
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    'mcp-method': 'tools/call',
+    'mcp-name': 'invoke'
+  };
+  if (authHeader) headers.authorization = authHeader;
   const res = await fetch(`${baseUrl}/mcp`, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-      'mcp-method': 'tools/call',
-      'mcp-name': 'invoke'
-    },
+    headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: rpcSeq, method: 'tools/call', params })
   });
   const ctype = res.headers.get('content-type') ?? '';
@@ -199,14 +202,14 @@ async function startLedgerApp(t, envOverrides = {}, routerOverrides = {}) {
   return { baseUrl, config, routerDb, spendCapStore, billingLedger, dataDir };
 }
 
-function grantMandate(routerDb, principal, budgetUsd) {
+function createLedgerAccountKey(routerDb, hexByte) {
+  const accountId = 'acct_' + hexByte.repeat(16);
+  const nowMs = Date.now();
   routerDb
-    .prepare(
-      `INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at)
-       VALUES (?, ?, 0, datetime('now', '+7 days'))
-       ON CONFLICT(principal) DO UPDATE SET budget_usd = excluded.budget_usd, spent_usd = 0`
-    )
-    .run(principal, budgetUsd);
+    .prepare('INSERT OR IGNORE INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+    .run(accountId, nowMs, nowMs);
+  const { token } = issueVerificationKey(routerDb, accountId, { encryptionKeyHex: STATE_KEY });
+  return { accountId, authHeader: `Bearer ${token}` };
 }
 
 // =========================================================================
@@ -1148,40 +1151,40 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     );
 
     // Fund cardless account with ONLY zero_cogs_trial first
+    const cardless = createLedgerAccountKey(routerDb, '11');
     billingLedger.creditAccount({
-      accountId: 'cardless-agent',
+      accountId: cardless.accountId,
       kind: 'trial_grant',
       bucket: 'zero_cogs_trial',
       amountMicros: 5_000,
       refId: 'init-zero'
     });
-    grantMandate(routerDb, 'cardless-agent', 0.10);
 
     // 1) zero-cogs succeeds ($0.002) using zero_cogs_trial
     const rZero = await mcpInvoke(
       baseUrl,
       { capability: 'zero-cap', params: { q: 'hello' }, max_price_usd: 0.01 },
-      { principal: 'cardless-agent' }
+      { authHeader: cardless.authHeader }
     );
     assert.ok(!rZero.result.isError, JSON.stringify(rZero));
     const recZero = rZero.result._meta['io.402index/receipt'];
     assert.equal(recZero.charged_usd, 0.002);
     assert.match(recZero.payment_intent, /^ledger:/);
     assert.match(rZero.result.content[1].text, /\$0\.002\b/);
-    assert.equal(billingLedger.getBalance('cardless-agent').trialZeroCogsMicros, 3_000);
+    assert.equal(billingLedger.getBalance(cardless.accountId).trialZeroCogsMicros, 3_000);
 
     // 2) wholesale fails with INSUFFICIENT_BALANCE because zero_cogs_trial cannot pay real COGS
     const rWhFail = await mcpInvoke(
       baseUrl,
       { capability: 'wholesale-cap', params: { q: 'hello' }, max_price_usd: 0.05 },
-      { principal: 'cardless-agent' }
+      { authHeader: cardless.authHeader }
     );
     assert.equal(rWhFail.result.isError, true);
     assert.match(rWhFail.result.content[0].text, /INSUFFICIENT_BALANCE/);
 
     // Fund paid bucket ($0.05 = 50_000 micros)
     billingLedger.creditAccount({
-      accountId: 'cardless-agent',
+      accountId: cardless.accountId,
       kind: 'credit_pack',
       bucket: 'paid',
       amountMicros: 50_000,
@@ -1192,22 +1195,22 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     const rWh = await mcpInvoke(
       baseUrl,
       { capability: 'wholesale-cap', params: { q: 'hello' }, max_price_usd: 0.05 },
-      { principal: 'cardless-agent' }
+      { authHeader: cardless.authHeader }
     );
     assert.ok(!rWh.result.isError, JSON.stringify(rWh));
     assert.equal(rWh.result._meta['io.402index/receipt'].charged_usd, 0.012);
-    assert.equal(billingLedger.getBalance('cardless-agent').paidMicros, 38_000);
+    assert.equal(billingLedger.getBalance(cardless.accountId).paidMicros, 38_000);
 
     // 4) L402 1 sat @ $100k = 1_000 micros COGS -> 1_050 micros ($0.00105) buyer price; feeSats=2 absorbed in margin
     const rL402 = await mcpInvoke(
       baseUrl,
       { capability: 'l402-cap', input: 'ping', max_price_usd: 0.01 },
-      { principal: 'cardless-agent' }
+      { authHeader: cardless.authHeader }
     );
     assert.ok(!rL402.result.isError, JSON.stringify(rL402));
     assert.equal(rL402.result._meta['io.402index/receipt'].charged_usd, 0.00105);
     assert.match(rL402.result.content[1].text, /\$0\.00105\b/);
-    assert.equal(billingLedger.getBalance('cardless-agent').paidMicros, 36_950);
+    assert.equal(billingLedger.getBalance(cardless.accountId).paidMicros, 36_950);
     const l402LedgerRow = routerDb
       .prepare("SELECT fee_sats, charged_usd, cogs_usd, payment_intent FROM spend_ledger WHERE rail = 'l402' ORDER BY id DESC LIMIT 1")
       .get();
@@ -1220,7 +1223,7 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     const rX402Over = await mcpInvoke(
       baseUrl,
       { capability: 'x402-cap', input: 'ping', max_price_usd: 0.005 },
-      { principal: 'cardless-agent' }
+      { authHeader: cardless.authHeader }
     );
     assert.equal(rX402Over.result.isError, true);
     assert.match(rX402Over.result.content[0].text, /ALL_CANDIDATES_FAILED/);
@@ -1229,7 +1232,7 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     const rX402 = await mcpInvoke(
       baseUrl,
       { capability: 'x402-cap', input: 'ping', max_price_usd: 0.01 },
-      { principal: 'cardless-agent' }
+      { authHeader: cardless.authHeader }
     );
     assert.ok(!rX402.result.isError, JSON.stringify(rX402));
     assert.equal(rX402.result._meta['io.402index/receipt'].charged_usd, 0.00525);
@@ -1239,14 +1242,14 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     const rMpp = await mcpInvoke(
       baseUrl,
       { capability: 'mpp-cap', input: 'ping', max_price_usd: 0.01 },
-      { principal: 'cardless-agent' }
+      { authHeader: cardless.authHeader }
     );
     assert.ok(!rMpp.result.isError, JSON.stringify(rMpp));
     assert.equal(rMpp.result._meta['io.402index/receipt'].charged_usd, 0.0042);
     assert.match(rMpp.result.content[1].text, /\$0\.0042\b/);
 
-    assert.equal(billingLedger.getBalance('cardless-agent').paidMicros, 36_950 - 5_250 - 4_200);
-    assertReconciled(routerDb, 'cardless-agent');
+    assert.equal(billingLedger.getBalance(cardless.accountId).paidMicros, 36_950 - 5_250 - 4_200);
+    assertReconciled(routerDb, cardless.accountId);
   });
 
   test('2-round-trip consent flow (approve, decline, expired TTL reap) and 1-round-trip integer mandate tracking', async (t) => {
@@ -1336,7 +1339,7 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     assert.match(expRes.result.content[0].text, /EXPIRED/);
     assert.equal(billingLedger.getBalance('consent-agent', { nowMs: now }).paidMicros, 10_000);
 
-    // 3) Approve + grant standing mandate of $0.004 (2 calls total), then verify 2nd call is 1-RT and 3rd asks consent
+    // 3) Approve 2-RT consent -> debits $0.002 cleanly
     const c3 = await mcpInvoke(
       baseUrl,
       { capability: 'web-search', params: { q: 'approve' }, max_price_usd: 0.01 },
@@ -1349,37 +1352,32 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
         principal: 'consent-agent',
         requestState: c3.result.requestState,
         inputResponses: {
-          consent: { action: 'accept', content: { approve: true, standing_budget_usd: 0.004, standing_budget_days: 7 } }
+          consent: { action: 'accept', content: { approve: true } }
         }
       }
     );
     assert.ok(!a3.result.isError, JSON.stringify(a3));
     assert.equal(billingLedger.getBalance('consent-agent', { nowMs: now }).paidMicros, 8_000);
 
-    // 2nd call runs in 1-RT under mandate ($0.002 + $0.002 = $0.004 exact)
+    // 4) Account-backed <vk>.<macaroon> caller runs 1-RT direct ledger without elicitation
+    const direct = createLedgerAccountKey(routerDb, '22');
+    billingLedger.creditAccount({
+      accountId: direct.accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 4_000,
+      refId: 'pack-direct',
+      nowMs: now
+    });
     const m2 = await mcpInvoke(
       baseUrl,
-      { capability: 'web-search', params: { q: 'mandated-2' }, max_price_usd: 0.01 },
-      { principal: 'consent-agent' }
+      { capability: 'web-search', params: { q: 'direct-1' }, max_price_usd: 0.01 },
+      { authHeader: direct.authHeader }
     );
     assert.ok(!m2.result.isError, JSON.stringify(m2));
-    assert.equal(m2.result._meta['io.402index/receipt'].mandated, true);
-    assert.equal(billingLedger.getBalance('consent-agent', { nowMs: now }).paidMicros, 6_000);
-
-    // 3rd call exceeds remaining $0.000 mandate -> asks consent again
-    const m3 = await mcpInvoke(
-      baseUrl,
-      { capability: 'web-search', params: { q: 'over-mandate' }, max_price_usd: 0.01 },
-      { principal: 'consent-agent' }
-    );
-    assert.equal(m3.result.resultType, 'input_required');
-    // Decline to clean up
-    await mcpInvoke(
-      baseUrl,
-      { capability: 'web-search', params: { q: 'over-mandate' }, max_price_usd: 0.01 },
-      { principal: 'consent-agent', requestState: m3.result.requestState, inputResponses: { consent: { action: 'decline' } } }
-    );
+    assert.equal(billingLedger.getBalance(direct.accountId, { nowMs: now }).paidMicros, 2_000);
     assertReconciled(routerDb, 'consent-agent');
+    assertReconciled(routerDb, direct.accountId);
   });
 
   test('upstream 502 releases 100% AND records #439 refund_events triggering REFUND_ABUSE_CAP_EXCEEDED', async (t) => {
@@ -1415,14 +1413,14 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
       { vendorRegistry, fetchImpl }
     );
 
+    const refundAcct = createLedgerAccountKey(routerDb, '33');
     billingLedger.creditAccount({
-      accountId: 'refund-agent',
+      accountId: refundAcct.accountId,
       kind: 'credit_pack',
       bucket: 'paid',
       amountMicros: 20_000,
       refId: 'pack-ref'
     });
-    grantMandate(routerDb, 'refund-agent', 1);
 
     for (let i = 0; i < 2; i++) {
       // Clear degraded between iterations so we exercise 2 upstream failures
@@ -1430,16 +1428,16 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
       const res = await mcpInvoke(
         baseUrl,
         { capability: 'web-search', params: { q: `fail-${i}` }, max_price_usd: 0.01 },
-        { principal: 'refund-agent' }
+        { authHeader: refundAcct.authHeader }
       );
       assert.equal(res.result.isError, true);
       assert.match(res.result.content[0].text, /UPSTREAM_FAILED/);
-      assert.equal(billingLedger.getBalance('refund-agent').paidMicros, 20_000);
+      assert.equal(billingLedger.getBalance(refundAcct.accountId).paidMicros, 20_000);
     }
 
     const refundCount = routerDb
-      .prepare("SELECT COUNT(*) AS cnt FROM refund_events WHERE principal = 'refund-agent'")
-      .get().cnt;
+      .prepare('SELECT COUNT(*) AS cnt FROM refund_events WHERE principal = ?')
+      .get(refundAcct.accountId).cnt;
     assert.equal(refundCount, 2);
 
     // 3rd call blocked by REFUND_ABUSE_CAP_EXCEEDED
@@ -1447,11 +1445,11 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     const blocked = await mcpInvoke(
       baseUrl,
       { capability: 'web-search', params: { q: 'blocked' }, max_price_usd: 0.01 },
-      { principal: 'refund-agent' }
+      { authHeader: refundAcct.authHeader }
     );
     assert.equal(blocked.result.isError, true);
     assert.match(blocked.result.content[0].text, /REFUND_ABUSE_CAP_EXCEEDED/);
-    assertReconciled(routerDb, 'refund-agent');
+    assertReconciled(routerDb, refundAcct.accountId);
   });
 
   test('failover: paid primary refunds exact unused delta; zero_cogs_trial primary skips real-COGS fallbacks', async (t) => {
@@ -1555,52 +1553,51 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     );
 
     // Case A: Paid primary ($0.02) fails over to cheaper $0.005 fallback -> refunds $0.015 to paid
+    const paidFo = createLedgerAccountKey(routerDb, '44');
     billingLedger.creditAccount({
-      accountId: 'paid-fo-agent',
+      accountId: paidFo.accountId,
       kind: 'credit_pack',
       bucket: 'paid',
       amountMicros: 30_000,
       refId: 'pack-fo'
     });
-    grantMandate(routerDb, 'paid-fo-agent', 1);
 
     const resA = await mcpInvoke(
       baseUrl,
       { capability: 'paid-failover', params: { q: 'hello' }, max_price_usd: 0.05 },
-      { principal: 'paid-fo-agent' }
+      { authHeader: paidFo.authHeader }
     );
     assert.ok(!resA.result.isError, JSON.stringify(resA));
     assert.equal(resA.result._meta['io.402index/receipt'].charged_usd, 0.005);
-    assert.equal(billingLedger.getBalance('paid-fo-agent').paidMicros, 25_000);
-    assertReconciled(routerDb, 'paid-fo-agent');
+    assert.equal(billingLedger.getBalance(paidFo.accountId).paidMicros, 25_000);
+    assertReconciled(routerDb, paidFo.accountId);
 
     // Case B: zero_cogs_trial-funded primary 502 MUST skip real-COGS wholesale fallback
+    const trialFo = createLedgerAccountKey(routerDb, '55');
     billingLedger.creditAccount({
-      accountId: 'trial-fo-agent',
+      accountId: trialFo.accountId,
       kind: 'trial_grant',
       bucket: 'zero_cogs_trial',
       amountMicros: 10_000,
       refId: 'trial-fo'
     });
-    grantMandate(routerDb, 'trial-fo-agent', 1);
 
     const resB = await mcpInvoke(
       baseUrl,
       { capability: 'trial-failover', params: { q: 'trial-guard' }, max_price_usd: 0.05 },
-      { principal: 'trial-fo-agent' }
+      { authHeader: trialFo.authHeader }
     );
     assert.equal(resB.result.isError, true);
     assert.match(resB.result.content[0].text, /UPSTREAM_FAILED/);
     assert.equal(whFbCalled, 0, 'real-COGS fallback MUST NOT be called when primary used zero_cogs_trial');
-    assert.equal(billingLedger.getBalance('trial-fo-agent').trialZeroCogsMicros, 10_000);
-    assertReconciled(routerDb, 'trial-fo-agent');
+    assert.equal(billingLedger.getBalance(trialFo.accountId).trialZeroCogsMicros, 10_000);
+    assertReconciled(routerDb, trialFo.accountId);
   });
 
-  test('depleted ledger account with cards row returns INSUFFICIENT_BALANCE (0 Stripe calls); legacy principal keeps $0.50 Stripe path', async (t) => {
+  test('depleted ledger account and unfunded principal both return INSUFFICIENT_BALANCE (strictly ledger-only, 0 Stripe calls)', async (t) => {
     const vendorRegistry = createVendorRegistry();
     vendorRegistry.register(makeZeroCogsSpec({ priceUsd: 0.002 }));
 
-    const billing = makeRecordingBilling();
     const fetchImpl = async (url) => {
       const u = String(url);
       if (u.includes('/api/v1/capabilities/web-search/routes')) {
@@ -1627,36 +1624,29 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     const { baseUrl, routerDb, billingLedger } = await startLedgerApp(
       t,
       {},
-      { vendorRegistry, fetchImpl, billing }
+      { vendorRegistry, fetchImpl }
     );
 
-    // Ledger account with 0 balance AND a cards row
-    routerDb.prepare('INSERT INTO account_balances (account_id, paid_micros) VALUES (?, 0)').run('depleted-ledger');
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('depleted-ledger', 'pm_card_visa');
-    grantMandate(routerDb, 'depleted-ledger', 5);
+    // Ledger account with 0 balance -> INSUFFICIENT_BALANCE
+    const depleted = createLedgerAccountKey(routerDb, '66');
+    routerDb.prepare('INSERT INTO account_balances (account_id, paid_micros) VALUES (?, 0)').run(depleted.accountId);
 
     const resDepleted = await mcpInvoke(
       baseUrl,
       { capability: 'web-search', params: { q: 'hi' }, max_price_usd: 1.0 },
-      { principal: 'depleted-ledger' }
+      { authHeader: depleted.authHeader }
     );
     assert.equal(resDepleted.result.isError, true);
     assert.match(resDepleted.result.content[0].text, /INSUFFICIENT_BALANCE/);
-    assert.equal(billing.calls.authorize.length, 0, 'must NOT fall back to Stripe cards');
 
-    // Legacy account (no account_balances row, has cards row) keeps $0.50 floor
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('legacy-user', 'pm_card_visa');
-    grantMandate(routerDb, 'legacy-user', 5);
-
-    const resLegacy = await mcpInvoke(
+    // Unfunded principal with no account_balances row -> ACCOUNT_NOT_FOUND (legacy card path retired)
+    const resUnfunded = await mcpInvoke(
       baseUrl,
       { capability: 'web-search', params: { q: 'hi' }, max_price_usd: 1.0 },
       { principal: 'legacy-user' }
     );
-    assert.ok(!resLegacy.result.isError, JSON.stringify(resLegacy));
-    assert.equal(resLegacy.result._meta['io.402index/receipt'].charged_usd, 0.5);
-    assert.equal(billing.calls.authorize.length, 1);
-    assert.equal(billing.calls.capture.length, 1);
+    assert.equal(resUnfunded.result.isError, true);
+    assert.match(resUnfunded.result.content[0].text, /ACCOUNT_NOT_FOUND/);
     assert.equal(billingLedger.hasAccount('legacy-user'), false);
   });
 
@@ -1823,21 +1813,21 @@ describe('5. Concurrency & multi-connection SQLite BEGIN IMMEDIATE contention', 
     );
 
     // Balance covers exactly 2 calls of $0.005 (10_000 micros) + 1_000 micros leftover
+    const raceAcct = createLedgerAccountKey(routerDb, '77');
     billingLedger.creditAccount({
-      accountId: 'race-agent',
+      accountId: raceAcct.accountId,
       kind: 'credit_pack',
       bucket: 'paid',
       amountMicros: 11_000,
       refId: 'pack-race'
     });
-    grantMandate(routerDb, 'race-agent', 1);
 
     const results = await Promise.all(
       Array.from({ length: 5 }, (_, i) =>
         mcpInvoke(
           baseUrl,
           { capability: 'web-search', params: { q: `race-${i}` }, max_price_usd: 0.05 },
-          { principal: 'race-agent' }
+          { authHeader: raceAcct.authHeader }
         )
       )
     );
@@ -1849,9 +1839,9 @@ describe('5. Concurrency & multi-connection SQLite BEGIN IMMEDIATE contention', 
 
     assert.equal(successes.length, 2, `expected exactly 2 successes, got ${successes.length}`);
     assert.equal(insuff.length, 3, `expected exactly 3 INSUFFICIENT_BALANCE, got ${insuff.length}`);
-    const bal = billingLedger.getBalance('race-agent');
+    const bal = billingLedger.getBalance(raceAcct.accountId);
     assert.equal(bal.paidMicros, 1_000);
-    assertReconciled(routerDb, 'race-agent');
+    assertReconciled(routerDb, raceAcct.accountId);
   });
 
   test('multi-connection file-backed SQLite contention across parallel worker threads serializes cleanly via BEGIN IMMEDIATE with zero negative balances', async () => {

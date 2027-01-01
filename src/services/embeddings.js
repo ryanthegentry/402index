@@ -1,7 +1,5 @@
 import db, { syncVecEmbedding } from '../db.js'
 
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY
-const EMBEDDINGS_ENABLED = Boolean(OPENAI_API_KEY)
 export const OPENAI_EMBEDDINGS_URL = 'https://api.openai.com/v1/embeddings'
 const MODEL = 'text-embedding-3-small'
 const DIMENSIONS = 1536
@@ -9,7 +7,7 @@ const TIMEOUT_MS = 10000
 const MAX_CONCURRENT = 20
 const MAX_PENDING = 500
 
-if (!EMBEDDINGS_ENABLED) {
+if (!process.env.OPENAI_API_KEY) {
   console.log('[embeddings] disabled — OPENAI_API_KEY not set')
 } else {
   console.log('[embeddings] enabled')
@@ -40,7 +38,15 @@ function releaseSlot() {
 }
 
 // ─── Prepared statements ──────────────────────────────────────────────────────
-const getService = db.prepare('SELECT id, name, description, category FROM services WHERE id = ?')
+const getService = db.prepare('SELECT id, name, description, category, status, provider_deleted FROM services WHERE id = ?')
+
+/**
+ * Only publicly active, non-deleted services belong in vec_service_embeddings.
+ * Matches ACTIVE visibility semantics (status = 'active' OR status IS NULL, provider_deleted != 1).
+ */
+export function isEmbeddingEligible(service) {
+  return Boolean(service && (service.status === 'active' || service.status === null) && service.provider_deleted !== 1)
+}
 
 // ─── Composition helper ──────────────────────────────────────────────────────
 
@@ -59,6 +65,9 @@ export function composeEmbeddingInput(service) {
  * Returns Float32Array(1536) on success, null on any failure.
  */
 async function callOpenAI(text, { signal } = {}) {
+  const apiKey = process.env.OPENAI_API_KEY
+  if (!apiKey) return null
+
   const controller = new AbortController()
   const onCallerAbort = () => controller.abort()
   if (signal) {
@@ -75,7 +84,7 @@ async function callOpenAI(text, { signal } = {}) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENAI_API_KEY}`,
+        'Authorization': `Bearer ${apiKey}`,
       },
       body: JSON.stringify({ model: MODEL, input: text }),
       signal: controller.signal,
@@ -110,10 +119,23 @@ async function callOpenAI(text, { signal } = {}) {
 
 /**
  * Generate and store embedding for a service.
- * Never throws. No-op if embeddings disabled or service not found.
+ * Never throws. No-op if embeddings disabled, service not found, or service is not active/eligible.
  */
 export async function generateEmbedding(serviceId) {
-  if (!EMBEDDINGS_ENABLED) return
+  if (!process.env.OPENAI_API_KEY) return
+
+  let preCheck
+  try {
+    preCheck = getService.get(serviceId)
+  } catch (err) {
+    console.warn(`[embeddings] generateEmbedding error for ${serviceId}: ${err.message}`)
+    return
+  }
+  if (!preCheck) {
+    console.warn(`[embeddings] service not found: ${serviceId}`)
+    return
+  }
+  if (!isEmbeddingEligible(preCheck)) return
 
   const slot = acquireSlot()
   if (slot === null) {
@@ -124,14 +146,16 @@ export async function generateEmbedding(serviceId) {
 
   try {
     const service = getService.get(serviceId)
-    if (!service) {
-      console.warn(`[embeddings] service not found: ${serviceId}`)
-      return
-    }
+    if (!isEmbeddingEligible(service)) return
 
     const inputText = composeEmbeddingInput(service)
     const embedding = await callOpenAI(inputText)
     if (!embedding) return
+
+    // Re-check eligibility post-await (TOCTOU guard) so rows rejected/soft-deleted mid-flight
+    // are never written to vec_service_embeddings.
+    const current = getService.get(serviceId)
+    if (!isEmbeddingEligible(current)) return
 
     // The vec index is the only vector store. service_embeddings used to hold a float32
     // copy of every vector that nothing in production read (1.7 GB of a 3.9 GB file by
@@ -278,7 +302,7 @@ export function embedQueryForRead(text, timeoutMs = 1500) {
     return Promise.resolve({ embedding: null, degradedReason: 'no-api-key' })
   }
 
-  const key = typeof text === 'string' ? text.normalize('NFC') : text
+  const key = typeof text === 'string' ? text.normalize('NFC').trim().toLowerCase() : text
 
   const cached = cacheGet(key)
   if (cached) {

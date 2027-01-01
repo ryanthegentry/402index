@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import express, { type Request, type Response, type Router } from 'express';
 import type { Database } from 'better-sqlite3';
-import { getAddress as checksumAddress, isAddress } from 'viem';
+import { getAddress as checksumAddress, isAddress, recoverTypedDataAddress } from 'viem';
 import type { RouterConfig } from '../config.js';
 import type { SpendCapStore } from '../spend-caps.js';
 import type { BillingLedger } from '../billing/ledger.js';
@@ -22,6 +22,10 @@ import {
   normalizeX402Network
 } from '../challenge-x402.js';
 import {
+  buildAnonymizedUpstreamHeaders,
+  UNIFORM_ROUTER_USER_AGENT
+} from '../privacy/headers.js';
+import {
   safeFetch,
   validateBaseUrl,
   VendorError,
@@ -37,9 +41,11 @@ export const X402_CHALLENGE_MAX_TIMEOUT_SECONDS = 300;
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
 const EVM_ADDRESS_HEX_RE = /^0x[0-9a-fA-F]{40}$/;
-const HEX_SIG_RE = /^0x[0-9a-fA-F]+$/;
+const HEX_SIG_65_RE = /^0x[0-9a-fA-F]{130}$/;
 const HEX_BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 const NON_NEGATIVE_INT_RE = /^[0-9]+$/;
+const BASE_CHAIN_ID = 8453;
+const MAX_VALID_AFTER_SKEW_SEC = 60n;
 
 export interface X402TopupBootSafetyInput {
   x402TopupEnabled: boolean;
@@ -236,12 +242,20 @@ function decodeBase64JsonObject(rawHeader: string): Record<string, unknown> | nu
   }
 }
 
+interface ValidatedX402PaymentPayload {
+  payerFrom: `0x${string}`;
+  nonce: `0x${string}`;
+  validAfter: bigint;
+  validBefore: bigint;
+  signature: `0x${string}`;
+}
+
 function validatePaymentPayload(
   paymentPayload: Record<string, unknown>,
   pack: Readonly<CreditPackSpec>,
   checksumPayTo: `0x${string}`,
   nowMs: number
-): { payerFrom: `0x${string}` } | null {
+): ValidatedX402PaymentPayload | null {
   if (paymentPayload.x402Version !== 2) return null;
 
   const expectedAmount = String(pack.amountMicros);
@@ -266,9 +280,10 @@ function validatePaymentPayload(
 
   const payload = paymentPayload.payload;
   if (!isPlainObject(payload)) return null;
-  if (typeof payload.signature !== 'string' || !HEX_SIG_RE.test(payload.signature.trim())) {
+  if (typeof payload.signature !== 'string' || !HEX_SIG_65_RE.test(payload.signature.trim())) {
     return null;
   }
+  const signature = payload.signature.trim() as `0x${string}`;
 
   const authorization = payload.authorization;
   if (!isPlainObject(authorization)) return null;
@@ -298,14 +313,25 @@ function validatePaymentPayload(
     return null;
   }
   const nowSec = BigInt(Math.floor(nowMs / 1000));
-  if (BigInt(authorization.validBefore.trim()) <= nowSec) {
+  const validAfter = BigInt(authorization.validAfter.trim());
+  const validBefore = BigInt(authorization.validBefore.trim());
+  if (validAfter > nowSec + MAX_VALID_AFTER_SKEW_SEC) {
+    return null;
+  }
+  if (validBefore <= nowSec || validBefore > BigInt(Number.MAX_SAFE_INTEGER)) {
     return null;
   }
   if (typeof authorization.nonce !== 'string' || !HEX_BYTES32_RE.test(authorization.nonce.trim())) {
     return null;
   }
 
-  return { payerFrom: from };
+  return {
+    payerFrom: from,
+    nonce: authorization.nonce.trim().toLowerCase() as `0x${string}`,
+    validAfter,
+    validBefore,
+    signature
+  };
 }
 
 async function cancelBodyQuietly(res: globalThis.Response): Promise<void> {
@@ -410,13 +436,17 @@ function createHttpX402Facilitator(opts: {
 
   return {
     async settle(params: X402FacilitatorSettleParams): Promise<X402FacilitatorSettleResult> {
-      const headers: Record<string, string> = {
+      const rawHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json'
       };
       if (opts.apiKey.length > 0) {
-        headers.Authorization = `Bearer ${opts.apiKey}`;
+        rawHeaders.Authorization = `Bearer ${opts.apiKey}`;
       }
+      const headers = buildAnonymizedUpstreamHeaders({
+        routerHeaders: rawHeaders,
+        userAgent: UNIFORM_ROUTER_USER_AGENT
+      });
       const bodyStr = JSON.stringify(params);
 
       let status: number;
@@ -662,6 +692,33 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       (tx_hash, account_id, pack_id, amount_micros, network, asset, pay_to, payer, status, created_at_ms)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
+  const stmtFindActiveSettlementByNonce = db.prepare(
+    `SELECT settlement_id, status
+     FROM x402_topup_settlements
+     WHERE payer = ? AND nonce = ? AND status IN ('pending_settlement', 'settled', 'uncertain')
+     LIMIT 1`
+  );
+  const stmtInsertSettlement = db.prepare(
+    `INSERT INTO x402_topup_settlements
+      (settlement_id, reservation_id, account_id, pack_id, amount_micros, payer, nonce, valid_before_sec,
+       status, tx_hash, error_detail, created_at_ms, updated_at_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_settlement', NULL, NULL, ?, ?)`
+  );
+  const stmtMarkSettlementFailed = db.prepare(
+    `UPDATE x402_topup_settlements
+     SET status = 'failed', error_detail = ?, updated_at_ms = ?
+     WHERE settlement_id = ? AND status = 'pending_settlement'`
+  );
+  const stmtMarkSettlementUncertain = db.prepare(
+    `UPDATE x402_topup_settlements
+     SET status = 'uncertain', error_detail = ?, updated_at_ms = ?
+     WHERE settlement_id = ? AND status = 'pending_settlement'`
+  );
+  const stmtMarkSettlementSettled = db.prepare(
+    `UPDATE x402_topup_settlements
+     SET status = 'settled', tx_hash = ?, error_detail = NULL, updated_at_ms = ?
+     WHERE settlement_id = ? AND status = 'pending_settlement'`
+  );
 
   type PrecheckResult =
     | { ok: true }
@@ -701,7 +758,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
   );
 
   type ReserveResult =
-    | { ok: true; reservationId: string }
+    | { ok: true; reservationId: string; settlementId: string }
     | { ok: false; status: 401 | 403 | 409; error: string };
 
   const reserveTopupCapTxn = db.transaction(
@@ -709,6 +766,9 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       accountId: string;
       packId: CreditPackSpec['id'];
       requestedMicros: number;
+      payerLower: string;
+      nonceLower: string;
+      validBeforeSec: number;
       usageTotalMicros: number;
       nowMs: number;
     }): ReserveResult => {
@@ -718,6 +778,14 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       }
       if (account.frozen_at_ms !== null) {
         return { ok: false, status: 403, error: 'ACCOUNT_FROZEN' };
+      }
+
+      const activeNonce = stmtFindActiveSettlementByNonce.get(
+        params.payerLower,
+        params.nonceLower
+      ) as { settlement_id: string; status: string } | undefined;
+      if (activeNonce) {
+        return { ok: false, status: 409, error: 'PAYMENT_NONCE_ALREADY_USED' };
       }
 
       const { completedLoads24hMicros, openLoadsMicros, currentPaidMicros } =
@@ -735,6 +803,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       }
 
       const reservationId = `x402res_${randomBytes(16).toString('hex')}`;
+      const settlementId = `x402set_${randomBytes(16).toString('hex')}`;
       const expiresAtMs = params.nowMs + X402_TOPUP_RESERVATION_TTL_MS;
       stmtInsertReservation.run(
         reservationId,
@@ -744,7 +813,33 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         params.nowMs,
         expiresAtMs
       );
-      return { ok: true, reservationId };
+      stmtInsertSettlement.run(
+        settlementId,
+        reservationId,
+        params.accountId,
+        params.packId,
+        params.requestedMicros,
+        params.payerLower,
+        params.nonceLower,
+        params.validBeforeSec,
+        params.nowMs,
+        params.nowMs
+      );
+      return { ok: true, reservationId, settlementId };
+    }
+  );
+
+  const markSettlementFailedAndReleaseTxn = db.transaction(
+    (settlementId: string, reservationId: string, detail: string, nowMs: number) => {
+      stmtMarkSettlementFailed.run(detail, nowMs, settlementId);
+      stmtReleaseReservation.run(nowMs, reservationId);
+    }
+  );
+
+  const markSettlementUncertainAndReleaseTxn = db.transaction(
+    (settlementId: string, reservationId: string, detail: string, nowMs: number) => {
+      stmtMarkSettlementUncertain.run(detail, nowMs, settlementId);
+      stmtReleaseReservation.run(nowMs, reservationId);
     }
   );
 
@@ -760,6 +855,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         balance: {
           accountId: string;
           paidMicros: number;
+          betaPaidMicros: number;
           trialPaidMicros: number;
           trialZeroCogsMicros: number;
           totalMicros: number;
@@ -768,6 +864,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
 
   const finalizeTopupTxn = db.transaction(
     (params: {
+      settlementId: string;
       reservationId: string;
       accountId: string;
       pack: Readonly<CreditPackSpec>;
@@ -782,6 +879,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         | { tx_hash: string; status: string }
         | undefined;
       if (existingTx) {
+        stmtMarkSettlementFailed.run('TX_ALREADY_CREDITED', params.nowMs, params.settlementId);
         stmtReleaseReservation.run(params.nowMs, params.reservationId);
         return { outcome: 'duplicate' };
       }
@@ -801,6 +899,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
           'frozen_review',
           params.nowMs
         );
+        stmtMarkSettlementSettled.run(params.normalizedTxHash, params.nowMs, params.settlementId);
         stmtCompletePendingReservation.run(params.nowMs, params.reservationId);
         return { outcome: 'frozen_review' };
       }
@@ -832,6 +931,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
           'over_cap_review',
           params.nowMs
         );
+        stmtMarkSettlementSettled.run(params.normalizedTxHash, params.nowMs, params.settlementId);
         stmtCompleteReservation.run(params.nowMs, params.reservationId);
         return {
           outcome: 'over_cap_review',
@@ -841,7 +941,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         };
       }
 
-      // 4. Atomically record tx_hash + credit billing ledger + complete reservation
+      // 4. Atomically record tx_hash + credit billing ledger + settle settlement row + complete reservation
       stmtInsertTopupTx.run(
         params.normalizedTxHash,
         params.accountId,
@@ -862,6 +962,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         refId: `x402:topup:${params.normalizedTxHash}`,
         nowMs: params.nowMs
       });
+      stmtMarkSettlementSettled.run(params.normalizedTxHash, params.nowMs, params.settlementId);
       stmtCompleteReservation.run(params.nowMs, params.reservationId);
       return {
         outcome: 'credited',
@@ -892,12 +993,13 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       return;
     }
 
-    // Step 3: Strict Bearer authentication (never cookies, never 402r_*, regardless of ROUTER_AUTH_MODE)
+    // Step 3: Strict Bearer authentication (never cookies, never 402r_*, never 402a_*, regardless of ROUTER_AUTH_MODE)
     const authHeader = req.headers.authorization;
     const bearerMatch =
       typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
     const rawToken = bearerMatch ? bearerMatch[1].trim() : '';
-    if (!rawToken || rawToken.startsWith('402r_')) {
+    if (!rawToken || rawToken.startsWith('402r_') || rawToken.startsWith('402a_')) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
       res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
       return;
     }
@@ -916,11 +1018,13 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         resolved = null;
       }
       if (!resolved || resolved.authKind !== 'vk_macaroon' || !ACCOUNT_ID_RE.test(resolved.principal)) {
+        res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return;
       }
       const account = stmtGetAccount.get(resolved.principal) as AccountRow | undefined;
       if (!account) {
+        res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return;
       }
@@ -939,6 +1043,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
           res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
           return;
         }
+        res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return;
       }
@@ -1001,6 +1106,9 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
           nowMs
         });
         if (!precheck.ok) {
+          if (precheck.status === 401) {
+            res.setHeader('WWW-Authenticate', 'Bearer');
+          }
           res.status(precheck.status).json({ ok: false, error: precheck.error });
           return;
         }
@@ -1062,12 +1170,53 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       return;
     }
 
+    // Locally verify EIP-712 TransferWithAuthorization against server-authoritative Base USDC
+    // constants BEFORE any SQLite write or cap reservation (blocks forged cap-lockout DoS).
+    try {
+      const recoveredSigner = await recoverTypedDataAddress({
+        domain: {
+          name: 'USD Coin',
+          version: '2',
+          chainId: BASE_CHAIN_ID,
+          verifyingContract: BASE_USDC_ADDRESS
+        },
+        types: {
+          TransferWithAuthorization: [
+            { name: 'from', type: 'address' },
+            { name: 'to', type: 'address' },
+            { name: 'value', type: 'uint256' },
+            { name: 'validAfter', type: 'uint256' },
+            { name: 'validBefore', type: 'uint256' },
+            { name: 'nonce', type: 'bytes32' }
+          ]
+        },
+        primaryType: 'TransferWithAuthorization',
+        message: {
+          from: validatedPayload.payerFrom,
+          to: checksumPayTo,
+          value: BigInt(pack.amountMicros),
+          validAfter: validatedPayload.validAfter,
+          validBefore: validatedPayload.validBefore,
+          nonce: validatedPayload.nonce
+        },
+        signature: validatedPayload.signature
+      });
+      if (recoveredSigner.toLowerCase() !== validatedPayload.payerFrom.toLowerCase()) {
+        res.status(400).json({ ok: false, error: 'INVALID_PAYMENT_SIGNATURE' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ ok: false, error: 'INVALID_PAYMENT_SIGNATURE' });
+      return;
+    }
+
     if (!facilitatorClient) {
       res.status(502).json({ ok: false, error: 'FACILITATOR_ERROR', detail: 'x402 facilitator not configured' });
       return;
     }
 
     let reservationId: string;
+    let settlementId: string;
     try {
       // Read SpendCapStore usage strictly OUTSIDE SQLite tx
       const preUsage = await spendCapStore.getPrincipalUsageMicros(accountId, nowMs);
@@ -1075,14 +1224,21 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         accountId,
         packId: pack.id,
         requestedMicros: pack.amountMicros,
+        payerLower: validatedPayload.payerFrom.toLowerCase(),
+        nonceLower: validatedPayload.nonce.toLowerCase(),
+        validBeforeSec: Number(validatedPayload.validBefore),
         usageTotalMicros: preUsage.totalMicros,
         nowMs
       });
       if (!reserved.ok) {
+        if (reserved.status === 401) {
+          res.setHeader('WWW-Authenticate', 'Bearer');
+        }
         res.status(reserved.status).json({ ok: false, error: reserved.error });
         return;
       }
       reservationId = reserved.reservationId;
+      settlementId = reserved.settlementId;
     } catch (err) {
       if (res.headersSent || res.writableEnded) return;
       res.status(500).json({
@@ -1092,7 +1248,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       return;
     }
 
-    let reservationFinalized = false;
+    let settlementFinalized = false;
     try {
       // Construct authoritative server-side paymentRequirements (NEVER copy from client accepted)
       const paymentRequirements: X402PaymentRequirements = {
@@ -1118,29 +1274,50 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         });
       } catch (err) {
         if (err instanceof FacilitatorHttpError) {
+          const safeDetail = sanitizeBackupText(err.message, secretEnv);
+          markSettlementUncertainAndReleaseTxn.immediate(settlementId, reservationId, safeDetail, currentNowMs());
+          settlementFinalized = true;
           res.status(err.status).json({
             ok: false,
             error: err.code,
-            detail: sanitizeBackupText(err.message, secretEnv)
+            detail: safeDetail
           });
           return;
         }
         const e = err as { name?: string; message?: string };
         const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+        const safeDetail = sanitizeBackupText(e?.message || String(err), secretEnv);
+        markSettlementUncertainAndReleaseTxn.immediate(settlementId, reservationId, safeDetail, currentNowMs());
+        settlementFinalized = true;
         res.status(isTimeout ? 504 : 502).json({
           ok: false,
           error: isTimeout ? 'FACILITATOR_TIMEOUT' : 'FACILITATOR_ERROR',
-          detail: sanitizeBackupText(e?.message || String(err), secretEnv)
+          detail: safeDetail
+        });
+        return;
+      }
+
+      if (settleRes && settleRes.success === false) {
+        const reason = settleRes.errorReason ?? settleRes.error ?? 'Payment settlement rejected';
+        const safeDetail = sanitizeBackupText(reason, secretEnv);
+        markSettlementFailedAndReleaseTxn.immediate(settlementId, reservationId, safeDetail, currentNowMs());
+        settlementFinalized = true;
+        res.status(402).json({
+          ok: false,
+          error: 'SETTLEMENT_REJECTED',
+          detail: safeDetail
         });
         return;
       }
 
       if (!settleRes || settleRes.success !== true) {
-        const reason = settleRes?.errorReason ?? settleRes?.error ?? 'Payment settlement rejected';
-        res.status(402).json({
+        const safeDetail = 'Facilitator returned ambiguous settlement payload';
+        markSettlementUncertainAndReleaseTxn.immediate(settlementId, reservationId, safeDetail, currentNowMs());
+        settlementFinalized = true;
+        res.status(502).json({
           ok: false,
-          error: 'SETTLEMENT_REJECTED',
-          detail: sanitizeBackupText(reason, secretEnv)
+          error: 'FACILITATOR_ERROR',
+          detail: safeDetail
         });
         return;
       }
@@ -1148,10 +1325,13 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       const settledNetwork = normalizeX402Network(settleRes.network);
       const rawTxHash = typeof settleRes.transaction === 'string' ? settleRes.transaction.trim() : '';
       if (settledNetwork !== BASE_X402_NETWORK || !HEX_BYTES32_RE.test(rawTxHash)) {
+        const safeDetail = 'Facilitator returned invalid settlement network or transaction hash';
+        markSettlementUncertainAndReleaseTxn.immediate(settlementId, reservationId, safeDetail, currentNowMs());
+        settlementFinalized = true;
         res.status(502).json({
           ok: false,
           error: 'FACILITATOR_ERROR',
-          detail: 'Facilitator returned invalid settlement network or transaction hash'
+          detail: safeDetail
         });
         return;
       }
@@ -1165,6 +1345,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
       const postUsage = await spendCapStore.getPrincipalUsageMicros(accountId, postNowMs);
 
       const finalized = finalizeTopupTxn.immediate({
+        settlementId,
         reservationId,
         accountId,
         pack,
@@ -1174,7 +1355,7 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         usageTotalMicros: postUsage.totalMicros,
         nowMs: postNowMs
       });
-      reservationFinalized = true;
+      settlementFinalized = true;
 
       if (finalized.outcome === 'duplicate') {
         res.status(409).json({ ok: false, error: 'TX_ALREADY_CREDITED' });
@@ -1224,21 +1405,40 @@ export function createX402TopupRouter(deps: X402TopupRouterDeps): Router {
         balance: {
           account_id: finalized.balance.accountId,
           paid_micros: finalized.balance.paidMicros,
+          beta_paid_micros: finalized.balance.betaPaidMicros,
           trial_paid_micros: finalized.balance.trialPaidMicros,
           trial_zero_cogs_micros: finalized.balance.trialZeroCogsMicros,
           total_micros: finalized.balance.totalMicros
         }
       });
     } catch (err) {
+      if (!settlementFinalized) {
+        try {
+          markSettlementUncertainAndReleaseTxn.immediate(
+            settlementId,
+            reservationId,
+            sanitizeBackupText((err as Error)?.message || String(err), secretEnv),
+            currentNowMs()
+          );
+          settlementFinalized = true;
+        } catch {
+          // ignore cleanup failure if DB already closed
+        }
+      }
       if (res.headersSent || res.writableEnded) return;
       res.status(500).json({
         ok: false,
         error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
       });
     } finally {
-      if (!reservationFinalized) {
+      if (!settlementFinalized) {
         try {
-          stmtReleaseReservation.run(currentNowMs(), reservationId);
+          markSettlementUncertainAndReleaseTxn.immediate(
+            settlementId,
+            reservationId,
+            'unexpected_settlement_interruption',
+            currentNowMs()
+          );
         } catch {
           // ignore cleanup failure if DB already closed
         }

@@ -173,9 +173,7 @@ async function startApp(t, envOverrides = {}, routerOverrides = {}) {
     ROUTER_RECEIPT_SIGNING_KEY: makeEd25519KeyPem(),
     ...envOverrides
   });
-  const billing = routerOverrides.billing ?? makeRecordingBilling();
-  const { app, shutdown, routerDb, spendCapStore, receiptStore } = createRouterApp(config, {
-    billing,
+  const { app, shutdown, routerDb, spendCapStore, receiptStore, billingLedger } = createRouterApp(config, {
     btcUsd: async () => 50000,
     resolveDns: PUBLIC_DNS,
     ...routerOverrides
@@ -188,18 +186,34 @@ async function startApp(t, envOverrides = {}, routerOverrides = {}) {
     await new Promise((resolve) => server.close(resolve));
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('ws4-agent', 'pm_card_visa');
-  return { baseUrl, config, billing, routerDb, spendCapStore, receiptStore };
+  billingLedger.creditAccount({
+    accountId: 'ws4-agent',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'ws4-seed:ws4-agent'
+  });
+  return { baseUrl, config, routerDb, spendCapStore, receiptStore, billingLedger };
 }
 
-function grantMandate(routerDb, principal = 'ws4-agent', budgetUsd = 50) {
-  routerDb
-    .prepare(
-      `INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at)
-       VALUES (?, ?, 0, datetime('now', '+7 days'))
-       ON CONFLICT(principal) DO UPDATE SET budget_usd = excluded.budget_usd, spent_usd = 0`
-    )
-    .run(principal, budgetUsd);
+function grantLedgerAccount(ctx, budgetUsd = 50, keyOpts = {}) {
+  const accountId = 'acct_' + '42'.repeat(16);
+  const nowMs = Date.now();
+  ctx.routerDb
+    .prepare('INSERT OR IGNORE INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+    .run(accountId, nowMs, nowMs);
+  ctx.billingLedger.creditAccount({
+    accountId,
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: Math.round(budgetUsd * 1_000_000),
+    refId: `ws4-grant:${accountId}:${budgetUsd}:${nowMs}`
+  });
+  const vk = issueVerificationKey(ctx.routerDb, accountId, {
+    encryptionKeyHex: STATE_KEY,
+    ...keyOpts
+  });
+  return { accountId, vkId: vk.vkId, token: vk.token, authHeader: `Bearer ${vk.token}` };
 }
 
 // =========================================================================
@@ -290,8 +304,7 @@ describe('1. Post-settlement multi-hop failover, USD COGS/loss ledger, partial c
       max_price_usd: 2.0
     });
     assert.equal(step1.result.resultType, 'input_required', JSON.stringify(step1));
-    assert.equal(ctxConsent.billing.calls.authorize.length, 1);
-    assert.equal(ctxConsent.billing.calls.authorize[0].chargedUsd, 1.0);
+    assert.equal(ctxConsent.billingLedger.getBalance('ws4-agent', { nowMs: now }).paidMicros, 99_000_000);
 
     // Verify zero vendor secret persisted in pending_jobs
     const pendingRow = ctxConsent.routerDb.prepare('SELECT * FROM pending_jobs').get();
@@ -315,10 +328,9 @@ describe('1. Post-settlement multi-hop failover, USD COGS/loss ledger, partial c
     assert.equal(seenHeaders.primary['X-Api-Key'], `VendorKey ${vendorSecret}`);
     assert.equal(seenHeaders.fallback['X-Api-Key'], undefined);
 
-    // Partial Stripe capture happened ONCE at $0.60 (< $1.00 hold), zero voids
-    assert.equal(ctxConsent.billing.calls.capture.length, 1);
-    assert.deepEqual(ctxConsent.billing.calls.capture[0].opts, { amountToCaptureUsd: 0.6 });
-    assert.equal(ctxConsent.billing.calls.void.length, 0);
+    // Partial ledger commit happened ONCE at $0.60 (< $1.00 hold), $0.40 refunded back to paidMicros
+    assert.equal(ctxConsent.billingLedger.getBalance('ws4-agent').paidMicros, 99_400_000);
+    assert.equal(ctxConsent.routerDb.prepare("SELECT COUNT(*) AS c FROM billing_reservations WHERE status = 'pending'").get().c, 0);
 
     // SpendCapStore committed ONCE at $0.60 with 0 pending reservations
     const summary = await ctxConsent.spendCapStore.getSpendSummary({ principal: 'ws4-agent', nowMs: now });
@@ -356,7 +368,7 @@ describe('1. Post-settlement multi-hop failover, USD COGS/loss ledger, partial c
     assert.equal(proof2.payload.delivered, true);
     assert.equal(proof2.payload.charged_usd, 0.6);
 
-    // (B) Mandated single-round-trip flow
+    // (B) Direct-ledger single-round-trip flow
     const ctxMandated = await startApp(
       t,
       {
@@ -365,19 +377,20 @@ describe('1. Post-settlement multi-hop failover, USD COGS/loss ledger, partial c
       },
       { vendorRegistry, fetchImpl, nowMs: () => now }
     );
-    grantMandate(ctxMandated.routerDb, 'ws4-agent', 20);
+    const acctMandated = grantLedgerAccount(ctxMandated, 20);
 
-    const mandatedRes = await mcpInvoke(ctxMandated.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'lightning' },
-      max_price_usd: 2.0
-    });
-    assert.ok(!mandatedRes.result.isError, `Expected mandated failover success, got: ${JSON.stringify(mandatedRes.result)}`);
+    const mandatedRes = await mcpInvoke(
+      ctxMandated.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'lightning' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acctMandated.authHeader }
+    );
+    assert.ok(!mandatedRes.result.isError, `Expected direct-ledger failover success, got: ${JSON.stringify(mandatedRes.result)}`);
     assert.equal(mandatedRes.result.structuredContent.charged_usd, 0.6);
-    assert.equal(ctxMandated.billing.calls.capture.length, 1);
-    assert.deepEqual(ctxMandated.billing.calls.capture[0].opts, { amountToCaptureUsd: 0.6 });
-    const mandateRow = ctxMandated.routerDb.prepare('SELECT spent_usd FROM mandates WHERE principal = ?').get('ws4-agent');
-    assert.equal(mandateRow.spent_usd, 0.6, 'mandate incremented once by winning hop price');
+    assert.equal(ctxMandated.billingLedger.getBalance(acctMandated.accountId).paidMicros, 19_400_000);
   });
 
   test('Paid L402 primary 502 fails over to L402 fallback and supersedes primary credential so retryUnredeemed does not overwrite primary loss row', async (t) => {
@@ -477,13 +490,17 @@ describe('1. Post-settlement multi-hop failover, USD COGS/loss ledger, partial c
       { ROUTER_ROUTE_ORDER: 'direct-l402' },
       { fetchImpl, adapter: realAdapter }
     );
-    grantMandate(ctx.routerDb, 'ws4-agent', 20);
+    const acct = grantLedgerAccount(ctx, 20);
 
-    const res = await mcpInvoke(ctx.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'test' },
-      max_price_usd: 2.0
-    });
+    const res = await mcpInvoke(
+      ctx.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'test' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acct.authHeader }
+    );
     assert.ok(!res.result.isError, JSON.stringify(res.result));
     assert.match(res.result.content[0].text, /l402-fallback-won/);
 
@@ -623,17 +640,20 @@ describe('1. Post-settlement multi-hop failover, USD COGS/loss ledger, partial c
       { ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller' },
       { fetchImpl, vendorRegistry, registry: adapterReg }
     );
-    grantMandate(ctx.routerDb, 'ws4-agent', 20);
+    const acct = grantLedgerAccount(ctx, 20);
 
-    const res = await mcpInvoke(ctx.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'base-usdc' },
-      max_price_usd: 2.0
-    });
+    const res = await mcpInvoke(
+      ctx.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'base-usdc' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acct.authHeader }
+    );
     assert.ok(!res.result.isError, JSON.stringify(res.result));
     assert.match(res.result.content[0].text, /x402-failover-won/);
-    assert.equal(ctx.billing.calls.capture.length, 1);
-    assert.deepEqual(ctx.billing.calls.capture[0].opts, { amountToCaptureUsd: 0.55 });
+    assert.equal(ctx.billingLedger.getBalance(acct.accountId).paidMicros, 19_450_000);
 
     const rows = ctx.routerDb
       .prepare('SELECT service_id, rail, delivered, charged_usd, cogs_usd, loss_usd FROM spend_ledger ORDER BY id ASC')
@@ -701,20 +721,24 @@ describe('2. Failover safety bounds: cycles, 2-hop cap, wall-clock budget, price
     };
 
     const ctx = await startApp(t, { ROUTER_ROUTE_ORDER: 'direct-l402' }, { fetchImpl });
-    grantMandate(ctx.routerDb, 'ws4-agent', 20);
+    const acct = grantLedgerAccount(ctx, 20);
 
-    const res = await mcpInvoke(ctx.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'fail-all' },
-      max_price_usd: 2.0
-    });
+    const res = await mcpInvoke(
+      ctx.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'fail-all' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acct.authHeader }
+    );
     assert.equal(res.result.isError, true);
     assert.match(res.result.content[0].text, /charged \$0/i);
     assert.deepEqual(attemptedHosts, ['a.example', 'b.example', 'c.example'], 'exactly primary + 2 fallbacks, no cycle or 4th hop');
 
-    // Single void, zero capture, 100% spend reservation released, single refund_events row
-    assert.equal(ctx.billing.calls.void.length, 1);
-    assert.equal(ctx.billing.calls.capture.length, 0);
+    // Full ledger release, 100% spend reservation released, single refund_events row
+    assert.equal(ctx.billingLedger.getBalance(acct.accountId).paidMicros, 20_000_000);
+    assert.equal(ctx.routerDb.prepare("SELECT COUNT(*) AS c FROM billing_reservations WHERE status = 'pending'").get().c, 0);
     const pendingCount = ctx.routerDb
       .prepare("SELECT COUNT(*) AS c FROM spend_reservations WHERE status = 'pending'")
       .get().c;
@@ -774,16 +798,20 @@ describe('2. Failover safety bounds: cycles, 2-hop cap, wall-clock budget, price
       { ROUTER_ROUTE_ORDER: 'direct-l402' },
       { fetchImpl, nowMs: () => now, failoverBudgetMs: 5000, redeemTimeoutMs: 5000 }
     );
-    grantMandate(ctx.routerDb, 'ws4-agent', 20);
+    const acct = grantLedgerAccount(ctx, 20);
 
-    const res = await mcpInvoke(ctx.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'deadline' },
-      max_price_usd: 2.0
-    });
+    const res = await mcpInvoke(
+      ctx.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'deadline' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acct.authHeader }
+    );
     assert.equal(res.result.isError, true);
     assert.deepEqual(attemptedHosts, ['slow-a.example', 'slow-b.example'], 'hop 2 (slow-c) aborted after wall-clock budget expired');
-    assert.equal(ctx.billing.calls.void.length, 1);
+    assert.equal(ctx.billingLedger.getBalance(acct.accountId).paidMicros, 20_000_000);
   });
 
   test('skips fallback exceeding reservedUsd, enforces caveats/kill-switch/revocation before fallback pay(), and aborts on caller 422 without failover or degradation', async (t) => {
@@ -844,15 +872,13 @@ describe('2. Failover safety bounds: cycles, 2-hop cap, wall-clock budget, price
       { ROUTER_AUTH_MODE: 'required', ROUTER_ROUTE_ORDER: 'saas-reseller' },
       { vendorRegistry, fetchImpl }
     );
-    grantMandate(ctx.routerDb, 'ws4-agent', 20);
-    const vk = issueVerificationKey(ctx.routerDb, 'ws4-agent', {
+    const acct = grantLedgerAccount(ctx, 20, {
       allowedCapabilities: ['web-search'],
       allowedTiers: ['tier1_curated'],
       maxUsdPerRun: 2.0,
-      maxUsdDaily: 20.0,
-      encryptionKeyHex: STATE_KEY
+      maxUsdDaily: 20.0
     });
-    const mac = vk.token;
+    const mac = acct.token;
 
     // Case A: skips fb-too-expensive ($1.50 > $0.60 hold) and fb-tier-denied (tier2_open), succeeds on fb-good
     const okRes = await mcpInvoke(
@@ -893,15 +919,13 @@ describe('2. Failover safety bounds: cycles, 2-hop cap, wall-clock budget, price
       { ROUTER_AUTH_MODE: 'required', ROUTER_ROUTE_ORDER: 'saas-reseller' },
       { vendorRegistry, fetchImpl: revokingFetch }
     );
-    grantMandate(ctxRevokeRef.routerDb, 'ws4-agent', 20);
-    const vkRevoke = issueVerificationKey(ctxRevokeRef.routerDb, 'ws4-agent', {
+    const acctRevoke = grantLedgerAccount(ctxRevokeRef, 20, {
       allowedCapabilities: ['web-search'],
       allowedTiers: ['tier1_curated'],
-      maxUsdPerRun: 2.0,
-      encryptionKeyHex: STATE_KEY
+      maxUsdPerRun: 2.0
     });
-    vkRevokeId = vkRevoke.vkId;
-    const macRevoke = vkRevoke.token;
+    vkRevokeId = acctRevoke.vkId;
+    const macRevoke = acctRevoke.token;
     const revRes = await mcpInvoke(
       ctxRevokeRef.baseUrl,
       { capability: 'web-search', params: { q: 'revoked' }, max_price_usd: 2.0 },
@@ -909,7 +933,7 @@ describe('2. Failover safety bounds: cycles, 2-hop cap, wall-clock budget, price
     );
     assert.equal(revRes.result.isError, true);
     assert.deepEqual(hitHosts, ['pcheap.example'], 'revoked token must abort before fallback execution');
-    assert.equal(ctxRevokeRef.billing.calls.void.length, 1);
+    assert.equal(ctxRevokeRef.billingLedger.getBalance(acctRevoke.accountId).paidMicros, 20_000_000);
 
     // Case D: kill-switch tripped mid-failover prevents fallback pay()
     let ctxKillRef;
@@ -925,16 +949,20 @@ describe('2. Failover safety bounds: cycles, 2-hop cap, wall-clock budget, price
       { ROUTER_ROUTE_ORDER: 'saas-reseller' },
       { vendorRegistry, fetchImpl: killFetch }
     );
-    grantMandate(ctxKillRef.routerDb, 'ws4-agent', 20);
+    const acctKill = grantLedgerAccount(ctxKillRef, 20);
     hitHosts.length = 0;
-    const killRes = await mcpInvoke(ctxKillRef.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'kill' },
-      max_price_usd: 2.0
-    });
+    const killRes = await mcpInvoke(
+      ctxKillRef.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'kill' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acctKill.authHeader }
+    );
     assert.equal(killRes.result.isError, true);
     assert.deepEqual(hitHosts, ['pcheap.example'], 'active kill-switch must abort before fallback execution');
-    assert.equal(ctxKillRef.billing.calls.void.length, 1);
+    assert.equal(ctxKillRef.billingLedger.getBalance(acctKill.accountId).paidMicros, 20_000_000);
   });
 });
 
@@ -967,7 +995,10 @@ describe('3. Track 2 commercial_wholesale key slot, isolation, redaction & redir
     // Missing VENDOR_KEY_* boots cleanly and fails closed
     const ctxMissing = await startApp(
       t,
-      { ROUTER_ROUTE_ORDER: 'saas-reseller' },
+      {
+        ROUTER_ROUTE_ORDER: 'saas-reseller',
+        ROUTER_INTERNAL_SECRET: 'test-ws4-catalog-secret'
+      },
       {
         vendorRegistry: reg,
         fetchImpl: async (url) => {
@@ -997,16 +1028,22 @@ describe('3. Track 2 commercial_wholesale key slot, isolation, redaction & redir
         }
       }
     );
-    grantMandate(ctxMissing.routerDb, 'ws4-agent', 20);
-    const missingRes = await mcpInvoke(ctxMissing.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'test' },
-      max_price_usd: 2.0
-    });
+    const acctMissing = grantLedgerAccount(ctxMissing, 20);
+    const missingRes = await mcpInvoke(
+      ctxMissing.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'test' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acctMissing.authHeader }
+    );
     assert.equal(missingRes.result.isError, true);
 
-    // GET /zero-cogs/catalog excludes commercial_wholesale
-    const catHttp = await fetch(`${ctxMissing.baseUrl}/zero-cogs/catalog`).then((r) => r.json());
+    // GET /zero-cogs/catalog excludes commercial_wholesale (requires internal/admin auth)
+    const catHttp = await fetch(`${ctxMissing.baseUrl}/zero-cogs/catalog`, {
+      headers: { Authorization: 'Bearer test-ws4-catalog-secret' }
+    }).then((r) => r.json());
     assert.deepEqual(catHttp.wrappers.map((w) => w.slug), ['public-fallback']);
 
     // Configured key: executes on 200, redacts on error, rejects 302 redirect (maxRedirects: 0)
@@ -1057,14 +1094,18 @@ describe('3. Track 2 commercial_wholesale key slot, isolation, redaction & redir
         }
       }
     );
-    grantMandate(ctxSet.routerDb, 'ws4-agent', 20);
+    const acctSet = grantLedgerAccount(ctxSet, 20);
 
     // Error echoing secret MUST be scrubbed everywhere
-    const errRes = await mcpInvoke(ctxSet.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'secret-leak-check' },
-      max_price_usd: 2.0
-    });
+    const errRes = await mcpInvoke(
+      ctxSet.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'secret-leak-check' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acctSet.authHeader }
+    );
     assert.equal(errRes.result.isError, true);
     assert.ok(!JSON.stringify(errRes).includes(secretVal), 'MCP error must not leak vendor key');
     const allLedger = JSON.stringify(ctxSet.routerDb.prepare('SELECT * FROM spend_ledger').all());
@@ -1085,11 +1126,15 @@ describe('3. Track 2 commercial_wholesale key slot, isolation, redaction & redir
     // Redirect on wholesale wrapper MUST be rejected (maxRedirects: 0)
     ctxSet.routerDb.prepare('DELETE FROM degraded_candidates').run();
     mode = 'redirect';
-    const redirRes = await mcpInvoke(ctxSet.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'redir' },
-      max_price_usd: 2.0
-    });
+    const redirRes = await mcpInvoke(
+      ctxSet.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'redir' },
+        max_price_usd: 2.0
+      },
+      { authHeader: acctSet.authHeader }
+    );
     assert.equal(redirRes.result.isError, true);
 
     // safeFetch cross-origin redirect strips API-key/token headers
@@ -1200,14 +1245,18 @@ describe('4. Arbitrary URL rejection and unpaid quote-stage fault vs caller-erro
     };
 
     const ctx = await startApp(t, { ROUTER_ROUTE_ORDER: 'direct-l402' }, { fetchImpl });
-    grantMandate(ctx.routerDb, 'ws4-agent', 20);
+    const acct = grantLedgerAccount(ctx, 20);
 
     // 503 at quote stage -> degrades (svc-quote-test, direct-l402), zero ledger/receipt/refund rows
-    const r503 = await mcpInvoke(ctx.baseUrl, {
-      capability: 'web-search',
-      params: { q: 'hi' },
-      max_price_usd: 1.0
-    });
+    const r503 = await mcpInvoke(
+      ctx.baseUrl,
+      {
+        capability: 'web-search',
+        params: { q: 'hi' },
+        max_price_usd: 1.0
+      },
+      { authHeader: acct.authHeader }
+    );
     assert.equal(r503.result.isError, true);
     assert.equal(ctx.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_ledger').get().c, 0);
     assert.equal(ctx.routerDb.prepare('SELECT COUNT(*) AS c FROM merkle_receipts').get().c, 0);

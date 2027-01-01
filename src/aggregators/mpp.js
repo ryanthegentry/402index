@@ -1,11 +1,13 @@
-import db, { deleteVecEmbedding } from '../db.js'
+import db, { hasVecIndex } from '../db.js'
 import { normalizeMppEndpoint } from './mpp-utils.js'
 import { normalizeUrl, extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
-import { writeInBatches } from '../util/batch-writes.js'
+import { notifyVecWorkerDeleteBatch } from '../services/vec-worker.js'
+import { writeInBatches, yieldToEventLoop } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 
 const MPP_API = 'https://mpp.dev/api/services'
+const VEC_DELETE_BATCH_SIZE = 500
 
 const stmts = {}
 function stmt(key, sql) {
@@ -36,7 +38,28 @@ const upsertEndpoint = () => stmt('mppUpsert', `
     END,
     provider_deleted = 0,
     approval_reason = CASE WHEN services.provider_deleted = 1 THEN 'mpp-relisted' ELSE services.approval_reason END,
-    updated_at = datetime('now')
+    updated_at = CASE
+      WHEN services.name IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END)
+        OR services.description IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE COALESCE(excluded.description, services.description) END)
+        OR services.price_usd IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.price_usd ELSE COALESCE(excluded.price_usd, services.price_usd) END)
+        OR services.payment_asset IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_asset ELSE COALESCE(excluded.payment_asset, services.payment_asset) END)
+        OR services.payment_network IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.payment_network ELSE COALESCE(excluded.payment_network, services.payment_network) END)
+        OR services.category IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE CASE WHEN services.category = 'uncategorized' THEN excluded.category ELSE services.category END END)
+        OR services.provider IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE COALESCE(excluded.provider, services.provider) END)
+        OR services.http_method IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.http_method ELSE COALESCE(excluded.http_method, services.http_method) END)
+        OR services.probe_body IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.probe_body ELSE COALESCE(excluded.probe_body, services.probe_body) END)
+        OR services.hostname IS NOT COALESCE(excluded.hostname, services.hostname)
+        OR services.source IS NOT (
+          CASE
+            WHEN services.source = 'mpp' THEN services.source
+            WHEN instr(',' || services.source || ',', ',mpp,') > 0 THEN services.source
+            ELSE services.source || ',mpp'
+          END
+        )
+        OR services.provider_deleted = 1
+      THEN datetime('now')
+      ELSE services.updated_at
+    END
   RETURNING *
 `)
 
@@ -64,6 +87,7 @@ export async function pollMPP() {
   try {
     const res = await fetch(MPP_API, { signal: AbortSignal.timeout(15000) })
     if (!res.ok) {
+      res.body?.cancel?.().catch?.(() => {})
       console.error(`[mpp] HTTP ${res.status} fetching API`)
       recordAggregatorFailure('mpp', { httpStatus: res.status, error: `HTTP ${res.status}` })
       return { new: 0, updated: 0, errors: 0, swept: 0, apiEndpointCount: 0 }
@@ -154,8 +178,10 @@ export async function pollMPP() {
     return { new: newCount, updated: updatedCount, errors: errorCount, swept: 0, apiEndpointCount }
   }
 
-  // (b) Sweep stale rows via temp table (only when paid endpoints were present)
+  // (b) Sweep stale rows via temp table (only when paid endpoints were present),
+  // dropping the temp table immediately before batched vec0 deletes.
   if (apiEndpointCount > 0) {
+    let sweptRows = []
     try {
       createSeenTable().run()
       clearSeenTable().run()
@@ -167,17 +193,40 @@ export async function pollMPP() {
         }
       })()
 
-      const sweptRows = sweepStale().all()
+      sweptRows = sweepStale().all()
       swept = sweptRows.length
-      if (swept > 0) {
-        for (const r of sweptRows) deleteVecEmbedding(r.id)
-        console.log(`[mpp] Swept ${swept} stale rows`)
-      }
-
       dropSeenTable().run()
     } catch (err) {
       console.error(`[mpp] Sweep error: ${err.message}`)
       try { dropSeenTable().run() } catch { /* ignore cleanup error */ }
+    }
+
+    if (sweptRows.length > 0) {
+      if (db?.open && hasVecIndex(db)) {
+        try {
+          const delVec = db.prepare('DELETE FROM vec_service_embeddings WHERE service_id = ?')
+          const delBatch = db.transaction((rows) => {
+            const deletedIds = []
+            for (const r of rows) {
+              if (delVec.run(r.id).changes > 0) deletedIds.push(r.id)
+            }
+            return deletedIds
+          })
+          for (let i = 0; i < sweptRows.length; i += VEC_DELETE_BATCH_SIZE) {
+            if (!db?.open) break
+            const deletedIds = delBatch.immediate(sweptRows.slice(i, i + VEC_DELETE_BATCH_SIZE))
+            if (deletedIds.length > 0 && !db.inTransaction) {
+              notifyVecWorkerDeleteBatch(db, deletedIds)
+            }
+            if (i + VEC_DELETE_BATCH_SIZE < sweptRows.length) {
+              await yieldToEventLoop()
+            }
+          }
+        } catch (vecErr) {
+          console.warn(`[mpp] Batched vec delete failed: ${vecErr.message}`)
+        }
+      }
+      console.log(`[mpp] Swept ${swept} stale rows`)
     }
   }
 

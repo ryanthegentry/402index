@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { sanitizePrivacyErrorText, stripUrlQueryAndFragment } from './privacy/headers.js';
 import type { AppendedReceiptSummary, ReceiptStore } from './receipts.js';
 
 // The loss ledger: one row per underwritten job, written twice. The first
@@ -94,13 +95,16 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
         loss_sats = CASE WHEN @delivered = 1 THEN 0 ELSE sats END,
         loss_usd = CASE WHEN @delivered = 1 THEN 0 ELSE cogs_usd END,
         failure_reason = @failureReason,
-        latency_ms = @latencyMs,
-        stage_timings = @stageTimings,
+        latency_ms = COALESCE(@latencyMs, latency_ms),
+        stage_timings = COALESCE(@stageTimings, stage_timings),
         upstream_payment_proof = COALESCE(@upstreamPaymentProof, upstream_payment_proof),
         resolved_at = @resolvedAt,
         resolution_seq = (SELECT COALESCE(MAX(resolution_seq), 0) + 1 FROM spend_ledger)
     WHERE id = @id
   `);
+  const hasReceiptForLedger = db.prepare(
+    'SELECT 1 AS present FROM merkle_receipts WHERE ledger_id = ? LIMIT 1'
+  );
   const getResolvedRow = db.prepare(`
     SELECT id, vk_id, service_id, upstream, rail, charged_usd, delivered,
            loss_sats, failure_reason, latency_ms, resolved_at,
@@ -129,13 +133,14 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
         typeof outcome.chargedUsd === 'number' && Number.isFinite(outcome.chargedUsd)
           ? outcome.chargedUsd
           : null,
-      failureReason: outcome.failureReason ?? null,
+      failureReason: outcome.failureReason ? sanitizePrivacyErrorText(outcome.failureReason) : null,
       latencyMs: outcome.latencyMs ?? null,
       stageTimings: outcome.stageTimings ? JSON.stringify(outcome.stageTimings) : null,
       upstreamPaymentProof: outcome.upstreamPaymentProof ?? null,
       resolvedAt
     });
     if (!receiptStore) return null;
+    if (hasReceiptForLedger.get(id)) return null;
 
     const row = getResolvedRow.get(id) as
       | {
@@ -181,6 +186,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
           : 0;
       const result = insert.run({
         ...rec,
+        upstream: stripUrlQueryAndFragment(rec.upstream),
         vkId: rec.vkId ?? null,
         cogsUsd: normalizedCogsUsd,
         upstreamPaymentProof: rec.upstreamPaymentProof ?? null,

@@ -9,11 +9,13 @@
  *   PATCH /api/v1/services/:id — listing edits by verified domain owner
  */
 
-import { describe, it, before, after } from 'node:test'
+import { describe, it, before, after, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID, createHash } from 'node:crypto'
+import dns from 'node:dns'
 import { readFileSync } from 'node:fs'
 import { startServer, stopServer } from './helpers/server.js'
+import { discoverServicesV2, clearDiscoveryCache } from '../src/queries/graph-search.js'
 
 /** Hash a raw token for storage (mirrors production: SHA-256 at rest). */
 function hashToken(raw) { return createHash('sha256').update(raw).digest('hex') }
@@ -2023,6 +2025,89 @@ describe('domain-verify timing-leak migration (#156)', () => {
       assert.equal(result.error, 'Invalid verification token')
     } finally {
       try { db.prepare("DELETE FROM domain_claims WHERE domain = ?").run(domain) } catch {}
+    }
+  })
+})
+
+// ─── POST /api/v1/claim/verify discovery cache invalidation (#562) ──────────
+
+describe('POST /api/v1/claim/verify discovery cache invalidation (#562)', () => {
+  it('clears discovery cache on 200 so a previously template-flagged active service appears immediately', async (t) => {
+    if (process.env.API_BASE) return t.skip('requires in-process server')
+    if (!db) return t.skip('requires DB access')
+
+    const tag = randomUUID().slice(0, 8)
+    const domain = `verify-cache-${tag}.example.com`
+    const svcId = `dv-test-cache-${tag}`
+    const uniqueName = `OrionCacheVerify ${tag}`
+    const rawToken = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    const expectedHash = hashToken(rawToken)
+    const verifyUrl = `https://${domain}/.well-known/402index-verify.txt`
+    const discoverEnv = {
+      ...process.env,
+      GRAPH_SEARCH_ENABLED: 'false',
+      DISCOVERY_CACHE_TTL_MS: '30000',
+    }
+
+    const origFetch = globalThis.fetch
+    let dnsMock
+
+    try {
+      clearDiscoveryCache()
+      db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain)
+      db.prepare('DELETE FROM services WHERE id = ?').run(svcId)
+
+      db.prepare(`
+        INSERT INTO domain_claims (id, domain, verification_token, token_hashed, status, expires_at)
+        VALUES (?, ?, ?, 1, 'pending', datetime('now', '+72 hours'))
+      `).run(randomUUID(), domain, expectedHash)
+
+      db.prepare(`
+        INSERT INTO services (
+          id, name, description, url, hostname, protocol, source, status,
+          domain_verified, is_template, janitor_flagged_template
+        ) VALUES (?, ?, ?, ?, ?, 'x402', 'bazaar', 'active', 0, 1, 1)
+      `).run(
+        svcId,
+        uniqueName,
+        `Template-flagged service ${tag}`,
+        `https://${domain}/v1/web/extract`,
+        domain,
+      )
+
+      // Warm discovery cache with 30s TTL — service is hidden while is_template=1
+      const before = await discoverServicesV2({ db, q: uniqueName, env: discoverEnv })
+      assert.equal(before.candidates.length, 0, 'template-flagged service should be hidden before verify')
+
+      dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
+      globalThis.fetch = async (url, init) => {
+        if (String(url) === verifyUrl) {
+          return {
+            status: 200,
+            headers: new Map(),
+            text: async () => `${expectedHash}\n`,
+          }
+        }
+        return origFetch(url, init)
+      }
+
+      const verifyRes = await apiVerify({ domain })
+      assert.equal(verifyRes.status, 200)
+      assert.equal(verifyRes.body.status, 'verified')
+
+      // Immediately query discoverServicesV2 without waiting for cache TTL expiry
+      const after = await discoverServicesV2({ db, q: uniqueName, env: discoverEnv })
+      assert.equal(after.candidates.length, 1, 'discovery cache must be invalidated on 200 so verified service appears immediately')
+      assert.equal(after.candidates[0].id, svcId)
+      assert.equal(after.candidates[0].domain_verified, true)
+      const persisted = db.prepare('SELECT domain_verified, is_template, janitor_flagged_template FROM services WHERE id = ?').get(svcId)
+      assert.deepEqual(persisted, { domain_verified: 1, is_template: 0, janitor_flagged_template: 0 })
+    } finally {
+      globalThis.fetch = origFetch
+      dnsMock?.mock.restore()
+      clearDiscoveryCache()
+      try { db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain) } catch {}
+      try { db.prepare('DELETE FROM services WHERE id = ?').run(svcId) } catch {}
     }
   })
 })

@@ -579,4 +579,29 @@ describe('runHealthChecks hard wall-clock watchdog (#374)', () => {
     assert.equal(resolveHealthHardTimeoutMs({ budgetMs: 60_000, env: { HEALTH_SWEEP_HARD_TIMEOUT_MS: '120000' } }), 120_000)
     assert.equal(resolveHealthHardTimeoutMs({ budgetMs: 60_000, hardTimeoutMs: 90_000, env: { HEALTH_SWEEP_HARD_TIMEOUT_MS: '120000' } }), 90_000)
   })
+
+  it('runHealthCheckGuarded safetyTimer invokes requestHealthAbort() strictly before clearing healthCheckRunning (#558)', () => withSimulatedIo(async () => {
+    resetHealthCheckState()
+    const order = []
+    const errMock = mock.method(console, 'error', () => {})
+    try {
+      const res = await runHealthCheckGuarded({
+        database: db,
+        runChecks: () => new Promise(() => {}),
+        runSnapshot: () => {},
+        safetyTimeoutMs: 40,
+        requestHealthAbort: () => {
+          order.push({ event: 'abort', running: isHealthCheckRunning() })
+        },
+      })
+      order.push({ event: 'resolved', running: isHealthCheckRunning() })
+      assert.equal(res.aborted, true)
+      assert.equal(res.reason, 'scheduler-watchdog')
+      assert.equal(order[0].event, 'abort')
+      assert.equal(order[0].running, true, 'requestHealthAbort() must be invoked before healthCheckRunning is cleared')
+      assert.equal(order[1].running, false)
+    } finally {
+      errMock.mock.restore()
+    }
+  }))
 })

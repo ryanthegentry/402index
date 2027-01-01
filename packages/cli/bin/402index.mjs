@@ -37,6 +37,7 @@ Usage:
         --client <name|all>   claude|cursor|codex|hermes|opencode|openclaw|all (repeatable/comma-separated)
         --yes                 Non-interactive confirmation
         --api-key <token>     Provision credential directly without browser device flow
+        --invite <code>       Redeem a single-use closed-beta invite code (beta_...)
         --no-browser          Print verification URL instead of opening browser
         --base-url <url>      Override API base URL (default: https://402index.io)
 
@@ -178,12 +179,17 @@ export async function runCli(argv, io = {}) {
     return 0
   }
 
-  const defaultBaseUrl = env.INDEX402_BASE_URL || DEFAULT_BASE_URL
+  const envBaseUrl = typeof env.INDEX402_BASE_URL === 'string' && env.INDEX402_BASE_URL.length > 0
+    ? env.INDEX402_BASE_URL
+    : undefined
+  const resolveExplicitBaseUrl = (flags) => (
+    flags['--base-url'] !== undefined ? flags['--base-url'] : envBaseUrl
+  )
 
   try {
     if (cmd === 'init') {
       const { flags } = parseArgs(rest, {
-        valueFlags: new Set(['--api-key', '--base-url']),
+        valueFlags: new Set(['--api-key', '--invite', '--base-url']),
         boolFlags: new Set(['--yes', '--no-browser', '--help']),
         repeatableFlags: new Set(['--client']),
       })
@@ -195,8 +201,9 @@ export async function runCli(argv, io = {}) {
         clients: flags['--client'] || [],
         yes: Boolean(flags['--yes']),
         apiKey: flags['--api-key'],
+        invite: flags['--invite'],
         noBrowser: Boolean(flags['--no-browser']),
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags) ?? DEFAULT_BASE_URL,
         homeDir,
         env,
         stdin,
@@ -229,7 +236,7 @@ export async function runCli(argv, io = {}) {
       const query = positionals.length > 0 ? positionals.join(' ') : undefined
 
       const data = await searchServices({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         query,
         capability: flags['--capability'],
         protocol,
@@ -267,7 +274,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await quoteCapability({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         capability,
         params,
         input: flags['--input'],
@@ -299,7 +306,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await routeCanonical({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         slug,
         params,
         maxUsd,
@@ -336,7 +343,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await invokeCapability({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         capability,
         params,
         input: flags['--input'],
@@ -360,7 +367,7 @@ export async function runCli(argv, io = {}) {
         return 0
       }
       const data = await getBalance({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         env,
         homeDir,
         fetchImpl,
@@ -396,7 +403,7 @@ export async function runCli(argv, io = {}) {
       } else {
         const seq = parsePositiveIntFlag(seqArg, 'seq')
         proofObj = await getReceiptProof({
-          baseUrl: flags['--base-url'] || defaultBaseUrl,
+          baseUrl: resolveExplicitBaseUrl(flags),
           seq,
           env,
           homeDir,

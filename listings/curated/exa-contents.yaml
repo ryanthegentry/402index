@@ -10,6 +10,7 @@ resale_tier: open_mpp
 probe_status: probeable
 payment_asset: USDC
 payment_network: Tempo
+privacy_tier: green
 category: web-scraping
 capabilities:
   - web-scraping
@@ -23,9 +24,6 @@ input_schema:
     - urls
 fallback_for:
   - target: parallel-extract
-    capability: web-scraping
-    priority: 10
-  - target: firecrawl-v2-extract
     capability: web-scraping
     priority: 10
   - target: firecrawl

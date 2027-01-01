@@ -1,7 +1,7 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +17,7 @@ import { ensureSchedulerEvents } from '../src/services/scheduler-events.js'
 import {
   LADYBUG_AVAILABLE,
   createGraphStore,
+  rebuildGraphStore,
   getActiveGraphStoreCount,
 } from '../src/graph/ladybug.js'
 import {
@@ -29,6 +30,8 @@ import {
   computeAuthorityScoresAsync,
 } from '../src/graph/rank.js'
 import {
+  FULL_RECONCILE_INTERVAL_MS,
+  DEFAULT_GRAPH_COMPACT_MIN_BYTES,
   syncGraphOnce,
   getPublicGraphStatus,
   getReadableGraphStore,
@@ -36,6 +39,8 @@ import {
   stopGraphSyncScheduler,
   closeManagedGraphStore,
   readGraphSyncConfig,
+  getGraphStoreSizeBytes,
+  shouldCompactGraphStore,
   isLockContentionError,
   isRecoverableCorruptionError,
   requestGraphSyncShutdown,
@@ -2024,6 +2029,1074 @@ describe('scoped incremental Step 9/10/12/13 reconciliation & observability (#49
     } finally {
       console.log = origLog
       await store.close()
+      testDb.close()
+    }
+  })
+})
+
+describe('deferred checkpoints, syncQuery isolation, serialized readers, 21-column fingerprinting, and 24h full reconcile (#556)', () => {
+  const tempDirs = []
+  after(async () => {
+    stopGraphSyncScheduler()
+    resetGraphSyncShutdown()
+    await closeManagedGraphStore()
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('defaults FULL_RECONCILE_INTERVAL_MS to 24h and parses GRAPH_SYNC_FULL_RECONCILE_INTERVAL_MS with positive bounds', () => {
+    assert.equal(FULL_RECONCILE_INTERVAL_MS, 24 * 60 * 60 * 1000)
+
+    const def = readGraphSyncConfig({})
+    assert.equal(def.fullReconcileIntervalMs, 24 * 60 * 60 * 1000)
+
+    const custom = readGraphSyncConfig({ GRAPH_SYNC_FULL_RECONCILE_INTERVAL_MS: '43200000' })
+    assert.equal(custom.fullReconcileIntervalMs, 43_200_000)
+
+    // Reject 0, negative, NaN, and >= MAX_TIMER_MS -> fall back to 24h default
+    for (const bad of ['0', '-1000', 'NaN', 'abc', '2147483647', '9999999999']) {
+      const parsed = readGraphSyncConfig({ GRAPH_SYNC_FULL_RECONCILE_INTERVAL_MS: bad })
+      assert.equal(parsed.fullReconcileIntervalMs, 24 * 60 * 60 * 1000, `bad value ${bad} must fall back to 24h`)
+    }
+  })
+
+  it('executes <= 1 CHECKPOINT (foldLog) on multi-batch full reconcile (> 2000 endpoints), 0 on no-op, 0 on abort, and survives readOnly reopen with bufferPoolMb: 32', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-556-ckpt-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const env = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '32' }
+
+    const insertMany = testDb.transaction((count) => {
+      const stmt = testDb.prepare(`
+        INSERT INTO services (
+          id, name, description, url, protocol, category, provider, source,
+          health_status, status, provider_deleted, hostname, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'bazaar', 'healthy', 'active', 0, ?, '2026-12-01 10:00:00')
+      `)
+      for (let i = 0; i < count; i++) {
+        const id = `mb-${String(i).padStart(4, '0')}`
+        const host = `h-${i % 15}.example`
+        stmt.run(id, `Svc ${i}`, `Desc ${i}`, `https://${host}/api/${i}`, i % 2 === 0 ? 'L402' : 'x402', 'ai-chat', `Prov${i % 10}`, host)
+      }
+    })
+    insertMany(2100) // > BARRIER_BATCH_SIZE (2000) -> multi-batch endpoints + multi-batch fallbacks
+
+    let store = createGraphStore({ dbPath: graphPath, bufferPoolMb: 32, env })
+    try {
+      await store.applySchema()
+
+      let checkpointBarriers = 0
+      let deferredBarriers = 0
+      let foldLogCalls = 0
+      let foldLogBeforeScoreWrite = null
+      const origBarrier = store.withWriteBarrier.bind(store)
+      const origFoldLog = store.foldLog.bind(store)
+
+      store.withWriteBarrier = async (fn, opts) => {
+        if (opts?.checkpoint === false) deferredBarriers += 1
+        else checkpointBarriers += 1
+        return origBarrier(fn, opts)
+      }
+      store.foldLog = async () => {
+        foldLogCalls += 1
+        // Strictly before Step 14/15: graph_endpoint_scores and sync_state must not be persisted yet
+        const scoreCount = testDb.prepare('SELECT COUNT(*) AS c FROM graph_endpoint_scores').get().c
+        const fullSyncWatermark = testDb.prepare("SELECT value FROM sync_state WHERE key = 'graph_last_full_sync_at'").get()
+        foldLogBeforeScoreWrite = (scoreCount === 0 && fullSyncWatermark === undefined)
+        return origFoldLog()
+      }
+
+      const full = await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+      assert.equal(full.ok, true)
+      assert.equal(full.endpoints, 2100)
+      assert.ok(deferredBarriers >= 4, `Expected multi-batch deferred barriers (>= 4), got ${deferredBarriers}`)
+      assert.equal(checkpointBarriers, 0, `Expected 0 per-batch CHECKPOINT barriers, got ${checkpointBarriers}`)
+      assert.equal(foldLogCalls, 1, `Expected exactly 1 foldLog() CHECKPOINT per sync, got ${foldLogCalls}`)
+      assert.equal(foldLogBeforeScoreWrite, true, 'foldLog() MUST run strictly before Step 14/15 SQLite persistence')
+
+      // No-op tick: 0 foldLog() calls
+      foldLogCalls = 0
+      checkpointBarriers = 0
+      deferredBarriers = 0
+      const noop = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(noop.ok, true)
+      assert.equal(noop.noop, true)
+      assert.equal(foldLogCalls, 0)
+      assert.equal(checkpointBarriers, 0)
+      assert.equal(deferredBarriers, 0)
+
+      // Close and reopen readOnly: true with bufferPoolMb: 32 -> all 2100 endpoints persisted
+      await store.close()
+      store = null
+
+      const roStore = createGraphStore({ dbPath: graphPath, bufferPoolMb: 32, readOnly: true, env })
+      try {
+        const cntRows = await roStore.query('MATCH (e:Endpoint) RETURN count(e) AS cnt')
+        assert.equal(Number(cntRows[0].cnt), 2100)
+      } finally {
+        await roStore.close()
+      }
+
+      // Aborted sync (GRAPH_SYNC_ABORTED): 0 foldLog() calls
+      const abortStore = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env })
+      try {
+        await abortStore.applySchema()
+        let abortFoldLogs = 0
+        let abortBarriers = 0
+        const origAbortBarrier = abortStore.withWriteBarrier.bind(abortStore)
+        const origAbortFold = abortStore.foldLog.bind(abortStore)
+        abortStore.withWriteBarrier = async (fn, opts) => {
+          abortBarriers += 1
+          const r = await origAbortBarrier(fn, opts)
+          if (abortBarriers === 1) requestGraphSyncShutdown()
+          return r
+        }
+        abortStore.foldLog = async () => {
+          abortFoldLogs += 1
+          return origAbortFold()
+        }
+
+        const aborted = await syncGraphOnce({ database: testDb, graphStore: abortStore, forceFull: true, env })
+        assert.equal(aborted.ok, false)
+        assert.equal(aborted.aborted, true)
+        assert.equal(abortFoldLogs, 0, 'Aborted sync must execute 0 foldLog() checkpoints')
+      } finally {
+        resetGraphSyncShutdown()
+        await abortStore.close()
+      }
+    } finally {
+      if (store && !store.closed) await store.close()
+      testDb.close()
+    }
+  })
+
+  it('routes full-table sync scans to syncQuery() (falling back to query() if absent) and serializes queryGraphCounts and fetchLiveEndpointEdgeTuples to concurrency 1', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-556-conc-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const env = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '64' }
+
+    insertService(testDb, { id: 'c-1', url: 'https://c1.example/v1', provider: 'ProvA', category: 'ai-chat', updated_at: '2026-12-01 10:00:00' })
+    insertService(testDb, { id: 'c-2', url: 'https://c2.example/v1', provider: 'ProvB', category: 'ai-chat', updated_at: '2026-12-01 10:00:00' })
+
+    const store1 = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+    try {
+      await store1.applySchema()
+
+      // Instrument concurrency on store.query AND track syncQuery invocations
+      let activeQuery = 0
+      let maxConcurrentQuery = 0
+      const syncQueries = []
+      const origQuery = store1.query.bind(store1)
+      const origSyncQuery = store1.syncQuery.bind(store1)
+
+      store1.query = async (cypher, params) => {
+        activeQuery += 1
+        if (activeQuery > maxConcurrentQuery) maxConcurrentQuery = activeQuery
+        try {
+          await new Promise((r) => setTimeout(r, 5))
+          return await origQuery(cypher, params)
+        } finally {
+          activeQuery -= 1
+        }
+      }
+      store1.syncQuery = async (cypher, params) => {
+        syncQueries.push(cypher)
+        return origSyncQuery(cypher, params)
+      }
+
+      // Initial full sync -> exercises queryGraphCounts (must be concurrency 1)
+      const init = await syncGraphOnce({ database: testDb, graphStore: store1, forceFull: true, env })
+      assert.equal(init.ok, true)
+      assert.equal(maxConcurrentQuery, 1, `queryGraphCounts must never exceed 1 concurrent reader, saw ${maxConcurrentQuery}`)
+
+      // Second full sync -> exercises clearGraphStoreInBatches via syncQuery()
+      syncQueries.length = 0
+      await syncGraphOnce({ database: testDb, graphStore: store1, forceFull: true, env })
+      assert.ok(
+        syncQueries.some((q) => q.includes('MATCH (n:Endpoint) RETURN n.id AS k')),
+        'clearGraphStoreInBatches must use syncQuery()'
+      )
+
+      // Incremental prune (retire c-2 -> Provider ProvB orphaned) -> exercises Step 7 & Step 13 via syncQuery()
+      syncQueries.length = 0
+      testDb.prepare("UPDATE services SET status = 'retired' WHERE id = 'c-2'").run()
+      await syncGraphOnce({ database: testDb, graphStore: store1, env })
+      assert.ok(
+        syncQueries.some((q) => q.includes('MATCH (e:Endpoint) RETURN e.id AS id')),
+        'Step 7 incremental scan must use syncQuery()'
+      )
+      assert.ok(
+        syncQueries.some((q) => q.includes('MATCH (n:Provider) RETURN n.name AS k')),
+        'Step 13 pruneTargets scan must use syncQuery()'
+      )
+
+      await store1.close()
+
+      // Cold start on reopened store -> exercises fetchLiveEndpointEdgeTuples concurrency 1 AND cold Step 7 syncQuery()
+      const store2 = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+      try {
+        activeQuery = 0
+        maxConcurrentQuery = 0
+        const coldSyncQueries = []
+        const origQ2 = store2.query.bind(store2)
+        const origSQ2 = store2.syncQuery.bind(store2)
+        store2.query = async (cypher, params) => {
+          activeQuery += 1
+          if (activeQuery > maxConcurrentQuery) maxConcurrentQuery = activeQuery
+          try {
+            await new Promise((r) => setTimeout(r, 5))
+            return await origQ2(cypher, params)
+          } finally {
+            activeQuery -= 1
+          }
+        }
+        store2.syncQuery = async (cypher, params) => {
+          coldSyncQueries.push(cypher)
+          return origSQ2(cypher, params)
+        }
+
+        testDb.prepare("UPDATE services SET provider = 'ProvA2', category = 'weather' WHERE id = 'c-1'").run()
+        const coldRes = await syncGraphOnce({ database: testDb, graphStore: store2, env })
+        assert.equal(coldRes.ok, true)
+        assert.equal(maxConcurrentQuery, 1, `fetchLiveEndpointEdgeTuples & queryGraphCounts must stay at concurrency 1, saw ${maxConcurrentQuery}`)
+        assert.ok(
+          coldSyncQueries.some((q) => q.includes('MATCH (e:Endpoint) RETURN e.id AS id')),
+          'Cold start Step 7 ID scan must use syncQuery()'
+        )
+        assert.ok(
+          coldSyncQueries.some((q) => q.includes('WHERE e.id IN $ids') && q.includes('e.description AS description')),
+          'Cold start Step 7 chunked scalar scan must use syncQuery()'
+        )
+
+        // Fallback when store.syncQuery is absent (minimal store wrapper)
+        const noSyncQueryStore = {
+          closed: false,
+          query: origQ2,
+          withWriteBarrier: store2.withWriteBarrier.bind(store2),
+          foldLog: store2.foldLog.bind(store2),
+        }
+        testDb.prepare("UPDATE services SET name = 'Fallback SyncQuery Test' WHERE id = 'c-1'").run()
+        const fbRes = await syncGraphOnce({ database: testDb, graphStore: noSyncQueryStore, env })
+        assert.equal(fbRes.ok, true)
+        const nameRow = await origQ2('MATCH (e:Endpoint {id: $id}) RETURN e.name AS name', { id: 'c-1' })
+        assert.deepEqual(nameRow, [{ name: 'Fallback SyncQuery Test' }])
+      } finally {
+        await store2.close()
+      }
+    } finally {
+      if (!store1.closed) await store1.close()
+      testDb.close()
+    }
+  })
+
+  it('ignores updated_at and reliability_score in fingerprint, detects all 21 material columns without updated_at bump (warm & cold), and avoids updated_at tie storms', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-556-fp21-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    testDb.exec('ALTER TABLE services ADD COLUMN reliability_score REAL')
+    testDb.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+    const env = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '64' }
+
+    const seedTs = '2026-12-01 10:00:00'
+    insertService(testDb, {
+      id: 'mat-1',
+      name: 'Original Name',
+      description: 'Original Desc',
+      url: 'https://mat1.example/v1',
+      protocol: 'L402',
+      hostname: 'mat1.example',
+      category: 'ai-chat',
+      provider: 'MatProv1',
+      source: 'bazaar',
+      status: 'active',
+      health_status: 'healthy',
+      price_usd: 0.01,
+      price_sats: 100,
+      payment_network: 'Lightning',
+      payment_asset: 'BTC',
+      featured: 0,
+      domain_verified: 0,
+      verified: 0,
+      is_template: 0,
+      is_demo: 0,
+      updated_at: seedTs,
+    })
+    // Sibling rows tied at the exact same updated_at === lastServiceUpdatedAt (distinct categories so PageRank scores stay independent)
+    for (let i = 2; i <= 5; i++) {
+      insertService(testDb, {
+        id: `mat-${i}`,
+        name: `Sibling ${i}`,
+        description: `Sibling Desc ${i}`,
+        url: `https://mat${i}.example/v1`,
+        protocol: 'x402',
+        hostname: `mat${i}.example`,
+        category: `weather-${i}`,
+        provider: `SibProv${i}`,
+        price_usd: 0.02,
+        payment_network: 'Base',
+        payment_asset: 'USDC',
+        updated_at: seedTs,
+      })
+    }
+    testDb.prepare(
+      "INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source, updated_at) VALUES ('mat-1', 'custom-cap', 0.9, 'explicit', ?)"
+    ).run(seedTs)
+    testDb.prepare(
+      "INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source, updated_at) VALUES ('mat-2', 'mat-1', 'ai-chat', 10, 'explicit', ?)"
+    ).run(seedTs)
+
+    let store = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+    try {
+      await store.applySchema()
+      const init = await syncGraphOnce({ database: testDb, graphStore: store, forceFull: true, env })
+      assert.equal(init.ok, true)
+      assert.equal(init.endpoints, 5)
+
+      // 1. Mutating reliability_score and all 3 updated_at columns MUST stay noop: true
+      testDb.prepare("UPDATE services SET reliability_score = 99.5, updated_at = '2026-12-02 00:00:00' WHERE id = 'mat-1'").run()
+      testDb.prepare("UPDATE endpoint_capabilities SET updated_at = '2026-12-02 00:00:00' WHERE service_id = 'mat-1'").run()
+      testDb.prepare("UPDATE fallback_edges SET updated_at = '2026-12-02 00:00:00' WHERE from_service_id = 'mat-2'").run()
+      const noopRes = await syncGraphOnce({ database: testDb, graphStore: store, env })
+      assert.equal(noopRes.ok, true)
+      assert.equal(noopRes.noop, true, 'reliability_score and updated_at-only changes must stay noop: true')
+
+      // Reset mat-1 updated_at back to seedTs so all 5 rows are tied at lastServiceUpdatedAt
+      testDb.prepare('UPDATE services SET updated_at = ? WHERE id = ?').run(seedTs, 'mat-1')
+
+      // 2. Warm start: mutate every material column WITHOUT bumping updated_at -> upserts ONLY mat-1 (upserted === 1, no tie storm)
+      const warmMutations = [
+        { label: 'name', sql: "UPDATE services SET name = 'Warm Name' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.name AS v"))[0].v, 'Warm Name') },
+        { label: 'description', sql: "UPDATE services SET description = 'Warm Desc' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.description AS v"))[0].v, 'Warm Desc') },
+        { label: 'url', sql: "UPDATE services SET url = 'https://mat1.example/v2' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.url AS v"))[0].v, 'https://mat1.example/v2') },
+        { label: 'protocol', sql: "UPDATE services SET protocol = 'both' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.protocol AS v"))[0].v, 'both') },
+        { label: 'hostname', sql: "UPDATE services SET hostname = 'mat1-warm.example' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.hostname AS v"))[0].v, 'mat1-warm.example') },
+        { label: 'provider', sql: "UPDATE services SET provider = 'MatProvWarm' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (p:Provider)-[:OPERATES]->(e:Endpoint {id: 'mat-1'}) RETURN p.name AS v"), [{ v: 'MatProvWarm' }]) },
+        { label: 'price_usd', sql: "UPDATE services SET price_usd = 0.25 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.price_usd AS v"))[0].v, 0.25) },
+        { label: 'price_sats', sql: "UPDATE services SET price_sats = 250 WHERE id = 'mat-1'", verify: async (s) => assert.equal(Number((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.price_sats AS v"))[0].v), 250) },
+        { label: 'payment_network', sql: "UPDATE services SET payment_network = 'Base' WHERE id = 'mat-1'", verify: async (s) => assert.ok((await s.query("MATCH (e:Endpoint {id: 'mat-1'})-[r:ACCEPTS]->(:Rail) RETURN r.network AS v")).every((r) => r.v === 'Base')) },
+        { label: 'payment_asset', sql: "UPDATE services SET payment_asset = 'USDC' WHERE id = 'mat-1'", verify: async (s) => assert.ok((await s.query("MATCH (e:Endpoint {id: 'mat-1'})-[r:ACCEPTS]->(:Rail) RETURN r.asset AS v")).every((r) => r.v === 'USDC')) },
+        { label: 'category', sql: "UPDATE services SET category = 'finance/data' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.category AS v"))[0].v, 'finance/data') },
+        { label: 'source', sql: "UPDATE services SET source = 'exclusive' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'curated') },
+        { label: 'supply_tier', sql: "UPDATE services SET supply_tier = 'tier1_curated' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'tier1_curated') },
+        { label: 'verified', sql: "UPDATE services SET supply_tier = NULL, source = 'bazaar', verified = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'verified') },
+        { label: 'featured', sql: "UPDATE services SET featured = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.featured AS v"))[0].v, true) },
+        { label: 'domain_verified', sql: "UPDATE services SET domain_verified = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.domain_verified AS v"))[0].v, true) },
+        { label: 'is_template', sql: "UPDATE services SET is_template = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.is_template AS v"))[0].v, true) },
+        { label: 'is_demo', sql: "UPDATE services SET is_demo = 1 WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.is_demo AS v"))[0].v, true) },
+        { label: 'health_status', sql: "UPDATE services SET health_status = 'degraded' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.health_status AS v"))[0].v, 'degraded') },
+        { label: 'status', sql: "UPDATE services SET is_template = 0, is_demo = 0, featured = 0, domain_verified = 0, verified = 0, status = 'pending' WHERE id = 'mat-1'", verify: async (s) => assert.equal((await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.supply_tier AS v"))[0].v, 'pending') },
+      ]
+
+      for (const m of warmMutations) {
+        testDb.prepare(m.sql).run()
+        const res = await syncGraphOnce({ database: testDb, graphStore: store, env })
+        assert.equal(res.ok, true, `warm ${m.label}: sync failed`)
+        assert.equal(res.noop, false, `warm ${m.label}: must not be noop`)
+        assert.equal(res.upserted, 1, `warm ${m.label}: must re-upsert only mat-1 (no updated_at tie storm), got ${res.upserted}`)
+        await m.verify(store)
+      }
+
+      // 3. Cold start (reopen store from disk — no in-process baseline): test text, price, edge-attr, and scalar mutations WITHOUT bumping updated_at
+      const coldMutations = [
+        { label: 'cold-name-desc', sql: "UPDATE services SET name = 'Cold Name', description = 'Cold Desc' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.name AS n, e.description AS d"), [{ n: 'Cold Name', d: 'Cold Desc' }]) },
+        { label: 'cold-price', sql: "UPDATE services SET price_usd = 0.77, price_sats = 777 WHERE id = 'mat-1'", verify: async (s) => { const r = (await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.price_usd AS u, e.price_sats AS s"))[0]; assert.equal(r.u, 0.77); assert.equal(Number(r.s), 777) } },
+        { label: 'cold-provider', sql: "UPDATE services SET provider = 'MatProvCold' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (p:Provider)-[:OPERATES]->(e:Endpoint {id: 'mat-1'}) RETURN p.name AS v"), [{ v: 'MatProvCold' }]) },
+        { label: 'cold-payment-net-asset', sql: "UPDATE services SET payment_network = 'Tempo', payment_asset = 'OUSD' WHERE id = 'mat-1'", verify: async (s) => assert.ok((await s.query("MATCH (e:Endpoint {id: 'mat-1'})-[r:ACCEPTS]->(:Rail) RETURN r.network AS n, r.asset AS a")).every((r) => r.n === 'Tempo' && r.a === 'OUSD')) },
+        { label: 'cold-url-host-proto', sql: "UPDATE services SET url = 'https://mat1-cold.example/v3', hostname = 'mat1-cold.example', protocol = 'MPP' WHERE id = 'mat-1'", verify: async (s) => assert.deepEqual(await s.query("MATCH (e:Endpoint {id: 'mat-1'}) RETURN e.url AS u, e.hostname AS h, e.protocol AS p"), [{ u: 'https://mat1-cold.example/v3', h: 'mat1-cold.example', p: 'MPP' }]) },
+      ]
+
+      for (const m of coldMutations) {
+        await store.close()
+        testDb.prepare(m.sql).run()
+        store = createGraphStore({ dbPath: graphPath, bufferPoolMb: 64, env })
+        const res = await syncGraphOnce({ database: testDb, graphStore: store, env })
+        assert.equal(res.ok, true, `${m.label}: sync failed`)
+        assert.equal(res.noop, false, `${m.label}: must not be noop`)
+        assert.equal(res.upserted, 1, `${m.label}: cold start must re-upsert only mat-1 (no updated_at tie storm), got ${res.upserted}`)
+        await m.verify(store)
+      }
+    } finally {
+      if (store && !store.closed) await store.close()
+      testDb.close()
+    }
+  })
+})
+
+describe('LadybugDB file lifecycle: stale-temp-file recovery and size-gated compaction (#580)', () => {
+  const tempDirs = []
+  after(async () => {
+    stopGraphSyncScheduler()
+    resetGraphSyncShutdown()
+    await closeManagedGraphStore()
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  async function queryAllSixLabelCounts(store) {
+    const labels = ['Endpoint', 'Capability', 'Host', 'Outcome', 'Provider', 'Rail']
+    const counts = {}
+    for (const label of labels) {
+      const rows = await store.query(`MATCH (n:${label}) RETURN count(n) AS cnt`)
+      counts[label] = Number(rows[0]?.cnt ?? 0)
+    }
+    const fbRows = await store.query('MATCH ()-[r:FALLBACK_FOR]->() RETURN count(r) AS cnt')
+    counts.FALLBACK_FOR = Number(fbRows[0]?.cnt ?? 0)
+    return counts
+  }
+
+  function seedSixLabelCatalog(testDb) {
+    insertService(testDb, {
+      id: 'c580-1',
+      url: 'https://alpha580.example/v1/price',
+      protocol: 'both',
+      provider: 'AlphaProv',
+      category: 'finance/pricing',
+      price_usd: 0.01,
+      price_sats: 10,
+      payment_network: 'Lightning',
+      payment_asset: 'BTC',
+      health_status: 'healthy',
+      domain_verified: 1,
+      updated_at: '2026-12-01 10:00:00',
+    })
+    insertService(testDb, {
+      id: 'c580-2',
+      url: 'https://beta580.example/v1/price',
+      protocol: 'x402',
+      provider: 'BetaProv',
+      category: 'finance/pricing',
+      price_usd: 0.02,
+      payment_network: 'Base',
+      payment_asset: 'USDC',
+      health_status: 'healthy',
+      updated_at: '2026-12-01 10:00:00',
+    })
+    insertService(testDb, {
+      id: 'c580-3',
+      url: 'https://gamma580.example/v1/chat',
+      protocol: 'MPP',
+      provider: 'GammaProv',
+      category: 'ai/chat',
+      health_status: 'healthy',
+      updated_at: '2026-12-01 10:00:00',
+    })
+    testDb.prepare(
+      "INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source) VALUES ('c580-1', 'btc-oracle', 0.95, 'explicit')"
+    ).run()
+    testDb.prepare(
+      "INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source) VALUES ('c580-1', 'c580-2', 'finance-pricing', 5, 'manual')"
+    ).run()
+    testDb.prepare(`
+      INSERT INTO router_outcomes (id, resolution_seq, service_id, rail, network, route, delivered, latency_ms, settled_sats, charged_usd, loss_sats, failure_reason, resolved_at)
+      VALUES
+        (1, 1, 'c580-1', 'L402', 'Lightning', 'direct', 1, 75, 10, 0.01, 0, NULL, '2026-12-01T10:01:00Z'),
+        (2, 2, 'c580-2', 'x402', 'Base', 'direct', 1, 90, NULL, 0.02, 0, NULL, '2026-12-01T10:02:00Z')
+    `).run()
+  }
+
+  it('isRecoverableCorruptionError matches stale temp-file Database ID errors while rejecting lock contention and GRAPH_SYNC_ABORTED', () => {
+    const staleTmpErr = new Error(
+      "Runtime exception: Database ID for temporary file '/data/graph.lbug.pinned.tmp' does not match the current database."
+    )
+    assert.equal(isLockContentionError(staleTmpErr), false)
+    assert.equal(isRecoverableCorruptionError(staleTmpErr), true)
+
+    const lockErr = new Error(
+      'IO exception: Could not set lock on file /data/graph.lbug (Lock is held by PID 1234) (Error: Resource temporarily unavailable)'
+    )
+    assert.equal(isLockContentionError(lockErr), true)
+    assert.equal(isRecoverableCorruptionError(lockErr), false)
+
+    const abortedErr = Object.assign(
+      new Error("Database ID for temporary file '/data/graph.lbug.pinned.tmp' does not match the current database."),
+      { code: 'GRAPH_SYNC_ABORTED' }
+    )
+    assert.equal(isRecoverableCorruptionError(abortedErr), false)
+  })
+
+  it('readGraphSyncConfig().compactMinBytes parses valid byte thresholds including >= 2 GiB and defaults invalid/blank values to 1 GiB', () => {
+    assert.equal(DEFAULT_GRAPH_COMPACT_MIN_BYTES, 1073741824)
+    assert.equal(readGraphSyncConfig({}).compactMinBytes, 1073741824)
+
+    for (const bad of [
+      undefined,
+      null,
+      '',
+      '   ',
+      '-1',
+      '1.5',
+      'abc',
+      String(Number.MAX_SAFE_INTEGER + 1),
+      '999999999999999999999',
+    ]) {
+      assert.equal(
+        readGraphSyncConfig({ GRAPH_COMPACT_MIN_BYTES: bad }).compactMinBytes,
+        1073741824,
+        `Expected ${JSON.stringify(bad)} to fall back to 1073741824`
+      )
+    }
+
+    assert.equal(readGraphSyncConfig({ GRAPH_COMPACT_MIN_BYTES: '0' }).compactMinBytes, 0)
+    assert.equal(readGraphSyncConfig({ GRAPH_COMPACT_MIN_BYTES: 0 }).compactMinBytes, 0)
+    assert.equal(readGraphSyncConfig({ GRAPH_COMPACT_MIN_BYTES: ' 0 ' }).compactMinBytes, 0)
+    assert.equal(readGraphSyncConfig({ GRAPH_COMPACT_MIN_BYTES: '2147483648' }).compactMinBytes, 2147483648)
+    assert.equal(readGraphSyncConfig({ GRAPH_COMPACT_MIN_BYTES: '3221225472' }).compactMinBytes, 3221225472)
+  })
+
+  it('getGraphStoreSizeBytes and shouldCompactGraphStore handle files, directories with symlinks, ENOENT, memory URIs, and disabled config', () => {
+    const dir = makeTempDir('402index-size-580-')
+    const externalDir = makeTempDir('402index-size-ext-580-')
+    tempDirs.push(dir, externalDir)
+
+    assert.equal(getGraphStoreSizeBytes(undefined), 0)
+    assert.equal(getGraphStoreSizeBytes(null), 0)
+    assert.equal(getGraphStoreSizeBytes(''), 0)
+    assert.equal(getGraphStoreSizeBytes(':memory:'), 0)
+    assert.equal(getGraphStoreSizeBytes('file::memory:?cache=shared'), 0)
+    assert.equal(getGraphStoreSizeBytes('FILE::MEMORY:'), 0)
+    assert.equal(getGraphStoreSizeBytes(join(dir, 'nonexistent.lbug')), 0)
+
+    const regularFile = join(dir, 'graph.lbug')
+    writeFileSync(regularFile, Buffer.alloc(1234))
+    assert.equal(getGraphStoreSizeBytes(regularFile), 1234)
+
+    const externalFile = join(externalDir, 'huge.bin')
+    writeFileSync(externalFile, Buffer.alloc(99_999))
+    const topSymlink = join(dir, 'link.lbug')
+    symlinkSync(externalFile, topSymlink)
+    assert.equal(getGraphStoreSizeBytes(topSymlink), 0)
+
+    const storeDir = join(dir, 'dir-store.lbug')
+    mkdirSync(join(storeDir, 'nested'), { recursive: true })
+    writeFileSync(join(storeDir, 'data.kz'), Buffer.alloc(400))
+    writeFileSync(join(storeDir, 'nested', 'metadata.kz'), Buffer.alloc(600))
+    symlinkSync(externalFile, join(storeDir, 'outside-link.tmp'))
+    assert.equal(getGraphStoreSizeBytes(storeDir), 1000)
+
+    assert.equal(shouldCompactGraphStore(regularFile, { GRAPH_COMPACT_MIN_BYTES: '1234' }), true)
+    assert.equal(shouldCompactGraphStore(regularFile, { GRAPH_COMPACT_MIN_BYTES: '1235' }), false)
+    assert.equal(shouldCompactGraphStore(regularFile, { GRAPH_COMPACT_MIN_BYTES: '100' }, { sizeBytes: 50 }), false)
+    assert.equal(shouldCompactGraphStore(regularFile, { GRAPH_COMPACT_MIN_BYTES: '100' }, { sizeBytes: 100 }), true)
+    assert.equal(shouldCompactGraphStore(regularFile, { GRAPH_COMPACT_MIN_BYTES: '0' }), false)
+    assert.equal(shouldCompactGraphStore(regularFile, { GRAPH_COMPACT_MIN_BYTES: '100' }, { isManaged: false }), false)
+    assert.equal(shouldCompactGraphStore(regularFile, { GRAPH_COMPACT_MIN_BYTES: '100' }, { willRunFullReconcile: false }), false)
+    assert.equal(shouldCompactGraphStore(':memory:', { GRAPH_COMPACT_MIN_BYTES: '1' }, { sizeBytes: 9999 }), false)
+    assert.equal(shouldCompactGraphStore('file::memory:?cache=shared', { GRAPH_COMPACT_MIN_BYTES: '1' }, { sizeBytes: 9999 }), false)
+    assert.equal(shouldCompactGraphStore('', { GRAPH_COMPACT_MIN_BYTES: '1' }, { sizeBytes: 9999 }), false)
+  })
+
+  it('recovers real on-disk stores from open-failure and projection-failure stale-temp-file errors and removes planted sidecars', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-stale-tmp-580-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const env = {
+      GRAPH_ENABLED: 'true',
+      GRAPH_DB_PATH: graphPath,
+      GRAPH_BUFFER_POOL_MB: '32',
+      GRAPH_COMPACT_MIN_BYTES: '0',
+    }
+    const staleErrMsg = `Runtime exception: Database ID for temporary file '${graphPath}.pinned.tmp' does not match the current database.`
+
+    try {
+      seedSixLabelCatalog(testDb)
+      const init = await syncGraphOnce({ database: testDb, env, forceFull: true })
+      assert.equal(init.ok, true)
+      assert.equal(init.endpoints, 3)
+
+      const plantSidecars = () => {
+        writeFileSync(`${graphPath}.pinned.tmp`, 'stale-pinned')
+        writeFileSync(`${graphPath}.pk_validator.7.tmp`, 'stale-pkv')
+        writeFileSync(`${graphPath}.wal.checkpoint`, 'stale-wal-ckpt')
+      }
+
+      const warns = []
+      const origWarn = console.warn
+      console.warn = (...args) => warns.push(args.join(' '))
+      try {
+        // Case 1: Open-failure stale-temp-file error
+        await closeManagedGraphStore()
+        plantSidecars()
+        let openThrowsLeft = 1
+        let openRebuildCalls = 0
+        const openRes = await syncGraphOnce({
+          database: testDb,
+          env,
+          createStoreFn: (opts) => {
+            if (openThrowsLeft > 0) {
+              openThrowsLeft -= 1
+              throw new Error(staleErrMsg)
+            }
+            return createGraphStore(opts)
+          },
+          rebuildStoreFn: async (dbPath, opts) => {
+            openRebuildCalls += 1
+            return rebuildGraphStore(dbPath, opts)
+          },
+        })
+        assert.equal(openRes.ok, true)
+        assert.equal(openRes.full, true)
+        assert.equal(openRes.endpoints, 3)
+        assert.equal(openRebuildCalls, 1)
+        assert.ok(
+          warns.some((w) => w.includes('Managed store open failed')),
+          'Case 1 must exercise the open-failure recovery branch'
+        )
+        assert.equal(existsSync(`${graphPath}.pinned.tmp`), false)
+        assert.equal(existsSync(`${graphPath}.pk_validator.7.tmp`), false)
+        assert.equal(existsSync(`${graphPath}.wal.checkpoint`), false)
+
+        // Case 2: Projection-failure stale-temp-file error (after ensureManagedStore + applySchema succeed)
+        warns.length = 0
+        await closeManagedGraphStore()
+        let projThrowsLeft = 1
+        let projRebuildCalls = 0
+        const projRes = await syncGraphOnce({
+          database: testDb,
+          env,
+          forceFull: true,
+          createStoreFn: (opts) => {
+            const realStore = createGraphStore(opts)
+            let schemaApplied = false
+            const origApplySchema = realStore.applySchema.bind(realStore)
+            realStore.applySchema = async () => {
+              const r = await origApplySchema()
+              schemaApplied = true
+              plantSidecars()
+              return r
+            }
+            const origBarrier = realStore.withWriteBarrier.bind(realStore)
+            realStore.withWriteBarrier = async (fn, barrierOpts) => {
+              if (schemaApplied && projThrowsLeft > 0) {
+                projThrowsLeft -= 1
+                throw new Error(staleErrMsg)
+              }
+              return origBarrier(fn, barrierOpts)
+            }
+            return realStore
+          },
+          rebuildStoreFn: async (dbPath, opts) => {
+            projRebuildCalls += 1
+            return rebuildGraphStore(dbPath, opts)
+          },
+        })
+        assert.equal(projRes.ok, true)
+        assert.equal(projRes.full, true)
+        assert.equal(projRes.endpoints, 3)
+        assert.equal(projRebuildCalls, 1)
+        assert.ok(
+          warns.some((w) => w.includes('Corruption/IO error during sync')),
+          'Case 2 must exercise the projection-failure recovery branch'
+        )
+        assert.equal(existsSync(`${graphPath}.pinned.tmp`), false)
+        assert.equal(existsSync(`${graphPath}.pk_validator.7.tmp`), false)
+        assert.equal(existsSync(`${graphPath}.wal.checkpoint`), false)
+      } finally {
+        console.warn = origWarn
+      }
+    } finally {
+      await closeManagedGraphStore()
+      testDb.close()
+    }
+  })
+
+  it('compacts managed on-disk store on forceFull and elapsed watermark with zero DETACH DELETE, rebuilding telemetry, single compaction log, and 6-label parity', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-compact-580-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const baseEnv = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '32' }
+
+    const logs = []
+    const origLog = console.log
+    console.log = (...args) => {
+      logs.push(args.join(' '))
+    }
+
+    try {
+      seedSixLabelCatalog(testDb)
+
+      // Baseline in-place full reconcile (compaction disabled) to capture exact 6-label reference counts
+      const baselineRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '0' },
+        forceFull: true,
+      })
+      assert.equal(baselineRes.ok, true)
+      const { store: baselineStore } = getReadableGraphStore(baseEnv)
+      assert.ok(baselineStore)
+      const expectedCounts = await queryAllSixLabelCounts(baselineStore)
+      assert.ok(expectedCounts.Endpoint === 3)
+      assert.ok(expectedCounts.Capability >= 2)
+      assert.ok(expectedCounts.Host === 3)
+      assert.ok(expectedCounts.Outcome === 2)
+      assert.ok(expectedCounts.Provider === 3)
+      assert.ok(expectedCounts.Rail === 3)
+      assert.ok(expectedCounts.FALLBACK_FOR >= 1)
+
+      const compactEnv = { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' }
+
+      async function runAndVerifyCompaction(label, syncOpts) {
+        logs.length = 0
+        let rebuildCalls = 0
+        const executedCypher = []
+        let stateDuringRebuild = null
+        let stateDuringProjection = null
+
+        const res = await syncGraphOnce({
+          database: testDb,
+          env: compactEnv,
+          ...syncOpts,
+          rebuildStoreFn: async (dbPath, opts) => {
+            rebuildCalls += 1
+            stateDuringRebuild = {
+              ready: getPublicGraphStatus(compactEnv).ready,
+              readable: getReadableGraphStore(compactEnv),
+            }
+            const realRebuilt = await rebuildGraphStore(dbPath, opts)
+            const origBarrier = realRebuilt.withWriteBarrier.bind(realRebuilt)
+            realRebuilt.withWriteBarrier = async (fn, barrierOpts) => {
+              if (!stateDuringProjection) {
+                stateDuringProjection = {
+                  ready: getPublicGraphStatus(compactEnv).ready,
+                  readable: getReadableGraphStore(compactEnv),
+                }
+              }
+              return origBarrier(async (tx) => {
+                const wrappedTx = {
+                  query: (cypher, params) => tx.query(cypher, params),
+                  exec: (cypher, params) => {
+                    executedCypher.push(cypher)
+                    return tx.exec(cypher, params)
+                  },
+                }
+                return fn(wrappedTx)
+              }, barrierOpts)
+            }
+            return realRebuilt
+          },
+        })
+
+        assert.equal(res.ok, true, `${label}: sync must succeed`)
+        assert.equal(res.full, true, `${label}: must run full reconcile`)
+        assert.equal(rebuildCalls, 1, `${label}: must call rebuildGraphStore exactly once`)
+        assert.equal(
+          executedCypher.some((c) => /DETACH\s+DELETE/i.test(c)),
+          false,
+          `${label}: compaction must execute zero DETACH DELETE statements`
+        )
+        assert.equal(stateDuringRebuild?.ready, false, `${label}: telemetry.ready must be false during rebuild`)
+        assert.deepEqual(stateDuringRebuild?.readable, { store: null, reason: 'graph-rebuilding' })
+        assert.equal(stateDuringProjection?.ready, false, `${label}: telemetry.ready must be false during projection`)
+        assert.deepEqual(stateDuringProjection?.readable, { store: null, reason: 'graph-rebuilding' })
+
+        assert.equal(getPublicGraphStatus(compactEnv).ready, true, `${label}: telemetry.ready must be true after compaction`)
+        const liveReadable = getReadableGraphStore(compactEnv)
+        assert.ok(liveReadable.store, `${label}: store must be readable after compaction`)
+        assert.equal(liveReadable.reason, null)
+
+        const compactLogs = logs.filter((l) => l.startsWith('[graph-sync] Compacted graph store '))
+        assert.equal(compactLogs.length, 1, `${label}: expected exactly 1 compaction log, got ${compactLogs.length}`)
+        assert.match(
+          compactLogs[0],
+          new RegExp(`^\\[graph-sync\\] Compacted graph store ${graphPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: \\d+ -> \\d+ bytes in \\d+ms$`)
+        )
+
+        const doneLogs = logs.filter((l) => l.startsWith('[graph-sync] Done '))
+        assert.equal(doneLogs.length, 1, `${label}: expected unchanged [graph-sync] Done log`)
+
+        const actualCounts = await queryAllSixLabelCounts(liveReadable.store)
+        assert.deepEqual(actualCounts, expectedCounts, `${label}: 6-label counts must match in-place full reconcile`)
+      }
+
+      // Case 1: Explicit forceFull: true
+      await runAndVerifyCompaction('forceFull', { forceFull: true })
+
+      // Case 2: Elapsed WATERMARK_FULL_SYNC_AT (> 24h ago) without forceFull
+      const elapsedIso = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString()
+      testDb.prepare("UPDATE sync_state SET value = ? WHERE key = 'graph_last_full_sync_at'").run(elapsedIso)
+      await runAndVerifyCompaction('elapsed-watermark', {})
+    } finally {
+      console.log = origLog
+      await closeManagedGraphStore()
+      testDb.close()
+    }
+  })
+
+  it('enforces compaction guard cases: newly created store, active lock, disabled/below-threshold, incremental, injected, :memory:, shutdown abort, errors, and null rebuild', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-guards-580-')
+    tempDirs.push(dir)
+    const graphPath = join(dir, 'graph.lbug')
+    const testDb = createTestSqliteDb()
+    const baseEnv = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: graphPath, GRAPH_BUFFER_POOL_MB: '32' }
+
+    const logs = []
+    const origLog = console.log
+    const origErr = console.error
+    console.log = (...args) => logs.push(args.join(' '))
+    console.error = () => {}
+
+    try {
+      seedSixLabelCatalog(testDb)
+
+      // 1. Newly created store must NOT be double-rebuilt even when GRAPH_COMPACT_MIN_BYTES=1 and forceFull=true
+      let rebuildCalls = 0
+      const spyRebuild = async (dbPath, opts) => {
+        rebuildCalls += 1
+        return rebuildGraphStore(dbPath, opts)
+      }
+      const createdRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+        forceFull: true,
+        rebuildStoreFn: spyRebuild,
+      })
+      assert.equal(createdRes.ok, true)
+      assert.equal(rebuildCalls, 0, 'Newly created store must not immediately trigger compaction rebuild')
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+
+      // 2. GRAPH_COMPACT_MIN_BYTES=0 skips compaction and runs normal in-place full reconcile
+      logs.length = 0
+      const disabledRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '0' },
+        forceFull: true,
+        rebuildStoreFn: spyRebuild,
+      })
+      assert.equal(disabledRes.ok, true)
+      assert.equal(rebuildCalls, 0)
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+
+      // 3. Below-threshold store skips compaction
+      logs.length = 0
+      const belowRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: String(10 * 1024 * 1024 * 1024) },
+        forceFull: true,
+        rebuildStoreFn: spyRebuild,
+      })
+      assert.equal(belowRes.ok, true)
+      assert.equal(rebuildCalls, 0)
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+
+      // 4. Incremental tick (fresh watermark, forceFull=false) skips compaction even with threshold=1
+      logs.length = 0
+      testDb.prepare("UPDATE services SET health_status = 'degraded' WHERE id = 'c580-1'").run()
+      const incRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+        rebuildStoreFn: spyRebuild,
+      })
+      assert.equal(incRes.ok, true)
+      assert.equal(incRes.full, false)
+      assert.equal(rebuildCalls, 0)
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+
+      // 5. Injected graphStore never compacts
+      logs.length = 0
+      const injectedStore = createGraphStore({ dbPath: ':memory:', bufferPoolMb: 32, env: baseEnv })
+      try {
+        await injectedStore.applySchema()
+        const injRes = await syncGraphOnce({
+          database: testDb,
+          graphStore: injectedStore,
+          env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+          forceFull: true,
+          rebuildStoreFn: spyRebuild,
+        })
+        assert.equal(injRes.ok, true)
+        assert.equal(rebuildCalls, 0)
+        assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+      } finally {
+        await injectedStore.close()
+      }
+
+      // 6. Managed :memory: store never compacts
+      logs.length = 0
+      await closeManagedGraphStore()
+      const memEnv = { GRAPH_ENABLED: 'true', GRAPH_DB_PATH: ':memory:', GRAPH_BUFFER_POOL_MB: '32', GRAPH_COMPACT_MIN_BYTES: '1' }
+      await syncGraphOnce({ database: testDb, env: memEnv, forceFull: true, rebuildStoreFn: spyRebuild })
+      const memRes = await syncGraphOnce({ database: testDb, env: memEnv, forceFull: true, rebuildStoreFn: spyRebuild })
+      assert.equal(memRes.ok, true)
+      assert.equal(rebuildCalls, 0)
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+
+      // 7. Active child-process lock still fails without unlinking graph.lbug even with GRAPH_COMPACT_MIN_BYTES=1 and forceFull=true
+      await closeManagedGraphStore()
+      const { spawn } = await import('node:child_process')
+      const holderScript = `
+        import { createGraphStore } from './src/graph/ladybug.js';
+        const s = createGraphStore({ dbPath: ${JSON.stringify(graphPath)}, bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } });
+        await s.query('MATCH (e:Endpoint) RETURN count(e) AS c');
+        console.log('LOCK_HELD');
+        setInterval(() => {}, 60_000);
+      `
+      const holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript], {
+        cwd: ROOT,
+        env: { ...process.env, GRAPH_ENABLED: 'true' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      try {
+        await new Promise((resolveReady, rejectReady) => {
+          const timer = setTimeout(() => rejectReady(new Error('lock holder timed out')), 10_000)
+          holder.stdout.on('data', (chunk) => {
+            if (String(chunk).includes('LOCK_HELD')) {
+              clearTimeout(timer)
+              resolveReady()
+            }
+          })
+          holder.once('exit', (code) => {
+            clearTimeout(timer)
+            rejectReady(new Error(`lock holder exited early with ${code}`))
+          })
+        })
+        const bytesBefore = readFileSync(graphPath)
+        const lockRes = await syncGraphOnce({
+          database: testDb,
+          env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+          forceFull: true,
+          rebuildStoreFn: spyRebuild,
+        })
+        assert.equal(lockRes.ok, false)
+        assert.match(lockRes.error, /lock|resource temporarily unavailable/i)
+        assert.equal(rebuildCalls, 0)
+        assert.equal(existsSync(graphPath), true)
+        assert.equal(readFileSync(graphPath).equals(bytesBefore), true, 'Lock contention must not modify graph.lbug bytes')
+      } finally {
+        if (holder.exitCode === null && holder.signalCode === null) {
+          holder.kill('SIGKILL')
+          await new Promise((r) => holder.once('exit', r))
+        }
+      }
+
+      // 8a. Shutdown abort BEFORE closeManagedGraphStore during compaction leaves graph.lbug intact
+      await closeManagedGraphStore()
+      const inodeBeforeAbort = lstatSync(graphPath).ino
+      const preCloseAbortRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+        forceFull: true,
+        createStoreFn: (opts) => {
+          const realStore = createGraphStore(opts)
+          const origApplySchema = realStore.applySchema.bind(realStore)
+          realStore.applySchema = async () => {
+            const r = await origApplySchema()
+            requestGraphSyncShutdown()
+            return r
+          }
+          return realStore
+        },
+        rebuildStoreFn: spyRebuild,
+      })
+      resetGraphSyncShutdown()
+      assert.equal(preCloseAbortRes.ok, false)
+      assert.equal(preCloseAbortRes.aborted, true)
+      assert.equal(rebuildCalls, 0, 'Shutdown abort before close must not call rebuildStoreFn')
+      assert.equal(existsSync(graphPath), true)
+      assert.equal(lstatSync(graphPath).ino, inodeBeforeAbort, 'Shutdown abort before close must not unlink graph.lbug')
+
+      // 8b. Shutdown abort AFTER closeManagedGraphStore (right before rebuildStoreFn) leaves graph.lbug intact
+      await closeManagedGraphStore()
+      const inodeBeforePostCloseAbort = lstatSync(graphPath).ino
+      const abortRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+        forceFull: true,
+        createStoreFn: (opts) => {
+          const realStore = createGraphStore(opts)
+          const origClose = realStore.close.bind(realStore)
+          realStore.close = async () => {
+            await origClose()
+            requestGraphSyncShutdown()
+          }
+          return realStore
+        },
+        rebuildStoreFn: spyRebuild,
+      })
+      resetGraphSyncShutdown()
+      assert.equal(abortRes.ok, false)
+      assert.equal(abortRes.aborted, true)
+      assert.equal(rebuildCalls, 0, 'Shutdown abort before rebuild must not unlink or call rebuildStoreFn')
+      assert.equal(existsSync(graphPath), true)
+      assert.equal(lstatSync(graphPath).ino, inodeBeforePostCloseAbort, 'Shutdown abort after close must not unlink graph.lbug')
+
+      // 9. Rebuild error during compaction: single rebuild attempt, no compaction log, ready === false
+      logs.length = 0
+      await closeManagedGraphStore()
+      let errRebuildCalls = 0
+      const rebuildErrRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+        forceFull: true,
+        rebuildStoreFn: async () => {
+          errRebuildCalls += 1
+          throw new Error('IO exception: synthetic compaction rebuild failure')
+        },
+      })
+      assert.equal(rebuildErrRes.ok, false)
+      assert.equal(errRebuildCalls, 1, 'Compaction rebuild error must NOT trigger a second rebuild')
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+      assert.equal(getPublicGraphStatus(baseEnv).ready, false)
+      assert.equal(getReadableGraphStore(baseEnv).reason, 'graph-unavailable')
+
+      // 10. Projection error during compaction: single rebuild attempt, no compaction log, ready === false
+      logs.length = 0
+      await closeManagedGraphStore()
+      let projErrRebuildCalls = 0
+      const projErrRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+        forceFull: true,
+        rebuildStoreFn: async (dbPath, opts) => {
+          projErrRebuildCalls += 1
+          const realRebuilt = await rebuildGraphStore(dbPath, opts)
+          realRebuilt.withWriteBarrier = async () => {
+            throw new Error(`Runtime exception: Database ID for temporary file '${graphPath}.pinned.tmp' does not match the current database.`)
+          }
+          return realRebuilt
+        },
+      })
+      assert.equal(projErrRes.ok, false)
+      assert.equal(projErrRebuildCalls, 1, 'Compaction projection error must NOT trigger a second rebuild')
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+      assert.equal(getPublicGraphStatus(baseEnv).ready, false)
+      assert.equal(getReadableGraphStore(baseEnv).reason, 'graph-unavailable')
+
+      // 11. null return from rebuildStoreFn during compaction degrades cleanly to skipped/unavailable
+      logs.length = 0
+      await closeManagedGraphStore()
+      let nullRebuildCalls = 0
+      const nullRes = await syncGraphOnce({
+        database: testDb,
+        env: { ...baseEnv, GRAPH_COMPACT_MIN_BYTES: '1' },
+        forceFull: true,
+        rebuildStoreFn: async () => {
+          nullRebuildCalls += 1
+          return null
+        },
+      })
+      assert.deepEqual(nullRes, { ok: true, skipped: true, reason: 'unavailable' })
+      assert.equal(nullRebuildCalls, 1)
+      assert.equal(logs.some((l) => l.includes('Compacted graph store')), false)
+      assert.equal(getPublicGraphStatus(baseEnv).ready, false)
+      assert.equal(getReadableGraphStore(baseEnv).reason, 'graph-unavailable')
+    } finally {
+      resetGraphSyncShutdown()
+      console.log = origLog
+      console.error = origErr
+      await closeManagedGraphStore()
       testDb.close()
     }
   })

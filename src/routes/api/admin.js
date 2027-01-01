@@ -1,7 +1,8 @@
 import { Router } from 'express'
 import { randomUUID, randomBytes, createHash } from 'crypto'
-import { mcpAllTime } from '../../services/query-log-rollup.js'
+import { mcpAllTime, MCP_USER_AGENT_PREDICATE } from '../../services/query-log-rollup.js'
 import db, { suppressBazaarUrl, unsuppressBazaarUrl, deleteVecEmbedding } from '../../db.js'
+import { notifyVecWorkerDelete } from '../../services/vec-worker.js'
 import { extractHostname } from '../../services/url-normalize.js'
 import { generateEmbedding } from '../../services/embeddings.js'
 import { registerUpsert } from '../../services/service-registration.js'
@@ -276,7 +277,7 @@ const deleteServiceTxn = db.transaction((id) => {
   if (!svc) return { changes: 0, url: null }
   db.prepare('DELETE FROM health_checks WHERE service_id = ?').run(id)
   db.prepare('DELETE FROM service_embeddings WHERE service_id = ?').run(id)
-  deleteVecEmbedding(id)
+  deleteVecEmbedding(id, db, { notifyWorker: false })
   const hasJanitorProposals = Boolean(db.prepare(
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'janitor_proposals'"
   ).get())
@@ -326,6 +327,7 @@ router.delete('/admin/services/:id', (req, res) => {
     if (result.changes === 0) {
       return res.status(404).json({ error: 'No service with that ID' })
     }
+    notifyVecWorkerDelete(db, req.params.id)
     res.json({ deleted: true, id: req.params.id, suppressed: Boolean(result.url) })
   } catch (err) {
     console.error('[admin] Delete failed:', err.message)
@@ -338,6 +340,7 @@ router.post('/admin/approve/:id', (req, res) => {
   if (result.changes === 0) {
     return res.status(404).json({ error: 'No pending service with that ID' })
   }
+  setImmediate(() => generateEmbedding(req.params.id).catch(() => {}))
   res.json({ message: 'Service approved', id: req.params.id })
 })
 
@@ -471,13 +474,13 @@ router.get('/admin/traffic', (req, res) => {
   ).get().c
 
   const mcpToday = db.prepare(
-    `SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now') AND user_agent LIKE '%402index-mcp%'`
+    `SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now') AND ${MCP_USER_AGENT_PREDICATE}`
   ).get().c
 
   const hourly = db.prepare(
     `SELECT strftime('%Y-%m-%d %H:00', timestamp) as hour,
             COUNT(*) as total,
-            SUM(CASE WHEN user_agent LIKE '%402index-mcp%' THEN 1 ELSE 0 END) as mcp_count
+            SUM(CASE WHEN ${MCP_USER_AGENT_PREDICATE} THEN 1 ELSE 0 END) as mcp_count
      FROM query_log
      WHERE timestamp > datetime('now', '-24 hours')
      GROUP BY hour
@@ -598,11 +601,6 @@ router.post('/admin/protocol-changes/:id/approve', (req, res) => {
 
   const newService = registerUpsert().get(bonusParams)
 
-  // Fire embedding for genuinely new protocol-change rows
-  if (newService.registered_at === newService.updated_at) {
-    setImmediate(() => generateEmbedding(newService.id).catch(() => {}))
-  }
-
   // Set to active with admin-protocol-change approval reason and correct source
   db.prepare(
     "UPDATE services SET status = 'active', approval_reason = 'admin-protocol-change', source = 'protocol-change', updated_at = datetime('now') WHERE id = ?"
@@ -612,6 +610,9 @@ router.post('/admin/protocol-changes/:id/approve', (req, res) => {
   db.prepare(
     "UPDATE protocol_changes SET status = 'approved', reviewed_at = datetime('now'), created_service_id = ? WHERE id = ?"
   ).run(newService.id, pc.id)
+
+  // Schedule embedding after promotion to active (covers both new rows and promoted conflict rows)
+  setImmediate(() => generateEmbedding(newService.id).catch(() => {}))
 
   res.json({ message: 'Protocol change approved', id: pc.id, created_service_id: newService.id })
 })
@@ -1102,6 +1103,9 @@ router.post('/admin/janitor/proposals/:id/approve', async (req, res) => {
       }),
       { database: db }
     )
+    if (!result?.skipped && result?.ok && result.action === 'approve_service' && result.service_id) {
+      setImmediate(() => generateEmbedding(result.service_id).catch(() => {}))
+    }
     if (res.headersSent || res.writableEnded) return
     if (result?.skipped) {
       return res.status(409).json({ ok: false, error: 'Janitor job already in progress' })

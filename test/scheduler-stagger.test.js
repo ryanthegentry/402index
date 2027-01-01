@@ -37,12 +37,15 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
       mpp: 50_000,
       bootPrune: 75_000,
       l402directory: 85_000,
+      catalogSnapshot: 95_000,
       l402apps: 110_000,
       paymentBackfill: 135_000,
       sponge: 150_000,
+      vecPrune: 165_000,
       satring: 180_000,
       mppscan: 210_000,
       bazaar: 240_000,
+      healthQuarantine: 255_000,
     })
   })
 
@@ -289,5 +292,94 @@ describe('scheduler staggered boot, poller split, and shutdown drain (#554)', ()
     assert.ok(events.indexOf('boot-aborted') < events.indexOf('db-closed'), 'shutdown must wait for aborting deferred boot task before closing DB')
     assert.ok(events.indexOf('prune-aborted') < events.indexOf('db-closed'), 'shutdown must wait for aborting boot prune task before closing DB')
     assert.ok(events.indexOf('db-closed') < events.indexOf('exit-0'))
+  })
+
+  it('schedules health.quarantine independently (disableable via HEALTH_QUARANTINE_INTERVAL_MS=0) and drains it cooperatively in shutdown() before closing DB (#558)', async () => {
+    // 1. Disabled via HEALTH_QUARANTINE_INTERVAL_MS=0
+    let disabledCalls = 0
+    const noop = () => {}
+    startScheduler({
+      startSubSchedulers: false,
+      loadBootListings: false,
+      env: { HEALTH_QUARANTINE_INTERVAL_MS: '0' },
+      delays: {
+        bootDeferred: 5000, health: 5000, mpp: 5000, bootPrune: 5000,
+        l402directory: 5000, catalogSnapshot: 5000, l402apps: 5000,
+        paymentBackfill: 5000, sponge: 5000, vecPrune: 5000, satring: 5000,
+        mppscan: 5000, bazaar: 5000, healthQuarantine: 5,
+      },
+      tasks: {
+        runDeferredBootTasks: noop, pruneBoot: noop, paymentBackfill: noop,
+        health: noop, vecPrune: noop, catalogSnapshot: noop,
+        healthQuarantine: async () => { disabledCalls++ },
+      },
+      pollers: { mpp: noop, l402directory: noop, l402apps: noop, sponge: noop, satring: noop, mppscan: noop, bazaar: noop },
+    })
+    await delay(30)
+    stopScheduler()
+    assert.equal(disabledCalls, 0, 'HEALTH_QUARANTINE_INTERVAL_MS=0 must disable health.quarantine scheduling')
+
+    // 2. Active health.quarantine run is aborted cooperatively on shutdown() and awaited before closeDatabase()
+    const events = []
+    let qStarted = false
+    let qAborted = false
+    startScheduler({
+      startSubSchedulers: false,
+      loadBootListings: false,
+      delays: {
+        bootDeferred: 5000, health: 5000, mpp: 5000, bootPrune: 5000,
+        l402directory: 5000, catalogSnapshot: 5000, l402apps: 5000,
+        paymentBackfill: 5000, sponge: 5000, vecPrune: 5000, satring: 5000,
+        mppscan: 5000, bazaar: 5000, healthQuarantine: 0,
+      },
+      intervals: { healthQuarantine: 5000 },
+      tasks: {
+        runDeferredBootTasks: noop, pruneBoot: noop, paymentBackfill: noop,
+        health: noop, vecPrune: noop, catalogSnapshot: noop,
+        healthQuarantine: async (_db, { signal, onProbeEnd } = {}) => {
+          events.push('quarantine-start')
+          qStarted = true
+          onProbeEnd?.()
+          await new Promise((resolve) => {
+            if (signal?.aborted) {
+              qAborted = true
+              resolve()
+              return
+            }
+            signal?.addEventListener('abort', () => {
+              qAborted = true
+              // Simulate a brief cooperative cleanup before exiting
+              setTimeout(() => {
+                events.push('quarantine-end')
+                resolve()
+              }, 20)
+            }, { once: true })
+          })
+        },
+      },
+      pollers: { mpp: noop, l402directory: noop, l402apps: noop, sponge: noop, satring: noop, mppscan: noop, bazaar: noop },
+    })
+
+    await waitFor(() => qStarted)
+    const exitCodes = []
+    await shutdown(
+      { close(cb) { events.push('server-closed'); cb() } },
+      'SIGTERM',
+      {
+        exit: (code) => { events.push(`exit-${code}`); exitCodes.push(code) },
+        timeoutMs: 2000,
+        pollIntervalMs: 10,
+        closeGraphStore: async () => { events.push('graph-closed') },
+        closeDatabase: () => { events.push('db-closed') },
+      },
+    )
+
+    assert.deepEqual(exitCodes, [0])
+    assert.equal(qAborted, true, 'shutdown() must abort active health.quarantine cooperatively')
+    assert.ok(events.includes('quarantine-end'), 'health.quarantine must exit cleanly')
+    assert.ok(
+      events.indexOf('quarantine-end') < events.indexOf('db-closed'),
+      `health.quarantine must finish before db-closed, got: ${JSON.stringify(events)}`
+    )
   })
 })

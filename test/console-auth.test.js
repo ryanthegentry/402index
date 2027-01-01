@@ -8,7 +8,7 @@ const TEST_INTERNAL_SECRET = 'test-internal-console-secret-value'
 const TEST_SESSION_SECRET = 'test-console-session-secret-value'
 const TEST_GH_CLIENT_ID = 'test-gh-client-id'
 const TEST_GH_CLIENT_SECRET = 'test-gh-client-secret-value'
-const TEST_RESEND_KEY = 'test-resend-api-key-value'
+const TEST_DEDUP_PEPPER = 'test-dedup-pepper-value'
 
 const DEVICE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
 
@@ -52,21 +52,19 @@ function parseOptionalNumber(raw) {
 }
 
 /**
- * Self-contained loopback stub of the router's /internal/* accounts/sessions/auth
- * contract so root `npm test` runs cleanly without building `router/dist`.
- * Real SQLite + createRouterApp tests live in router/test/ws6-accounts-auth.test.js.
+ * Self-contained loopback stub of the router's zero-PII /internal/* accounts/sessions/auth
+ * contract (Track 2F, #617/#618) so root `npm test` runs cleanly without building `router/dist`.
  */
 function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
   const accountsById = new Map()
-  const accountsByEmail = new Map()
-  const accountsByGithubId = new Map()
+  const accountsByTokenHash = new Map()
   const sessionsByHash = new Map()
-  const magicByHash = new Map()
   const devicesByHash = new Map()
   const devicesByUserCode = new Map()
   const keysByVkId = new Map()
   const tokenMeta = new Map()
   const balancesByAcct = new Map()
+  const githubGrants = new Set()
   const requests = []
   let stripeLiveBillingEnabled = false
   let checkoutUrlOverride = null
@@ -88,11 +86,6 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
       granted,
       granted_at_ms: account.trial_granted_at_ms ?? null,
       grant_method: account.trial_grant_method ?? null,
-      eligible_for_github_trial: !granted && Boolean(account.github_id),
-      ineligible_code: account.ineligible_code ?? null,
-      ineligible_reason: account.ineligible_reason ?? null,
-      waitlist_status: account.waitlist_status ?? null,
-      waitlisted_at_ms: account.waitlisted_at_ms ?? null,
       paid_trial_grant_micros: 250_000,
       zero_cogs_trial_grant_micros: 750_000,
       paid_trial_max_price_micros: 50_000,
@@ -108,29 +101,28 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
       token_hash: sha256Hex(token),
       account_id: accountId,
       created_at_ms: now,
-      expires_at_ms: now + 7 * 24 * 60 * 60 * 1000,
+      expires_at_ms: now + 24 * 60 * 60 * 1000,
       revoked_at_ms: null,
     }
     sessionsByHash.set(session.token_hash, session)
     return { token, created_at_ms: session.created_at_ms, expires_at_ms: session.expires_at_ms }
   }
 
-  function upsertEmailAccount(rawEmail) {
-    const email = String(rawEmail || '').trim().toLowerCase()
-    const existing = accountsByEmail.get(email)
-    if (existing) return existing
+  function createAnonymousAccount() {
     const now = nowMs()
+    const accountId = `acct_${randomBytes(16).toString('hex')}`
+    const accountToken = `402a_${randomBytes(32).toString('base64url')}`
     const account = {
-      account_id: `acct_${randomBytes(16).toString('hex')}`,
-      email,
-      github_id: null,
-      github_login: null,
+      account_id: accountId,
+      stripe_customer_id: null,
+      frozen_at_ms: null,
+      frozen_reason: null,
       created_at_ms: now,
       updated_at_ms: now,
     }
-    accountsById.set(account.account_id, account)
-    accountsByEmail.set(email, account)
-    return account
+    accountsById.set(accountId, account)
+    accountsByTokenHash.set(sha256Hex(accountToken), account)
+    return { account, accountToken }
   }
 
   function mintKeyFor(accountId, bounds = {}) {
@@ -182,40 +174,67 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
       const pathname = parsedUrl.pathname
       const now = nowMs()
 
-      if (req.method === 'POST' && pathname === '/internal/accounts/oauth/github') {
-        const githubId = String(body.github_id || '')
-        const githubLogin = String(body.github_login || '')
-        const email = String(body.email || '').trim().toLowerCase()
-        let account = accountsByGithubId.get(githubId)
-        if (account) {
-          account.github_login = githubLogin
-          account.updated_at_ms = now
-        } else {
-          const byEmail = accountsByEmail.get(email)
-          if (byEmail) {
-            if (byEmail.github_id !== null && byEmail.github_id !== githubId) {
-              return sendJson(res, 409, { ok: false, error: 'Email already linked to another GitHub account' })
-            }
-            byEmail.github_id = githubId
-            byEmail.github_login = githubLogin
-            byEmail.updated_at_ms = now
-            accountsByGithubId.set(githubId, byEmail)
-            account = byEmail
-          } else {
-            account = {
-              account_id: `acct_${randomBytes(16).toString('hex')}`,
-              email,
-              github_id: githubId,
-              github_login: githubLogin,
-              created_at_ms: now,
-              updated_at_ms: now,
-            }
-            accountsById.set(account.account_id, account)
-            accountsByEmail.set(email, account)
-            accountsByGithubId.set(githubId, account)
-          }
+      if (req.method === 'POST' && pathname === '/internal/accounts/create') {
+        const { account, accountToken } = createAnonymousAccount()
+        return sendJson(res, 200, {
+          ok: true,
+          account,
+          account_token: accountToken,
+          session: createSession(account.account_id),
+          balance: makeBalance(account.account_id),
+        })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/accounts/auth/token') {
+        const rawTok = typeof body.account_token === 'string' ? body.account_token.trim() : ''
+        const account = accountsByTokenHash.get(sha256Hex(rawTok))
+        if (!account) {
+          return sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', error: 'Invalid account token' })
         }
-        return sendJson(res, 200, { ok: true, account, session: createSession(account.account_id) })
+        if (account.frozen_at_ms != null) {
+          return sendJson(res, 403, { ok: false, code: 'ACCOUNT_FROZEN', error: 'Account is frozen' })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          account,
+          balance: makeBalance(account.account_id),
+          session: createSession(account.account_id),
+        })
+      }
+
+      if (req.method === 'POST' && pathname === '/internal/accounts/trial/github') {
+        const githubId = String(body.github_id || '').trim()
+        if (!githubId) {
+          return sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: 'github_id required' })
+        }
+        if (githubGrants.has(githubId)) {
+          return sendJson(res, 409, {
+            ok: false,
+            code: 'TRIAL_ALREADY_CLAIMED_GITHUB',
+            error: 'A free trial has already been claimed with this GitHub account',
+          })
+        }
+        githubGrants.add(githubId)
+        const { account, accountToken } = createAnonymousAccount()
+        account.trial_granted_at_ms = now
+        account.trial_grant_method = 'github'
+        balancesByAcct.set(account.account_id, {
+          account_id: account.account_id,
+          paid_micros: 0,
+          trial_paid_micros: 250_000,
+          trial_zero_cogs_micros: 750_000,
+          total_micros: 1_000_000,
+        })
+        const key = mintKeyFor(account.account_id)
+        return sendJson(res, 200, {
+          ok: true,
+          granted: true,
+          account,
+          account_token: accountToken,
+          key,
+          session: createSession(account.account_id),
+          balance: makeBalance(account.account_id),
+        })
       }
 
       if (req.method === 'POST' && pathname === '/internal/sessions/resolve') {
@@ -242,29 +261,6 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
           return sendJson(res, 200, { ok: true, revoked: true })
         }
         return sendJson(res, 200, { ok: true, revoked: false })
-      }
-
-      if (req.method === 'POST' && pathname === '/internal/auth/magic/start') {
-        const email = String(body.email || '').trim().toLowerCase()
-        const rawToken = randomBytes(32).toString('base64url')
-        const expiresAtMs = now + 15 * 60 * 1000
-        magicByHash.set(sha256Hex(rawToken), {
-          email,
-          created_at_ms: now,
-          expires_at_ms: expiresAtMs,
-          used_at_ms: null,
-        })
-        return sendJson(res, 200, { ok: true, token: rawToken, email, expires_at_ms: expiresAtMs })
-      }
-
-      if (req.method === 'POST' && pathname === '/internal/auth/magic/consume') {
-        const row = magicByHash.get(sha256Hex(body.token || ''))
-        if (!row || row.used_at_ms !== null || row.expires_at_ms <= now) {
-          return sendJson(res, 401, { ok: false, error: 'Magic link is invalid, expired, or already used' })
-        }
-        row.used_at_ms = now
-        const account = upsertEmailAccount(row.email)
-        return sendJson(res, 200, { ok: true, account, session: createSession(account.account_id) })
       }
 
       if (req.method === 'POST' && pathname === '/internal/auth/device/start') {
@@ -433,17 +429,10 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
       if (req.method === 'POST' && trialClaimMatch) {
         const account = accountsById.get(trialClaimMatch[1])
         if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
-        if (account.ineligible_code) {
-          return sendJson(res, 403, {
-            ok: false,
-            code: account.ineligible_code,
-            error: account.ineligible_reason || 'Account is not eligible for free trial',
-          })
-        }
         const already = account.trial_granted_at_ms != null
         if (!already) {
           account.trial_granted_at_ms = now
-          account.trial_grant_method = 'github'
+          account.trial_grant_method = body.method || 'stripe_setup_intent'
           balancesByAcct.set(account.account_id, {
             account_id: account.account_id,
             paid_micros: 0,
@@ -458,23 +447,6 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
           idempotent: already,
           account,
           balance: makeBalance(account.account_id),
-        })
-      }
-
-      const waitlistMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/waitlist$/.exec(pathname)
-      if (req.method === 'POST' && waitlistMatch) {
-        const account = accountsById.get(waitlistMatch[1])
-        if (!account) return sendJson(res, 404, { ok: false, error: 'Account not found' })
-        if (stripeLiveBillingEnabled) {
-          return sendJson(res, 409, { ok: false, code: 'LIVE_BILLING_ENABLED', error: 'Live billing is already enabled' })
-        }
-        account.waitlist_status = 'waitlisted'
-        account.waitlisted_at_ms = account.waitlisted_at_ms ?? now
-        return sendJson(res, 200, {
-          ok: true,
-          waitlist_status: 'waitlisted',
-          waitlisted_at_ms: account.waitlisted_at_ms,
-          account,
         })
       }
 
@@ -502,6 +474,24 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
         return sendJson(res, 200, { ok: true, vk_id: meta.vk_id, token: attenuated })
       }
 
+      const rotateMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/keys\/([^/]+)\/rotate$/.exec(pathname)
+      if (req.method === 'POST' && rotateMatch) {
+        const [, accountId, vkId] = rotateMatch
+        const keyRec = keysByVkId.get(vkId)
+        if (!keyRec || keyRec.principal !== accountId || keyRec.revoked_at !== null) {
+          return sendJson(res, 404, { ok: false, error: 'Verification key not found or already revoked' })
+        }
+        keyRec.revoked_at = new Date(now).toISOString()
+        const minted = mintKeyFor(accountId, {
+          max_usd_per_run: keyRec.max_usd_per_run,
+          max_usd_daily: keyRec.max_usd_daily,
+          expires_at: keyRec.expires_at,
+          allowed_capabilities: keyRec.allowed_capabilities,
+          allowed_tiers: keyRec.allowed_tiers,
+        })
+        return sendJson(res, 200, { ok: true, rotated_from_vk_id: vkId, ...minted })
+      }
+
       const revokeMatch = /^\/internal\/accounts\/(acct_[0-9a-f]{32})\/keys\/([^/]+)\/revoke$/.exec(pathname)
       if (req.method === 'POST' && revokeMatch) {
         const [, accountId, vkId] = revokeMatch
@@ -523,16 +513,9 @@ function createStubConsoleRouter({ internalSecret, consolePublicUrl, nowMs }) {
     setStripeLiveBillingEnabled: (v) => { stripeLiveBillingEnabled = Boolean(v) },
     setCheckoutUrlOverride: (v) => { checkoutUrlOverride = v },
     setPortalUrlOverride: (v) => { portalUrlOverride = v },
-    setAccountBillingMeta: (email, patch) => {
-      const acct = accountsByEmail.get(String(email).toLowerCase())
+    setAccountBillingMeta: (accountId, patch) => {
+      const acct = accountsById.get(accountId)
       if (acct) Object.assign(acct, patch)
-    },
-    setAccountIneligible: (email, code, reason) => {
-      const acct = accountsByEmail.get(String(email).toLowerCase())
-      if (acct) {
-        acct.ineligible_code = code
-        acct.ineligible_reason = reason
-      }
     },
     start: () => new Promise((resolve) => {
       server.listen(0, '127.0.0.1', () => {
@@ -567,7 +550,7 @@ function extractCsrfToken(html) {
   return m ? m[1] : null
 }
 
-describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered', () => {
+describe('WS6-2 Developer Console Auth (Zero-PII Mullvad), SSR UI, CLI Device Proxy & /registered', () => {
   let baseUrl
   let stubRouter
   let routerBaseUrl
@@ -581,19 +564,16 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     'GITHUB_OAUTH_CLIENT_SECRET',
     'ROUTER_INTERNAL_URL',
     'ROUTER_INTERNAL_SECRET',
-    'RESEND_API_KEY',
-    'NOTIFY_FROM',
+    'TRIAL_DEDUP_PEPPER',
     'STRIPE_LIVE_BILLING_ENABLED',
   ]
 
   before(async () => {
     for (const k of ENV_KEYS) savedEnv[k] = process.env[k]
-    // Ensure app starts cleanly with zero console/OAuth/Resend env vars
     for (const k of ENV_KEYS) delete process.env[k]
 
     baseUrl = await startServer()
 
-    // Spin up self-contained loopback stub router implementing /internal/* contract
     stubRouter = createStubConsoleRouter({
       internalSecret: TEST_INTERNAL_SECRET,
       consolePublicUrl: 'https://402index.io',
@@ -604,10 +584,8 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
 
   after(async () => {
     const consoleMod = await import('../src/routes/console.js').catch(() => null)
-    const emailMod = await import('../src/services/console-email.js').catch(() => null)
     consoleMod?.resetGitHubFetchImpl?.()
     consoleMod?.resetConsoleRateLimits?.()
-    emailMod?.resetMagicLinkEmailTransport?.()
 
     if (stubRouter) await stubRouter.stop()
     await stopServer()
@@ -619,10 +597,8 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
 
   beforeEach(async () => {
     const consoleMod = await import('../src/routes/console.js').catch(() => null)
-    const emailMod = await import('../src/services/console-email.js').catch(() => null)
     consoleMod?.resetGitHubFetchImpl?.()
     consoleMod?.resetConsoleRateLimits?.()
-    emailMod?.resetMagicLinkEmailTransport?.()
   })
 
   afterEach(() => {
@@ -636,19 +612,47 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     process.env.GITHUB_OAUTH_CLIENT_SECRET = TEST_GH_CLIENT_SECRET
     process.env.ROUTER_INTERNAL_URL = routerBaseUrl
     process.env.ROUTER_INTERNAL_SECRET = TEST_INTERNAL_SECRET
-    process.env.RESEND_API_KEY = TEST_RESEND_KEY
-    process.env.NOTIFY_FROM = '402index <notifications@402index.io>'
+    process.env.TRIAL_DEDUP_PEPPER = TEST_DEDUP_PEPPER
   }
 
-  it('fails closed 503 when console/OAuth env vars are unset and reads env vars per request without leaking secrets', async () => {
-    // Nothing configured
+  async function createAnonymousUser() {
+    const loginRes = await fetch(`${baseUrl}/console`)
+    assert.equal(loginRes.status, 200)
+    const loginCsrf = extractCsrfToken(await loginRes.text())
+    const preauthCookie = extractCookies(loginRes).map.c402_preauth_csrf
+    assert.ok(loginCsrf && preauthCookie)
+    const createRes = await fetch(`${baseUrl}/console/accounts/create`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        Cookie: `c402_preauth_csrf=${preauthCookie}`,
+      },
+      body: `csrf_token=${encodeURIComponent(loginCsrf)}`,
+      redirect: 'manual',
+    })
+    assert.equal(createRes.status, 200)
+    const sessionToken = extractCookies(createRes).map.c402_session
+    const html = await createRes.text()
+    const accountToken = /(402a_[A-Za-z0-9_-]{32,})/.exec(html)[1]
+    const accountId = /(acct_[0-9a-f]{32})/.exec(html)[1]
+    return {
+      accountId,
+      accountToken,
+      sessionToken,
+      cookie: `c402_session=${sessionToken}`,
+      csrf: extractCsrfToken(html),
+      preauthCookie,
+      loginCsrf,
+    }
+  }
+
+  it('fails closed 503 when console/OAuth env vars are unset and returns 404 for retired magic-link/waitlist routes', async () => {
     const unconfigured = await fetch(`${baseUrl}/console`)
     assert.equal(unconfigured.status, 503)
     assert.match(unconfigured.headers.get('cache-control') || '', /no-store/i)
     assert.match(unconfigured.headers.get('referrer-policy') || '', /no-referrer/i)
     assert.match(unconfigured.headers.get('x-robots-tag') || '', /noindex/i)
 
-    // Configure router + session secret, but NOT GitHub OAuth
     process.env.CONSOLE_SESSION_SECRET = TEST_SESSION_SECRET
     process.env.ROUTER_INTERNAL_URL = routerBaseUrl
     process.env.ROUTER_INTERNAL_SECRET = TEST_INTERNAL_SECRET
@@ -657,12 +661,20 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.equal(loginPage.status, 200)
     const ghUnconfigured = await fetch(`${baseUrl}/console/auth/github`, { redirect: 'manual' })
     assert.equal(ghUnconfigured.status, 503)
-    const magicUnconfigured = await fetch(`${baseUrl}/console/auth/magic`, {
+
+    const magicRemoved = await fetch(`${baseUrl}/console/auth/magic`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: 'email=nobody@example.com',
     })
-    assert.equal(magicUnconfigured.status, 503)
+    assert.equal(magicRemoved.status, 404)
+
+    const waitlistRemoved = await fetch(`${baseUrl}/console/waitlist/join`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: '',
+    })
+    assert.equal(waitlistRemoved.status, 404)
   })
 
   it('GET /registered returns 200 confirmation HTML with Cache-Control: no-store and link to /console; /robots.txt disallows /console', async () => {
@@ -679,27 +691,23 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.match(txt, /Disallow:\s*\/console\/\*/)
   })
 
-  it('GitHub OAuth flow enforces signed SameSite=Lax state cookie, server CONSOLE_PUBLIC_URL, verified /user/emails, session rotation & XSS escaping', async () => {
+  it('GitHub OAuth flow enforces signed SameSite=Lax state cookie, server CONSOLE_PUBLIC_URL, scope=read:user only, and 200 no-store direct render without /user/emails', async () => {
     enableConsoleEnv()
     const { setGitHubFetchImpl } = await import('../src/routes/console.js')
 
-    // Login page uses <a href="/console/auth/github"> (NOT a <form>)
     const loginHtml = await (await fetch(`${baseUrl}/console`)).text()
     assert.match(loginHtml, /<a\b[^>]*href="\/console\/auth\/github"/)
     assert.ok(!/<form\b[^>]*action="[^"]*\/console\/auth\/github"/.test(loginHtml))
 
-    // Start GitHub OAuth with poisoned Host/X-Forwarded-Host headers
     const startRes = await fetch(`${baseUrl}/console/auth/github`, {
-      headers: {
-        'X-Forwarded-Host': 'evil.attacker.example',
-      },
+      headers: { 'X-Forwarded-Host': 'evil.attacker.example' },
       redirect: 'manual',
     })
     assert.equal(startRes.status, 302)
     const loc = new URL(startRes.headers.get('location'))
     assert.equal(loc.origin, 'https://github.com')
     assert.equal(loc.pathname, '/login/oauth/authorize')
-    assert.equal(loc.searchParams.get('scope'), 'read:user user:email')
+    assert.equal(loc.searchParams.get('scope'), 'read:user')
     assert.equal(loc.searchParams.get('redirect_uri'), 'https://402index.io/console/auth/github/callback')
     const state = loc.searchParams.get('state')
     assert.ok(state && state.length >= 16)
@@ -717,188 +725,101 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     })
     assert.equal(csrfReject.status, 403)
 
-    // Mock GitHub returning unverified email only -> rejected
-    setGitHubFetchImpl(async (url) => {
-      const u = String(url)
-      if (u.includes('login/oauth/access_token')) {
-        return new Response(JSON.stringify({ access_token: 'test-gh-access-tok-unverified' }), { status: 200 })
-      }
-      if (u.endsWith('/user')) {
-        return new Response(JSON.stringify({ id: 9001, login: 'unverified-dev' }), { status: 200 })
-      }
-      if (u.endsWith('/user/emails')) {
-        return new Response(JSON.stringify([{ email: 'unverified@example.com', primary: true, verified: false }]), { status: 200 })
-      }
-      throw new Error(`unexpected GitHub URL ${u}`)
-    })
-    const unverifiedRes = await fetch(`${baseUrl}/console/auth/github/callback?code=abc&state=${encodeURIComponent(state)}`, {
-      headers: { Cookie: cookieHeader(startCookies) },
-      redirect: 'manual',
-    })
-    assert.equal(unverifiedRes.status, 403)
-
-    // Start fresh OAuth with XSS-laden github_login and verified email
-    const start2 = await fetch(`${baseUrl}/console/auth/github`, { redirect: 'manual' })
-    const state2 = new URL(start2.headers.get('location')).searchParams.get('state')
-    const cookies2 = extractCookies(start2).map
-    const xssLogin = `dev'"><script>alert(1)</script>`
+    // Callback calls /user only (never /user/emails), never leaks access_token, and renders 200 no-store with 402a_ + <vk>.<macaroon>
     setGitHubFetchImpl(async (url) => {
       const u = String(url)
       if (u.includes('login/oauth/access_token')) {
         return new Response(JSON.stringify({ access_token: 'test-gh-access-tok-verified' }), { status: 200 })
       }
       if (u.endsWith('/user')) {
-        return new Response(JSON.stringify({ id: 9002, login: xssLogin }), { status: 200 })
+        return new Response(JSON.stringify({
+          id: 9002,
+          login: 'ephemeral-user',
+          created_at: '2023-01-01T00:00:00Z',
+          public_repos: 2,
+          public_gists: 0,
+          type: 'User',
+        }), { status: 200 })
       }
       if (u.endsWith('/user/emails')) {
-        return new Response(JSON.stringify([
-          { email: 'unverified-primary@example.com', primary: true, verified: false },
-          { email: 'verified-gh@example.com', primary: false, verified: true },
-        ]), { status: 200 })
+        throw new Error('/user/emails must never be requested')
       }
       throw new Error(`unexpected GitHub URL ${u}`)
     })
 
-    const cbRes = await fetch(`${baseUrl}/console/auth/github/callback?code=validcode&state=${encodeURIComponent(state2)}`, {
-      headers: { Cookie: cookieHeader(cookies2) },
+    const cbRes = await fetch(`${baseUrl}/console/auth/github/callback?code=validcode&state=${encodeURIComponent(state)}`, {
+      headers: { Cookie: cookieHeader(startCookies) },
       redirect: 'manual',
     })
-    assert.equal(cbRes.status, 303)
-    assert.equal(cbRes.headers.get('location'), '/console')
+    assert.equal(cbRes.status, 200)
+    assert.equal(cbRes.headers.get('location'), null)
+    assert.match(cbRes.headers.get('cache-control') || '', /no-store/i)
     const { raw: cbSetCookies, map: sessionCookies } = extractCookies(cbRes)
     const sessionLine = cbSetCookies.find((c) => c.startsWith('c402_session='))
     assert.ok(sessionLine)
     assert.match(sessionLine, /HttpOnly/i)
     assert.match(sessionLine, /SameSite=Lax/i)
+    assert.match(sessionLine, /Max-Age=86400\b/i)
 
-    // Verify access_token is NEVER transmitted to or persisted by the router
     assert.ok(!JSON.stringify(stubRouter.getAccounts()).includes('test-gh-access-tok-verified'))
     assert.ok(!JSON.stringify(stubRouter.requests).includes('test-gh-access-tok-verified'))
 
-    // Dashboard escapes XSS payload including single quote &#39;
+    const cbHtml = await cbRes.text()
+    assert.match(cbHtml, /402a_[A-Za-z0-9_-]{32,}/)
+    assert.match(cbHtml, /vk_[0-9a-f]{32}\.[A-Za-z0-9_-]+/)
+    assert.ok(!cbHtml.includes('ephemeral-user'))
+
+    // Session cookie works on GET /console
     const dashRes = await fetch(`${baseUrl}/console`, {
       headers: { Cookie: cookieHeader({ c402_session: sessionCookies.c402_session }) },
     })
     assert.equal(dashRes.status, 200)
-    const dashHtml = await dashRes.text()
-    assert.ok(!dashHtml.includes('<script>alert(1)</script>'))
-    assert.ok(dashHtml.includes('&#39;'))
-    assert.ok(dashHtml.includes('&quot;'))
-    assert.ok(dashHtml.includes('&lt;script&gt;'))
   })
 
-  it('Resend magic link enforces per-IP rate limit, does NOT consume on GET/HEAD, consumes once on POST, and rejects replay', async () => {
+  it('Mullvad token-paste login enforces CSRF, per-IP rate limit, and sets 24h HttpOnly session cookie', async () => {
     enableConsoleEnv()
-    const { setMagicLinkEmailTransport } = await import('../src/services/console-email.js')
-    const sent = []
-    setMagicLinkEmailTransport(async (msg) => {
-      sent.push(msg)
-      return { ok: true, id: 'email_test_1' }
-    })
+    const user = await createAnonymousUser()
 
-    const reqRes = await fetch(`${baseUrl}/console/auth/magic`, {
+    const loginRes = await fetch(`${baseUrl}/console/auth/token`, {
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
-        'X-Forwarded-Host': 'evil.attacker.example',
+        Cookie: `c402_preauth_csrf=${user.preauthCookie}`,
       },
-      body: 'email=magic-dev@example.com',
-    })
-    assert.equal(reqRes.status, 200)
-    assert.equal(sent.length, 1)
-    assert.equal(sent[0].to, 'magic-dev@example.com')
-    assert.ok(sent[0].magicUrl.startsWith('https://402index.io/console/auth/magic?token='))
-
-    const magicUrl = new URL(sent[0].magicUrl)
-    const token = magicUrl.searchParams.get('token')
-    assert.ok(token)
-
-    // HEAD and GET do NOT consume token
-    const headRes = await fetch(`${baseUrl}/console/auth/magic?token=${encodeURIComponent(token)}`, {
-      method: 'HEAD',
-    })
-    assert.equal(headRes.status, 200)
-    assert.match(headRes.headers.get('cache-control') || '', /no-store/i)
-    assert.match(headRes.headers.get('referrer-policy') || '', /no-referrer/i)
-
-    const getRes = await fetch(`${baseUrl}/console/auth/magic?token=${encodeURIComponent(token)}`)
-    assert.equal(getRes.status, 200)
-    const confirmHtml = await getRes.text()
-    assert.match(confirmHtml, /<form\b[^>]*method="POST"[^>]*action="\/console\/auth\/magic\/verify"/i)
-
-    // POST verify consumes token once and sets session cookie
-    const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(token)}`,
+      body: `account_token=${encodeURIComponent(user.accountToken)}&csrf_token=${encodeURIComponent(user.loginCsrf)}`,
       redirect: 'manual',
     })
-    assert.equal(verifyRes.status, 303)
-    assert.equal(verifyRes.headers.get('location'), '/console')
-    const { map: cookies } = extractCookies(verifyRes)
+    assert.equal(loginRes.status, 303)
+    assert.equal(loginRes.headers.get('location'), '/console')
+    const { raw, map: cookies } = extractCookies(loginRes)
     assert.ok(cookies.c402_session)
+    assert.match(raw.find((c) => c.startsWith('c402_session=')), /Max-Age=86400\b/i)
 
-    // Replay fails with 401
-    const replayRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(token)}`,
-      redirect: 'manual',
-    })
-    assert.equal(replayRes.status, 401)
-
-    // Per-IP rate limit (5 / 15 min / IP): 1 already sent above, send 4 more with distinct emails, 6th -> 429
-    for (let i = 0; i < 4; i++) {
-      const r = await fetch(`${baseUrl}/console/auth/magic`, {
+    // Hit per-IP rate limit (10 / 15 min / IP)
+    let hit429 = false
+    for (let i = 0; i < 15; i++) {
+      const r = await fetch(`${baseUrl}/console/auth/token`, {
         method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `email=rate-ip-${i}@example.com`,
-      })
-      assert.equal(r.status, 200)
-    }
-    const blocked = await fetch(`${baseUrl}/console/auth/magic`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=rate-ip-5@example.com',
-    })
-    assert.equal(blocked.status, 429)
-    assert.ok(Number(blocked.headers.get('retry-after')) >= 1)
-  })
-
-  it('enforces CSRF on mutating POSTs, mints/attenuates/revokes own keys, blocks cross-account IDOR, and completes CLI device flow via 402index proxy', async () => {
-    enableConsoleEnv()
-    const { setMagicLinkEmailTransport } = await import('../src/services/console-email.js')
-    const sent = []
-    setMagicLinkEmailTransport(async (msg) => {
-      sent.push(msg)
-      return { ok: true, id: 'email_test' }
-    })
-
-    async function signIn(email) {
-      const beforeLen = sent.length
-      const r = await fetch(`${baseUrl}/console/auth/magic`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `email=${encodeURIComponent(email)}`,
-      })
-      assert.equal(r.status, 200)
-      const token = new URL(sent[beforeLen].magicUrl).searchParams.get('token')
-      const v = await fetch(`${baseUrl}/console/auth/magic/verify`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: `token=${encodeURIComponent(token)}`,
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          Cookie: `c402_preauth_csrf=${user.preauthCookie}`,
+        },
+        body: `account_token=${encodeURIComponent(user.accountToken)}&csrf_token=${encodeURIComponent(user.loginCsrf)}`,
         redirect: 'manual',
       })
-      assert.equal(v.status, 303)
-      const sessionCookie = extractCookies(v).map.c402_session
-      const dashHtml = await (await fetch(`${baseUrl}/console`, {
-        headers: { Cookie: `c402_session=${sessionCookie}` },
-      })).text()
-      return { cookie: `c402_session=${sessionCookie}`, csrf: extractCsrfToken(dashHtml) }
+      if (r.status === 429) {
+        assert.ok(Number(r.headers.get('retry-after')) >= 1)
+        hit429 = true
+        break
+      }
     }
+    assert.equal(hit429, true)
+  })
 
-    const userA = await signIn('owner-a@example.com')
-    const userB = await signIn('owner-b@example.com')
+  it('enforces CSRF on mutating POSTs, mints/rotates/attenuates/revokes own keys, blocks cross-account IDOR, and completes CLI device flow via 402index proxy', async () => {
+    enableConsoleEnv()
+    const userA = await createAnonymousUser()
+    const userB = await createAnonymousUser()
     assert.ok(userA.csrf && userB.csrf)
 
     // Missing CSRF -> 403
@@ -941,13 +862,30 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     })
     assert.equal(crossAtten.status, 403)
 
-    // Cross-account revocation by userB fails (404)
+    // Cross-account rotation and revocation by userB fail (404)
+    const crossRotate = await fetch(`${baseUrl}/console/keys/rotate`, {
+      method: 'POST',
+      headers: { Cookie: userB.cookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(userB.csrf)}&vk_id=${encodeURIComponent(mintedVkId)}`,
+    })
+    assert.equal(crossRotate.status, 404)
+
     const crossRevoke = await fetch(`${baseUrl}/console/keys/revoke`, {
       method: 'POST',
       headers: { Cookie: userB.cookie, 'content-type': 'application/x-www-form-urlencoded' },
       body: `csrf_token=${encodeURIComponent(userB.csrf)}&vk_id=${encodeURIComponent(mintedVkId)}`,
     })
     assert.equal(crossRevoke.status, 404)
+
+    // Owned key rotation succeeds -> 200 no-store with new one-time token
+    const rotRes = await fetch(`${baseUrl}/console/keys/rotate`, {
+      method: 'POST',
+      headers: { Cookie: userA.cookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: `csrf_token=${encodeURIComponent(userA.csrf)}&vk_id=${encodeURIComponent(mintedVkId)}`,
+    })
+    assert.equal(rotRes.status, 200)
+    const rotMatch = /(vk_[0-9a-f]{32}\.[A-Za-z0-9_-]+)/.exec(await rotRes.text())
+    assert.ok(rotMatch && rotMatch[1] !== mintedToken)
 
     // CLI device flow via 402index /v1/auth/device/* proxy
     const devStart = await fetch(`${baseUrl}/v1/auth/device/start`, {
@@ -959,7 +897,6 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     const devData = await devStart.json()
     assert.equal(devData.verification_uri, 'https://402index.io/console/device')
 
-    // GET /console/device?user_code=... MUST NOT mutate state
     const devPageRes = await fetch(`${baseUrl}/console/device?user_code=${encodeURIComponent(devData.user_code)}`, {
       headers: { Cookie: userA.cookie },
     })
@@ -975,7 +912,6 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.equal(pollBeforeApprove.status, 400)
     assert.equal((await pollBeforeApprove.json()).error, 'authorization_pending')
 
-    // POST /console/device/approve authorizes CLI device
     const approveRes = await fetch(`${baseUrl}/console/device/approve`, {
       method: 'POST',
       headers: { Cookie: userA.cookie, 'content-type': 'application/x-www-form-urlencoded' },
@@ -983,7 +919,6 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     })
     assert.equal(approveRes.status, 200)
 
-    // Advance router clock past poll interval and poll via 402index proxy -> working <vk>.<macaroon>
     routerClock += 6000
     const pollAfterApprove = await fetch(`${baseUrl}/v1/auth/device/poll`, {
       method: 'POST',
@@ -999,13 +934,11 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
   it('handles malformed Cookie headers safely and redacts all secrets on proxy errors', async () => {
     enableConsoleEnv()
 
-    // Malformed percent-encoding in Cookie header must not throw 500
     const badCookieRes = await fetch(`${baseUrl}/console`, {
       headers: { Cookie: 'c402_session=%E0%A4%A; broken=%ZZ; __proto__=polluted' },
     })
     assert.equal(badCookieRes.status, 200)
 
-    // Proxy error with secrets in URL / error must redact all secrets
     process.env.ROUTER_INTERNAL_URL = `http://user:${TEST_INTERNAL_SECRET}@127.0.0.1:1`
     const errRes = await fetch(`${baseUrl}/v1/auth/device/start`, {
       method: 'POST',
@@ -1017,12 +950,11 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.ok(!errText.includes(TEST_INTERNAL_SECRET))
     assert.ok(!errText.includes(TEST_SESSION_SECRET))
     assert.ok(!errText.includes(TEST_GH_CLIENT_SECRET))
-    assert.ok(!errText.includes(TEST_RESEND_KEY))
+    assert.ok(!errText.includes(TEST_DEDUP_PEPPER))
   })
 
   it('blocks open redirects on next, rotates sessions on re-login, invalidates session on logout, and supports device deny', async () => {
     enableConsoleEnv()
-    const { setMagicLinkEmailTransport } = await import('../src/services/console-email.js')
     const { sanitizeNextPath } = await import('../src/routes/console.js')
     assert.equal(sanitizeNextPath('//evil.example/console'), '/console')
     assert.equal(sanitizeNextPath('https://evil.example/console'), '/console')
@@ -1030,46 +962,21 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.equal(sanitizeNextPath('/admin'), '/console')
     assert.equal(sanitizeNextPath('/console/device?user_code=ABCD-2345'), '/console/device?user_code=ABCD-2345')
 
-    const sent = []
-    setMagicLinkEmailTransport(async (msg) => {
-      sent.push(msg)
-      return { ok: true, id: 'email_logout_test' }
-    })
+    const user = await createAnonymousUser()
+    const sess1 = user.sessionToken
 
-    // Request magic link with hostile next param -> falls back to /console
-    await fetch(`${baseUrl}/console/auth/magic`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=rotate-user@example.com&next=https://evil.example/phish',
-    })
-    const tok1 = new URL(sent[0].magicUrl).searchParams.get('token')
-    const v1 = await fetch(`${baseUrl}/console/auth/magic/verify`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(tok1)}&next=https://evil.example/phish`,
-      redirect: 'manual',
-    })
-    assert.equal(v1.status, 303)
-    assert.equal(v1.headers.get('location'), '/console')
-    const sess1 = extractCookies(v1).map.c402_session
-
-    // Sign in again while holding sess1 -> sess1 is rotated (revoked)
-    await fetch(`${baseUrl}/console/auth/magic`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=rotate-user@example.com',
-    })
-    const tok2 = new URL(sent[1].magicUrl).searchParams.get('token')
-    const v2 = await fetch(`${baseUrl}/console/auth/magic/verify`, {
+    // Re-login with hostile next param -> falls back to /console and rotates sess1
+    const v2 = await fetch(`${baseUrl}/console/auth/token`, {
       method: 'POST',
       headers: {
-        Cookie: `c402_session=${sess1}`,
+        Cookie: `c402_session=${sess1}; c402_preauth_csrf=${user.preauthCookie}`,
         'content-type': 'application/x-www-form-urlencoded',
       },
-      body: `token=${encodeURIComponent(tok2)}`,
+      body: `account_token=${encodeURIComponent(user.accountToken)}&next=https://evil.example/phish&csrf_token=${encodeURIComponent(user.loginCsrf)}`,
       redirect: 'manual',
     })
     assert.equal(v2.status, 303)
+    assert.equal(v2.headers.get('location'), '/console')
     const sess2 = extractCookies(v2).map.c402_session
     assert.notEqual(sess2, sess1)
 
@@ -1077,7 +984,7 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     const oldDash = await (await fetch(`${baseUrl}/console`, {
       headers: { Cookie: `c402_session=${sess1}` },
     })).text()
-    assert.match(oldDash, /Sign in with GitHub|Send sign-in link/i)
+    assert.match(oldDash, /Sign in with Account Token/i)
 
     // New session works, deny a CLI device code, then logout
     const dash2 = await (await fetch(`${baseUrl}/console`, {
@@ -1123,10 +1030,10 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     const afterLogout = await (await fetch(`${baseUrl}/console`, {
       headers: { Cookie: `c402_session=${sess2}` },
     })).text()
-    assert.match(afterLogout, /Sign in with GitHub|Send sign-in link/i)
+    assert.match(afterLogout, /Sign in with Account Token/i)
   })
 
-  it('WS6-3 GitHub OAuth forwards verified github_profile, calls /events/public only when repos=0 & gists=0 with valid login, fails closed on /events/public 500, and never leaks access_token', async () => {
+  it('WS6-3 GitHub OAuth forwards verified github_profile to /internal/accounts/trial/github, calls /events/public only when repos=0 & gists=0 with valid login, fails closed on /events/public 500, and never leaks access_token', async () => {
     enableConsoleEnv()
     const { setGitHubFetchImpl } = await import('../src/routes/console.js')
 
@@ -1146,9 +1053,6 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
         if (u.endsWith('/user')) {
           return new Response(JSON.stringify(ghUser), { status: 200 })
         }
-        if (u.endsWith('/user/emails')) {
-          return new Response(JSON.stringify([{ email: `${ghUser.id}@example.com`, primary: true, verified: true }]), { status: 200 })
-        }
         if (u.includes('/events/public')) {
           return eventsHandler(u)
         }
@@ -1159,10 +1063,10 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
         headers: { Cookie: cookieHeader(cookies) },
         redirect: 'manual',
       })
-      const oauthReq = stubRouter.requests
+      const trialReq = stubRouter.requests
         .slice(reqStartIdx)
-        .find((r) => r.method === 'POST' && r.url === '/internal/accounts/oauth/github')
-      return { cb, fetchedUrls, oauthReq }
+        .find((r) => r.method === 'POST' && r.url === '/internal/accounts/trial/github')
+      return { cb, fetchedUrls, trialReq }
     }
 
     // Case 1: public_repos > 0 -> MUST NOT call /events/public
@@ -1179,16 +1083,16 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
         throw new Error('/events/public must not be called when public_repos > 0')
       },
     })
-    assert.equal(r1.cb.status, 303)
+    assert.equal(r1.cb.status, 200)
     assert.ok(!r1.fetchedUrls.some((u) => u.includes('/events/public')))
-    assert.deepEqual(r1.oauthReq.body.github_profile, {
+    assert.deepEqual(r1.trialReq.body.github_profile, {
       created_at: '2024-01-01T00:00:00Z',
       public_repos: 4,
       public_gists: 0,
       has_public_events: false,
       type: 'User',
     })
-    assert.ok(!JSON.stringify(r1.oauthReq.body).includes('test-gh-secret-tok-ws63'))
+    assert.ok(!JSON.stringify(r1.trialReq.body).includes('test-gh-secret-tok-ws63'))
 
     // Case 2: repos=0, gists=0, valid login -> calls /events/public?per_page=1 and sets has_public_events: true
     const r2 = await runGithubOAuth({
@@ -1205,10 +1109,10 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
         return new Response(JSON.stringify([{ id: '1', type: 'PushEvent' }]), { status: 200 })
       },
     })
-    assert.equal(r2.cb.status, 303)
-    assert.equal(r2.oauthReq.body.github_profile.has_public_events, true)
+    assert.equal(r2.cb.status, 200)
+    assert.equal(r2.trialReq.body.github_profile.has_public_events, true)
 
-    // Case 3: repos=0, gists=0, /events/public returns 500 -> fails closed to has_public_events: false WITHOUT breaking sign-in
+    // Case 3: repos=0, gists=0, /events/public returns 500 -> fails closed to has_public_events: false WITHOUT breaking callback
     const r3 = await runGithubOAuth({
       ghUser: {
         id: 7003,
@@ -1220,8 +1124,8 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
       },
       eventsHandler: () => new Response('Internal Server Error', { status: 500 }),
     })
-    assert.equal(r3.cb.status, 303)
-    assert.equal(r3.oauthReq.body.github_profile.has_public_events, false)
+    assert.equal(r3.cb.status, 200)
+    assert.equal(r3.trialReq.body.github_profile.has_public_events, false)
 
     // Case 4: invalid login (path traversal / punctuation) -> MUST NOT call /events/public
     const r4 = await runGithubOAuth({
@@ -1237,65 +1141,35 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
         throw new Error('/events/public must not be called for invalid login')
       },
     })
-    assert.equal(r4.cb.status, 303)
-    assert.equal(r4.oauthReq.body.github_profile.has_public_events, false)
+    assert.equal(r4.cb.status, 200)
+    assert.equal(r4.trialReq.body.github_profile.has_public_events, false)
   })
 
-  it('WS6-3 SSR /console renders split $0.25/$0.75 trial balances, CSRF-protected claim & waitlist join, ignores forged eligibility body fields, and escapes HTML', async () => {
+  it('WS6-3 SSR /console renders split $0.25/$0.75 trial balances, CSRF-protected /console/trial/claim, ignores forged eligibility body fields, and enforces dual-service live billing gating', async () => {
     enableConsoleEnv()
     stubRouter.setStripeLiveBillingEnabled(false)
-    const { setMagicLinkEmailTransport } = await import('../src/services/console-email.js')
-    const sent = []
-    setMagicLinkEmailTransport(async (msg) => {
-      sent.push(msg)
-      return { ok: true, id: 'email_ws63' }
-    })
+    const user = await createAnonymousUser()
 
-    // Sign in via magic link
-    await fetch(`${baseUrl}/console/auth/magic`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=ws63-console@example.com',
-    })
-    const tok = new URL(sent[0].magicUrl).searchParams.get('token')
-    const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(tok)}`,
-      redirect: 'manual',
-    })
-    const sessionCookie = `c402_session=${extractCookies(verifyRes).map.c402_session}`
-
-    // Dashboard shows Join Live USD Beta form + split trial labels
-    const dash1Html = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
+    const dash1Html = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: user.cookie } })).text()
     const csrf = extractCsrfToken(dash1Html)
     assert.ok(csrf)
     assert.match(dash1Html, /Paid Trial/i)
     assert.match(dash1Html, /Zero-COGS Trial/i)
-    assert.match(dash1Html, /action="\/console\/waitlist\/join"/)
-    assert.match(dash1Html, /Join Live USD Beta/i)
+    assert.ok(!/action="\/console\/waitlist\/join"/.test(dash1Html))
 
     // Missing CSRF on POST /console/trial/claim -> 403
     const claimNoCsrf = await fetch(`${baseUrl}/console/trial/claim`, {
       method: 'POST',
-      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { Cookie: user.cookie, 'content-type': 'application/x-www-form-urlencoded' },
       body: 'github_created_at=2020-01-01T00:00:00Z&public_repos=99',
     })
     assert.equal(claimNoCsrf.status, 403)
 
-    // Missing CSRF on POST /console/waitlist/join -> 403
-    const wlNoCsrf = await fetch(`${baseUrl}/console/waitlist/join`, {
-      method: 'POST',
-      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
-      body: '',
-    })
-    assert.equal(wlNoCsrf.status, 403)
-
-    // POST /console/trial/claim with forged browser GitHub fields -> NEVER forwards forged fields to router, grants $0.25 / $0.75
+    // POST /console/trial/claim with forged browser GitHub fields -> NEVER forwards forged fields to router
     const reqIdxBeforeClaim = stubRouter.requests.length
     const claimRes = await fetch(`${baseUrl}/console/trial/claim`, {
       method: 'POST',
-      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { Cookie: user.cookie, 'content-type': 'application/x-www-form-urlencoded' },
       body: `csrf_token=${encodeURIComponent(csrf)}&github_created_at=2018-01-01T00:00:00Z&public_repos=999&has_public_events=true`,
     })
     assert.equal(claimRes.status, 200)
@@ -1312,47 +1186,23 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.match(claimHtml, /\$0\.75/)
     assert.match(claimHtml, /\$1\.00/)
 
-    // POST /console/waitlist/join transitions UI to Live USD Beta Waitlist Confirmed
-    const wlRes = await fetch(`${baseUrl}/console/waitlist/join`, {
-      method: 'POST',
-      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
-      body: `csrf_token=${encodeURIComponent(csrf)}`,
-    })
-    assert.equal(wlRes.status, 200)
-    const wlHtml = await wlRes.text()
-    assert.match(wlHtml, /Live USD Beta Waitlist Confirmed/i)
-    assert.ok(!/action="\/console\/waitlist\/join"/.test(wlHtml))
-
-    // XSS escaping on trial ineligible_reason
-    stubRouter.setAccountIneligible('ws63-console@example.com', 'GITHUB_TOO_NEW', `<script>alert('xss')</script>`)
-    const xssDash = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
-    assert.ok(!xssDash.includes(`<script>alert('xss')</script>`))
-
-    // Dual-service live billing gating: router=true + local=false stays in beta waitlist mode; only BOTH=true enables live mode
+    // Dual-service live billing gating: router=true + local=false stays closed; only BOTH=true enables live mode
     stubRouter.setStripeLiveBillingEnabled(true)
     delete process.env.STRIPE_LIVE_BILLING_ENABLED
-    const halfEnabled = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
-    assert.match(halfEnabled, /Live USD Beta Waitlist Confirmed/i)
+    const halfEnabled = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: user.cookie } })).text()
+    assert.ok(!/Live USD billing is enabled/i.test(halfEnabled))
 
     process.env.STRIPE_LIVE_BILLING_ENABLED = 'true'
-    const bothEnabled = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: sessionCookie } })).text()
+    const bothEnabled = await (await fetch(`${baseUrl}/console`, { headers: { Cookie: user.cookie } })).text()
     assert.match(bothEnabled, /Live USD billing is enabled/i)
     stubRouter.setStripeLiveBillingEnabled(false)
   })
 
   it('WS6-4 /console/billing/checkout & /portal enforce auth, CSRF, dual-flag gating, rate limit, strict Stripe redirect URL allowlist, and escape frozen/subscription UI', async () => {
     enableConsoleEnv()
-    const { setMagicLinkEmailTransport } = await import('../src/services/console-email.js')
     const { resetConsoleRateLimits } = await import('../src/routes/console.js')
     resetConsoleRateLimits()
 
-    const sent = []
-    setMagicLinkEmailTransport(async (msg) => {
-      sent.push(msg)
-      return { ok: true, id: 'email_ws64' }
-    })
-
-    // Unauthenticated POST -> 303 redirect to /console
     const unauthChk = await fetch(`${baseUrl}/console/billing/checkout`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -1371,30 +1221,16 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.equal(unauthPortal.status, 303)
     assert.equal(unauthPortal.headers.get('location'), '/console')
 
-    // Sign in via magic link
-    await fetch(`${baseUrl}/console/auth/magic`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'email=ws64-billing@example.com',
-    })
-    const tok = new URL(sent[0].magicUrl).searchParams.get('token')
-    const verifyRes = await fetch(`${baseUrl}/console/auth/magic/verify`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${encodeURIComponent(tok)}`,
-      redirect: 'manual',
-    })
-    const sessionCookie = `c402_session=${extractCookies(verifyRes).map.c402_session}`
+    const user = await createAnonymousUser()
+    const sessionCookie = user.cookie
 
-    // Enable live billing on BOTH services
     stubRouter.setStripeLiveBillingEnabled(true)
-    stubRouter.setAccountBillingMeta('ws64-billing@example.com', {
+    stubRouter.setAccountBillingMeta(user.accountId, {
       stripe_customer_id: 'cus_console_1',
       subscription: { plan_id: 'builder', status: 'active', current_period_end_ms: 1_800_000_000_000 },
     })
     process.env.STRIPE_LIVE_BILLING_ENABLED = 'true'
 
-    // GET /console renders plans, packs, portal, notices, and active subscription
     const dashHtml = await (await fetch(`${baseUrl}/console?notice=billing_success`, {
       headers: { Cookie: sessionCookie },
     })).text()
@@ -1434,7 +1270,7 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     })
     assert.equal(noCsrfPortal.status, 403)
 
-    // Dual-flag gating: local STRIPE_LIVE_BILLING_ENABLED unset -> 403 even if router=true
+    // Dual-flag gating
     delete process.env.STRIPE_LIVE_BILLING_ENABLED
     const halfOffChk = await fetch(`${baseUrl}/console/billing/checkout`, {
       method: 'POST',
@@ -1464,7 +1300,7 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     assert.equal(okPortal.status, 303)
     assert.match(okPortal.headers.get('location'), /^https:\/\/billing\.stripe\.com\//)
 
-    // Open-redirect protection: malicious checkout/portal URLs MUST be blocked (502, no redirect)
+    // Open-redirect protection
     stubRouter.setCheckoutUrlOverride('https://evil.example/checkout.stripe.com/phish')
     const badChk = await fetch(`${baseUrl}/console/billing/checkout`, {
       method: 'POST',
@@ -1488,7 +1324,7 @@ describe('WS6-2 Developer Console Auth, SSR UI, CLI Device Proxy & /registered',
     stubRouter.setPortalUrlOverride(null)
 
     // Frozen banner + XSS escaping
-    stubRouter.setAccountBillingMeta('ws64-billing@example.com', {
+    stubRouter.setAccountBillingMeta(user.accountId, {
       frozen_at_ms: 1_700_000_000_000,
       frozen_reason: `<img src=x onerror=alert('frozen')>`,
     })

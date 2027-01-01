@@ -2,7 +2,7 @@ import db, { isBazaarUrlSuppressed } from '../db.js'
 import { normalizeItem } from './bazaar-utils.js'
 import { extractHostname } from '../services/url-normalize.js'
 import { generateEmbedding } from '../services/embeddings.js'
-import { completePass, currentPassId } from './bazaar-presence.js'
+import { completePassAsync, currentPassId } from './bazaar-presence.js'
 import { writeChunk } from '../util/batch-writes.js'
 import { recordAggregatorSuccess, recordAggregatorFailure } from './watchdog.js'
 import { clampTimeoutMs, parsePositiveMs } from '../services/job-lock.js'
@@ -173,7 +173,52 @@ const upsert = () => stmt('upsert', `
     upstream_missing_since = NULL,
     status = CASE WHEN services.status = 'retired' THEN 'active' ELSE services.status END,
     retired_batch = CASE WHEN services.status = 'retired' THEN NULL ELSE services.retired_batch END,
-    updated_at = datetime('now')
+    updated_at = CASE
+      WHEN services.domain_verified IS NOT (
+          CASE
+            WHEN services.domain_verified = 1
+              OR EXISTS (SELECT 1 FROM domain_claims WHERE domain = COALESCE(excluded.hostname, services.hostname) AND status = 'verified')
+            THEN 1
+            ELSE 0
+          END
+        )
+        OR services.name IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.name ELSE excluded.name END)
+        OR services.description IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.description ELSE excluded.description END)
+        OR services.price_usd IS NOT (
+          CASE
+            WHEN (services.domain_verified = 1 AND services.price_usd IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.price_usd
+            ELSE COALESCE(excluded.price_usd, services.price_usd)
+          END
+        )
+        OR services.payment_asset IS NOT (
+          CASE
+            WHEN (services.domain_verified = 1 AND services.payment_asset IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.payment_asset
+            ELSE COALESCE(excluded.payment_asset, services.payment_asset)
+          END
+        )
+        OR services.payment_network IS NOT (
+          CASE
+            WHEN (services.domain_verified = 1 AND services.payment_network IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.payment_network
+            ELSE COALESCE(excluded.payment_network, services.payment_network)
+          END
+        )
+        OR services.category IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.category ELSE excluded.category END)
+        OR services.input_schema IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.input_schema ELSE excluded.input_schema END)
+        OR services.output_schema IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.output_schema ELSE excluded.output_schema END)
+        OR services.http_method IS NOT (
+          CASE
+            WHEN (services.domain_verified = 1 AND services.http_method IS NOT NULL) OR services.supply_tier = 'tier1_curated' THEN services.http_method
+            ELSE COALESCE(@http_method, services.http_method)
+          END
+        )
+        OR services.provider IS NOT (CASE WHEN services.domain_verified = 1 OR services.supply_tier = 'tier1_curated' THEN services.provider ELSE excluded.provider END)
+        OR services.source_id IS NOT (CASE WHEN services.supply_tier = 'tier1_curated' THEN services.source_id ELSE excluded.source_id END)
+        OR services.hostname IS NOT COALESCE(excluded.hostname, services.hostname)
+        OR services.provider_deleted = 1
+        OR services.status = 'retired'
+      THEN datetime('now')
+      ELSE services.updated_at
+    END
   RETURNING *
 `)
 
@@ -401,11 +446,15 @@ export async function pollBazaar({
     return { new: newCount, updated: updatedCount, errors: errorCount }
   }
 
-  // If we reached the end (or past it), reset offset for next full pass and record timestamp
+  // If we reached the end (or past it), complete the pass cooperatively and only reset
+  // offset / last_full_pass / log completion when the pass finishes without aborting.
   if (total !== null && offset >= total) {
+    const pass = await completePassAsync(db, total, { signal, heartbeat })
+    if (pass?.aborted || signal?.aborted) {
+      return { new: newCount, updated: updatedCount, errors: errorCount }
+    }
     setSyncState().run('bazaar_offset', '0')
     setSyncState().run('bazaar_last_full_pass', new Date().toISOString())
-    const pass = completePass(db, total)
     console.log(`[bazaar] Completed full catalog pass ${pass.passId}: upstream_total=${pass.upstreamTotal} seen=${pass.seen} complete=${pass.complete} marked_missing=${pass.markedMissing} retired=${pass.retired}${pass.vecDeleted ? ` vec_deleted=${pass.vecDeleted}` : ''}, resetting offset to 0`)
   }
 

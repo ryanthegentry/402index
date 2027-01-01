@@ -43,18 +43,21 @@ describe('buildServiceQuery', () => {
     assert.equal(buildServiceQuery({ rawOffset: '5' }).offset, 5)
   })
 
-  it('builds protocol filter with COLLATE NOCASE', () => {
-    const result = buildServiceQuery({ protocol: 'L402' })
-    assert.ok(result.where.includes('protocol = @protocol COLLATE NOCASE'))
+  it('builds canonicalized protocol filter without COLLATE NOCASE', () => {
+    const result = buildServiceQuery({ protocol: 'l402' })
+    assert.ok(result.where.includes('protocol = @protocol'))
+    assert.ok(!result.where.includes('COLLATE NOCASE'))
     assert.equal(result.params.protocol, 'L402')
   })
 
   it('builds category filter with prefix match', () => {
     const result = buildServiceQuery({ category: 'crypto' })
     assert.ok(result.where.includes('@category'))
-    assert.ok(result.where.includes('@categoryPrefix'))
+    assert.ok(result.where.includes('@categoryPrefixStart'))
+    assert.ok(result.where.includes('@categoryPrefixEnd'))
     assert.equal(result.params.category, 'crypto')
-    assert.equal(result.params.categoryPrefix, 'crypto/%')
+    assert.equal(result.params.categoryPrefixStart, 'crypto/')
+    assert.equal(result.params.categoryPrefixEnd, 'crypto0')
   })
 
   it('builds health filter for valid values', () => {
@@ -314,26 +317,29 @@ describe('buildServiceQuery', () => {
     CASE health_status WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 WHEN 'down' THEN 2 WHEN 'unknown' THEN 3 END,
     name`
 
-  it('valid sort=name produces ORDER BY with name column', () => {
+  it('valid sort=name produces ORDER BY services.name ASC NULLS LAST, services.id ASC without featured DESC', () => {
     const result = buildServiceQuery({ sort: 'name' })
-    assert.ok(result.orderBy.includes('name'), 'orderBy should contain the name column')
-    assert.ok(result.orderBy.includes('featured DESC'), 'orderBy should still lead with featured DESC')
+    assert.equal(result.orderBy, 'ORDER BY services.name ASC NULLS LAST, services.id ASC')
+    assert.ok(!result.orderBy.includes('featured DESC'), 'explicit sort must not prepend featured DESC')
     assert.notEqual(result.orderBy, DEFAULT_ORDER, 'should not be default order')
   })
 
-  it('valid sort values map to correct SQL columns', () => {
+  it('valid sort values map to correct SQL columns with per-column default directions and NULLS LAST', () => {
     const cases = {
-      name: 'name',
-      price: 'price_usd',
-      latency: 'latency_p50_ms',
-      uptime: 'uptime_30d',
-      reliability: 'reliability_score',
-      registered_at: 'registered_at',
+      name: ['name', 'ASC'],
+      price: ['price_usd', 'ASC'],
+      latency: ['latency_p50_ms', 'ASC'],
+      uptime: ['uptime_30d', 'DESC'],
+      reliability: ['reliability_score', 'DESC'],
+      registered_at: ['registered_at', 'DESC'],
     }
-    for (const [key, col] of Object.entries(cases)) {
+    for (const [key, [col, defaultDir]] of Object.entries(cases)) {
       const result = buildServiceQuery({ sort: key })
-      assert.ok(result.orderBy.includes(col),
-        `sort=${key} should produce ORDER BY containing ${col}`)
+      assert.equal(
+        result.orderBy,
+        `ORDER BY services.${col} ${defaultDir} NULLS LAST, services.id ASC`,
+        `sort=${key} should default to ${col} ${defaultDir} NULLS LAST`
+      )
     }
   })
 
@@ -361,24 +367,31 @@ describe('buildServiceQuery', () => {
     }
   })
 
-  it('sort=name with order=desc produces DESC', () => {
+  it('sort=name with order=desc produces DESC NULLS LAST', () => {
     const result = buildServiceQuery({ sort: 'name', order: 'desc' })
-    assert.ok(result.orderBy.includes('name DESC'))
+    assert.equal(result.orderBy, 'ORDER BY services.name DESC NULLS LAST, services.id ASC')
   })
 
-  it('sort=name with order=asc produces ASC', () => {
+  it('sort=name with order=asc produces ASC NULLS LAST', () => {
     const result = buildServiceQuery({ sort: 'name', order: 'asc' })
-    assert.ok(result.orderBy.includes('name ASC'))
+    assert.equal(result.orderBy, 'ORDER BY services.name ASC NULLS LAST, services.id ASC')
   })
 
-  it('invalid order value defaults to ASC', () => {
+  it('invalid order value falls back to the column default direction', () => {
     const invalids = ['invalid', 'DROP', '', 'ascending', "asc'; DROP TABLE --"]
     for (const val of invalids) {
-      const result = buildServiceQuery({ sort: 'name', order: val })
-      assert.ok(result.orderBy.includes('ASC'),
-        `order="${val}" must default to ASC`)
-      assert.ok(!result.orderBy.includes('DESC') || result.orderBy.indexOf('DESC') < result.orderBy.indexOf('ASC'),
-        `order="${val}" must not produce DESC for the sort column`)
+      const nameRes = buildServiceQuery({ sort: 'name', order: val })
+      assert.equal(
+        nameRes.orderBy,
+        'ORDER BY services.name ASC NULLS LAST, services.id ASC',
+        `sort=name order="${val}" must fall back to ASC`
+      )
+      const relRes = buildServiceQuery({ sort: 'reliability', order: val })
+      assert.equal(
+        relRes.orderBy,
+        'ORDER BY services.reliability_score DESC NULLS LAST, services.id ASC',
+        `sort=reliability order="${val}" must fall back to DESC`
+      )
     }
   })
 
@@ -415,8 +428,9 @@ describe('source filtering, loose index scan, and service-params helpers (#336)'
     'well-known',
   ]
 
-  const EXPECTED_23_PARAMS = [
+  const EXPECTED_25_PARAMS = [
     'category',
+    'cursor',
     'exclude_templates',
     'featured',
     'health',
@@ -431,6 +445,7 @@ describe('source filtering, loose index scan, and service-params helpers (#336)'
     'order',
     'payment_asset',
     'payment_valid',
+    'privacy_tier',
     'probe_status',
     'protocol',
     'q',
@@ -578,10 +593,10 @@ describe('source filtering, loose index scan, and service-params helpers (#336)'
     }
   })
 
-  it('SUPPORTED_SERVICE_QUERY_PARAMS has exactly the 23 public params and excludes internal options', () => {
+  it('SUPPORTED_SERVICE_QUERY_PARAMS has exactly the 25 public params and excludes internal options', () => {
     assert.ok(SUPPORTED_SERVICE_QUERY_PARAMS instanceof Set)
-    assert.equal(SUPPORTED_SERVICE_QUERY_PARAMS.size, 23)
-    assert.deepEqual([...SUPPORTED_SERVICE_QUERY_PARAMS].sort(), EXPECTED_23_PARAMS)
+    assert.equal(SUPPORTED_SERVICE_QUERY_PARAMS.size, 25)
+    assert.deepEqual([...SUPPORTED_SERVICE_QUERY_PARAMS].sort(), EXPECTED_25_PARAMS)
     for (const internal of ['_hasGraphScores', '_useGraphDemotion', '_useGraphJoin', 'rawLimit', 'rawOffset']) {
       assert.ok(!SUPPORTED_SERVICE_QUERY_PARAMS.has(internal), `Internal option ${internal} must not be in SUPPORTED_SERVICE_QUERY_PARAMS`)
     }

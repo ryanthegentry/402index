@@ -7,8 +7,10 @@ import {
   normalizeTiersList,
   parseMacaroonWire,
   parseStrictExpiresAt,
+  parseStrictPrivacyTier,
   verifyMacaroon,
-  type MacaroonCaveat
+  type MacaroonCaveat,
+  type PrivacyTier
 } from './macaroon.js';
 
 // Bearer-token identity for the hosted router (PRD D3/D9). Supports both
@@ -29,6 +31,7 @@ export interface AuthPrincipal {
   expiresAtMs: number | null;
   allowedCapabilities: string[] | null;
   allowedTiers: string[] | null;
+  privacyTier: PrivacyTier | null;
   reputationWeight: number;
 }
 
@@ -38,6 +41,7 @@ export interface IssueVerificationKeyOptions {
   expiresAt?: string | number | null;
   allowedCapabilities?: string[] | null;
   allowedTiers?: string[] | null;
+  privacyTier?: PrivacyTier | null;
   caveats?: MacaroonCaveat[];
   // Optional 64-hex key for AES-256-GCM at-rest encryption of root_secret.
   // Defaults to process.env.ROUTER_STATE_KEY when set; pass null to disable in isolated tests.
@@ -118,6 +122,7 @@ interface VerificationKeyRow {
   expires_at: string | null;
   allowed_capabilities: string | null;
   allowed_tiers: string | null;
+  privacy_tier: string | null;
   reputation_weight: number;
 }
 
@@ -205,6 +210,10 @@ export function issueVerificationKey(
     opts.allowedTiers !== null && opts.allowedTiers !== undefined
       ? normalizeTiersList(opts.allowedTiers)
       : null;
+  const privacyTier =
+    opts.privacyTier !== null && opts.privacyTier !== undefined
+      ? parseStrictPrivacyTier(opts.privacyTier)
+      : null;
 
   const vkId = `vk_${randomBytes(16).toString('hex')}`;
   const rootSecretHex = randomBytes(32).toString('hex');
@@ -222,7 +231,8 @@ export function issueVerificationKey(
       maxUsdDaily,
       expiresAt: expiresAtIso,
       allowedCapabilities,
-      allowedTiers
+      allowedTiers,
+      privacyTier
     },
     { nowMs: 0 }
   );
@@ -235,8 +245,8 @@ export function issueVerificationKey(
   db.prepare(
     `INSERT INTO verification_keys
       (vk_id, principal, root_secret, max_usd_per_run, max_usd_daily, expires_at,
-       allowed_capabilities, allowed_tiers, reputation_weight)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0)`
+       allowed_capabilities, allowed_tiers, privacy_tier, reputation_weight)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0)`
   ).run(
     vkId,
     normalizedPrincipal,
@@ -245,7 +255,8 @@ export function issueVerificationKey(
     maxUsdDaily,
     expiresAtIso,
     allowedCapabilities !== null ? JSON.stringify(allowedCapabilities) : null,
-    allowedTiers !== null ? JSON.stringify(allowedTiers) : null
+    allowedTiers !== null ? JSON.stringify(allowedTiers) : null,
+    privacyTier
   );
 
   return { vkId, token };
@@ -290,7 +301,7 @@ export function resolveToken(
 ): AuthPrincipal | null {
   if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) return null;
   const raw = authorization.slice('Bearer '.length).trim();
-  if (raw.length === 0) return null;
+  if (raw.length === 0 || raw.startsWith('402a_')) return null;
 
   if (!raw.startsWith('402r_') && raw.includes('.')) {
     try {
@@ -298,7 +309,7 @@ export function resolveToken(
       const row = db
         .prepare(
           `SELECT vk_id, principal, root_secret, max_usd_per_run, max_usd_daily, expires_at,
-                  allowed_capabilities, allowed_tiers, reputation_weight
+                  allowed_capabilities, allowed_tiers, privacy_tier, reputation_weight
            FROM verification_keys
            WHERE vk_id = ? AND revoked_at IS NULL`
         )
@@ -311,6 +322,10 @@ export function resolveToken(
 
       const dbCaps = parseDbStringArrayColumn(row.allowed_capabilities, normalizeCapabilitiesList);
       const dbTiers = parseDbStringArrayColumn(row.allowed_tiers, normalizeTiersList);
+      const dbPrivacyTier =
+        row.privacy_tier !== null && row.privacy_tier !== undefined
+          ? parseStrictPrivacyTier(row.privacy_tier)
+          : null;
       const wrappingKeyHex = resolveDefaultEncryptionKey(opts.encryptionKeyHex);
       const rootSecretHex = decryptRootSecret(row.root_secret, row.vk_id, wrappingKeyHex);
       const verified = verifyMacaroon(
@@ -322,7 +337,8 @@ export function resolveToken(
           maxUsdDaily: row.max_usd_daily,
           expiresAt: row.expires_at,
           allowedCapabilities: dbCaps,
-          allowedTiers: dbTiers
+          allowedTiers: dbTiers,
+          privacyTier: dbPrivacyTier
         },
         { nowMs: opts.nowMs }
       );
@@ -340,6 +356,7 @@ export function resolveToken(
         expiresAtMs: verified.expiresAtMs,
         allowedCapabilities: verified.allowedCapabilities,
         allowedTiers: verified.allowedTiers,
+        privacyTier: verified.privacyTier,
         reputationWeight: row.reputation_weight
       };
     } catch {
@@ -365,6 +382,7 @@ export function resolveToken(
     expiresAtMs: null,
     allowedCapabilities: null,
     allowedTiers: null,
+    privacyTier: null,
     reputationWeight: 0
   };
 }

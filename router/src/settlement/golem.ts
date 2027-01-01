@@ -23,10 +23,11 @@ export interface SpawnResult {
 export interface GolemSettlementOptions {
   golemCliDir: string;
   swapsDbPath?: string;
+  timeoutMs?: number;
   spawnImpl?: (invoice: string, maxSats: number) => Promise<SpawnResult>;
 }
 
-function defaultSpawn(golemCliDir: string) {
+function defaultSpawn(golemCliDir: string, timeoutMs: number) {
   return (invoice: string, maxSats: number): Promise<SpawnResult> =>
     new Promise((resolve, reject) => {
       const child = spawn('node', ['dist/cli/index.js', 'pay', invoice, '--max-price', String(maxSats)], {
@@ -44,8 +45,16 @@ function defaultSpawn(golemCliDir: string) {
         fn();
       };
       const timer = setTimeout(
-        () => finish(() => reject(new SettlementError('PAY_FAILED', `golem pay timed out after ${CLI_TIMEOUT_MS}ms; output: ${out.slice(-300)}`))),
-        CLI_TIMEOUT_MS
+        () =>
+          finish(() =>
+            reject(
+              new SettlementError(
+                'SETTLEMENT_UNCERTAIN',
+                `golem pay timed out after ${timeoutMs}ms; output: ${out.slice(-300)}`
+              )
+            )
+          ),
+        timeoutMs
       );
       const onData = (chunk: Buffer) => {
         out += chunk.toString();
@@ -90,7 +99,11 @@ function readPreimage(swapsDbPath: string, invoice: string): { preimage: string;
 export function createGolemSettlement(opts: GolemSettlementOptions): SettlementAdapter {
   const swapsDbPath =
     opts.swapsDbPath ?? join(process.env.HOME || '', '.golem', 'data', 'boltz-swaps.db');
-  const spawnImpl = opts.spawnImpl ?? defaultSpawn(opts.golemCliDir);
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.trunc(opts.timeoutMs)
+      : CLI_TIMEOUT_MS;
+  const spawnImpl = opts.spawnImpl ?? defaultSpawn(opts.golemCliDir, timeoutMs);
 
   async function payBolt11(invoice: string, payOpts: { maxSats: number }): Promise<Settlement> {
     const { amountSats, paymentHash } = decodeInvoice(invoice);

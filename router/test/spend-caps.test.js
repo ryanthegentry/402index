@@ -219,12 +219,10 @@ async function startSpendCapRouter(t, extraEnv = {}, overrides = {}) {
   const fetchImpl = overrides.fetchImpl ?? makeV2Fetch();
   const resolveDns = overrides.resolveDns ?? (async () => [{ address: '93.184.216.34', family: 4 }]);
   const created = createRouterApp(config, {
-    billing,
     fetchImpl,
     resolveDns,
     adapter: overrides.adapter ?? realFundsMockAdapter,
     btcUsd: overrides.btcUsd ?? (async () => 50000),
-    checkoutUrlFactory: overrides.checkoutUrlFactory,
     nowMs: overrides.nowMs,
     redeemTimeoutMs: overrides.redeemTimeoutMs,
     spendCapStore: overrides.spendCapStore
@@ -242,6 +240,7 @@ async function startSpendCapRouter(t, extraEnv = {}, overrides = {}) {
     port,
     baseUrl: `http://127.0.0.1:${port}`,
     billing,
+    billingLedger: created.billingLedger,
     routerDb: created.routerDb,
     spendCapStore: created.spendCapStore,
     config,
@@ -1296,6 +1295,59 @@ describe('3. Lua Static Checks & Localhost TCP RESP2 Client', () => {
       const ends = (stripped.match(/\bend\b/g) ?? []).length;
       assert.equal(opens, ends, `${name} has unbalanced Lua blocks (opens=${opens}, ends=${ends})`);
     }
+
+    // Track 2C: Bounded reaping (LIMIT 0 256) and chunked HMGET (<= 256 unpack) + read-only read scripts
+    for (const writeReap of ['RESERVE_LUA', 'EXTEND_LUA']) {
+      const src = LUA_SCRIPTS[writeReap];
+      assert.match(src, /ZRANGEBYSCORE['"],\s*zKey,\s*'-inf',\s*tostring\(maxScore\),\s*'LIMIT',\s*0,\s*256/, `${writeReap} reapLe must bound ZRANGEBYSCORE with LIMIT 0 256`);
+      assert.match(src, /redis\.call\('ZREM',\s*zKey,\s*unpack\(expired\)\)/, `${writeReap} reapLe must batch ZREM`);
+      assert.match(src, /redis\.call\('HDEL',\s*hKey,\s*unpack\(expired\)\)/, `${writeReap} reapLe must batch HDEL`);
+    }
+    for (const sumScript of ['PREFLIGHT_LUA', 'RESERVE_LUA', 'EXTEND_LUA', 'REFUND_ABUSE_LUA', 'SCOPE_STATS_LUA']) {
+      const src = LUA_SCRIPTS[sumScript];
+      assert.match(src, /redis\.call\('HMGET',\s*hKey,\s*unpack\(ids,\s*i,\s*j\)\)/, `${sumScript} must batch HMGET with bounded chunk unpack`);
+      assert.match(src, /j\s*=\s*i\s*\+\s*255/, `${sumScript} chunk size must be bounded to <= 256`);
+    }
+    for (const readScript of ['PREFLIGHT_LUA', 'REFUND_ABUSE_LUA', 'SCOPE_STATS_LUA']) {
+      const src = LUA_SCRIPTS[readScript];
+      assert.equal(
+        /redis\.call\s*\(\s*['"](?:HSET|HDEL|ZADD|ZREM|SADD|SET|DEL|PEXPIRE|EXPIRE)['"]/i.test(src),
+        false,
+        `${readScript} must remain strictly read-only`
+      );
+    }
+  });
+
+  test('RedisSpendCapStore enforces exact $2,000 FinCEN cap and expiry rollover across > 300 entries', async (t) => {
+    const mod = await import('../dist/spend-caps.js');
+    const client = createInMemoryRedisClient(mod.LUA_SCRIPTS);
+    const store = new mod.RedisSpendCapStore(client);
+    t.after(() => store.close());
+
+    const T0 = 1_760_000_000_000;
+    // Commit 320 entries of $6.25 each = $2,000.00 exact (320 * 6.25 = 2000)
+    for (let i = 0; i < 320; i += 1) {
+      const runId = `bulk-${i}`;
+      await store.reserve({ principal: 'bulk-p', vkId: 'vk_bulk', runId, amountUsd: 6.25, nowMs: T0 + i });
+      await store.commit({ runId, actualUsd: 6.25, nowMs: T0 + i + 1 });
+    }
+
+    // $0.01 more must be rejected by exact $2,000 FinCEN cap
+    await assert.rejects(
+      () => store.reserve({ principal: 'bulk-p', vkId: 'vk_bulk', runId: 'bulk-over', amountUsd: 0.01, nowMs: T0 + 1000 }),
+      (err) => err instanceof GuardError && err.code === 'DAILY_CAP_EXCEEDED'
+    );
+
+    const summaryBefore = await store.getSpendSummary({ principal: 'bulk-p', nowMs: T0 + 1000 });
+    assert.equal(summaryBefore.principal_summary.committed_24h_usd, 2000);
+    assert.equal(summaryBefore.principal_summary.remaining_hard_daily_usd, 0);
+
+    // After 24h window rolls past all 320 entries, full $2,000 capacity is available again
+    const after24h = T0 + 86_400_000 + 5000;
+    await store.reserve({ principal: 'bulk-p', vkId: 'vk_bulk', runId: 'bulk-after', amountUsd: 6.25, nowMs: after24h });
+    await store.commit({ runId: 'bulk-after', actualUsd: 6.25, nowMs: after24h + 1 });
+    const summaryAfter = await store.getSpendSummary({ principal: 'bulk-p', nowMs: after24h + 2 });
+    assert.equal(summaryAfter.principal_summary.committed_24h_usd, 6.25);
   });
 
   function startFakeRespServer(t, handler) {
@@ -1755,19 +1807,9 @@ describe('5. /internal/kill-switch, /internal/spend-caps, /internal/tokens/revok
 // =========================================================================
 
 describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocation, and Refund Abuse', () => {
-  test('kill switch at tool entry rejects before Stripe checkout registration', async (t) => {
+  test('kill switch at tool entry rejects before quote or ledger lookup', async (t) => {
     const secret = 'test-e2e-ks-entry';
-    let checkoutCalls = 0;
-    const r = await startSpendCapRouter(
-      t,
-      { ROUTER_INTERNAL_SECRET: secret },
-      {
-        checkoutUrlFactory: async () => {
-          checkoutCalls += 1;
-          return 'https://checkout.stripe.test/should-not-happen';
-        }
-      }
-    );
+    const r = await startSpendCapRouter(t, { ROUTER_INTERNAL_SECRET: secret });
     const { issueVerificationKey } = await import('../dist/auth.js');
     const { token } = issueVerificationKey(r.routerDb, 'nocard-alice', { encryptionKeyHex: STATE_KEY });
 
@@ -1783,16 +1825,22 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
     assert.equal(res.status, 200);
     assert.equal(res.body.result.isError, true);
     assert.match(res.body.result.content[0].text, /KILL_SWITCH_ACTIVE/);
-    assert.equal(checkoutCalls, 0, 'must reject before Stripe registration');
+    assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS n FROM billing_reservations').get().n, 0);
   });
 
-  test('kill switch tripped during consent wait voids hold and releases reservation on retry', async (t) => {
+  test('kill switch tripped during consent wait releases ledger and spend-cap reservations on retry', async (t) => {
     const secret = 'test-e2e-ks-consent';
     const r = await startSpendCapRouter(t, { ROUTER_INTERNAL_SECRET: secret });
     const { issueVerificationKey } = await import('../dist/auth.js');
-    r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+    r.billingLedger.creditAccount({
+      accountId: 'alice',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:ks-consent'
+    });
 
-    const { vkId, token } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 0.5, encryptionKeyHex: STATE_KEY });
+    const { vkId, token } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 0.4, encryptionKeyHex: STATE_KEY });
     const args = { capability: 'ai-llm', input: 'hi', max_price_usd: 2 };
 
     const cold = await callMcp(r.baseUrl, args, { token });
@@ -1817,33 +1865,23 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
     });
     assert.equal(retry.body.result.isError, true);
     assert.match(retry.body.result.content[0].text, /KILL_SWITCH_ACTIVE/);
-    assert.equal(r.billing.calls.void.length, 1, 'hold must be voided');
-    assert.equal(r.billing.calls.capture.length, 0);
+    assert.equal(r.billingLedger.getBalance('alice').paidMicros, 100_000_000);
     const pendingCount = r.routerDb.prepare("SELECT COUNT(*) AS c FROM spend_reservations WHERE status = 'pending'").get().c;
     assert.equal(pendingCount, 0, 'reservation must be released');
     const refundCount = r.routerDb.prepare('SELECT COUNT(*) AS c FROM refund_events').get().c;
     assert.equal(refundCount, 0, 'pre-settlement kill must not record refund abuse');
   });
 
-  test('kill switch and token revocation tripped right before adapter.pay() void hold, release reservation, and never pay', async (t) => {
+  test('kill switch and token revocation tripped right before adapter.pay() release ledger reservation and never pay', async (t) => {
     const secret = 'test-e2e-midflight';
     const { issueVerificationKey, issueToken } = await import('../dist/auth.js');
 
-    // A) Kill switch tripped inside billing.authorize() before adapter.pay()
-    const billingA = fakeBilling();
-    const origAuthA = billingA.authorize.bind(billingA);
+    // A) Kill switch tripped right after ledger reserve before adapter.pay()
     let payCallsA = 0;
-    let tripKillA = null;
-    billingA.authorize = async (q, opts) => {
-      const res = await origAuthA(q, opts);
-      if (tripKillA) await tripKillA();
-      return res;
-    };
     const rA = await startSpendCapRouter(
       t,
       { ROUTER_INTERNAL_SECRET: secret },
       {
-        billing: billingA,
         adapter: {
           ...realFundsMockAdapter,
           payInvoice: async () => {
@@ -1853,37 +1891,42 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
         }
       }
     );
-    rA.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+    const acctA = 'acct_' + 'c1'.repeat(16);
+    const nowA = Date.now();
     rA.routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
-      .run();
-    const { token: tokA } = issueVerificationKey(rA.routerDb, 'alice', { encryptionKeyHex: STATE_KEY });
-    tripKillA = async () => {
-      await rA.spendCapStore.setKillSwitch({ scope: '*', active: true, reason: 'emergency', actor: 'ops', nowMs: Date.now() });
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(acctA, nowA, nowA);
+    rA.billingLedger.creditAccount({
+      accountId: acctA,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:ks-a',
+      nowMs: nowA
+    });
+    const origResA = rA.billingLedger.reserveFunds.bind(rA.billingLedger);
+    rA.billingLedger.reserveFunds = (params) => {
+      const out = origResA(params);
+      rA.routerDb
+        .prepare("INSERT OR REPLACE INTO kill_switches (scope, active, reason, actor, updated_at_ms) VALUES ('*', 1, 'emergency', 'ops', ?)")
+        .run(Date.now());
+      return out;
     };
+    const { token: tokA } = issueVerificationKey(rA.routerDb, acctA, { encryptionKeyHex: STATE_KEY });
     const resA = await callMcp(rA.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: tokA });
     assert.equal(resA.body.result.isError, true);
     assert.match(resA.body.result.content[0].text, /KILL_SWITCH_ACTIVE/);
     assert.equal(payCallsA, 0, 'adapter.pay must not run after kill switch');
-    assert.equal(billingA.calls.void.length, 1);
+    assert.equal(rA.billingLedger.getBalance(acctA).paidMicros, 100_000_000);
     assert.equal(rA.routerDb.prepare("SELECT COUNT(*) AS c FROM spend_reservations WHERE status = 'pending'").get().c, 0);
 
     // B) Mid-flight revocation via POST /internal/tokens/revoke (vk_id AND legacy token_hash) before adapter.pay()
     for (const kind of ['vk_id', 'token_hash']) {
-      const billingB = fakeBilling();
-      const origAuthB = billingB.authorize.bind(billingB);
       let payCallsB = 0;
-      let revokeNow = null;
-      billingB.authorize = async (q, opts) => {
-        const res = await origAuthB(q, opts);
-        if (revokeNow) await revokeNow();
-        return res;
-      };
       const rB = await startSpendCapRouter(
         t,
         { ROUTER_INTERNAL_SECRET: secret },
         {
-          billing: billingB,
           adapter: {
             ...realFundsMockAdapter,
             payInvoice: async () => {
@@ -1893,36 +1936,62 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
           }
         }
       );
-      rB.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('bob', 'pm_card_bob');
-      rB.routerDb
-        .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('bob', 100, 0, datetime('now', '+7 days'))")
-        .run();
+      const bobId = kind === 'vk_id' ? 'acct_' + 'c2'.repeat(16) : 'bob';
+      const nowB = Date.now();
+      if (kind === 'vk_id') {
+        rB.routerDb
+          .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+          .run(bobId, nowB, nowB);
+      }
+      rB.billingLedger.creditAccount({
+        accountId: bobId,
+        kind: 'credit_pack',
+        bucket: 'paid',
+        amountMicros: 100_000_000,
+        refId: `seed:bob-${kind}`,
+        nowMs: nowB
+      });
 
       let bearer;
       let revokePayload;
       if (kind === 'vk_id') {
-        const issued = issueVerificationKey(rB.routerDb, 'bob', { encryptionKeyHex: STATE_KEY });
+        const issued = issueVerificationKey(rB.routerDb, bobId, { encryptionKeyHex: STATE_KEY });
         bearer = issued.token;
         revokePayload = { vk_id: issued.vkId };
+        // Revoke synchronously right after ledger reserve (before adapter.pay)
+        const origResB = rB.billingLedger.reserveFunds.bind(rB.billingLedger);
+        rB.billingLedger.reserveFunds = (params) => {
+          const out = origResB(params);
+          rB.routerDb.prepare("UPDATE verification_keys SET revoked_at = datetime('now') WHERE vk_id = ?").run(issued.vkId);
+          return out;
+        };
+        const resB = await callMcp(rB.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: bearer });
+        assert.equal(resB.body.result.isError, true, `${kind} mid-flight revoke must error`);
+        assert.match(resB.body.result.content[0].text, /TOKEN_REVOKED/);
       } else {
-        bearer = issueToken(rB.routerDb, 'bob');
+        bearer = issueToken(rB.routerDb, bobId);
         revokePayload = { token_hash: createHash('sha256').update(bearer, 'utf8').digest('hex') };
-      }
-      revokeNow = async () => {
+        const coldB = await callMcp(rB.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: bearer });
+        assert.equal(coldB.body.result.resultType, 'input_required');
         const revRes = await fetch(`${rB.baseUrl}/internal/tokens/revoke`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
           body: JSON.stringify(revokePayload)
         });
         assert.equal(revRes.status, 200);
-      };
-
-      const resB = await callMcp(rB.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: bearer });
-      assert.equal(resB.body.result.isError, true, `${kind} mid-flight revoke must error`);
-      assert.match(resB.body.result.content[0].text, /TOKEN_REVOKED/);
+        // Revoked token rejected immediately at /mcp
+        const retryB = await callMcp(
+          rB.baseUrl,
+          { capability: 'ai-llm', input: 'hi', max_price_usd: 2 },
+          {
+            token: bearer,
+            requestState: coldB.body.result.requestState,
+            inputResponses: { consent: { action: 'accept', content: { approve: true } } }
+          }
+        );
+        assert.equal(retryB.status, 401);
+      }
       assert.equal(payCallsB, 0, `${kind} must not pay after revoke`);
-      assert.equal(billingB.calls.void.length, 1);
-      assert.equal(rB.routerDb.prepare("SELECT COUNT(*) AS c FROM spend_reservations WHERE status = 'pending'").get().c, 0);
 
       // Next HTTP /mcp call with revoked token -> 401
       const afterRevoke = await callMcp(rB.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: bearer });
@@ -1930,18 +1999,7 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
     }
   });
 
-  test('UPSTREAM_FAILED (including body read error & billing.void error isolation) releases reservation, increments refund abuse, and blocks at threshold', async (t) => {
-    const billing = fakeBilling();
-    let voidAttempt = 0;
-    const origVoid = billing.void.bind(billing);
-    billing.void = async (pi) => {
-      voidAttempt += 1;
-      if (voidAttempt === 2) {
-        throw new Error('simulated Stripe void network glitch');
-      }
-      return origVoid(pi);
-    };
-
+  test('UPSTREAM_FAILED (including body read error) releases reservation, increments refund abuse, and blocks at threshold', async (t) => {
     const r = await startSpendCapRouter(
       t,
       {
@@ -1949,28 +2007,36 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
         ROUTER_MAX_DAILY_REFUND_USD: '25'
       },
       {
-        billing,
         fetchImpl: makeV2Fetch({ redeemBodyError: true })
       }
     );
     const { issueVerificationKey } = await import('../dist/auth.js');
-    r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+    const acctAlice = 'acct_' + 'c3'.repeat(16);
+    const nowMs = Date.now();
     r.routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
-      .run();
-    const { token } = issueVerificationKey(r.routerDb, 'alice', { encryptionKeyHex: STATE_KEY });
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(acctAlice, nowMs, nowMs);
+    r.billingLedger.creditAccount({
+      accountId: acctAlice,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:refund-abuse',
+      nowMs
+    });
+    const { token } = issueVerificationKey(r.routerDb, acctAlice, { encryptionKeyHex: STATE_KEY });
 
-    // Failure 1 (body read throws inside redemption try/catch)
+    // Failure 1
     const f1 = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '1', max_price_usd: 2 }, { token });
     assert.equal(f1.body.result.isError, true);
     assert.match(f1.body.result.content[0].text, /UPSTREAM_FAILED/);
-    // Clear degraded_candidates so second attempt can run
     r.routerDb.prepare('DELETE FROM degraded_candidates').run();
 
-    // Failure 2 (billing.void throws, isolated so release() + refund_events STILL run!)
+    // Failure 2
     const f2 = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '2', max_price_usd: 2 }, { token });
     assert.equal(f2.body.result.isError, true);
     assert.match(f2.body.result.content[0].text, /UPSTREAM_FAILED/);
+    assert.equal(r.billingLedger.getBalance(acctAlice).paidMicros, 100_000_000);
     assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS c FROM spend_reservations WHERE status = 'pending'").get().c, 0);
     assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS c FROM refund_events').get().c, 2);
 
@@ -1981,7 +2047,7 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
     assert.match(f3.body.result.content[0].text, /REFUND_ABUSE_CAP_EXCEEDED/);
   });
 
-  test('pre-settlement aborts (decline, MANDATE_DENIED, SETTLEMENT_FAILED) release reservation with zero refund-abuse events', async (t) => {
+  test('pre-settlement aborts (decline, SETTLEMENT_FAILED) release reservation with zero refund-abuse events', async (t) => {
     let failPay = false;
     const r = await startSpendCapRouter(
       t,
@@ -1997,7 +2063,13 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
       }
     );
     const { issueVerificationKey } = await import('../dist/auth.js');
-    r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+    r.billingLedger.creditAccount({
+      accountId: 'alice',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:pre-settle'
+    });
     const { token } = issueVerificationKey(r.routerDb, 'alice', { encryptionKeyHex: STATE_KEY });
     const args = { capability: 'ai-llm', input: 'hi', max_price_usd: 2 };
 
@@ -2010,16 +2082,7 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
     });
     assert.equal(declined.body.result.isError, true);
 
-    // 2) MANDATE_DENIED
-    const cold2 = await callMcp(r.baseUrl, args, { token });
-    const mandateDenied = await callMcp(r.baseUrl, args, {
-      token,
-      requestState: cold2.body.result.requestState,
-      inputResponses: { consent: { action: 'accept', content: { approve: true, standing_budget_usd: 10 } } }
-    });
-    assert.match(mandateDenied.body.result.content[0].text, /MANDATE_DENIED/);
-
-    // 3) SETTLEMENT_FAILED
+    // 2) SETTLEMENT_FAILED
     failPay = true;
     const cold3 = await callMcp(r.baseUrl, args, { token });
     const settleFail = await callMcp(r.baseUrl, args, {
@@ -2029,6 +2092,7 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
     });
     assert.match(settleFail.body.result.content[0].text, /SETTLEMENT_FAILED/);
 
+    assert.equal(r.billingLedger.getBalance('alice').paidMicros, 100_000_000);
     assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS c FROM spend_reservations WHERE status = 'pending'").get().c, 0);
     assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS c FROM refund_events').get().c, 0, 'zero refund-abuse events for pre-settlement aborts');
   });
@@ -2036,23 +2100,31 @@ describe('6. End-to-End /mcp Invoke with SpendCapStore, Kill Switches, Revocatio
   test('e2e $2,000/day hard ceiling enforced across multiple vk_ids even with $5,000 caveats', async (t) => {
     const r = await startSpendCapRouter(t);
     const { issueVerificationKey } = await import('../dist/auth.js');
-    r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('whale', 'pm_card_whale');
+    const whaleAcct = 'acct_' + 'c4'.repeat(16);
+    const nowMs = Date.now();
     r.routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('whale', 10000, 0, datetime('now', '+7 days'))")
-      .run();
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(whaleAcct, nowMs, nowMs);
+    r.billingLedger.creditAccount({
+      accountId: whaleAcct,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 2_000_000_000,
+      refId: 'seed:whale',
+      nowMs
+    });
 
-    const { vkId: vk1 } = issueVerificationKey(r.routerDb, 'whale', { maxUsdDaily: 5000, encryptionKeyHex: STATE_KEY });
-    const { token: tok2 } = issueVerificationKey(r.routerDb, 'whale', { maxUsdDaily: 5000, encryptionKeyHex: STATE_KEY });
+    const { vkId: vk1 } = issueVerificationKey(r.routerDb, whaleAcct, { maxUsdDaily: 5000, encryptionKeyHex: STATE_KEY });
+    const { token: tok2 } = issueVerificationKey(r.routerDb, whaleAcct, { maxUsdDaily: 5000, encryptionKeyHex: STATE_KEY });
 
     // Pre-commit $1,999.80 under vk1 in rolling 24h window
-    const nowMs = Date.now();
-    await r.spendCapStore.reserve({ principal: 'whale', vkId: vk1, runId: 'pre-whale', amountUsd: 1999.8, maxDailyUsd: 5000, nowMs });
+    await r.spendCapStore.reserve({ principal: whaleAcct, vkId: vk1, runId: 'pre-whale', amountUsd: 1999.8, maxDailyUsd: 5000, nowMs });
     await r.spendCapStore.commit({ runId: 'pre-whale', actualUsd: 1999.8, nowMs: nowMs + 1 });
 
-    // Now a $0.50 call under vk2 (same principal 'whale', maxUsdDaily: 5000) would push principal to $2,000.30 > $2,000 -> DAILY_CAP_EXCEEDED!
+    // Now a $0.3045 call under vk2 pushes principal to $2,000.1045 > $2,000 -> DAILY_CAP_EXCEEDED!
     const denied = await callMcp(r.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: tok2 });
     assert.equal(denied.body.result.isError, true);
     assert.match(denied.body.result.content[0].text, /DAILY_CAP_EXCEEDED/);
-    assert.equal(r.billing.calls.authorize.length, 0);
+    assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS n FROM billing_reservations').get().n, 0);
   });
 });

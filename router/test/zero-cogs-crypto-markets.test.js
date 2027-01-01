@@ -1025,14 +1025,19 @@ describe('7. Real-SQLite invoke integration (wrapper_params_json & non-degradati
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:wave1b'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -1041,7 +1046,7 @@ describe('7. Real-SQLite invoke integration (wrapper_params_json & non-degradati
       await shutdown();
       await new Promise((resolve) => server.close(resolve));
     });
-    return { baseUrl: `http://127.0.0.1:${server.address().port}`, routerDb, billing };
+    return { baseUrl: `http://127.0.0.1:${server.address().port}`, routerDb, billing, billingLedger };
   }
 
   test('persists hyperliquid-mids coin filter in pending_jobs.wrapper_params_json across consent retry and delivers only ETH', async (t) => {
@@ -1189,7 +1194,7 @@ describe('7. Real-SQLite invoke integration (wrapper_params_json & non-degradati
       throw new Error(`Unexpected URL: ${u}`);
     };
 
-    const { baseUrl, routerDb, billing } = await startTestRouter(t, { vendorRegistry, fetchImpl });
+    const { baseUrl, routerDb, billingLedger } = await startTestRouter(t, { vendorRegistry, fetchImpl });
 
     const runOnce = async (capability, inputObj) => {
       const args = { capability, input: JSON.stringify(inputObj), max_price_usd: 1.0 };
@@ -1201,31 +1206,31 @@ describe('7. Real-SQLite invoke integration (wrapper_params_json & non-degradati
       });
     };
 
-    // 1. ENSData HTTP 200 { error: true } -> 404 -> hold voided, degraded_candidates stays empty
+    // 1. ENSData HTTP 200 { error: true } -> 404 -> reservation released, degraded_candidates stays empty
     const res404 = await runOnce('domain-intel', { name: 'does-not-exist.eth' });
     assert.equal(res404.result.isError, true);
     assert.match(res404.result.content[0].text, /charged \$0/i);
-    assert.equal(billing.calls.void.length, 1);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 0);
 
-    // 2. Immediate second call hits real RATE_LIMITED -> hold voided, degraded_candidates still empty
+    // 2. Immediate second call hits real RATE_LIMITED -> reservation released, degraded_candidates still empty
     const resRateLimited = await runOnce('domain-intel', { name: 'another-name.eth' });
     assert.equal(resRateLimited.result.isError, true);
     assert.match(resRateLimited.result.content[0].text, /rate limit/i);
     assert.match(resRateLimited.result.content[0].text, /charged \$0/i);
-    assert.equal(billing.calls.void.length, 2);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 0);
 
-    // 3. Real upstream HTTP 404 on mempool-tx -> hold voided, degraded_candidates still empty
+    // 3. Real upstream HTTP 404 on mempool-tx -> reservation released, degraded_candidates still empty
     const resMempool404 = await runOnce('onchain-data', { txid: 'b'.repeat(64) });
     assert.equal(resMempool404.result.isError, true);
-    assert.equal(billing.calls.void.length, 3);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 0);
 
-    // 4. Upstream 503 on mempool-tx -> hold voided AND (service_id, route) IS marked degraded
+    // 4. Upstream 503 on mempool-tx -> reservation released AND (service_id, route) IS marked degraded
     const res503 = await runOnce('onchain-data', { txid: 'a'.repeat(64) });
     assert.equal(res503.result.isError, true);
-    assert.equal(billing.calls.void.length, 4);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000);
     const degraded = routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all();
     assert.deepEqual(degraded, [{ service_id: 'mempool-tx', route: 'saas-reseller' }]);
 
@@ -1233,7 +1238,7 @@ describe('7. Real-SQLite invoke integration (wrapper_params_json & non-degradati
     routerDb.prepare('DELETE FROM degraded_candidates').run();
     const res429 = await runOnce('onchain-data', { txid: 'c'.repeat(64) });
     assert.equal(res429.result.isError, true);
-    assert.equal(billing.calls.void.length, 5);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000);
     assert.deepEqual(routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all(), [
       { service_id: 'mempool-tx', route: 'saas-reseller' }
     ]);

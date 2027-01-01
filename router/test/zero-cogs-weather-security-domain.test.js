@@ -89,10 +89,21 @@ async function quoteAndRedeem(route, registry, slug, params, fetchImpl) {
 // 1. Registration & Wrapper Metadata
 // =========================================================================
 
+const TEST_OPEN_METEO_COMMERCIAL_KEY = 'test-open-meteo-commercial-key';
+
 describe('1. Wave 1C registration, metadata, and safety defaults', () => {
-  test('registers all 11 wrappers with canonical capabilities, $0 COGS, strict redirect lockdown, and unchanged default routeOrder', () => {
+  test('registers 8 wrappers by default and all 11 with Open-Meteo commercial key, canonical capabilities, $0 COGS, strict redirect lockdown, and unchanged default routeOrder', () => {
+    const defaultRegistry = createVendorRegistry();
+    registerWeatherSecurityDomainWrappers(defaultRegistry);
+    assert.equal(defaultRegistry.list().length, 8);
+    assert.equal(defaultRegistry.get('open-meteo-forecast'), undefined);
+    assert.equal(defaultRegistry.get('open-meteo-geocode'), undefined);
+    assert.equal(defaultRegistry.get('open-meteo-archive'), undefined);
+
     const registry = createVendorRegistry();
-    registerWeatherSecurityDomainWrappers(registry);
+    registerWeatherSecurityDomainWrappers(registry, {
+      openMeteoCommercialApiKey: TEST_OPEN_METEO_COMMERCIAL_KEY
+    });
 
     const listed = registry.list();
     assert.equal(listed.length, 11);
@@ -119,9 +130,9 @@ describe('1. Wave 1C registration, metadata, and safety defaults', () => {
       }
     }
 
-    // Default routeOrder remains unchanged
+    // Default routeOrder includes all 5 rails (Track 2C)
     const cfg = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
-    assert.deepEqual(cfg.routeOrder, ['direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
 
     // Verify shared bucketKeys and TTLs match spec
     assert.equal(registry.get('open-meteo-forecast').rateLimit.bucketKey, 'open-meteo');
@@ -191,7 +202,9 @@ describe('1. Wave 1C registration, metadata, and safety defaults', () => {
 
 describe('2. Strict Zod v4 validation across all 11 wrappers', () => {
   const registry = createVendorRegistry();
-  registerWeatherSecurityDomainWrappers(registry);
+  registerWeatherSecurityDomainWrappers(registry, {
+    openMeteoCommercialApiKey: TEST_OPEN_METEO_COMMERCIAL_KEY
+  });
   const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS });
   const neverFetch = async () => {
     throw new Error('fetch must not be called on validation failure');
@@ -438,9 +451,82 @@ describe('3. Cross-origin RDAP 302 redirects, header stripping, and SSRF lockdow
     assert.equal(seenCalls.length, 2);
     assert.equal(body.found, true);
     assert.equal(body.domain, 'example.com');
+    assert.equal(
+      body.source_url,
+      'https://rdap.verisign.com/com/v1/domain/example.com',
+      'rdap-domain source_url must reflect post-redirect canonical URL'
+    );
     assert.deepEqual(body.nameservers, ['a.iana-servers.net', 'b.iana-servers.net']);
     assert.equal(body.registrar?.name, 'RESERVED-Internet Assigned Numbers Authority');
     assert.equal(body.dnssec_signed, true);
+
+    // rdap-ip post-redirect canonical source_url + non-standard redirect path fallbacks for rdap-domain/rdap-ip
+    const ipRedirectFetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://rdap.org/ip/1.1.1.1') {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.arin.net/registry/ip/1.1.1.1' }
+        });
+      }
+      if (u === 'https://rdap.arin.net/registry/ip/1.1.1.1') {
+        return new Response(
+          JSON.stringify({ handle: 'NET-1-1-1-0-1', name: 'APNIC-LABS', ipVersion: 'v4' }),
+          { status: 200, headers: { 'content-type': 'application/rdap+json' } }
+        );
+      }
+      throw new Error(`unexpected URL ${u}`);
+    };
+    const ipRes = await quoteAndRedeem(route, registry, 'rdap-ip', { ip: '1.1.1.1' }, ipRedirectFetch);
+    assert.equal(ipRes.body.found, true);
+    assert.equal(
+      ipRes.body.source_url,
+      'https://rdap.arin.net/registry/ip/1.1.1.1',
+      'rdap-ip source_url must reflect post-redirect canonical URL'
+    );
+
+    const nonStandardDomain404 = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://rdap.org/')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.registry.example/lookup?q=missing.example' }
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const dom404 = await quoteAndRedeem(route, registry, 'rdap-domain', { domain: 'missing.example' }, nonStandardDomain404);
+    assert.equal(dom404.body.found, false);
+    assert.equal(dom404.body.domain, 'missing.example');
+
+    const nonStandardDomainNoLdh = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://rdap.org/')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.registry.example/lookup?q=minimal.example' }
+        });
+      }
+      return new Response(JSON.stringify({ handle: 'MIN-1' }), { status: 200 });
+    };
+    const domMin = await quoteAndRedeem(route, registry, 'rdap-domain', { domain: 'minimal.example' }, nonStandardDomainNoLdh);
+    assert.equal(domMin.body.found, true);
+    assert.equal(domMin.body.domain, 'minimal.example');
+    assert.equal(domMin.body.source_url, 'https://rdap.registry.example/lookup?q=minimal.example');
+
+    const nonStandardIp404 = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://rdap.org/')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'https://rdap.registry.example/lookup?q=93.184.216.34' }
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+    const ip404 = await quoteAndRedeem(route, registry, 'rdap-ip', { ip: '93.184.216.34' }, nonStandardIp404);
+    assert.equal(ip404.body.found, false);
+    assert.equal(ip404.body.ip, '93.184.216.34');
 
     // Direct safeFetch test verifying Authorization, Cookie, and Proxy-Authorization stripping across origins
     const directCalls = [];
@@ -472,11 +558,11 @@ describe('3. Cross-origin RDAP 302 redirects, header stripping, and SSRF lockdow
     });
     assert.equal(directRes.status, 200);
     assert.equal(directCalls.length, 2);
-    // Hop 0 had headers
+    // Hop 0 preserves non-L402 Authorization while hard privacy/hop-by-hop blocklist strips Cookie & Proxy-Authorization on all hops
     assert.equal(directCalls[0].headers.Authorization, 'Bearer secret-token');
-    assert.equal(directCalls[0].headers.Cookie, 'session=abc');
-    assert.equal(directCalls[0].headers['Proxy-Authorization'], 'Basic dXNlcjpwYXNz');
-    // Hop 1 (cross-origin) stripped sensitive headers while preserving Accept & User-Agent
+    assert.equal(directCalls[0].headers.Cookie, undefined);
+    assert.equal(directCalls[0].headers['Proxy-Authorization'], undefined);
+    // Hop 1 (cross-origin) stripped Authorization too while preserving Accept & User-Agent
     assert.equal(directCalls[1].headers.Authorization, undefined);
     assert.equal(directCalls[1].headers.Cookie, undefined);
     assert.equal(directCalls[1].headers['Proxy-Authorization'], undefined);
@@ -639,14 +725,19 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:wave1c-404'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -672,9 +763,9 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
     const parsed404 = JSON.parse(done1.result.content[0].text);
     assert.equal(parsed404.found, false);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 0);
-    assert.equal(billing.calls.capture.length, 1);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000 - 10_000);
 
-    // 2. 503 failure voids hold and degrades candidate
+    // 2. 503 failure releases reservation and degrades candidate
     mode = '503';
     const args503 = {
       capability: 'domain-intel',
@@ -687,7 +778,7 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
       requestState: cold2.result.requestState
     });
     assert.equal(done2.result.isError, true);
-    assert.equal(billing.calls.void.length, 1);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000 - 10_000);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 1);
   });
 });
@@ -699,7 +790,9 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
 describe('5. Empty, polymorphic, and partial payload fixtures', () => {
   test('handles Nager 204 empty body, OSV empty {} & large versions[], Open-Meteo error/empty, DoH NXDOMAIN, endoflife mixed types, and partial RDAP', async () => {
     const registry = createVendorRegistry();
-    registerWeatherSecurityDomainWrappers(registry);
+    registerWeatherSecurityDomainWrappers(registry, {
+      openMeteoCommercialApiKey: TEST_OPEN_METEO_COMMERCIAL_KEY
+    });
     const route = createSaasResellerRoute({
       registry,
       resolveDns: PUBLIC_DNS,
@@ -1092,14 +1185,19 @@ describe('6. CISA KEV shared cache, >2 MiB payload, post-cache filtering, and SQ
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:wave1c-kev'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -1143,7 +1241,7 @@ describe('6. CISA KEV shared cache, >2 MiB payload, post-cache filtering, and SQ
     const cold2 = await callInvoke(baseUrl, args2);
     const done2 = await callInvoke(baseUrl, args2, {
       inputResponses: {
-        consent: { action: 'accept', content: { approve: true, standing_budget_usd: 10, standing_budget_days: 7 } }
+        consent: { action: 'accept', content: { approve: true } }
       },
       requestState: cold2.result.requestState
     });
@@ -1153,20 +1251,26 @@ describe('6. CISA KEV shared cache, >2 MiB payload, post-cache filtering, and SQ
     assert.equal(parsed2.vulnerabilities[0].cve_id, 'CVE-2024-38077');
     assert.equal(kevFetches, 1, 'second distinct query must hit shared CISA cache without re-fetching');
 
-    // Query 3: cve_id filter via standing mandate path (no pending_jobs) -> also forwards params & hits cache!
+    // Query 3: cve_id filter via consent flow -> also forwards params & hits cache!
     const args3 = {
       capability: 'ai-security',
       input: JSON.stringify({ cve_id: 'cve-2024-21413' }),
       max_price_usd: 1.0
     };
-    const done3 = await callInvoke(baseUrl, args3);
+    const cold3 = await callInvoke(baseUrl, args3);
+    const done3 = await callInvoke(baseUrl, args3, {
+      inputResponses: {
+        consent: { action: 'accept', content: { approve: true } }
+      },
+      requestState: cold3.result.requestState
+    });
     assert.ok(!done3.result.isError, JSON.stringify(done3.result));
     const parsed3 = JSON.parse(done3.result.content[0].text);
     assert.equal(parsed3.total_matches, 1);
     assert.equal(parsed3.vulnerabilities[0].cve_id, 'CVE-2024-21413');
     assert.equal(parsed3.vulnerabilities[0].product, 'Outlook');
     assert.equal(parsed3.vulnerabilities[0].known_ransomware_campaign_use, false);
-    assert.equal(kevFetches, 1, 'standing mandate query must reuse cached CISA feed without re-fetching');
+    assert.equal(kevFetches, 1, 'third query must reuse cached CISA feed without re-fetching');
   });
 });
 

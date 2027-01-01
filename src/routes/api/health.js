@@ -9,6 +9,7 @@ import { createStatsCache, runStepsSync, ttlFromEnv } from '../../services/stats
 import { getPublicBackupStatus } from '../../services/backup.js'
 import { getPublicGraphStatus } from '../../graph/sync.js'
 import { getVecCircuitState, getVecKnnCacheStats } from '../../queries/vec-cache.js'
+import { getVecWorkerStatus } from '../../services/vec-worker.js'
 
 const router = Router()
 
@@ -209,6 +210,7 @@ export function* computeHealthStats(database, { chunkRows = SCAN_CHUNK_ROWS } = 
 }
 
 router.get('/health', (req, res) => {
+  res.set('Cache-Control', 'no-store')
   try {
     res.json({
       status: 'ok',
@@ -229,6 +231,7 @@ router.get('/health', (req, res) => {
       })(),
       vec_circuit: getVecCircuitState(),
       vec_knn_cache: getVecKnnCacheStats(),
+      vec_worker: getVecWorkerStatus(),
       backup: getPublicBackupStatus(),
       graph: getPublicGraphStatus(),
     })
@@ -283,6 +286,28 @@ export function computeCategoryTree(database = db) {
     }
   }
   return tree
+}
+
+/**
+ * Flatten the nested category tree from computeCategoryTree() into
+ * [{ category, count }, ...] containing both top and top/sub entries,
+ * sorted by count DESC, category ASC.
+ */
+export function flattenCategoryTree(tree) {
+  if (!tree || typeof tree !== 'object') return []
+  const items = []
+  for (const [top, node] of Object.entries(tree)) {
+    if (!node || typeof node !== 'object') continue
+    items.push({ category: top, count: Number(node.total) || 0 })
+    if (node.subcategories && typeof node.subcategories === 'object') {
+      for (const [sub, subNode] of Object.entries(node.subcategories)) {
+        if (!subNode || typeof subNode !== 'object') continue
+        items.push({ category: `${top}/${sub}`, count: Number(subNode.total) || 0 })
+      }
+    }
+  }
+  items.sort((a, b) => (b.count - a.count) || (a.category < b.category ? -1 : a.category > b.category ? 1 : 0))
+  return items
 }
 
 export const categoriesCache = createStatsCache({

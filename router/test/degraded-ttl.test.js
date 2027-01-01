@@ -15,6 +15,7 @@ import {
 import { fetchCandidates } from '../dist/quote.js';
 import { loadConfig } from '../dist/config.js';
 import { createRouterApp } from '../dist/index.js';
+import { issueVerificationKey } from '../dist/auth.js';
 import { createLedger } from '../dist/ledger.js';
 import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
 import { buildRoutes } from '../dist/routes/index.js';
@@ -217,6 +218,35 @@ describe('2. Exponential backoff ladder (5m -> 15m -> 60m -> 6h -> 6h) & reset o
       });
       assert.equal(reset.failureCount, 1);
       assert.equal(reset.expiresAt, formatSqliteUtc(clock + 5 * MIN));
+
+      // 24h + 1s staleness past expires_at resets failure_count back to 1 (5m),
+      // and clearDegradedCandidate clears legacy route='*' rows as well
+      const escalated = recordDegradedCandidate(db, {
+        serviceId: 'svc-ttl-1',
+        route: 'direct-l402',
+        reason: 'step2',
+        nowMs: clock + 5 * MIN + 1000
+      });
+      assert.equal(escalated.failureCount, 2);
+      const afterStale = clock + 5 * MIN + 1000 + 15 * MIN + 24 * HOUR + 1000;
+      const staleReset = recordDegradedCandidate(db, {
+        serviceId: 'svc-ttl-1',
+        route: 'direct-l402',
+        reason: 'after_stale',
+        nowMs: afterStale
+      });
+      assert.equal(staleReset.failureCount, 1);
+      assert.equal(staleReset.expiresAt, formatSqliteUtc(afterStale + 5 * MIN));
+
+      db.prepare('INSERT INTO degraded_candidates (service_id, route, reason, degraded_at, failure_count, expires_at) VALUES (?, ?, ?, ?, 1, ?)').run(
+        'svc-ttl-1',
+        '*',
+        'legacy_star',
+        formatSqliteUtc(afterStale),
+        formatSqliteUtc(afterStale + 5 * MIN)
+      );
+      clearDegradedCandidate(db, 'svc-ttl-1', 'direct-l402');
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM degraded_candidates WHERE service_id = 'svc-ttl-1'").get().c, 0);
     } finally {
       db.close();
     }
@@ -277,8 +307,7 @@ describe('2. Exponential backoff ladder (5m -> 15m -> 60m -> 6h -> 6h) & reset o
       return new Response(JSON.stringify({ services: [] }), { status: 200 });
     };
 
-    const { app, shutdown, routerDb } = createRouterApp(config, {
-      billing: fakeBilling(),
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(config, {
       fetchImpl,
       btcUsd: async () => 50000,
       nowMs: () => now,
@@ -292,15 +321,25 @@ describe('2. Exponential backoff ladder (5m -> 15m -> 60m -> 6h -> 6h) & reset o
       await new Promise((resolve) => server.close(resolve));
     });
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('agent-ttl', 'pm_card');
+    const accountId = 'acct_' + 'aa'.repeat(16);
     routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES (?, 50, 0, datetime('now', '+7 days'))")
-      .run('agent-ttl');
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(accountId, now, now);
+    billingLedger.creditAccount({
+      accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 50_000_000,
+      refId: 'seed:agent-ttl',
+      nowMs: now
+    });
+    const { token } = issueVerificationKey(routerDb, accountId, { encryptionKeyHex: config.stateKeyHex });
 
     const call = () =>
       fetch(`${baseUrl}/mcp`, {
         method: 'POST',
         headers: {
+          Authorization: `Bearer ${token}`,
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
           'mcp-method': 'tools/call',

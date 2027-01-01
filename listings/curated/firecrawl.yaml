@@ -1,15 +1,16 @@
 slug: firecrawl
 name: "Firecrawl Scrape"
-description: "Convert any URL into clean LLM-ready markdown and structured page data via MPP."
-url: "https://firecrawl.mpp.tempo.xyz/v1/scrape"
-protocol: "MPP"
+description: "Convert any URL into clean LLM-ready markdown and structured page data via native Firecrawl x402."
+url: "https://api.firecrawl.dev/v1/x402/scrape"
+protocol: "x402"
 http_method: "POST"
 provider: "Firecrawl"
 supply_tier: "tier1_curated"
-resale_tier: "open_mpp"
+resale_tier: "open_x402"
 probe_status: "probeable"
 payment_asset: "USDC"
-payment_network: "Tempo"
+payment_network: "Base"
+privacy_tier: "green"
 category: "web-scraping"
 capabilities:
   - web-scraping

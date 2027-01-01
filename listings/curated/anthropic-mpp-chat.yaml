@@ -10,6 +10,7 @@ resale_tier: open_mpp
 probe_status: probeable
 payment_asset: OUSD
 payment_network: Tempo
+mpp_intent: session
 category: ai-inference
 capabilities:
   - ai-inference

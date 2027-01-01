@@ -1,8 +1,8 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { availableParallelism, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -15,6 +15,7 @@ import {
   clampBufferPoolMb,
   clampMaxThreads,
   clampQueryTimeoutMs,
+  resolveGraphConcurrency,
   createGraphStore,
   rebuildGraphStore,
 } from '../src/graph/ladybug.js'
@@ -142,6 +143,100 @@ describe('graph store unit helpers', () => {
     assert.equal(clampQueryTimeoutMs(120000), 60000)
   })
 
+  it('resolveGraphConcurrency scales threads and concurrent readers by buffer pool and explicit maxThreads (#575)', () => {
+    // 32 / 48 MiB (< 64 MiB): 1 default thread, 1 syncReadThread, 1 concurrent reader
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 32, hostParallelism: 4 }),
+      { bufferPoolMb: 32, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 48, hostParallelism: 4 }),
+      { bufferPoolMb: 48, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 32, maxThreads: 2, hostParallelism: 4 }),
+      { bufferPoolMb: 32, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+
+    // 64 MiB ([64, 127]): capped to min(hostDefault, 2) default threads, 1 syncReadThread, 1 reader
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, hostParallelism: 4 }),
+      { bufferPoolMb: 64, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, hostParallelism: 1 }),
+      { bufferPoolMb: 64, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    // Blank or non-finite maxThreads fall back to buffer-pool default sizing
+    for (const unsetVal of [undefined, null, '', '   ', 'abc', NaN, Infinity]) {
+      assert.deepEqual(
+        resolveGraphConcurrency({ bufferPoolMb: 64, maxThreads: unsetVal, hostParallelism: 4 }),
+        { bufferPoolMb: 64, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 1 }
+      )
+    }
+    // Explicit maxThreads on 64 MiB honors override while keeping readers/syncReadThreads bounded to 1
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, maxThreads: 4, hostParallelism: 4 }),
+      { bufferPoolMb: 64, maxThreads: 4, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 64, maxThreads: '8', hostParallelism: 4 }),
+      { bufferPoolMb: 64, maxThreads: 8, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+
+    // 128 MiB ([128, 255]): hostDefault threads, 1 syncReadThread, up to 2 readers scaled by maxThreads
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 4, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, hostParallelism: 1 }),
+      { bufferPoolMb: 128, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, maxThreads: 2, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 2, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, maxThreads: 4, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 4, syncReadThreads: 1, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 128, maxThreads: 8, hostParallelism: 4 }),
+      { bufferPoolMb: 128, maxThreads: 8, syncReadThreads: 1, maxConcurrentReaders: 1 }
+    )
+
+    // 256 MiB & 512 MiB (>= 256 MiB): production concurrency preserved
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 256, hostParallelism: 4 }),
+      { bufferPoolMb: 256, maxThreads: 4, syncReadThreads: 4, maxConcurrentReaders: 4 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 256, maxThreads: 8, hostParallelism: 4 }),
+      { bufferPoolMb: 256, maxThreads: 8, syncReadThreads: 8, maxConcurrentReaders: 2 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 512, hostParallelism: 4 }),
+      { bufferPoolMb: 512, maxThreads: 4, syncReadThreads: 4, maxConcurrentReaders: 4 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 512, hostParallelism: 1 }),
+      { bufferPoolMb: 512, maxThreads: 1, syncReadThreads: 1, maxConcurrentReaders: 4 }
+    )
+    assert.deepEqual(
+      resolveGraphConcurrency({ bufferPoolMb: 512, maxThreads: 8, hostParallelism: 4 }),
+      { bufferPoolMb: 512, maxThreads: 8, syncReadThreads: 8, maxConcurrentReaders: 4 }
+    )
+    // Default (no args) uses 512 MiB and host parallelism
+    const expectedHostDefault = Math.min(4, Math.max(1, availableParallelism()))
+    assert.deepEqual(resolveGraphConcurrency(), {
+      bufferPoolMb: 512,
+      maxThreads: expectedHostDefault,
+      syncReadThreads: expectedHostDefault,
+      maxConcurrentReaders: 4,
+    })
+  })
+
   it('resolveGraphDbPath handles memory URIs, blank overrides, and DB_PATH siblings', () => {
     assert.equal(resolveGraphDbPath(undefined, { DB_PATH: ':memory:' }), ':memory:')
     assert.equal(resolveGraphDbPath(undefined, { DB_PATH: 'file::memory:?cache=shared' }), ':memory:')
@@ -195,6 +290,90 @@ describe('LadybugDB :memory: schema, CRUD, traversal, and parameter binding', ()
     })
     assert.ok(rebuilt, 'Expected rebuilt store when injected env has GRAPH_ENABLED=true')
     await rebuilt.close()
+  })
+
+  it('exposes buffer-pool-aware concurrency sizing and handles 16-way concurrent reads across 512/64/128 MiB stores (#575)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const hostDefault = Math.min(4, Math.max(1, availableParallelism()))
+
+    async function assertConcurrentReadsWork(store) {
+      await store.applySchema()
+      await store.withWriteBarrier(async (tx) => {
+        for (let i = 0; i < 16; i++) {
+          await tx.exec('MERGE (r:Rail {name: $name})', { name: `rail-${i}` })
+        }
+      })
+      const results = await Promise.all(
+        Array.from({ length: 16 }, (_, i) =>
+          store.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: `rail-${i}` })
+        )
+      )
+      for (let i = 0; i < 16; i++) {
+        assert.deepEqual(results[i], [{ name: `rail-${i}` }])
+      }
+    }
+
+    // Default 512 MiB (unset GRAPH_BUFFER_POOL_MB): preserves production concurrency
+    const prodStore = createGraphStore({
+      dbPath: ':memory:',
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    try {
+      assert.equal(prodStore.bufferPoolMb, 512)
+      assert.equal(prodStore.maxThreads, hostDefault)
+      assert.equal(prodStore.syncReadThreads, hostDefault)
+      assert.equal(prodStore.maxConcurrentReaders, 4)
+      await assertConcurrentReadsWork(prodStore)
+    } finally {
+      await prodStore.close()
+    }
+
+    // 64 MiB default: maxConcurrentReaders=1, maxThreads<=2, syncReadThreads=1
+    const lowMemStore = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 64,
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    try {
+      assert.equal(lowMemStore.bufferPoolMb, 64)
+      assert.ok(lowMemStore.maxThreads >= 1 && lowMemStore.maxThreads <= 2)
+      assert.equal(lowMemStore.maxThreads, Math.min(hostDefault, 2))
+      assert.equal(lowMemStore.syncReadThreads, 1)
+      assert.equal(lowMemStore.maxConcurrentReaders, 1)
+      await assertConcurrentReadsWork(lowMemStore)
+    } finally {
+      await lowMemStore.close()
+    }
+
+    // 64 MiB with explicit GRAPH_MAX_THREADS=4: honors maxThreads=4, keeps readers & syncReadThreads at 1
+    const lowMemExplicit = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 64,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '4' },
+    })
+    try {
+      assert.equal(lowMemExplicit.maxThreads, 4)
+      assert.equal(lowMemExplicit.syncReadThreads, 1)
+      assert.equal(lowMemExplicit.maxConcurrentReaders, 1)
+      await assertConcurrentReadsWork(lowMemExplicit)
+    } finally {
+      await lowMemExplicit.close()
+    }
+
+    // 128 MiB with explicit GRAPH_MAX_THREADS=8: honors maxThreads=8, scales readers to 1, syncReadThreads=1
+    const midMemExplicit = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 128,
+      env: { GRAPH_ENABLED: 'true', GRAPH_MAX_THREADS: '8' },
+    })
+    try {
+      assert.equal(midMemExplicit.maxThreads, 8)
+      assert.equal(midMemExplicit.syncReadThreads, 1)
+      assert.equal(midMemExplicit.maxConcurrentReaders, 1)
+      await assertConcurrentReadsWork(midMemExplicit)
+    } finally {
+      await midMemExplicit.close()
+    }
   })
 
   it('readConn sees writeConn commits/checkpoints, caches prepared statements across writes, invalidates on DDL/close, and supports 16 concurrent reads (#465)', async (t) => {
@@ -551,6 +730,117 @@ describe('foldLog full read-write barrier semantics', () => {
     await assert.rejects(() => store.withWriteBarrier(async () => {}), /closed/i)
     await assert.rejects(() => store.foldLog(), /closed/i)
   })
+
+  it('supports withWriteBarrier({ checkpoint: false }) across batches, rolls back cleanly, and persists after foldLog() + readOnly reopen (#556)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-deferred-ckpt-')
+    try {
+      const dbPath = join(dir, 'graph.lbug')
+      const store = createGraphStore({ dbPath, bufferPoolMb: 32, env: { GRAPH_ENABLED: 'true' } })
+      try {
+        await store.applySchema()
+
+        // Batch 1 without CHECKPOINT -> commits and is immediately readable by store.query()
+        await store.withWriteBarrier(async (tx) => {
+          await tx.exec('CREATE (:Rail {name: $name})', { name: 'batch-1' })
+        }, { checkpoint: false })
+        const afterB1 = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(afterB1, [{ name: 'batch-1' }])
+
+        // Failing batch without CHECKPOINT -> rolls back cleanly and does not poison barrier
+        await assert.rejects(
+          () => store.withWriteBarrier(async (tx) => {
+            await tx.exec('CREATE (:Rail {name: $name})', { name: 'batch-rollback' })
+            throw new Error('deferred checkpoint rollback')
+          }, { checkpoint: false }),
+          /deferred checkpoint rollback/
+        )
+        const afterRollback = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(afterRollback, [{ name: 'batch-1' }])
+
+        // Batch 2 without CHECKPOINT -> commits cleanly after rollback recovery
+        await store.withWriteBarrier(async (tx) => {
+          await tx.exec('CREATE (:Rail {name: $name})', { name: 'batch-2' })
+        }, { checkpoint: false })
+        const afterB2 = await store.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(afterB2, [{ name: 'batch-1' }, { name: 'batch-2' }])
+
+        // Deferred checkpoint leaves pending WAL on disk until foldLog() folds it
+        assert.equal(existsSync(`${dbPath}.wal`), true, 'Expected non-checkpointed WAL before foldLog()')
+
+        // Single final foldLog() checkpoints all deferred writes durably
+        await store.foldLog()
+      } finally {
+        await store.close()
+      }
+
+      // Reopen readOnly: true with bufferPoolMb: 32 and verify durability
+      const roStore = createGraphStore({ dbPath, bufferPoolMb: 32, readOnly: true, env: { GRAPH_ENABLED: 'true' } })
+      try {
+        const persisted = await roStore.query('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name')
+        assert.deepEqual(persisted, [{ name: 'batch-1' }, { name: 'batch-2' }])
+      } finally {
+        await roStore.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes dedicated uncapped syncQuery() participating in read/write draining without altering readConn timeout (#556)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const store = createGraphStore({
+      dbPath: ':memory:',
+      bufferPoolMb: 32,
+      queryTimeoutMs: 2500,
+      env: { GRAPH_ENABLED: 'true' },
+    })
+    assert.equal(typeof store.syncQuery, 'function', 'store.syncQuery must be a function')
+    try {
+      await store.applySchema()
+      await store.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'sync-init' })
+      })
+
+      // Parameterized and non-parameterized syncQuery work and leave readConn queryTimeoutMs unchanged
+      const rows = await store.syncQuery('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'sync-init' })
+      assert.deepEqual(rows, [{ name: 'sync-init' }])
+      assert.equal(store.queryTimeoutMs, 2500)
+
+      // Participates in read/write draining just like store.query()
+      const events = []
+      const s1 = store.syncQuery('MATCH (r:Rail) RETURN r.name AS name').then((r) => {
+        events.push('s1-done')
+        return r
+      })
+      const w1 = store.withWriteBarrier(async (tx) => {
+        events.push('w1-start')
+        await new Promise((r) => setTimeout(r, 20))
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'sync-added' })
+        events.push('w1-end')
+      }, { checkpoint: false })
+      const s2 = store.syncQuery('MATCH (r:Rail) RETURN r.name AS name ORDER BY r.name').then((r) => {
+        events.push('s2-done')
+        return r
+      })
+
+      const [r1, , r2] = await Promise.all([s1, w1, s2])
+      assert.deepEqual(r1, [{ name: 'sync-init' }])
+      assert.deepEqual(r2, [{ name: 'sync-added' }, { name: 'sync-init' }])
+      assert.ok(events.indexOf('s1-done') < events.indexOf('w1-start'), `Expected s1 to drain before w1: ${events}`)
+      assert.ok(events.indexOf('w1-end') < events.indexOf('s2-done'), `Expected w1 to finish before s2: ${events}`)
+
+      // Prepared cache invalidation on applySchema() keeps syncQuery working
+      await store.applySchema()
+      const postDdl = await store.syncQuery('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'sync-added' })
+      assert.deepEqual(postDdl, [{ name: 'sync-added' }])
+    } finally {
+      await store.close()
+    }
+
+    // Fails fast after close()
+    await assert.rejects(() => store.syncQuery('MATCH (r:Rail) RETURN r'), /closed/i)
+  })
 })
 
 describe('on-disk persistence, readOnly reopen, and rebuildGraphStore safety', () => {
@@ -588,6 +878,50 @@ describe('on-disk persistence, readOnly reopen, and rebuildGraphStore safety', (
     } finally {
       await roStore.close()
     }
+  })
+
+  it('readOnly store closes cleanly without syncQuery() and also supports lazy syncQuery() (#575)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-ro-lazy-sync-')
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'graph.lbug')
+
+    const rwStore = createGraphStore({ dbPath, bufferPoolMb: 64, readOnly: false, env: { GRAPH_ENABLED: 'true' } })
+    try {
+      await rwStore.applySchema()
+      await rwStore.withWriteBarrier(async (tx) => {
+        await tx.exec('CREATE (:Rail {name: $name})', { name: 'lazy-sync-rail' })
+      })
+    } finally {
+      await rwStore.close()
+    }
+
+    // 1. Open readOnly, query via readConn only (never calling syncQuery), close cleanly
+    const roNoSync = createGraphStore({ dbPath, bufferPoolMb: 64, readOnly: true, env: { GRAPH_ENABLED: 'true' } })
+    try {
+      assert.equal(roNoSync.maxConcurrentReaders, 1)
+      assert.equal(roNoSync.syncReadThreads, 1)
+      const rows = await roNoSync.query('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'lazy-sync-rail' })
+      assert.deepEqual(rows, [{ name: 'lazy-sync-rail' }])
+    } finally {
+      await roNoSync.close()
+    }
+    assert.equal(roNoSync.closed, true)
+
+    // 2. Open readOnly, invoke syncQuery() lazily (concurrently and parameterized), and close cleanly
+    const roWithSync = createGraphStore({ dbPath, bufferPoolMb: 64, readOnly: true, env: { GRAPH_ENABLED: 'true' } })
+    try {
+      const results = await Promise.all([
+        roWithSync.syncQuery('MATCH (r:Rail {name: $name}) RETURN r.name AS name', { name: 'lazy-sync-rail' }),
+        roWithSync.syncQuery('MATCH (r:Rail) RETURN r.name AS name'),
+      ])
+      assert.deepEqual(results[0], [{ name: 'lazy-sync-rail' }])
+      assert.deepEqual(results[1], [{ name: 'lazy-sync-rail' }])
+    } finally {
+      await roWithSync.close()
+    }
+    assert.equal(roWithSync.closed, true)
+    await assert.rejects(() => roWithSync.syncQuery('MATCH (r:Rail) RETURN r'), /closed/i)
   })
 
   it('rebuildGraphStore closes active handles, deletes primary + sidecars, and returns a clean schema-applied store', async (t) => {
@@ -660,6 +994,133 @@ describe('on-disk persistence, readOnly reopen, and rebuildGraphStore safety', (
     writeFileSync(innerDb, 'do-not-delete')
     await assert.rejects(() => rebuildGraphStore(mixedDir, { bufferPoolMb: 32 }), /unsafe|refus|non-ladybug|\.db/i)
     assert.equal(readFileSync(innerDb, 'utf8'), 'do-not-delete')
+  })
+
+  it('rebuildGraphStore removes all static + pk_validator sidecars while preserving decoys, SQLite files, and symlinks (#580)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-sidecars-580-')
+    const externalDir = makeTempDir('402index-external-580-')
+    tempDirs.push(dir, externalDir)
+    const dbPath = join(dir, 'graph.lbug')
+    const env = { GRAPH_ENABLED: 'true' }
+
+    const initial = createGraphStore({ dbPath, bufferPoolMb: 32, env })
+    await initial.applySchema()
+    await initial.withWriteBarrier(async (tx) => {
+      await tx.exec('CREATE (:Rail {name: $name})', { name: 'stale-580' })
+    })
+
+    // Plant all static sidecars and dynamic pk_validator regular files
+    const staticSuffixes = [
+      '.wal',
+      '.wal.checkpoint',
+      '.shadow',
+      '.tmp',
+      '.lock',
+      '.pinned.tmp',
+      '.checkpoint.intent.lock',
+      '.checkpoint.apply.lock',
+    ]
+    for (const suffix of staticSuffixes) {
+      writeFileSync(`${dbPath}${suffix}`, `stale-${suffix}`)
+    }
+    const pkValidatorFiles = [
+      join(dir, 'graph.lbug.pk_validator.1.tmp'),
+      join(dir, 'graph.lbug.pk_validator.abc_2-z.tmp'),
+    ]
+    for (const f of pkValidatorFiles) {
+      writeFileSync(f, 'stale-pk-validator')
+    }
+
+    // Plant decoys and an external symlink that must all remain intact
+    const decoys = [
+      { path: join(dir, 'other.lbug.pinned.tmp'), content: 'other-pinned' },
+      { path: join(dir, 'graph.lbug.pk_validator.1.tmp.bak'), content: 'validator-bak' },
+      { path: join(dir, 'graphXlbug.pk_validator.1.tmp'), content: 'dot-not-wildcard' },
+      { path: join(dir, '402index.db'), content: 'sqlite-data' },
+    ]
+    for (const d of decoys) {
+      writeFileSync(d.path, d.content)
+    }
+    const externalTarget = join(externalDir, 'keep-external.txt')
+    writeFileSync(externalTarget, 'external-sentinel')
+    const validatorSymlink = join(dir, 'graph.lbug.pk_validator.2.tmp')
+    symlinkSync(externalTarget, validatorSymlink)
+
+    const rebuilt = await rebuildGraphStore(dbPath, { bufferPoolMb: 32, env })
+    try {
+      assert.ok(rebuilt, 'rebuildGraphStore must return a fresh store')
+      const rows = await rebuilt.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [])
+    } finally {
+      await rebuilt.close()
+    }
+
+    // Every planted static sidecar and matching regular pk_validator file must be removed
+    for (const suffix of staticSuffixes) {
+      assert.equal(existsSync(`${dbPath}${suffix}`), false, `Expected sidecar ${suffix} to be deleted`)
+    }
+    for (const f of pkValidatorFiles) {
+      assert.equal(existsSync(f), false, `Expected pk_validator file ${f} to be deleted`)
+    }
+
+    // Every decoy and symlink (plus external target) must remain untouched
+    for (const d of decoys) {
+      assert.equal(readFileSync(d.path, 'utf8'), d.content, `Expected decoy ${d.path} to remain intact`)
+    }
+    assert.equal(lstatSync(validatorSymlink).isSymbolicLink(), true, 'Expected pk_validator symlink to remain intact')
+    assert.equal(readFileSync(externalTarget, 'utf8'), 'external-sentinel', 'Expected external symlink target to remain intact')
+  })
+
+  it('rebuildGraphStore allows wal.checkpoint entries in directory-mode stores while still rejecting non-Ladybug files (#580)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-dirmode-580-')
+    tempDirs.push(dir)
+    const env = { GRAPH_ENABLED: 'true' }
+
+    const validDirStore = join(dir, 'dir-store.lbug')
+    mkdirSync(validDirStore, { recursive: true })
+    writeFileSync(join(validDirStore, 'data.kz'), 'kz')
+    writeFileSync(join(validDirStore, 'wal.checkpoint'), 'wal-ckpt')
+    writeFileSync(join(validDirStore, 'graph.lbug.wal.checkpoint'), 'lbug-wal-ckpt')
+    writeFileSync(join(validDirStore, 'extra.wal.checkpoint'), 'extra-wal-ckpt')
+    writeFileSync(join(validDirStore, 'graph.lbug.pinned.tmp'), 'pinned')
+    writeFileSync(join(validDirStore, 'graph.lbug.checkpoint.intent.lock'), 'intent')
+    writeFileSync(join(validDirStore, 'graph.lbug.checkpoint.apply.lock'), 'apply')
+
+    const rebuilt = await rebuildGraphStore(validDirStore, { bufferPoolMb: 32, env })
+    try {
+      assert.ok(rebuilt, 'rebuildGraphStore must allow directory-mode wal.checkpoint entries')
+      const rows = await rebuilt.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [])
+    } finally {
+      await rebuilt.close()
+    }
+
+    const unsafeDir = join(dir, 'unsafe-dir.lbug')
+    mkdirSync(unsafeDir, { recursive: true })
+    writeFileSync(join(unsafeDir, 'wal.checkpoint'), 'wal-ckpt')
+    writeFileSync(join(unsafeDir, 'wal.checkpoint.bak'), 'do-not-delete')
+    await assert.rejects(() => rebuildGraphStore(unsafeDir, { bufferPoolMb: 32, env }), /unsafe|refus|non-ladybug/i)
+    assert.equal(readFileSync(join(unsafeDir, 'wal.checkpoint.bak'), 'utf8'), 'do-not-delete')
+  })
+
+  it('rebuildGraphStore succeeds when the parent directory does not yet exist (#580)', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const dir = makeTempDir('402index-missing-parent-580-')
+    tempDirs.push(dir)
+    const env = { GRAPH_ENABLED: 'true' }
+    const targetPath = join(dir, 'does-not-exist', 'nested', 'graph.lbug')
+
+    assert.equal(existsSync(dirname(targetPath)), false)
+    const rebuilt = await rebuildGraphStore(targetPath, { bufferPoolMb: 32, env })
+    try {
+      assert.ok(rebuilt, 'rebuildGraphStore must create missing parent directory and return fresh store')
+      const rows = await rebuilt.query('MATCH (r:Rail) RETURN r.name AS name')
+      assert.deepEqual(rows, [])
+    } finally {
+      await rebuilt.close()
+    }
   })
 })
 

@@ -13,6 +13,8 @@ import { randomUUID } from 'node:crypto'
 import {
   CANONICAL_CAPABILITIES,
   MAX_CAPABILITIES_PER_ENDPOINT,
+  createSpendBudgetSession,
+  redactSecrets,
   classifyCapabilities as defaultClassifyCapabilities,
   classifyTriage as defaultClassifyTriage,
   classifyFallbackEquivalence as defaultClassifyFallbackEquivalence,
@@ -29,9 +31,17 @@ import {
 export const JANITOR_JOB_NAME = 'janitor'
 export const JANITOR_CURSOR_KEY = 'janitor_cursor'
 
-export const DEFAULT_JANITOR_BATCH_SIZE = 200
+export const DEFAULT_JANITOR_BATCH_SIZE = 30
 export const MIN_JANITOR_BATCH_SIZE = 1
 export const MAX_JANITOR_BATCH_SIZE = 1000
+
+export const DEFAULT_JANITOR_CONCURRENCY = 4
+export const MIN_JANITOR_CONCURRENCY = 1
+export const MAX_JANITOR_CONCURRENCY = 16
+
+export const DEFAULT_JANITOR_TICK_BUDGET_MS = 210_000
+export const DEFAULT_JANITOR_MAX_STALL_MS = 90_000
+export const DEFAULT_JANITOR_MAX_CONSECUTIVE_FAILURES = 5
 
 export const DEFAULT_JANITOR_INTERVAL_MS = 300_000
 export const DEFAULT_JANITOR_INITIAL_DELAY_MS = 60_000
@@ -179,7 +189,21 @@ export function readJanitorConfig(env = process.env) {
     MIN_JANITOR_BATCH_SIZE,
     MAX_JANITOR_BATCH_SIZE
   )
+  const concurrency = parseClampedInt(
+    source.JANITOR_CONCURRENCY,
+    DEFAULT_JANITOR_CONCURRENCY,
+    MIN_JANITOR_CONCURRENCY,
+    MAX_JANITOR_CONCURRENCY
+  )
   const intervalMs = parseStrictIntervalMs(source.JANITOR_INTERVAL_MS, DEFAULT_JANITOR_INTERVAL_MS)
+  const tickBudgetMs = parseStrictIntervalMs(source.JANITOR_TICK_BUDGET_MS, DEFAULT_JANITOR_TICK_BUDGET_MS)
+  const maxStallMs = parseStrictIntervalMs(source.JANITOR_MAX_STALL_MS, DEFAULT_JANITOR_MAX_STALL_MS)
+  const maxConsecutiveFailures = parseClampedInt(
+    source.JANITOR_MAX_CONSECUTIVE_FAILURES,
+    DEFAULT_JANITOR_MAX_CONSECUTIVE_FAILURES,
+    1,
+    100
+  )
   const undoDir = typeof source.JANITOR_UNDO_DIR === 'string' && source.JANITOR_UNDO_DIR.trim()
     ? source.JANITOR_UNDO_DIR.trim()
     : DEFAULT_UNDO_DIR
@@ -188,7 +212,11 @@ export function readJanitorConfig(env = process.env) {
   return {
     mode,
     batchSize,
+    concurrency,
     intervalMs,
+    tickBudgetMs,
+    maxStallMs,
+    maxConsecutiveFailures,
     undoDir,
     undoMaxFiles,
   }
@@ -502,30 +530,46 @@ function assembleSubChunkEvidence(database, rows, batchPathnameHostCounts) {
   return evidenceById
 }
 
-function queryFallbackCandidates(database, serviceRow, capabilitySlug) {
-  if (!capabilitySlug || !CANONICAL_CAPABILITY_SET.has(capabilitySlug)) return []
-
-  const rawCandidates = database.prepare(`
+function queryRawFallbackCandidates(database, capabilitySlug) {
+  return database.prepare(`
     SELECT s.id, s.name, s.description, s.url, s.hostname, s.protocol, s.category,
            s.provider, s.http_method, s.input_schema, s.output_schema,
            ec.confidence AS cap_confidence, COALESCE(s.reliability_score, 0) AS rel_score
     FROM endpoint_capabilities ec
     JOIN services s ON s.id = ec.service_id
     WHERE ec.capability_slug = ?
-      AND s.id != ?
       AND (s.status = 'active' OR s.status IS NULL)
       AND s.health_status = 'healthy'
       AND COALESCE(s.provider_deleted, 0) = 0
       AND COALESCE(s.is_template, 0) = 0
-      AND NOT EXISTS (
-        SELECT 1 FROM fallback_edges fe
-        WHERE fe.from_service_id = ?
-          AND fe.to_service_id = s.id
-          AND fe.capability_slug = ?
-      )
     ORDER BY ec.confidence DESC, rel_score DESC, s.id ASC
     LIMIT 30
-  `).all(capabilitySlug, serviceRow.id, serviceRow.id, capabilitySlug)
+  `).all(capabilitySlug)
+}
+
+function selectFallbackCandidates(database, serviceRow, capabilitySlug, evidenceFallbacks, rawPoolCache) {
+  if (!capabilitySlug || !CANONICAL_CAPABILITY_SET.has(capabilitySlug)) return []
+
+  let rawCandidates
+  if (rawPoolCache) {
+    if (rawPoolCache.has(capabilitySlug)) {
+      rawCandidates = rawPoolCache.get(capabilitySlug)
+    } else {
+      rawCandidates = queryRawFallbackCandidates(database, capabilitySlug)
+      rawPoolCache.set(capabilitySlug, rawCandidates)
+    }
+  } else {
+    rawCandidates = queryRawFallbackCandidates(database, capabilitySlug)
+  }
+
+  const existingTargets = new Set()
+  if (Array.isArray(evidenceFallbacks)) {
+    for (const fe of evidenceFallbacks) {
+      if (fe.capability_slug === capabilitySlug) {
+        existingTargets.add(fe.to_service_id)
+      }
+    }
+  }
 
   const ownHost = typeof serviceRow.hostname === 'string' && serviceRow.hostname
     ? serviceRow.hostname.toLowerCase()
@@ -535,6 +579,8 @@ function queryFallbackCandidates(database, serviceRow, capabilitySlug) {
 
   const selected = []
   for (const cand of rawCandidates) {
+    if (cand.id === serviceRow.id) continue
+    if (existingTargets.has(cand.id)) continue
     const candHost = typeof cand.hostname === 'string' && cand.hostname
       ? cand.hostname.toLowerCase()
       : null
@@ -615,12 +661,25 @@ function generateBatchId(prefix = 'janitor') {
   return `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}`
 }
 
+function formatJanitorErrorSnippet(rawError, apiKey, maxLen = 240) {
+  const redacted = redactSecrets(rawError, [apiKey])
+  if (!redacted) return 'none'
+  if (redacted.length <= maxLen) return redacted
+  return `${redacted.slice(0, Math.max(0, maxLen - 3))}...`
+}
+
 export async function runJanitorTick({
   database,
   env = process.env,
   decide,
   decideOptions = {},
   subChunkSize = JANITOR_SUBCHUNK_SIZE,
+  concurrency,
+  tickBudgetMs,
+  maxConsecutiveFailures,
+  now = Date.now,
+  heartbeat = null,
+  signal = null,
   onBeforeCommit = null,
 } = {}) {
   const config = readJanitorConfig(env)
@@ -630,9 +689,41 @@ export async function runJanitorTick({
   if (!database || typeof database.prepare !== 'function' || typeof database.transaction !== 'function') {
     return { ok: false, skipped: true, reason: 'db_unavailable' }
   }
-  if (shutdownRequested) {
-    return { ok: false, aborted: true, processed: 0, proposalsQueued: 0, applied: 0, batchId: null, batchIds: [], abortedBatches: [] }
+
+  const effectiveConcurrency = concurrency !== undefined
+    ? parseClampedInt(concurrency, config.concurrency, MIN_JANITOR_CONCURRENCY, MAX_JANITOR_CONCURRENCY)
+    : config.concurrency
+  const effectiveTickBudgetMs = Number.isFinite(tickBudgetMs) && tickBudgetMs > 0
+    ? Math.trunc(tickBudgetMs)
+    : config.tickBudgetMs
+  const effectiveMaxConsecutiveFailures = Number.isFinite(maxConsecutiveFailures) && maxConsecutiveFailures >= 1
+    ? Math.trunc(maxConsecutiveFailures)
+    : config.maxConsecutiveFailures
+
+  if (shutdownRequested || signal?.aborted) {
+    return {
+      ok: false,
+      mode: config.mode,
+      aborted: true,
+      budgetExhausted: false,
+      processed: 0,
+      proposalsQueued: 0,
+      applied: 0,
+      skippedProtected: 0,
+      decideHaltReason: null,
+      elapsedMs: 0,
+      batchId: null,
+      batchIds: [],
+      abortedBatches: [],
+    }
   }
+
+  const tickStartMs = now()
+  heartbeat?.()
+
+  console.log(
+    `[janitor] Starting tick (mode=${config.mode}, batchSize=${config.batchSize}, concurrency=${effectiveConcurrency}, budgetMs=${effectiveTickBudgetMs})`
+  )
 
   // Lazy index creation on first non-off janitor tick (never at src/db.js import time)
   ensureJanitorCursorIndex(database)
@@ -645,9 +736,28 @@ export async function runJanitorTick({
 
   const controller = new AbortController()
   activeAbortController = controller
+  let externalEvicted = Boolean(signal?.aborted)
+  const onExternalAbort = () => {
+    externalEvicted = true
+    controller.abort(signal.reason || new Error('Janitor signal aborted'))
+  }
+  if (signal) {
+    if (signal.aborted) {
+      externalEvicted = true
+      controller.abort(signal.reason || new Error('Janitor signal aborted'))
+    } else {
+      signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
   if (shutdownRequested) {
     controller.abort(new Error('Janitor shutdown requested'))
   }
+
+  const budgetSession = decideOptions?.budgetSession || createSpendBudgetSession(database, {
+    env,
+    now: decideOptions?.now || now,
+  })
+  const fallbackPoolCache = new Map()
 
   const hasSupplyTier = hasSupplyTierColumn(database)
   const effectiveSubChunkSize = Math.max(1, Math.min(config.batchSize, Math.trunc(subChunkSize) || JANITOR_SUBCHUNK_SIZE))
@@ -658,594 +768,718 @@ export async function runJanitorTick({
     ok: true,
     mode: config.mode,
     aborted: false,
+    budgetExhausted: false,
     wrapped,
     processed: 0,
     applied: 0,
     proposalsQueued: 0,
     skippedProtected: 0,
     decideHaltReason: null,
+    elapsedMs: 0,
     batchId: null,
     batchIds: [],
     abortedBatches: [],
   }
 
-  if (allRows.length === 0) {
-    activeAbortController = null
-    return summary
-  }
-
   const hasDomainClaims = tableExists(database, 'domain_claims')
   const batchPathnameHostCounts = buildBatchPathnameHostCounts(allRows)
   let decideHalted = false
+  let budgetExhausted = false
+  let consecutiveTransientFailures = 0
 
-  const checkDecideHalt = (res) => {
-    if (!res || res.ok) return false
-    if (HALT_DECIDE_REASON_SET.has(res.reason)) {
+  const logHaltWarning = (reason, res) => {
+    const statusLabel = typeof res?.status === 'number' && Number.isFinite(res.status) && res.status > 0
+      ? res.status
+      : 'none'
+    const errorSnippet = formatJanitorErrorSnippet(res?.error, env?.GEMINI_API_KEY)
+    console.warn(
+      `[janitor] Halting Gemini calls for tick (reason=${reason}, status=${statusLabel}, error=${errorSnippet})`
+    )
+  }
+
+  const classifyDecideOutcome = (res, row) => {
+    heartbeat?.()
+    if (shutdownRequested || controller.signal.aborted || res?.reason === 'aborted') {
+      return 'aborted'
+    }
+    if (res?.ok) {
+      consecutiveTransientFailures = 0
+      return 'ok'
+    }
+    if (!res) {
+      consecutiveTransientFailures += 1
+      if (consecutiveTransientFailures >= effectiveMaxConsecutiveFailures) {
+        const isFirstHalt = !decideHalted
+        decideHalted = true
+        if (!summary.decideHaltReason) summary.decideHaltReason = 'api_error'
+        if (isFirstHalt) logHaltWarning('api_error', null)
+        return 'halted'
+      }
+      return 'failed'
+    }
+    const isFatalApiError =
+      res.reason === 'api_error' && (res.status === 401 || res.status === 403 || res.status === 404)
+    if (HALT_DECIDE_REASON_SET.has(res.reason) || isFatalApiError) {
+      const isFirstHalt = !decideHalted
       decideHalted = true
       if (!summary.decideHaltReason) {
         summary.decideHaltReason = res.reason
       }
-      return true
+      if (isFirstHalt && isFatalApiError) {
+        logHaltWarning(res.reason, res)
+      }
+      return 'halted'
     }
-    return false
+    if (res.reason === 'api_error' && (res.status === 400 || res.status === 422)) {
+      console.warn(
+        `[janitor] Skipping non-retryable Gemini rejection for service ${row.id} (status=${res.status})`
+      )
+      return 'skip_call'
+    }
+    if (res.reason === 'timeout' || res.reason === 'api_error') {
+      consecutiveTransientFailures += 1
+      if (consecutiveTransientFailures >= effectiveMaxConsecutiveFailures) {
+        const isFirstHalt = !decideHalted
+        decideHalted = true
+        if (!summary.decideHaltReason) {
+          summary.decideHaltReason = res.reason
+        }
+        if (isFirstHalt) logHaltWarning(res.reason, res)
+        return 'halted'
+      }
+      return 'failed'
+    }
+    return 'skip_call'
+  }
+
+  const processRow = async (row, evidence) => {
+    const baseDecideOpts = {
+      ...decideOptions,
+      db: database,
+      env,
+      signal: controller.signal,
+      budgetSession,
+    }
+
+    let effectiveIsTemplate = Number(row.is_template || 0)
+    let effectiveStatus = row.status || 'active'
+    const rowServicePatch = {}
+    const rowCapWrites = []
+    const rowFallbackWrites = []
+    const rowProposals = []
+
+    const finish = (status) => {
+      if (status === 'aborted') summary.aborted = true
+      if (status === 'completed') heartbeat?.()
+      return {
+        status,
+        row,
+        rowServicePatch,
+        rowCapWrites,
+        rowFallbackWrites,
+        rowProposals,
+      }
+    }
+
+    // 1. Deterministic template-cluster rule (zero Gemini spend)
+    if (
+      effectiveIsTemplate === 0 &&
+      (evidence.isTemplateCluster === 1 || evidence.pathnameHostCount >= TEMPLATE_CLUSTER_HOST_THRESHOLD)
+    ) {
+      const reason = evidence.isTemplateCluster === 1 ? 'graph_template_cluster' : 'pathname_host_cluster'
+      if (config.mode === 'tiered') {
+        rowServicePatch.is_template = 1
+        rowServicePatch.janitor_flagged_template = 1
+        effectiveIsTemplate = 1
+      } else {
+        rowProposals.push({
+          service_id: row.id,
+          action: 'flag_template',
+          payload: { is_template: 1, janitor_flagged_template: 1, source: 'deterministic' },
+          confidence: 1.0,
+          reason,
+        })
+      }
+    }
+
+    // 2. Capabilities classification (skip if service already has janitor capability tags or is deterministically a template)
+    const hasJanitorCaps = evidence.capabilities.some(c => c.source === 'janitor')
+    const newlyKnownCaps = []
+    if (!hasJanitorCaps && effectiveIsTemplate === 0) {
+      if (shutdownRequested || controller.signal.aborted) return finish('aborted')
+      if (decideHalted) return finish('halted')
+
+      const capRes = await decideFns.classifyCapabilities(row, baseDecideOpts)
+      const outcome = classifyDecideOutcome(capRes, row)
+      if (outcome === 'aborted') return finish('aborted')
+      if (outcome === 'halted') return finish('halted')
+      if (outcome === 'failed') return finish('failed')
+      if (outcome === 'ok' && Array.isArray(capRes.capabilities)) {
+        const validCaps = capRes.capabilities.filter(
+          c => c && CANONICAL_CAPABILITY_SET.has(c.slug) && isValidConfidence(c.confidence)
+        )
+        if (config.mode === 'tiered') {
+          const autoCaps = validCaps.filter(c => c.confidence >= AUTO_APPLY_CAPABILITY_CONFIDENCE)
+          const propCaps = validCaps.filter(
+            c => c.confidence >= PROPOSAL_MIN_CONFIDENCE && c.confidence < AUTO_APPLY_CAPABILITY_CONFIDENCE
+          )
+          for (const c of autoCaps) {
+            rowCapWrites.push({ service_id: row.id, capability_slug: c.slug, confidence: c.confidence })
+            newlyKnownCaps.push(c)
+          }
+          if (propCaps.length > 0) {
+            rowProposals.push({
+              service_id: row.id,
+              action: 'set_capabilities',
+              payload: { capabilities: propCaps },
+              confidence: propCaps[0].confidence,
+              reason: 'gemini_capability_medium_confidence',
+            })
+          }
+        } else {
+          const qualifying = validCaps.filter(c => c.confidence >= PROPOSAL_MIN_CONFIDENCE)
+          if (qualifying.length > 0) {
+            rowProposals.push({
+              service_id: row.id,
+              action: 'set_capabilities',
+              payload: { capabilities: qualifying },
+              confidence: qualifying[0].confidence,
+              reason: 'dry_run_capabilities',
+            })
+          }
+        }
+      }
+    }
+
+    // 3. Triage classification for pending rows
+    if (row.status === 'pending') {
+      if (shutdownRequested || controller.signal.aborted) return finish('aborted')
+      if (decideHalted) return finish('halted')
+
+      const triageRes = await decideFns.classifyTriage(row, baseDecideOpts)
+      const outcome = classifyDecideOutcome(triageRes, row)
+      if (outcome === 'aborted') return finish('aborted')
+      if (outcome === 'halted') return finish('halted')
+      if (outcome === 'failed') return finish('failed')
+      if (outcome === 'ok' && isValidConfidence(triageRes.confidence)) {
+        const { verdict, confidence, reason_code: reasonCode } = triageRes
+        if (verdict === 'spam') {
+          if (config.mode === 'tiered' && confidence >= AUTO_APPLY_SPAM_CONFIDENCE) {
+            rowServicePatch.status = 'rejected'
+            rowServicePatch.approval_reason = 'janitor-spam'
+            effectiveStatus = 'rejected'
+          } else if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
+            rowProposals.push({
+              service_id: row.id,
+              action: 'reject_service',
+              payload: { status: 'rejected', approval_reason: 'janitor-spam', reason_code: reasonCode },
+              confidence,
+              reason: reasonCode || 'spam',
+            })
+          }
+        } else if (verdict === 'template') {
+          if (effectiveIsTemplate === 0) {
+            if (config.mode === 'tiered' && confidence >= AUTO_APPLY_TEMPLATE_CONFIDENCE) {
+              rowServicePatch.is_template = 1
+              rowServicePatch.janitor_flagged_template = 1
+              effectiveIsTemplate = 1
+            } else if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
+              rowProposals.push({
+                service_id: row.id,
+                action: 'flag_template',
+                payload: { is_template: 1, janitor_flagged_template: 1, reason_code: reasonCode },
+                confidence,
+                reason: reasonCode || 'template',
+              })
+            }
+          }
+        } else if (verdict === 'legit') {
+          // NEVER auto-promote pending -> active; always queue approve_service proposal
+          if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
+            rowProposals.push({
+              service_id: row.id,
+              action: 'approve_service',
+              payload: { status: 'active', approval_reason: 'janitor-approved', reason_code: reasonCode },
+              confidence,
+              reason: reasonCode || 'legit',
+            })
+          }
+        } else if (verdict === 'borderline') {
+          if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
+            rowProposals.push({
+              service_id: row.id,
+              action: 'approve_service',
+              payload: {
+                status: 'active',
+                approval_reason: 'janitor-approved',
+                verdict: 'borderline',
+                reason_code: reasonCode,
+              },
+              confidence,
+              reason: reasonCode || 'borderline',
+            })
+          }
+        }
+      }
+    }
+
+    // 4. Fallback equivalence for non-template, non-rejected services with a primary canonical capability
+    if (effectiveIsTemplate === 0 && effectiveStatus !== 'rejected') {
+      const existingCanonical = evidence.capabilities.find(c => CANONICAL_CAPABILITY_SET.has(c.capability_slug))
+      const primarySlug = newlyKnownCaps[0]?.slug || existingCanonical?.capability_slug || null
+      if (primarySlug) {
+        const candidates = selectFallbackCandidates(database, row, primarySlug, evidence.fallbacks, fallbackPoolCache)
+        for (const cand of candidates) {
+          if (shutdownRequested || controller.signal.aborted) return finish('aborted')
+          if (decideHalted) return finish('halted')
+
+          const fbRes = await decideFns.classifyFallbackEquivalence(row, cand, {
+            ...baseDecideOpts,
+            capabilitySlug: primarySlug,
+          })
+          const outcome = classifyDecideOutcome(fbRes, row)
+          if (outcome === 'aborted') return finish('aborted')
+          if (outcome === 'halted') return finish('halted')
+          if (outcome === 'failed') return finish('failed')
+          if (outcome === 'ok' && fbRes.equivalent === true && isValidConfidence(fbRes.confidence)) {
+            if (config.mode === 'tiered' && fbRes.confidence >= AUTO_APPLY_FALLBACK_CONFIDENCE) {
+              rowFallbackWrites.push({
+                from_service_id: row.id,
+                to_service_id: cand.id,
+                capability_slug: primarySlug,
+                priority: 50,
+              })
+            } else if (fbRes.confidence >= PROPOSAL_MIN_CONFIDENCE) {
+              rowProposals.push({
+                service_id: row.id,
+                action: 'add_fallback_edge',
+                payload: {
+                  to_service_id: cand.id,
+                  capability_slug: primarySlug,
+                  priority: 50,
+                },
+                confidence: fbRes.confidence,
+                reason: 'gemini_fallback_equivalence',
+              })
+            }
+          }
+        }
+      }
+    }
+
+    if (shutdownRequested || controller.signal.aborted) return finish('aborted')
+    return finish('completed')
   }
 
   try {
-    for (let offset = 0; offset < allRows.length; offset += effectiveSubChunkSize) {
-      if (shutdownRequested || controller.signal.aborted) {
-        summary.aborted = true
-        break
-      }
-
-      const chunkRows = allRows.slice(offset, offset + effectiveSubChunkSize)
-      const evidenceById = assembleSubChunkEvidence(database, chunkRows, batchPathnameHostCounts)
-
-      const servicePatches = new Map() // service_id -> { status?, approval_reason?, is_template?, janitor_flagged_template? }
-      const capabilityWrites = [] // { service_id, capability_slug, confidence }
-      const fallbackWrites = [] // { from_service_id, to_service_id, capability_slug, priority }
-      const chunkProposals = []
-      const fullyProcessedRows = []
-
-      for (const row of chunkRows) {
+    if (allRows.length > 0) {
+      for (let offset = 0; offset < allRows.length; offset += effectiveSubChunkSize) {
         if (shutdownRequested || controller.signal.aborted) {
           summary.aborted = true
           break
         }
-
-        const evidence = evidenceById.get(row.id)
-        const baseDecideOpts = {
-          ...decideOptions,
-          db: database,
-          env,
-          signal: controller.signal,
+        if (now() - tickStartMs >= effectiveTickBudgetMs) {
+          budgetExhausted = true
+          summary.budgetExhausted = true
+          break
         }
 
-        let rowAborted = false
-        let effectiveIsTemplate = Number(row.is_template || 0)
-        let effectiveStatus = row.status || 'active'
-        const rowServicePatch = {}
-        const rowCapWrites = []
-        const rowFallbackWrites = []
-        const rowProposals = []
+        const chunkRows = allRows.slice(offset, offset + effectiveSubChunkSize)
+        const evidenceById = assembleSubChunkEvidence(database, chunkRows, batchPathnameHostCounts)
 
-        // 1. Deterministic template-cluster rule (zero Gemini spend)
-        if (
-          effectiveIsTemplate === 0 &&
-          (evidence.isTemplateCluster === 1 || evidence.pathnameHostCount >= TEMPLATE_CLUSTER_HOST_THRESHOLD)
-        ) {
-          const reason = evidence.isTemplateCluster === 1 ? 'graph_template_cluster' : 'pathname_host_cluster'
-          if (config.mode === 'tiered') {
-            rowServicePatch.is_template = 1
-            rowServicePatch.janitor_flagged_template = 1
-            effectiveIsTemplate = 1
-          } else {
-            rowProposals.push({
-              service_id: row.id,
-              action: 'flag_template',
-              payload: { is_template: 1, janitor_flagged_template: 1, source: 'deterministic' },
-              confidence: 1.0,
-              reason,
-            })
-          }
-        }
+        const rowResults = new Array(chunkRows.length).fill(null)
+        let nextIndex = 0
+        const workerCount = Math.min(effectiveConcurrency, chunkRows.length)
 
-        // 2. Capabilities classification (skip if service already has janitor capability tags)
-        const hasJanitorCaps = evidence.capabilities.some(c => c.source === 'janitor')
-        const newlyKnownCaps = []
-        if (!decideHalted && !hasJanitorCaps) {
-          const capRes = await decideFns.classifyCapabilities(row, baseDecideOpts)
-          if (capRes?.reason === 'aborted' || shutdownRequested || controller.signal.aborted) {
-            rowAborted = true
-          } else if (checkDecideHalt(capRes)) {
-            // halted for remaining calls in this tick
-          } else if (capRes?.ok && Array.isArray(capRes.capabilities)) {
-            const validCaps = capRes.capabilities.filter(
-              c => c && CANONICAL_CAPABILITY_SET.has(c.slug) && isValidConfidence(c.confidence)
-            )
-            if (config.mode === 'tiered') {
-              const autoCaps = validCaps.filter(c => c.confidence >= AUTO_APPLY_CAPABILITY_CONFIDENCE)
-              const propCaps = validCaps.filter(
-                c => c.confidence >= PROPOSAL_MIN_CONFIDENCE && c.confidence < AUTO_APPLY_CAPABILITY_CONFIDENCE
-              )
-              for (const c of autoCaps) {
-                rowCapWrites.push({ service_id: row.id, capability_slug: c.slug, confidence: c.confidence })
-                newlyKnownCaps.push(c)
-              }
-              if (propCaps.length > 0) {
-                rowProposals.push({
-                  service_id: row.id,
-                  action: 'set_capabilities',
-                  payload: { capabilities: propCaps },
-                  confidence: propCaps[0].confidence,
-                  reason: 'gemini_capability_medium_confidence',
-                })
-              }
-            } else {
-              const qualifying = validCaps.filter(c => c.confidence >= PROPOSAL_MIN_CONFIDENCE)
-              if (qualifying.length > 0) {
-                rowProposals.push({
-                  service_id: row.id,
-                  action: 'set_capabilities',
-                  payload: { capabilities: qualifying },
-                  confidence: qualifying[0].confidence,
-                  reason: 'dry_run_capabilities',
-                })
-              }
+        const runWorker = async () => {
+          while (true) {
+            if (shutdownRequested || controller.signal.aborted || decideHalted || budgetExhausted) {
+              return
             }
+            if (now() - tickStartMs >= effectiveTickBudgetMs) {
+              budgetExhausted = true
+              summary.budgetExhausted = true
+              return
+            }
+            const idx = nextIndex++
+            if (idx >= chunkRows.length) return
+            const row = chunkRows[idx]
+            rowResults[idx] = await processRow(row, evidenceById.get(row.id))
           }
         }
 
-        if (rowAborted) {
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+
+        if (shutdownRequested || controller.signal.aborted) {
+          summary.aborted = true
+        }
+
+        // Externally stall-evicted tick MUST NOT execute any cursor/service/capability/edge/proposal commits or undo logs
+        if (externalEvicted || signal?.aborted) {
           summary.aborted = true
           break
         }
 
-        // 3. Triage classification for pending rows
-        if (!decideHalted && row.status === 'pending') {
-          const triageRes = await decideFns.classifyTriage(row, baseDecideOpts)
-          if (triageRes?.reason === 'aborted' || shutdownRequested || controller.signal.aborted) {
-            rowAborted = true
-          } else if (checkDecideHalt(triageRes)) {
-            // halted for remaining calls
-          } else if (triageRes?.ok && isValidConfidence(triageRes.confidence)) {
-            const { verdict, confidence, reason_code: reasonCode } = triageRes
-            if (verdict === 'spam') {
-              if (config.mode === 'tiered' && confidence >= AUTO_APPLY_SPAM_CONFIDENCE) {
-                rowServicePatch.status = 'rejected'
-                rowServicePatch.approval_reason = 'janitor-spam'
-                effectiveStatus = 'rejected'
-              } else if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
-                rowProposals.push({
-                  service_id: row.id,
-                  action: 'reject_service',
-                  payload: { status: 'rejected', approval_reason: 'janitor-spam', reason_code: reasonCode },
-                  confidence,
-                  reason: reasonCode || 'spam',
-                })
-              }
-            } else if (verdict === 'template') {
-              if (effectiveIsTemplate === 0) {
-                if (config.mode === 'tiered' && confidence >= AUTO_APPLY_TEMPLATE_CONFIDENCE) {
-                  rowServicePatch.is_template = 1
-                  rowServicePatch.janitor_flagged_template = 1
-                  effectiveIsTemplate = 1
-                } else if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
-                  rowProposals.push({
-                    service_id: row.id,
-                    action: 'flag_template',
-                    payload: { is_template: 1, janitor_flagged_template: 1, reason_code: reasonCode },
-                    confidence,
-                    reason: reasonCode || 'template',
-                  })
-                }
-              }
-            } else if (verdict === 'legit') {
-              // NEVER auto-promote pending -> active; always queue approve_service proposal
-              if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
-                rowProposals.push({
-                  service_id: row.id,
-                  action: 'approve_service',
-                  payload: { status: 'active', approval_reason: 'janitor-approved', reason_code: reasonCode },
-                  confidence,
-                  reason: reasonCode || 'legit',
-                })
-              }
-            } else if (verdict === 'borderline') {
-              if (confidence >= PROPOSAL_MIN_CONFIDENCE) {
-                rowProposals.push({
-                  service_id: row.id,
-                  action: 'approve_service',
-                  payload: {
-                    status: 'active',
-                    approval_reason: 'janitor-approved',
-                    verdict: 'borderline',
-                    reason_code: reasonCode,
-                  },
-                  confidence,
-                  reason: reasonCode || 'borderline',
-                })
-              }
-            }
+        // Strict contiguous completed prefix 0 .. contiguousEnd - 1 in original chunkRows order
+        let contiguousEnd = 0
+        while (contiguousEnd < chunkRows.length && rowResults[contiguousEnd]?.status === 'completed') {
+          contiguousEnd += 1
+        }
+
+        const servicePatches = new Map()
+        const capabilityWrites = []
+        const fallbackWrites = []
+        const chunkProposals = []
+        const fullyProcessedRows = []
+
+        for (let i = 0; i < contiguousEnd; i++) {
+          const r = rowResults[i]
+          fullyProcessedRows.push(r.row)
+          if (Object.keys(r.rowServicePatch).length > 0) {
+            servicePatches.set(r.row.id, r.rowServicePatch)
           }
+          capabilityWrites.push(...r.rowCapWrites)
+          fallbackWrites.push(...r.rowFallbackWrites)
+          chunkProposals.push(...r.rowProposals)
         }
 
-        if (rowAborted) {
-          summary.aborted = true
-          break
-        }
+        const hasPlannedWork = fullyProcessedRows.length > 0
 
-        // 4. Fallback equivalence for non-template, non-rejected services with a primary canonical capability
-        if (!decideHalted && effectiveIsTemplate === 0 && effectiveStatus !== 'rejected') {
-          const existingCanonical = evidence.capabilities.find(c => CANONICAL_CAPABILITY_SET.has(c.capability_slug))
-          const primarySlug = newlyKnownCaps[0]?.slug || existingCanonical?.capability_slug || null
-          if (primarySlug) {
-            const candidates = queryFallbackCandidates(database, row, primarySlug)
-            for (const cand of candidates) {
-              if (decideHalted || shutdownRequested || controller.signal.aborted) {
-                if (shutdownRequested || controller.signal.aborted) rowAborted = true
-                break
-              }
-              const fbRes = await decideFns.classifyFallbackEquivalence(row, cand, {
-                ...baseDecideOpts,
-                capabilitySlug: primarySlug,
-              })
-              if (fbRes?.reason === 'aborted' || shutdownRequested || controller.signal.aborted) {
-                rowAborted = true
-                break
-              }
-              if (checkDecideHalt(fbRes)) break
-              if (fbRes?.ok && fbRes.equivalent === true && isValidConfidence(fbRes.confidence)) {
-                if (config.mode === 'tiered' && fbRes.confidence >= AUTO_APPLY_FALLBACK_CONFIDENCE) {
-                  rowFallbackWrites.push({
-                    from_service_id: row.id,
-                    to_service_id: cand.id,
-                    capability_slug: primarySlug,
-                    priority: 50,
-                  })
-                } else if (fbRes.confidence >= PROPOSAL_MIN_CONFIDENCE) {
-                  rowProposals.push({
-                    service_id: row.id,
-                    action: 'add_fallback_edge',
-                    payload: {
-                      to_service_id: cand.id,
-                      capability_slug: primarySlug,
-                      priority: 50,
-                    },
-                    confidence: fbRes.confidence,
-                    reason: 'gemini_fallback_equivalence',
-                  })
-                }
-              }
+        if (hasPlannedWork) {
+          const lastCursorRow = fullyProcessedRows[fullyProcessedRows.length - 1]
+          const nextCursor = makeCursorFromRow(lastCursorRow)
+          const chunkBatchId = generateBatchId(config.mode === 'dry-run' ? 'dryrun' : 'janitor')
+
+          if (config.mode === 'dry-run') {
+            if (externalEvicted || signal?.aborted) {
+              summary.aborted = true
+              break
             }
-          }
-        }
-
-        if (rowAborted) {
-          summary.aborted = true
-          break
-        }
-
-        // Only advance the cursor past rows that finished without hitting a decide halt
-        // (so missing_api_key / budget_exhausted / rate_limited never sweep unclassified rows past the cursor).
-        if (!decideHalted) {
-          fullyProcessedRows.push(row)
-        }
-        if (Object.keys(rowServicePatch).length > 0) {
-          servicePatches.set(row.id, rowServicePatch)
-        }
-        capabilityWrites.push(...rowCapWrites)
-        fallbackWrites.push(...rowFallbackWrites)
-        chunkProposals.push(...rowProposals)
-      }
-
-      const hasPlannedWork =
-        fullyProcessedRows.length > 0 ||
-        servicePatches.size > 0 ||
-        capabilityWrites.length > 0 ||
-        fallbackWrites.length > 0 ||
-        chunkProposals.length > 0
-
-      if (!hasPlannedWork) {
-        if (summary.aborted || decideHalted) break
-        continue
-      }
-
-      const lastCursorRow = fullyProcessedRows.length > 0
-        ? fullyProcessedRows[fullyProcessedRows.length - 1]
-        : null
-      const nextCursor = lastCursorRow ? makeCursorFromRow(lastCursorRow) : null
-      const chunkBatchId = generateBatchId(config.mode === 'dry-run' ? 'dryrun' : 'janitor')
-
-      if (config.mode === 'dry-run') {
-        if (chunkProposals.length > 0 || nextCursor) {
-          const dryRunTxn = database.transaction(() => {
-            const queued = chunkProposals.length > 0
-              ? upsertProposalsInTxn(database, chunkBatchId, chunkProposals)
-              : 0
-            if (nextCursor) {
+            const dryRunTxn = database.transaction(() => {
+              const queued = chunkProposals.length > 0
+                ? upsertProposalsInTxn(database, chunkBatchId, chunkProposals)
+                : 0
               persistCursor(database, nextCursor)
-            }
-            return queued
-          })
-          const queued = dryRunTxn.immediate()
-          summary.proposalsQueued += queued
-          summary.processed += fullyProcessedRows.length
-        }
-      } else {
-        // Tiered mode: Checkpoint 2 (post-plan readback verifier before writing undo log)
-        const nowIso = new Date().toISOString()
-        const eligibleCache = new Map()
-        const getGuard = (serviceId) => {
-          if (!eligibleCache.has(serviceId)) {
-            eligibleCache.set(serviceId, checkServiceImmutability(database, serviceId, hasDomainClaims, hasSupplyTier))
-          }
-          return eligibleCache.get(serviceId)
-        }
-
-        const serviceMutations = []
-        const capMutations = []
-        const edgeMutations = []
-        const filteredProposals = []
-        const droppedProtectedIds = new Set()
-
-        for (const [serviceId, patch] of servicePatches.entries()) {
-          const guard = getGuard(serviceId)
-          if (!guard.eligible) {
-            droppedProtectedIds.add(serviceId)
-            continue
-          }
-          const before = {
-            status: guard.row.status ?? null,
-            approval_reason: guard.row.approval_reason ?? null,
-            is_template: guard.row.is_template ?? 0,
-            janitor_flagged_template: guard.row.janitor_flagged_template ?? 0,
-          }
-          const after = {
-            status: patch.status !== undefined ? patch.status : before.status,
-            approval_reason: patch.approval_reason !== undefined ? patch.approval_reason : before.approval_reason,
-            is_template: patch.is_template !== undefined ? patch.is_template : before.is_template,
-            janitor_flagged_template: patch.janitor_flagged_template !== undefined
-              ? patch.janitor_flagged_template
-              : before.janitor_flagged_template,
-          }
-          serviceMutations.push({ service_id: serviceId, before, after })
-        }
-
-        const selectCapStmt = database.prepare(
-          'SELECT service_id, capability_slug, confidence, source, updated_at FROM endpoint_capabilities WHERE service_id = ? AND capability_slug = ?'
-        )
-        for (const cw of capabilityWrites) {
-          const guard = getGuard(cw.service_id)
-          if (!guard.eligible) {
-            droppedProtectedIds.add(cw.service_id)
-            continue
-          }
-          const existing = selectCapStmt.get(cw.service_id, cw.capability_slug) || null
-          if (existing?.source === 'curated') continue
-          capMutations.push({
-            service_id: cw.service_id,
-            capability_slug: cw.capability_slug,
-            before: existing,
-            after: {
-              service_id: cw.service_id,
-              capability_slug: cw.capability_slug,
-              confidence: cw.confidence,
-              source: 'janitor',
-              updated_at: nowIso,
-            },
-          })
-        }
-
-        const selectEdgeStmt = database.prepare(
-          'SELECT from_service_id, to_service_id, capability_slug, priority, source, updated_at FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = ?'
-        )
-        for (const fw of fallbackWrites) {
-          const guard = getGuard(fw.from_service_id)
-          if (!guard.eligible) {
-            droppedProtectedIds.add(fw.from_service_id)
-            continue
-          }
-          const existing = selectEdgeStmt.get(fw.from_service_id, fw.to_service_id, fw.capability_slug) || null
-          if (existing?.source === 'curated') continue
-          edgeMutations.push({
-            from_service_id: fw.from_service_id,
-            to_service_id: fw.to_service_id,
-            capability_slug: fw.capability_slug,
-            before: existing,
-            after: {
-              from_service_id: fw.from_service_id,
-              to_service_id: fw.to_service_id,
-              capability_slug: fw.capability_slug,
-              priority: fw.priority,
-              source: 'janitor',
-              updated_at: nowIso,
-            },
-          })
-        }
-
-        for (const prop of chunkProposals) {
-          const guard = getGuard(prop.service_id)
-          if (!guard.eligible) {
-            droppedProtectedIds.add(prop.service_id)
-            continue
-          }
-          filteredProposals.push(prop)
-        }
-
-        summary.skippedProtected += droppedProtectedIds.size
-
-        const mutationCount = serviceMutations.length + capMutations.length + edgeMutations.length
-        const undoOptions = { undoDir: config.undoDir, maxFiles: config.undoMaxFiles, env }
-
-        if (mutationCount > 0) {
-          writePendingUndoLog(
-            {
-              batch_id: chunkBatchId,
-              kind: 'janitor_tick',
-              mode: 'tiered',
-              mutations: {
-                services: serviceMutations,
-                endpoint_capabilities: capMutations,
-                fallback_edges: edgeMutations,
-              },
-            },
-            undoOptions
-          )
-        }
-
-        if (typeof onBeforeCommit === 'function') {
-          await onBeforeCommit({ batchId: chunkBatchId, mutationCount })
-        }
-
-        // Checkpoint 3: Single BEGIN IMMEDIATE transaction with in-tx immutability re-verification
-        const commitTxn = database.transaction(() => {
-          const targetIds = new Set()
-          for (const m of serviceMutations) targetIds.add(m.service_id)
-          for (const m of capMutations) targetIds.add(m.service_id)
-          for (const m of edgeMutations) targetIds.add(m.from_service_id)
-
-          for (const sid of targetIds) {
-            const txGuard = checkServiceImmutability(database, sid, hasDomainClaims, hasSupplyTier)
-            if (!txGuard.eligible) {
-              throw new JanitorError(
-                'TOCTOU_PROTECTED',
-                409,
-                `Target service became protected or deleted before commit (${txGuard.reason})`
-              )
-            }
-          }
-
-          const supplyTierGuardSql = hasSupplyTier ? "\n                AND COALESCE(supply_tier, '') != 'tier1_curated'" : ''
-          const updateServiceSql = hasDomainClaims
-            ? `
-              UPDATE services
-              SET status = @status,
-                  approval_reason = @approval_reason,
-                  is_template = @is_template,
-                  janitor_flagged_template = @janitor_flagged_template,
-                  updated_at = datetime('now')
-              WHERE id = @id
-                AND COALESCE(domain_verified, 0) = 0
-                AND COALESCE(featured, 0) = 0
-                AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
-                AND COALESCE(provider_deleted, 0) = 0
-                AND (hostname IS NULL OR NOT EXISTS (
-                  SELECT 1 FROM domain_claims dc WHERE dc.domain = services.hostname AND dc.status = 'verified'
-                ))
-            `
-            : `
-              UPDATE services
-              SET status = @status,
-                  approval_reason = @approval_reason,
-                  is_template = @is_template,
-                  janitor_flagged_template = @janitor_flagged_template,
-                  updated_at = datetime('now')
-              WHERE id = @id
-                AND COALESCE(domain_verified, 0) = 0
-                AND COALESCE(featured, 0) = 0
-                AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
-                AND COALESCE(provider_deleted, 0) = 0
-            `
-          const updateServiceStmt = database.prepare(updateServiceSql)
-
-          for (const m of serviceMutations) {
-            const res = updateServiceStmt.run({
-              id: m.service_id,
-              status: m.after.status,
-              approval_reason: m.after.approval_reason,
-              is_template: m.after.is_template,
-              janitor_flagged_template: m.after.janitor_flagged_template,
+              return queued
             })
-            if (res.changes === 0) {
-              throw new JanitorError(
-                'TOCTOU_PROTECTED',
-                409,
-                'Service update matched 0 rows due to concurrent protection or deletion'
+            const queued = dryRunTxn.immediate()
+            summary.proposalsQueued += queued
+            summary.processed += fullyProcessedRows.length
+          } else {
+            // Tiered mode: Checkpoint 2 (post-plan readback verifier before writing undo log)
+            const nowIso = new Date().toISOString()
+            const eligibleCache = new Map()
+            const getGuard = (serviceId) => {
+              if (!eligibleCache.has(serviceId)) {
+                eligibleCache.set(serviceId, checkServiceImmutability(database, serviceId, hasDomainClaims, hasSupplyTier))
+              }
+              return eligibleCache.get(serviceId)
+            }
+
+            const serviceMutations = []
+            const capMutations = []
+            const edgeMutations = []
+            const filteredProposals = []
+            const droppedProtectedIds = new Set()
+
+            for (const [serviceId, patch] of servicePatches.entries()) {
+              const guard = getGuard(serviceId)
+              if (!guard.eligible) {
+                droppedProtectedIds.add(serviceId)
+                continue
+              }
+              const before = {
+                status: guard.row.status ?? null,
+                approval_reason: guard.row.approval_reason ?? null,
+                is_template: guard.row.is_template ?? 0,
+                janitor_flagged_template: guard.row.janitor_flagged_template ?? 0,
+              }
+              const after = {
+                status: patch.status !== undefined ? patch.status : before.status,
+                approval_reason: patch.approval_reason !== undefined ? patch.approval_reason : before.approval_reason,
+                is_template: patch.is_template !== undefined ? patch.is_template : before.is_template,
+                janitor_flagged_template: patch.janitor_flagged_template !== undefined
+                  ? patch.janitor_flagged_template
+                  : before.janitor_flagged_template,
+              }
+              serviceMutations.push({ service_id: serviceId, before, after })
+            }
+
+            const selectCapStmt = database.prepare(
+              'SELECT service_id, capability_slug, confidence, source, updated_at FROM endpoint_capabilities WHERE service_id = ? AND capability_slug = ?'
+            )
+            for (const cw of capabilityWrites) {
+              const guard = getGuard(cw.service_id)
+              if (!guard.eligible) {
+                droppedProtectedIds.add(cw.service_id)
+                continue
+              }
+              const existing = selectCapStmt.get(cw.service_id, cw.capability_slug) || null
+              if (existing?.source === 'curated') continue
+              capMutations.push({
+                service_id: cw.service_id,
+                capability_slug: cw.capability_slug,
+                before: existing,
+                after: {
+                  service_id: cw.service_id,
+                  capability_slug: cw.capability_slug,
+                  confidence: cw.confidence,
+                  source: 'janitor',
+                  updated_at: nowIso,
+                },
+              })
+            }
+
+            const selectEdgeStmt = database.prepare(
+              'SELECT from_service_id, to_service_id, capability_slug, priority, source, updated_at FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = ?'
+            )
+            for (const fw of fallbackWrites) {
+              const guard = getGuard(fw.from_service_id)
+              if (!guard.eligible) {
+                droppedProtectedIds.add(fw.from_service_id)
+                continue
+              }
+              const existing = selectEdgeStmt.get(fw.from_service_id, fw.to_service_id, fw.capability_slug) || null
+              if (existing?.source === 'curated') continue
+              edgeMutations.push({
+                from_service_id: fw.from_service_id,
+                to_service_id: fw.to_service_id,
+                capability_slug: fw.capability_slug,
+                before: existing,
+                after: {
+                  from_service_id: fw.from_service_id,
+                  to_service_id: fw.to_service_id,
+                  capability_slug: fw.capability_slug,
+                  priority: fw.priority,
+                  source: 'janitor',
+                  updated_at: nowIso,
+                },
+              })
+            }
+
+            for (const prop of chunkProposals) {
+              const guard = getGuard(prop.service_id)
+              if (!guard.eligible) {
+                droppedProtectedIds.add(prop.service_id)
+                continue
+              }
+              filteredProposals.push(prop)
+            }
+
+            summary.skippedProtected += droppedProtectedIds.size
+
+            const mutationCount = serviceMutations.length + capMutations.length + edgeMutations.length
+            const undoOptions = { undoDir: config.undoDir, maxFiles: config.undoMaxFiles, env }
+
+            if (externalEvicted || signal?.aborted) {
+              summary.aborted = true
+              break
+            }
+
+            if (mutationCount > 0) {
+              writePendingUndoLog(
+                {
+                  batch_id: chunkBatchId,
+                  kind: 'janitor_tick',
+                  mode: 'tiered',
+                  mutations: {
+                    services: serviceMutations,
+                    endpoint_capabilities: capMutations,
+                    fallback_edges: edgeMutations,
+                  },
+                },
+                undoOptions
               )
             }
-          }
 
-          const upsertCapStmt = database.prepare(`
-            INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source, updated_at)
-            VALUES (@service_id, @capability_slug, @confidence, @source, @updated_at)
-            ON CONFLICT(service_id, capability_slug) DO UPDATE SET
-              confidence = excluded.confidence,
-              source = excluded.source,
-              updated_at = excluded.updated_at
-            WHERE endpoint_capabilities.source != 'curated'
-          `)
-          for (const m of capMutations) {
-            upsertCapStmt.run(m.after)
-          }
-
-          const upsertEdgeStmt = database.prepare(`
-            INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source, updated_at)
-            VALUES (@from_service_id, @to_service_id, @capability_slug, @priority, @source, @updated_at)
-            ON CONFLICT(from_service_id, to_service_id, capability_slug) DO UPDATE SET
-              priority = excluded.priority,
-              source = excluded.source,
-              updated_at = excluded.updated_at
-            WHERE fallback_edges.source != 'curated'
-          `)
-          for (const m of edgeMutations) {
-            upsertEdgeStmt.run(m.after)
-          }
-
-          const queued = filteredProposals.length > 0
-            ? upsertProposalsInTxn(database, chunkBatchId, filteredProposals)
-            : 0
-          if (nextCursor) {
-            persistCursor(database, nextCursor)
-          }
-          return queued
-        })
-
-        let queued = 0
-        try {
-          queued = commitTxn.immediate()
-        } catch (err) {
-          if (mutationCount > 0) {
-            try {
-              markUndoLogAborted(chunkBatchId, err?.code || err?.message || 'commit_failed', undoOptions)
-            } catch {
-              // best effort
+            if (typeof onBeforeCommit === 'function') {
+              await onBeforeCommit({ batchId: chunkBatchId, mutationCount })
             }
-            summary.abortedBatches.push(chunkBatchId)
+
+            if (externalEvicted || signal?.aborted) {
+              if (mutationCount > 0) {
+                try {
+                  markUndoLogAborted(chunkBatchId, 'external_evicted', undoOptions)
+                } catch {
+                  // best effort
+                }
+                summary.abortedBatches.push(chunkBatchId)
+              }
+              summary.aborted = true
+              break
+            }
+
+            // Checkpoint 3: Single BEGIN IMMEDIATE transaction with in-tx immutability re-verification
+            const commitTxn = database.transaction(() => {
+              const targetIds = new Set()
+              for (const m of serviceMutations) targetIds.add(m.service_id)
+              for (const m of capMutations) targetIds.add(m.service_id)
+              for (const m of edgeMutations) targetIds.add(m.from_service_id)
+
+              for (const sid of targetIds) {
+                const txGuard = checkServiceImmutability(database, sid, hasDomainClaims, hasSupplyTier)
+                if (!txGuard.eligible) {
+                  throw new JanitorError(
+                    'TOCTOU_PROTECTED',
+                    409,
+                    `Target service became protected or deleted before commit (${txGuard.reason})`
+                  )
+                }
+              }
+
+              const supplyTierGuardSql = hasSupplyTier ? "\n                AND COALESCE(supply_tier, '') != 'tier1_curated'" : ''
+              const updateServiceSql = hasDomainClaims
+                ? `
+                  UPDATE services
+                  SET status = @status,
+                      approval_reason = @approval_reason,
+                      is_template = @is_template,
+                      janitor_flagged_template = @janitor_flagged_template,
+                      updated_at = datetime('now')
+                  WHERE id = @id
+                    AND COALESCE(domain_verified, 0) = 0
+                    AND COALESCE(featured, 0) = 0
+                    AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
+                    AND COALESCE(provider_deleted, 0) = 0
+                    AND (hostname IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM domain_claims dc WHERE dc.domain = services.hostname AND dc.status = 'verified'
+                    ))
+                `
+                : `
+                  UPDATE services
+                  SET status = @status,
+                      approval_reason = @approval_reason,
+                      is_template = @is_template,
+                      janitor_flagged_template = @janitor_flagged_template,
+                      updated_at = datetime('now')
+                  WHERE id = @id
+                    AND COALESCE(domain_verified, 0) = 0
+                    AND COALESCE(featured, 0) = 0
+                    AND instr(',' || COALESCE(source, '') || ',', ',exclusive,') = 0${supplyTierGuardSql}
+                    AND COALESCE(provider_deleted, 0) = 0
+                `
+              const updateServiceStmt = database.prepare(updateServiceSql)
+
+              for (const m of serviceMutations) {
+                const res = updateServiceStmt.run({
+                  id: m.service_id,
+                  status: m.after.status,
+                  approval_reason: m.after.approval_reason,
+                  is_template: m.after.is_template,
+                  janitor_flagged_template: m.after.janitor_flagged_template,
+                })
+                if (res.changes === 0) {
+                  throw new JanitorError(
+                    'TOCTOU_PROTECTED',
+                    409,
+                    'Service update matched 0 rows due to concurrent protection or deletion'
+                  )
+                }
+              }
+
+              const upsertCapStmt = database.prepare(`
+                INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source, updated_at)
+                VALUES (@service_id, @capability_slug, @confidence, @source, @updated_at)
+                ON CONFLICT(service_id, capability_slug) DO UPDATE SET
+                  confidence = excluded.confidence,
+                  source = excluded.source,
+                  updated_at = excluded.updated_at
+                WHERE endpoint_capabilities.source != 'curated'
+              `)
+              for (const m of capMutations) {
+                upsertCapStmt.run(m.after)
+              }
+
+              const upsertEdgeStmt = database.prepare(`
+                INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source, updated_at)
+                VALUES (@from_service_id, @to_service_id, @capability_slug, @priority, @source, @updated_at)
+                ON CONFLICT(from_service_id, to_service_id, capability_slug) DO UPDATE SET
+                  priority = excluded.priority,
+                  source = excluded.source,
+                  updated_at = excluded.updated_at
+                WHERE fallback_edges.source != 'curated'
+              `)
+              for (const m of edgeMutations) {
+                upsertEdgeStmt.run(m.after)
+              }
+
+              const queued = filteredProposals.length > 0
+                ? upsertProposalsInTxn(database, chunkBatchId, filteredProposals)
+                : 0
+              persistCursor(database, nextCursor)
+              return queued
+            })
+
+            let queued = 0
+            try {
+              queued = commitTxn.immediate()
+            } catch (err) {
+              if (mutationCount > 0) {
+                try {
+                  markUndoLogAborted(chunkBatchId, err?.code || err?.message || 'commit_failed', undoOptions)
+                } catch {
+                  // best effort
+                }
+                summary.abortedBatches.push(chunkBatchId)
+              }
+              summary.ok = false
+              summary.error = err?.message || 'Janitor sub-chunk commit failed'
+              break
+            }
+
+            if (mutationCount > 0) {
+              try {
+                markUndoLogCommitted(chunkBatchId, undoOptions)
+              } catch (undoErr) {
+                // SQLite already committed; never mark the undo log aborted after commit.
+                console.warn(
+                  `[janitor] SQLite committed batch ${chunkBatchId} but failed to finalize undo log: ${undoErr?.message || undoErr}`
+                )
+                summary.undoFinalizeErrors = (summary.undoFinalizeErrors || 0) + 1
+              }
+              summary.batchIds.push(chunkBatchId)
+              summary.batchId = chunkBatchId
+            }
+            summary.applied += mutationCount
+            summary.proposalsQueued += queued
+            summary.processed += fullyProcessedRows.length
           }
-          summary.ok = false
-          summary.error = err?.message || 'Janitor sub-chunk commit failed'
+        }
+
+        // Flush spend deltas once per sub-chunk
+        if (database?.open !== false) {
+          budgetSession.flush()
+        }
+        heartbeat?.()
+
+        if (summary.aborted || decideHalted || budgetExhausted || contiguousEnd < chunkRows.length) {
           break
         }
 
-        if (mutationCount > 0) {
-          try {
-            markUndoLogCommitted(chunkBatchId, undoOptions)
-          } catch (undoErr) {
-            // SQLite already committed; never mark the undo log aborted after commit.
-            console.warn(
-              `[janitor] SQLite committed batch ${chunkBatchId} but failed to finalize undo log: ${undoErr?.message || undoErr}`
-            )
-            summary.undoFinalizeErrors = (summary.undoFinalizeErrors || 0) + 1
-          }
-          summary.batchIds.push(chunkBatchId)
-          summary.batchId = chunkBatchId
+        // Yield to the event loop between sub-chunks
+        if (offset + effectiveSubChunkSize < allRows.length) {
+          await yieldEventLoop()
         }
-        summary.applied += mutationCount
-        summary.proposalsQueued += queued
-        summary.processed += fullyProcessedRows.length
-      }
-
-      if (summary.aborted || decideHalted) break
-
-      // Yield to the event loop between sub-chunks
-      if (offset + effectiveSubChunkSize < allRows.length) {
-        await yieldEventLoop()
       }
     }
   } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort)
+    }
     if (activeAbortController === controller) {
       activeAbortController = null
     }
+    if (database?.open !== false) {
+      try {
+        budgetSession.flush()
+      } catch (err) {
+        console.warn('[janitor] Failed to flush spend budget session in finally:', err?.message || err)
+      }
+    }
+    summary.elapsedMs = Math.max(0, Math.round(now() - tickStartMs))
+    console.log(
+      `[janitor] Tick done (mode=${config.mode}, batchSize=${config.batchSize}, concurrency=${effectiveConcurrency}, budgetMs=${effectiveTickBudgetMs}, processed=${summary.processed}, applied=${summary.applied}, proposalsQueued=${summary.proposalsQueued}, skippedProtected=${summary.skippedProtected}, haltReason=${summary.decideHaltReason || 'none'}, budgetExhausted=${summary.budgetExhausted}, aborted=${summary.aborted}, elapsedMs=${summary.elapsedMs})`
+    )
   }
 
   return summary
@@ -1730,10 +1964,16 @@ export function startJanitorScheduler({
 
   const runTick = () => {
     if (myGen !== janitorGeneration || shutdownRequested) return
-    const execute = () => tickFn({ ...tickOptions, database, env })
+    const execute = (ctx) => tickFn({
+      ...tickOptions,
+      database,
+      env,
+      heartbeat: ctx?.heartbeat,
+      signal: ctx?.signal,
+    })
     const promise = typeof runExclusiveFn === 'function'
-      ? runExclusiveFn(JANITOR_JOB_NAME, execute, { database })
-      : Promise.resolve().then(execute)
+      ? runExclusiveFn(JANITOR_JOB_NAME, execute, { database, maxStallMs: config.maxStallMs })
+      : Promise.resolve().then(() => execute(undefined))
     Promise.resolve(promise)
       .catch(err => console.error('[janitor] Scheduled tick failed:', err?.message || err))
   }
@@ -1755,6 +1995,9 @@ export function startJanitorScheduler({
     started: true,
     mode: config.mode,
     batchSize: config.batchSize,
+    concurrency: config.concurrency,
+    tickBudgetMs: config.tickBudgetMs,
+    maxStallMs: config.maxStallMs,
     initialDelayMs: delay,
     intervalMs: config.intervalMs,
   }

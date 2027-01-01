@@ -11,6 +11,7 @@ probe_status: probeable
 price_usd: 0.02
 payment_asset: USDC
 payment_network: Tempo
+privacy_tier: green
 category: data-api
 capabilities:
   - data-api

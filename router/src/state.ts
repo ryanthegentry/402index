@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import type { PrivacyTier } from './macaroon.js';
 
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -20,12 +21,14 @@ export interface StatePayload {
   vkId?: string | null;
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
+  candidatePrivacyTier?: PrivacyTier | null;
   toolSchemaHash?: string | null;
-  billingMode?: 'legacy' | 'ledger';
+  billingMode?: 'ledger';
   reservedMicros?: number;
   overageAuthorizedMicros?: number;
   usedZeroCogsTrial?: boolean;
   usedPaidTrial?: boolean;
+  usedBetaPaid?: boolean;
 }
 
 export type StateErrorCode = 'INTEGRITY' | 'EXPIRED' | 'PRINCIPAL' | 'DIGEST' | 'REPLAY';
@@ -98,13 +101,22 @@ function isStatePayload(value: unknown): value is StatePayload {
     return false;
   }
   if (
+    p.candidatePrivacyTier !== undefined &&
+    p.candidatePrivacyTier !== null &&
+    p.candidatePrivacyTier !== 'green' &&
+    p.candidatePrivacyTier !== 'yellow' &&
+    p.candidatePrivacyTier !== 'red'
+  ) {
+    return false;
+  }
+  if (
     p.toolSchemaHash !== undefined &&
     p.toolSchemaHash !== null &&
     typeof p.toolSchemaHash !== 'string'
   ) {
     return false;
   }
-  if (p.billingMode !== undefined && p.billingMode !== 'legacy' && p.billingMode !== 'ledger') {
+  if (p.billingMode !== undefined && p.billingMode !== 'ledger') {
     return false;
   }
   if (
@@ -128,6 +140,9 @@ function isStatePayload(value: unknown): value is StatePayload {
     return false;
   }
   if (p.usedPaidTrial !== undefined && typeof p.usedPaidTrial !== 'boolean') {
+    return false;
+  }
+  if (p.usedBetaPaid !== undefined && typeof p.usedBetaPaid !== 'boolean') {
     return false;
   }
   return (

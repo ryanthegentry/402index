@@ -59,7 +59,10 @@ function makeConfig(overrides = {}) {
 
 async function startRouter(configOverrides = {}, appOverrides = {}) {
   const config = makeConfig(configOverrides);
-  const instance = createRouterApp(config, appOverrides);
+  const instance = createRouterApp(config, {
+    btcUsd: async () => 100_000,
+    ...appOverrides
+  });
   const server = await new Promise((resolve) => {
     const s = http.createServer({ maxHeaderSize: 64 * 1024 }, instance.app);
     s.listen(0, '127.0.0.1', () => resolve(s));
@@ -85,11 +88,11 @@ function internalHeaders(extra = {}) {
   };
 }
 
-async function createAccount(baseUrl, { github_id, github_login, email }) {
-  const res = await fetch(`${baseUrl}/internal/accounts/oauth/github`, {
+async function createAccount(baseUrl, _opts = {}) {
+  const res = await fetch(`${baseUrl}/internal/accounts/create`, {
     method: 'POST',
     headers: internalHeaders(),
-    body: JSON.stringify({ github_id, github_login, email })
+    body: JSON.stringify({})
   });
   const data = await res.json();
   assert.equal(res.status, 200, JSON.stringify(data));
@@ -808,14 +811,20 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
           .get().n;
         assert.equal(pendingAfterRej, 0);
 
-        // Facilitator invalid tx_hash releases reservation and returns 502
+        // Facilitator invalid tx_hash marks settlement uncertain, releases pending reservation, and returns 502
+        const badTxChallenge = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+          body: JSON.stringify({ pack_id: 'pack_10' })
+        });
+        const { paymentSignature: badTxSig } = await signChallengeFromResponse(badTxChallenge, { nowMs });
         nextSettleResult = () => ({ success: true, transaction: '0xnotahash', network: BASE_X402_NETWORK });
         const badTxRes = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${tokenA}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': badTxSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });
@@ -847,14 +856,20 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         assert.deepEqual(lastCall.paymentRequirements.extra, { name: 'USD Coin', version: '2' });
         assert.equal('injected' in lastCall.paymentRequirements, false);
 
-        // Same-account mixed-case replay -> 409 TX_ALREADY_CREDITED, zero double credit
+        // Same-account mixed-case tx_hash replay (fresh nonce) -> 409 TX_ALREADY_CREDITED, zero double credit
+        const replaySameChallenge = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+          body: JSON.stringify({ pack_id: 'pack_10' })
+        });
+        const { paymentSignature: replaySameSig } = await signChallengeFromResponse(replaySameChallenge, { nowMs });
         nextSettleResult = () => ({ success: true, transaction: `0x${'CD'.repeat(32)}`, network: BASE_X402_NETWORK });
         const replaySameRes = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${tokenA}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': replaySameSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });
@@ -862,13 +877,19 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         assert.deepEqual(await replaySameRes.json(), { ok: false, error: 'TX_ALREADY_CREDITED' });
         assert.equal(router.billingLedger.getBalance(acctA.account.account_id, { nowMs }).paidMicros, 10_000_000);
 
-        // Cross-account mixed-case replay -> 409 TX_ALREADY_CREDITED, zero credit, no account_id leak
+        // Cross-account mixed-case tx_hash replay (fresh nonce) -> 409 TX_ALREADY_CREDITED, zero credit, no account_id leak
+        const replayCrossChallenge = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+          body: JSON.stringify({ pack_id: 'pack_10' })
+        });
+        const { paymentSignature: replayCrossSig } = await signChallengeFromResponse(replayCrossChallenge, { nowMs });
         const replayCrossRes = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${tokenB}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': replayCrossSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });
@@ -990,9 +1011,16 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         });
         assert.equal(ok25.status, 200);
 
-        // 2. Advance clock by 25 hours -> rolling-24h usage & open checkout expire,
-        //    paid balance is $1,525. Add $425 more -> $1,950 paid balance.
+        // 2. Advance clock by 25 hours -> rolling-24h usage, open checkout & 24h session expire,
+        //    paid balance is $1,525. Re-authenticate via 402a_ token and add $425 more -> $1,950 paid balance.
         nowMs += 25 * 60 * 60 * 1000;
+        const day2LoginRes = await fetch(`${router.baseUrl}/internal/accounts/auth/token`, {
+          method: 'POST',
+          headers: internalHeaders(),
+          body: JSON.stringify({ account_token: acct.account_token })
+        });
+        assert.equal(day2LoginRes.status, 200);
+        const day2Token = (await day2LoginRes.json()).session.token;
         router.billingLedger.creditAccount({
           accountId,
           kind: 'credit_pack',
@@ -1006,7 +1034,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         // Rolling 24h is only $425, so daily cap has $1,575 room — but stored-value balance cap ($2,000) only has $50 room!
         const overBal = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${day2Token}` },
           body: JSON.stringify({ pack_id: 'pack_100' })
         });
         assert.equal(overBal.status, 409);
@@ -1408,15 +1436,18 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         });
         const token = acct.session.token;
 
-        const ch = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ pack_id: 'pack_10' })
-        });
-        assert.equal(ch.status, 402);
-        const { paymentSignature } = await signChallengeFromResponse(ch, { nowMs });
+        const signFreshPack10 = async () => {
+          const chRes = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ pack_id: 'pack_10' })
+          });
+          assert.equal(chRes.status, 402);
+          return (await signChallengeFromResponse(chRes, { nowMs })).paymentSignature;
+        };
 
         // 1. Happy path over HTTP client verifies Bearer auth header and URL
+        const okSig = await signFreshPack10();
         const okTx = `0x${'99'.repeat(32)}`;
         fetchBehavior = async () =>
           new Response(JSON.stringify({ success: true, transaction: okTx, network: BASE_X402_NETWORK }), {
@@ -1428,7 +1459,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': okSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });
@@ -1439,7 +1470,8 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         const authHdr = fetchCalls[0].init.headers.Authorization ?? fetchCalls[0].init.headers.authorization;
         assert.equal(authHdr, `Bearer ${TEST_FACILITATOR_API_KEY}`);
 
-        // 2. 3xx redirect blocked (502) and reservation released
+        // 2. 3xx redirect blocked (502) and pending reservation released
+        const redirSig = await signFreshPack10();
         fetchBehavior = async () =>
           new Response('', {
             status: 302,
@@ -1450,13 +1482,14 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': redirSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });
         assert.equal(redirRes.status, 502);
 
         // 3. Oversized (> 64 KiB) streaming response rejected (502) and stream canceled
+        const bigSig = await signFreshPack10();
         let streamCanceled = false;
         fetchBehavior = async () => {
           let emitted = 0;
@@ -1483,7 +1516,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': bigSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });
@@ -1491,6 +1524,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         assert.equal(streamCanceled, true, 'oversized facilitator response stream must be canceled');
 
         // 4. Error response containing API key is redacted
+        const leakSig = await signFreshPack10();
         fetchBehavior = async () => {
           throw new Error(`upstream rejected secret ${TEST_FACILITATOR_API_KEY}`);
         };
@@ -1499,7 +1533,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': leakSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });
@@ -1508,6 +1542,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         assert.equal(leakText.includes(TEST_FACILITATOR_API_KEY), false);
 
         // 5. Timeout maps to 504
+        const toSig = await signFreshPack10();
         fetchBehavior = async () => {
           const e = new Error('timed out');
           e.name = 'TimeoutError';
@@ -1518,7 +1553,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
-            'PAYMENT-SIGNATURE': paymentSignature
+            'PAYMENT-SIGNATURE': toSig
           },
           body: JSON.stringify({ pack_id: 'pack_10' })
         });

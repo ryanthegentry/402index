@@ -1,7 +1,7 @@
 import type { Route, RouteQuote, UpstreamRequest } from './index.js';
 import { buildRedeemQuoteHeaders, mergePaymentRedeemHeaders } from './index.js';
 import { fetchWithSafeRedirects, probeDirect402 } from './safe-direct-fetch.js';
-import type { Candidate } from '../quote.js';
+import { isWaveASettleableCandidate, type Candidate } from '../quote.js';
 import { BASE_X402_NETWORK, parseX402FromResponse } from '../challenge-x402.js';
 import type { ResolveDnsFn } from '../vendors/safe-fetch.js';
 
@@ -12,6 +12,9 @@ export interface DirectX402RouteOptions {
 function supportsX402OrDual(candidate: Candidate): boolean {
   const tier = candidate.resaleTier?.toLowerCase();
   if (tier === 'zero_cogs_public' || tier === 'commercial_wholesale') {
+    return false;
+  }
+  if (!isWaveASettleableCandidate(candidate)) {
     return false;
   }
   if (Array.isArray(candidate.rails) && candidate.rails.length > 0) {
@@ -38,7 +41,12 @@ export function createDirectX402Route(routeOpts?: DirectX402RouteOptions): Route
     async quote(_candidate: Candidate, req: UpstreamRequest, ctx): Promise<RouteQuote> {
       const probe = ctx.directProbe
         ? await ctx.directProbe()
-        : await probeDirect402(req, { fetchImpl: ctx.fetchImpl, resolveDns, timeoutMs: ctx.timeoutMs });
+        : await probeDirect402(req, {
+            fetchImpl: ctx.fetchImpl,
+            resolveDns,
+            timeoutMs: ctx.timeoutMs,
+            excludedHost: ctx.excludedHost
+          });
       if (probe.status !== 402) {
         throw new Error(`direct-x402 quote: upstream answered ${probe.status}, not 402`);
       }
@@ -87,7 +95,8 @@ export function createDirectX402Route(routeOpts?: DirectX402RouteOptions): Route
         signal: AbortSignal.timeout(opts.timeoutMs),
         fetchImpl: opts.fetchImpl,
         resolveDns,
-        blockCrossOriginRedirects: true
+        blockCrossOriginRedirects: true,
+        excludedHost: opts.excludedHost
       });
       return res;
     }

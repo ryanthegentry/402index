@@ -903,26 +903,50 @@ describe('Admin operational endpoints (/api/v1/admin/*)', () => {
     }
   })
 
-  // ── OpenAPI runtime schema key parity ────────────────────────────────────
+  // ── Runtime key-shape contract & public OpenAPI exclusion ────────────────
 
-  it('matches OpenAPI schema keys for all 5 new admin endpoints', async () => {
+  it('preserves runtime key shapes for all 5 admin endpoints and keeps admin routes/schemas out of public OpenAPI', async () => {
     const specRes = await fetch(`${API}/api/v1/openapi.json`)
     assert.equal(specRes.status, 200)
     const spec = await specRes.json()
     const auth = { Authorization: `Bearer ${ADMIN_SECRET}`, 'Content-Type': 'application/json' }
 
+    // Public OpenAPI must not expose admin endpoints or admin-only schemas
+    for (const adminPath of [
+      '/api/v1/admin/backup/status',
+      '/api/v1/admin/loss-ledger',
+      '/api/v1/admin/kill-switch',
+      '/api/v1/admin/janitor/batches',
+    ]) {
+      assert.equal(spec.paths[adminPath], undefined, `Public OpenAPI must not expose ${adminPath}`)
+    }
+    for (const adminSchema of [
+      'PublicBackupStatus',
+      'LossLedgerSummary',
+      'LossLedgerSync',
+      'LossLedgerRouteRow',
+      'LossLedgerServiceRow',
+      'MerkleReceiptsSummary',
+      'KillSwitchRecord',
+      'JanitorUndoBatch',
+    ]) {
+      assert.equal(spec.components.schemas[adminSchema], undefined, `Public OpenAPI must not declare ${adminSchema}`)
+    }
+
+    const EXPECTED_LOSS_LEDGER_TOP_KEYS = ['by_route', 'by_service', 'ok', 'receipts', 'summary', 'sync', 'window_days']
+    const EXPECTED_LOSS_SUMMARY_KEYS = ['absorbed_loss_sats', 'delivered_count', 'failed_count', 'loss_rate', 'settled_sats', 'settled_usd', 'total_outcomes']
+    const EXPECTED_LOSS_SYNC_KEYS = ['last_synced_at', 'since_seq']
+    const EXPECTED_RECEIPTS_KEYS = ['count', 'degraded', 'enabled', 'error', 'latest_seq', 'public_key_id', 'recent_receipts', 'status', 'tree_root']
+    const EXPECTED_LOSS_ROUTE_KEYS = ['delivered', 'failed', 'loss_sats', 'route', 'settled_sats', 'settled_usd', 'total']
+    const EXPECTED_LOSS_SERVICE_KEYS = ['delivered', 'failed', 'loss_sats', 'service_id', 'service_name', 'settled_sats', 'settled_usd', 'total']
+    const EXPECTED_KILL_SWITCH_KEYS = ['active', 'actor', 'reason', 'scope', 'updated_at_ms']
+    const EXPECTED_JANITOR_BATCH_KEYS = ['abort_reason', 'aborted_at', 'batch_id', 'committed_at', 'created_at', 'kind', 'mode', 'mutation_counts', 'rolled_back_at', 'state']
+
     // 1. GET /api/v1/admin/backup/status
     const rBackup = await fetch(`${API}/api/v1/admin/backup/status`, { headers: auth })
     const bBackup = await rBackup.json()
-    const backupSpec = spec.paths['/api/v1/admin/backup/status']?.get
-    assert.ok(backupSpec, 'OpenAPI must document GET /api/v1/admin/backup/status')
-    assert.deepEqual(
-      sortedKeys(bBackup),
-      sortedKeys(backupSpec.responses['200'].content['application/json'].schema.properties)
-    )
-    const backupInner = spec.components.schemas.PublicBackupStatus
-    assert.ok(backupInner, 'OpenAPI must declare PublicBackupStatus schema')
-    assert.deepEqual(sortedKeys(bBackup.backup), sortedKeys(backupInner.properties))
+    assert.deepEqual(sortedKeys(bBackup), ['backup', 'ok'])
+    assert.deepEqual(sortedKeys(bBackup.backup), PUBLIC_BACKUP_KEYS)
 
     // 2. GET /api/v1/admin/loss-ledger
     db.prepare(`
@@ -935,17 +959,12 @@ describe('Admin operational endpoints (/api/v1/admin/*)', () => {
     })
     const rLoss = await fetch(`${API}/api/v1/admin/loss-ledger`, { headers: auth })
     const bLoss = await rLoss.json()
-    const lossSpec = spec.paths['/api/v1/admin/loss-ledger']?.get
-    assert.ok(lossSpec, 'OpenAPI must document GET /api/v1/admin/loss-ledger')
-    assert.deepEqual(
-      sortedKeys(bLoss),
-      sortedKeys(lossSpec.responses['200'].content['application/json'].schema.properties)
-    )
-    assert.deepEqual(sortedKeys(bLoss.summary), sortedKeys(spec.components.schemas.LossLedgerSummary.properties))
-    assert.deepEqual(sortedKeys(bLoss.sync), sortedKeys(spec.components.schemas.LossLedgerSync.properties))
-    assert.deepEqual(sortedKeys(bLoss.receipts), sortedKeys(spec.components.schemas.MerkleReceiptsSummary.properties))
-    assert.deepEqual(sortedKeys(bLoss.by_route[0]), sortedKeys(spec.components.schemas.LossLedgerRouteRow.properties))
-    assert.deepEqual(sortedKeys(bLoss.by_service[0]), sortedKeys(spec.components.schemas.LossLedgerServiceRow.properties))
+    assert.deepEqual(sortedKeys(bLoss), EXPECTED_LOSS_LEDGER_TOP_KEYS)
+    assert.deepEqual(sortedKeys(bLoss.summary), EXPECTED_LOSS_SUMMARY_KEYS)
+    assert.deepEqual(sortedKeys(bLoss.sync), EXPECTED_LOSS_SYNC_KEYS)
+    assert.deepEqual(sortedKeys(bLoss.receipts), EXPECTED_RECEIPTS_KEYS)
+    assert.deepEqual(sortedKeys(bLoss.by_route[0]), EXPECTED_LOSS_ROUTE_KEYS)
+    assert.deepEqual(sortedKeys(bLoss.by_service[0]), EXPECTED_LOSS_SERVICE_KEYS)
 
     // 3. GET /api/v1/admin/kill-switch
     stubRouter.setHandler((_req, res) => {
@@ -957,13 +976,8 @@ describe('Admin operational endpoints (/api/v1/admin/*)', () => {
     })
     const rKsGet = await fetch(`${API}/api/v1/admin/kill-switch`, { headers: auth })
     const bKsGet = await rKsGet.json()
-    const ksGetSpec = spec.paths['/api/v1/admin/kill-switch']?.get
-    assert.ok(ksGetSpec, 'OpenAPI must document GET /api/v1/admin/kill-switch')
-    assert.deepEqual(
-      sortedKeys(bKsGet),
-      sortedKeys(ksGetSpec.responses['200'].content['application/json'].schema.properties)
-    )
-    assert.deepEqual(sortedKeys(bKsGet.kill_switches[0]), sortedKeys(spec.components.schemas.KillSwitchRecord.properties))
+    assert.deepEqual(sortedKeys(bKsGet), ['kill_switches', 'ok'])
+    assert.deepEqual(sortedKeys(bKsGet.kill_switches[0]), EXPECTED_KILL_SWITCH_KEYS)
 
     // 4. POST /api/v1/admin/kill-switch
     stubRouter.setHandler((_req, res) => {
@@ -979,13 +993,8 @@ describe('Admin operational endpoints (/api/v1/admin/*)', () => {
       body: JSON.stringify({ scope: '*', active: false }),
     })
     const bKsPost = await rKsPost.json()
-    const ksPostSpec = spec.paths['/api/v1/admin/kill-switch']?.post
-    assert.ok(ksPostSpec, 'OpenAPI must document POST /api/v1/admin/kill-switch')
-    assert.deepEqual(
-      sortedKeys(bKsPost),
-      sortedKeys(ksPostSpec.responses['200'].content['application/json'].schema.properties)
-    )
-    assert.deepEqual(sortedKeys(bKsPost.kill_switch), sortedKeys(spec.components.schemas.KillSwitchRecord.properties))
+    assert.deepEqual(sortedKeys(bKsPost), ['kill_switch', 'ok'])
+    assert.deepEqual(sortedKeys(bKsPost.kill_switch), EXPECTED_KILL_SWITCH_KEYS)
 
     // 5. GET /api/v1/admin/janitor/batches
     writePendingUndoLog({
@@ -996,13 +1005,8 @@ describe('Admin operational endpoints (/api/v1/admin/*)', () => {
     }, { undoDir: tmpUndoDir })
     const rBatches = await fetch(`${API}/api/v1/admin/janitor/batches`, { headers: auth })
     const bBatches = await rBatches.json()
-    const batchesSpec = spec.paths['/api/v1/admin/janitor/batches']?.get
-    assert.ok(batchesSpec, 'OpenAPI must document GET /api/v1/admin/janitor/batches')
-    assert.deepEqual(
-      sortedKeys(bBatches),
-      sortedKeys(batchesSpec.responses['200'].content['application/json'].schema.properties)
-    )
-    assert.deepEqual(sortedKeys(bBatches.batches[0]), sortedKeys(spec.components.schemas.JanitorUndoBatch.properties))
+    assert.deepEqual(sortedKeys(bBatches), ['batches', 'limit', 'ok', 'total'])
+    assert.deepEqual(sortedKeys(bBatches.batches[0]), EXPECTED_JANITOR_BATCH_KEYS)
   })
 })
 

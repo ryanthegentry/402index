@@ -36,6 +36,3 @@ fallback_for:
   - target: exa-contents
     capability: web-scraping
     priority: 30
-  - target: tavily-mpp-crawl
-    capability: web-scraping
-    priority: 10

@@ -10,6 +10,7 @@ import { fetchCandidates, fetchQuote, wrapForGateway, QuoteError } from '../dist
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fx402 = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'l402space-402.json'), 'utf8'));
 const fxCandidates = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'live-candidates.json'), 'utf8'));
+const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
 
 // Serves the captured live-API pages: offset 0 → real subset, anything else → empty.
 function candidatesFetch(calls = []) {
@@ -98,7 +99,10 @@ test('T4e: fetchQuote parses a real captured 402 challenge', async () => {
     status: 402,
     headers: { 'www-authenticate': fx402.wwwAuthenticate, 'content-type': 'application/json' }
   });
-  const quote = await fetchQuote('https://lightningfaucet.com/api/l402/llm-prompt?prompt=x', { fetchImpl: mockFetch });
+  const quote = await fetchQuote('https://lightningfaucet.com/api/l402/llm-prompt?prompt=x', {
+    fetchImpl: mockFetch,
+    resolveDns: PUBLIC_DNS
+  });
   assert.equal(quote.amountSats, 580);
   assert.ok(quote.token.length > 100, 'token extracted');
   assert.ok(quote.invoice.startsWith('lnbc'), 'bolt11 invoice extracted');
@@ -108,7 +112,7 @@ test('T4e: fetchQuote parses a real captured 402 challenge', async () => {
 test('T4f: fetchQuote on a non-402 response throws NO_CHALLENGE', async () => {
   const mockFetch = async () => new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
   await assert.rejects(
-    () => fetchQuote('https://free.example/api', { fetchImpl: mockFetch }),
+    () => fetchQuote('https://free.example/api', { fetchImpl: mockFetch, resolveDns: PUBLIC_DNS }),
     (err) => err instanceof QuoteError && err.code === 'NO_CHALLENGE'
   );
 });
@@ -119,7 +123,7 @@ test('T4g: fetchQuote on a malformed challenge throws INVALID_CHALLENGE', async 
     headers: { 'www-authenticate': 'Basic realm="nope"', 'content-type': 'application/json' }
   });
   await assert.rejects(
-    () => fetchQuote('https://weird.example/api', { fetchImpl: mockFetch }),
+    () => fetchQuote('https://weird.example/api', { fetchImpl: mockFetch, resolveDns: PUBLIC_DNS }),
     (err) => err instanceof QuoteError && err.code === 'INVALID_CHALLENGE'
   );
 });

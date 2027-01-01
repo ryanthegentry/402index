@@ -1,7 +1,8 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'node:dns'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, unlinkSync, cpSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, unlinkSync, cpSync, existsSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,7 +24,8 @@ import { classifyServices, flagTemplates, flagDemos, computeClassification } fro
 import { computeHostFanout, computeAuthorityScores } from '../src/graph/rank.js'
 import { syncGraphOnce, resetGraphSyncShutdown } from '../src/graph/sync.js'
 import { LADYBUG_AVAILABLE, createGraphStore } from '../src/graph/ladybug.js'
-import { discoverServicesV2, getCapabilityRoutes } from '../src/queries/graph-search.js'
+import { discoverServicesV2, getCapabilityRoutes, getServiceFallbacks } from '../src/queries/graph-search.js'
+import { buildCatalogSnapshotAsync, resetCatalogSnapshotState } from '../src/services/catalog-snapshot.js'
 import { queryServices } from '../src/queries/services.js'
 import { runJanitorTick, approveProposal, resetJanitorShutdown } from '../src/ops/janitor.js'
 import { pollMPP } from '../src/aggregators/mpp.js'
@@ -36,7 +38,7 @@ import { pollSatring } from '../src/aggregators/satring.js'
 import { resolveProbeUrl } from '../src/health/checker.js'
 import { getAggregatorsHealth, recordAggregatorFailure, shouldSkipAggregator } from '../src/aggregators/watchdog.js'
 import { getVerification } from '../src/services/claim-check.js'
-import { loadCuratedListings } from '../src/listings.js'
+import { loadListings, loadCuratedListings } from '../src/listings.js'
 import { shutdown, resetShutdownState, runExclusive } from '../src/scheduler.js'
 import {
   CURATED_MANIFESTS_DIR,
@@ -260,7 +262,7 @@ describe('Curated Group A YAML manifests validation', () => {
     const wave2c = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP' && isLocusMpp(m))
     const wave2d = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'L402')
     assert.ok(wave2a.length >= 40, `Expected >= 40 Wave 2A native x402 manifests, got ${wave2a.length}`)
-    assert.ok(wave2b.length >= 40 && wave2b.length <= 55, `Expected 40..55 Wave 2B Tempo MPP manifests, got ${wave2b.length}`)
+    assert.ok(wave2b.length >= 40 && wave2b.length <= 85, `Expected 40..85 Wave 2B/3A Tempo MPP manifests, got ${wave2b.length}`)
     assert.ok(wave2c.length >= 35 && wave2c.length <= 50, `Expected 35..50 Wave 2C Locus MPP manifests, got ${wave2c.length}`)
     assert.ok(wave2d.length >= 25 && wave2d.length <= 40, `Expected 25..40 Wave 2D native L402 manifests, got ${wave2d.length}`)
     assert.equal(
@@ -411,9 +413,9 @@ describe('Curated Group A YAML manifests validation', () => {
         }
       }
     }
-    assert.ok(wave2cProviders.size >= 30, `Expected >= 30 distinct Wave 2C upstream brands, got ${wave2cProviders.size}`)
-    assert.ok(wave2cHosts.size >= 30, `Expected >= 30 distinct Wave 2C Locus namespaces, got ${wave2cHosts.size}`)
-    for (const meteredSlug of ['ofac-screen', 'mistral-chat', 'grok-chat', 'groq-chat', 'deepseek-chat', 'perplexity-chat', 'tavily-mpp-search', 'deepl-translate', 'replicate-run']) {
+    assert.ok(wave2cProviders.size >= 26, `Expected >= 26 distinct Wave 2C upstream brands, got ${wave2cProviders.size}`)
+    assert.ok(wave2cHosts.size >= 28, `Expected >= 28 distinct Wave 2C Locus namespaces, got ${wave2cHosts.size}`)
+    for (const meteredSlug of ['mistral-chat', 'grok-chat', 'groq-chat', 'deepseek-chat', 'perplexity-chat', 'deepl-translate', 'replicate-run']) {
       assert.ok(bySlug.has(meteredSlug), `Missing expected Wave 2C manifest: ${meteredSlug}`)
       assert.equal(bySlug.get(meteredSlug).price_usd, null, `Metered Wave 2C manifest ${meteredSlug} must omit price_usd`)
     }
@@ -511,13 +513,13 @@ describe('Curated Group A YAML manifests validation', () => {
 
     // Verify specific audited Wave 1 endpoints and sample Wave 2A probe URLs
     assert.equal(bySlug.get('exa').url, 'https://api.exa.ai/search')
-    assert.equal(bySlug.get('parallel').url, 'https://parallelmpp.dev/v1beta/search')
+    assert.equal(bySlug.get('parallel').url, 'https://parallelmpp.dev/api/search')
     assert.equal(bySlug.get('brave-search').url, 'https://search.agent.s.brave.app/res/v1/web/search')
     assert.equal(
       resolveProbeUrl(bySlug.get('brave-search').url, bySlug.get('brave-search').input_schema),
       'https://search.agent.s.brave.app/res/v1/web/search?q=bitcoin'
     )
-    assert.equal(bySlug.get('firecrawl').url, 'https://firecrawl.mpp.tempo.xyz/v1/scrape')
+    assert.equal(bySlug.get('firecrawl').url, 'https://api.firecrawl.dev/v1/x402/scrape')
     assert.equal(bySlug.get('apify').url, 'https://agi.apify.com/v2/acts')
     assert.equal(bySlug.get('browserbase').url, 'https://mpp.browserbase.com/v1/sessions')
     assert.equal(bySlug.get('financial-datasets').url, 'https://api.financialdatasets.ai/financials/income-statements')
@@ -743,13 +745,40 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
       assert.equal(r1.updated, 0)
       assert.equal(r1.skippedTombstones, 0)
 
-      // Second sync is fully idempotent
+      // Backdate updated_at across all three tables so any accidental write is immediately detectable
+      testDb.exec("UPDATE services SET updated_at = '2020-01-01 00:00:00'")
+      testDb.exec("UPDATE endpoint_capabilities SET updated_at = '2020-01-01 00:00:00'")
+      testDb.exec("UPDATE fallback_edges SET updated_at = '2020-01-01 00:00:00'")
+
+      // Second sync is fully idempotent with zero SQLite writes
+      const changesBefore = testDb.prepare('SELECT total_changes() AS c').get().c
       const r2 = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+      const changesAfter = testDb.prepare('SELECT total_changes() AS c').get().c
+      assert.equal(changesAfter - changesBefore, 0, 'unchanged second sync must execute 0 SQLite row writes')
       assert.equal(r2.synced, expectedCount)
       assert.equal(r2.created, 0)
-      assert.equal(r2.updated, expectedCount)
+      assert.equal(r2.updated, 0)
+      assert.equal(r2.skippedTombstones, 0)
+      assert.equal(r2.capabilitiesUpserted, 0)
       assert.equal(r2.capabilitiesPruned, 0)
+      assert.equal(r2.fallbacksUpserted, 0)
       assert.equal(r2.fallbacksPruned, 0)
+
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM services WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged sync must preserve services.updated_at'
+      )
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM endpoint_capabilities WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged sync must preserve endpoint_capabilities.updated_at'
+      )
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM fallback_edges WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged sync must preserve fallback_edges.updated_at'
+      )
 
       const serviceCount = testDb.prepare("SELECT COUNT(*) AS c FROM services WHERE supply_tier = 'tier1_curated'").get().c
       assert.equal(serviceCount, expectedCount)
@@ -788,6 +817,632 @@ describe('Curated sync, protection, and reconciliation on :memory: SQLite', () =
     } finally {
       globalThis.fetch = origFetch
       testDb.close()
+    }
+  })
+
+  it('uses idx_services_curated_source_id for GLOB curated/* lookups and excludes decoys', () => {
+    const testDb = createRichTestDb()
+    try {
+      testDb.prepare(`
+        INSERT INTO services (id, name, url, hostname, protocol, source, source_id, status)
+        VALUES
+          ('c-1', 'Curated 1', 'https://c1.example.test/api', 'c1.example.test', 'x402', 'curated', 'curated/alpha.yaml', 'active'),
+          ('c-2', 'Curated 2', 'https://c2.example.test/api', 'c2.example.test', 'MPP', 'mpp,curated', 'curated/beta.yaml', 'active'),
+          ('d-1', 'Decoy exact', 'https://d1.example.test/api', 'd1.example.test', 'x402', 'bazaar', 'curated', 'active'),
+          ('d-2', 'Decoy upper', 'https://d2.example.test/api', 'd2.example.test', 'x402', 'bazaar', 'CURATED/upper.yaml', 'active'),
+          ('d-3', 'Decoy nested', 'https://d3.example.test/api', 'd3.example.test', 'x402', 'bazaar', 'other/curated/nested.yaml', 'active'),
+          ('d-4', 'Decoy null', 'https://d4.example.test/api', 'd4.example.test', 'x402', 'bazaar', NULL, 'active')
+      `).run()
+
+      const sql = "SELECT id, url, protocol, source, status FROM services WHERE source_id GLOB 'curated/*'"
+      const planText = testDb.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(r => r.detail).join('\n')
+      assert.ok(
+        planText.includes('SEARCH services USING INDEX idx_services_curated_source_id'),
+        `expected SEARCH services USING INDEX idx_services_curated_source_id, got:\n${planText}`
+      )
+      const matched = testDb.prepare(sql).all().map(r => r.id).sort()
+      assert.deepEqual(matched, ['c-1', 'c-2'])
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('does not churn domain_verified=1 rows with divergent custom fields on unchanged re-sync', () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-curated-dv-nochurn-')
+    writeFileSync(join(dir, 'alpha.yaml'), [
+      'slug: alpha',
+      'name: "Manifest Alpha"',
+      'description: "Manifest description"',
+      'provider: "Manifest Provider"',
+      'url: "https://alpha-dv.example.test/v1"',
+      'protocol: x402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'category: web-search',
+      'price_usd: 0.01',
+      'price_sats: 10',
+      'payment_asset: USDC',
+      'payment_network: Base',
+      'capabilities:',
+      '  - web-search',
+    ].join('\n'), 'utf8')
+
+    try {
+      const r1 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      const alphaId = r1.servicesBySlug.alpha
+      assert.ok(alphaId)
+
+      testDb.prepare(`
+        UPDATE services SET
+          domain_verified = 1,
+          name = 'Verified Custom Name',
+          description = 'Verified Custom Desc',
+          category = 'custom-cat',
+          price_usd = 0.99,
+          price_sats = 999,
+          payment_asset = 'CUSTOM',
+          payment_network = 'CustomNet',
+          http_method = 'GET',
+          provider = 'Verified Corp',
+          source = 'bazaar,curated',
+          updated_at = '2020-01-01 00:00:00'
+        WHERE id = ?
+      `).run(alphaId)
+      testDb.exec("UPDATE endpoint_capabilities SET updated_at = '2020-01-01 00:00:00'")
+
+      const changesBefore = testDb.prepare('SELECT total_changes() AS c').get().c
+      const r2 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      const changesAfter = testDb.prepare('SELECT total_changes() AS c').get().c
+
+      assert.equal(changesAfter - changesBefore, 0, 'domain_verified=1 divergent row must execute 0 SQLite writes on re-sync')
+      assert.equal(r2.synced, 1)
+      assert.equal(r2.updated, 0)
+      assert.equal(r2.skippedTombstones, 0)
+      assert.equal(r2.capabilitiesUpserted, 0)
+      assert.equal(r2.capabilitiesPruned, 0)
+
+      const row = testDb.prepare('SELECT * FROM services WHERE id = ?').get(alphaId)
+      assert.equal(row.name, 'Verified Custom Name')
+      assert.equal(row.description, 'Verified Custom Desc')
+      assert.equal(row.category, 'custom-cat')
+      assert.equal(row.price_usd, 0.99)
+      assert.equal(row.price_sats, 999)
+      assert.equal(row.payment_asset, 'CUSTOM')
+      assert.equal(row.payment_network, 'CustomNet')
+      assert.equal(row.http_method, 'GET')
+      assert.equal(row.provider, 'Verified Corp')
+      assert.equal(row.updated_at, '2020-01-01 00:00:00')
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM endpoint_capabilities WHERE service_id = ? AND source = 'curated'").get(alphaId).c,
+        1
+      )
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('triggers real SQLite writes when individual repairable or mutable fields diverge in curated sync', () => {
+    const testDb = createRichTestDb()
+    const dir = makeTempDir('402index-curated-repairs-')
+    writeFileSync(join(dir, 'primary.yaml'), [
+      'slug: primary',
+      'name: "Primary API"',
+      'description: "Primary description"',
+      'provider: "Primary Co"',
+      'url: "https://primary-rep.example.test/v1"',
+      'protocol: x402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'category: web-search',
+      'price_usd: 0.01',
+      'price_sats: 10',
+      'payment_asset: USDC',
+      'payment_network: Base',
+      'probe_body: \'{"q":"test"}\'',
+      'input_schema:',
+      '  type: object',
+      '  properties:',
+      '    q:',
+      '      type: string',
+      'output_schema:',
+      '  type: object',
+      'capabilities:',
+      '  - web-search',
+    ].join('\n'), 'utf8')
+    writeFileSync(join(dir, 'backup.yaml'), [
+      'slug: backup',
+      'name: "Backup API"',
+      'description: "Backup description"',
+      'provider: "Backup Co"',
+      'url: "https://backup-rep.example.test/v1"',
+      'protocol: x402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'capabilities:',
+      '  - web-search',
+      'fallback_for:',
+      '  - target: primary',
+      '    capability: web-search',
+      '    priority: 15',
+    ].join('\n'), 'utf8')
+
+    try {
+      const r1 = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+      const primaryId = r1.servicesBySlug.primary
+      const backupId = r1.servicesBySlug.backup
+
+      const mutations = [
+        {
+          label: 'upstream_missing_since',
+          mutate: () => testDb.prepare("UPDATE services SET upstream_missing_since = '2026-01-01 00:00:00' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT upstream_missing_since FROM services WHERE id = ?').get(primaryId).upstream_missing_since, null)
+          },
+        },
+        {
+          label: 'is_template = 1',
+          mutate: () => testDb.prepare('UPDATE services SET is_template = 1 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT is_template FROM services WHERE id = ?').get(primaryId).is_template, 0)
+          },
+        },
+        {
+          label: 'is_demo = 1',
+          mutate: () => testDb.prepare('UPDATE services SET is_demo = 1 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT is_demo FROM services WHERE id = ?').get(primaryId).is_demo, 0)
+          },
+        },
+        {
+          label: 'status = retired',
+          mutate: () => testDb.prepare("UPDATE services SET status = 'retired', retired_batch = 'b1', retired_at = '2026-01-01' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            const row = testDb.prepare('SELECT status, retired_batch, retired_at FROM services WHERE id = ?').get(primaryId)
+            assert.equal(row.status, 'active')
+            assert.equal(row.retired_batch, null)
+            assert.equal(row.retired_at, null)
+          },
+        },
+        {
+          label: 'status = pending',
+          mutate: () => testDb.prepare("UPDATE services SET status = 'pending' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT status FROM services WHERE id = ?').get(primaryId).status, 'active')
+          },
+        },
+        {
+          label: 'status = NULL',
+          mutate: () => testDb.prepare('UPDATE services SET status = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT status FROM services WHERE id = ?').get(primaryId).status, 'active')
+          },
+        },
+        {
+          label: 'source = bazaar',
+          mutate: () => testDb.prepare("UPDATE services SET source = 'bazaar' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT source FROM services WHERE id = ?').get(primaryId).source, 'bazaar,curated')
+          },
+        },
+        {
+          label: 'source = empty string',
+          mutate: () => testDb.prepare("UPDATE services SET source = '' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT source FROM services WHERE id = ?').get(primaryId).source, 'curated')
+          },
+        },
+        {
+          label: 'name drift',
+          mutate: () => testDb.prepare("UPDATE services SET name = 'Stale Name' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT name FROM services WHERE id = ?').get(primaryId).name, 'Primary API')
+          },
+        },
+        {
+          label: 'NULL -> non-NULL description',
+          mutate: () => testDb.prepare('UPDATE services SET description = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT description FROM services WHERE id = ?').get(primaryId).description, 'Primary description')
+          },
+        },
+        {
+          label: 'category drift',
+          mutate: () => testDb.prepare("UPDATE services SET category = 'other' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT category FROM services WHERE id = ?').get(primaryId).category, 'web-search')
+          },
+        },
+        {
+          label: 'price_usd drift',
+          mutate: () => testDb.prepare('UPDATE services SET price_usd = 0.99 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT price_usd FROM services WHERE id = ?').get(primaryId).price_usd, 0.01)
+          },
+        },
+        {
+          label: 'price_sats drift',
+          mutate: () => testDb.prepare('UPDATE services SET price_sats = 999 WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT price_sats FROM services WHERE id = ?').get(primaryId).price_sats, 10)
+          },
+        },
+        {
+          label: 'payment_asset drift',
+          mutate: () => testDb.prepare("UPDATE services SET payment_asset = 'ETH' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT payment_asset FROM services WHERE id = ?').get(primaryId).payment_asset, 'USDC')
+          },
+        },
+        {
+          label: 'payment_network drift',
+          mutate: () => testDb.prepare("UPDATE services SET payment_network = 'Solana' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT payment_network FROM services WHERE id = ?').get(primaryId).payment_network, 'Base')
+          },
+        },
+        {
+          label: 'http_method drift',
+          mutate: () => testDb.prepare("UPDATE services SET http_method = 'GET' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT http_method FROM services WHERE id = ?').get(primaryId).http_method, 'POST')
+          },
+        },
+        {
+          label: 'provider drift',
+          mutate: () => testDb.prepare("UPDATE services SET provider = 'Other Co' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT provider FROM services WHERE id = ?').get(primaryId).provider, 'Primary Co')
+          },
+        },
+        {
+          label: 'NULL -> non-NULL input_schema',
+          mutate: () => testDb.prepare('UPDATE services SET input_schema = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.ok(testDb.prepare('SELECT input_schema FROM services WHERE id = ?').get(primaryId).input_schema)
+          },
+        },
+        {
+          label: 'NULL -> non-NULL output_schema',
+          mutate: () => testDb.prepare('UPDATE services SET output_schema = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.ok(testDb.prepare('SELECT output_schema FROM services WHERE id = ?').get(primaryId).output_schema)
+          },
+        },
+        {
+          label: 'probe_body drift',
+          mutate: () => testDb.prepare('UPDATE services SET probe_body = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT probe_body FROM services WHERE id = ?').get(primaryId).probe_body, '{"q":"test"}')
+          },
+        },
+        {
+          label: 'probe_status drift',
+          mutate: () => testDb.prepare("UPDATE services SET probe_status = 'unprobeable' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT probe_status FROM services WHERE id = ?').get(primaryId).probe_status, 'probeable')
+          },
+        },
+        {
+          label: 'hostname drift',
+          mutate: () => testDb.prepare('UPDATE services SET hostname = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT hostname FROM services WHERE id = ?').get(primaryId).hostname, 'primary-rep.example.test')
+          },
+        },
+        {
+          label: 'source_id drift',
+          mutate: () => testDb.prepare("UPDATE services SET source_id = 'curated/old.yaml' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT source_id FROM services WHERE id = ?').get(primaryId).source_id, 'curated/primary.yaml')
+          },
+        },
+        {
+          label: 'supply_tier drift',
+          mutate: () => testDb.prepare('UPDATE services SET supply_tier = NULL WHERE id = ?').run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT supply_tier FROM services WHERE id = ?').get(primaryId).supply_tier, 'tier1_curated')
+          },
+        },
+        {
+          label: 'resale_tier drift',
+          mutate: () => testDb.prepare("UPDATE services SET resale_tier = 'open_mpp' WHERE id = ?").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.updated, 1)
+            assert.equal(testDb.prepare('SELECT resale_tier FROM services WHERE id = ?').get(primaryId).resale_tier, 'open_x402')
+          },
+        },
+        {
+          label: 'capability confidence drift',
+          mutate: () => testDb.prepare("UPDATE endpoint_capabilities SET confidence = 0.5 WHERE service_id = ? AND capability_slug = 'web-search'").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.capabilitiesUpserted, 1)
+            assert.equal(testDb.prepare("SELECT confidence FROM endpoint_capabilities WHERE service_id = ? AND capability_slug = 'web-search'").get(primaryId).confidence, 1.0)
+          },
+        },
+        {
+          label: 'capability source drift',
+          mutate: () => testDb.prepare("UPDATE endpoint_capabilities SET source = 'janitor' WHERE service_id = ? AND capability_slug = 'web-search'").run(primaryId),
+          verify: (res) => {
+            assert.equal(res.capabilitiesUpserted, 1)
+            assert.equal(testDb.prepare("SELECT source FROM endpoint_capabilities WHERE service_id = ? AND capability_slug = 'web-search'").get(primaryId).source, 'curated')
+          },
+        },
+        {
+          label: 'fallback priority drift',
+          mutate: () => testDb.prepare("UPDATE fallback_edges SET priority = 99 WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").run(primaryId, backupId),
+          verify: (res) => {
+            assert.equal(res.fallbacksUpserted, 1)
+            assert.equal(testDb.prepare("SELECT priority FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").get(primaryId, backupId).priority, 15)
+          },
+        },
+        {
+          label: 'fallback source drift',
+          mutate: () => testDb.prepare("UPDATE fallback_edges SET source = 'janitor' WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").run(primaryId, backupId),
+          verify: (res) => {
+            assert.equal(res.fallbacksUpserted, 1)
+            assert.equal(testDb.prepare("SELECT source FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'web-search'").get(primaryId, backupId).source, 'curated')
+          },
+        },
+      ]
+
+      for (const { label, mutate, verify } of mutations) {
+        mutate()
+        const before = testDb.prepare('SELECT total_changes() AS c').get().c
+        const res = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+        const after = testDb.prepare('SELECT total_changes() AS c').get().c
+        assert.ok(after - before > 0, `mutation "${label}" must trigger a real SQLite write`)
+        verify(res)
+
+        // Immediately following clean sync writes 0 rows
+        const beforeClean = testDb.prepare('SELECT total_changes() AS c').get().c
+        const clean = syncCuratedManifests({ database: testDb, manifestsDir: dir })
+        const afterClean = testDb.prepare('SELECT total_changes() AS c').get().c
+        assert.equal(afterClean - beforeClean, 0, `post-"${label}" clean sync must execute 0 writes`)
+        assert.equal(clean.updated, 0)
+        assert.equal(clean.capabilitiesUpserted, 0)
+        assert.equal(clean.fallbacksUpserted, 0)
+      }
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('ensureCuratedColumnsSchema succeeds on a minimal services table lacking source_id', () => {
+    const minDb = new Database(':memory:')
+    try {
+      minDb.exec('CREATE TABLE services (id TEXT PRIMARY KEY, name TEXT)')
+      assert.doesNotThrow(() => ensureCuratedColumnsSchema(minDb))
+      const colNames = minDb.prepare('PRAGMA table_info(services)').all().map(c => c.name)
+      assert.ok(colNames.includes('supply_tier'))
+      assert.ok(colNames.includes('resale_tier'))
+      const idx = minDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_services_curated_source_id'").get()
+      assert.equal(idx, undefined, 'index must not be created when source_id column is absent')
+    } finally {
+      minDb.close()
+    }
+  })
+
+  it('loadListings() runs in one transaction with zero-write idempotency, post-commit embedFn dispatch, and error isolation', async () => {
+    const memDb = createTestDb()
+    const dir = makeTempDir('402index-exclusive-listings-')
+    const writeListing = (file, body) => writeFileSync(join(dir, file), body, 'utf8')
+
+    writeListing('svc-a.yaml', [
+      'name: "Exclusive A"',
+      'description: "First exclusive listing"',
+      'url: "https://excl-a.example.test/v1"',
+      'protocol: L402',
+      'price_sats: 25',
+      'price_usd: 0.02',
+      'payment_asset: BTC',
+      'payment_network: Lightning',
+      'category: tools',
+      'provider: "Provider A"',
+      'input:',
+      '  type: object',
+      'output:',
+      '  type: object',
+    ].join('\n'))
+    writeListing('svc-b.yaml', [
+      'name: "Exclusive B"',
+      'description: "Second exclusive listing"',
+      'url: "https://excl-b.example.test/v1"',
+      'protocol: x402',
+      'price_usd: 0.05',
+      'category: data',
+      'provider: "Provider B"',
+    ].join('\n'))
+
+    try {
+      // 1. First load: wraps in a single transaction and schedules embedFn once per new row after commit
+      let txnCalls = 0
+      const origTransaction = memDb.transaction.bind(memDb)
+      memDb.transaction = (fn) => {
+        txnCalls++
+        return origTransaction(fn)
+      }
+
+      const embeddedIds = []
+      const embedFn = async (id) => {
+        embeddedIds.push(id)
+      }
+
+      const loaded1 = loadListings(memDb, { listingsDir: dir, embedFn })
+      assert.equal(loaded1, 2)
+      assert.equal(txnCalls, 1, 'loadListings must open exactly one database.transaction()')
+      assert.equal(embeddedIds.length, 0, 'embedFn must be deferred via setImmediate after transaction commit')
+
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(embeddedIds.length, 2, 'embedFn must fire once per newly inserted listing')
+
+      // 2. Unchanged re-run (even when registered_at === updated_at AND when source/source_id differ):
+      //    0 SQLite writes, 0 embedFn calls, updated_at preserved, loaded count preserved
+      memDb.prepare("UPDATE services SET registered_at = '2020-01-01 00:00:00', updated_at = '2020-01-01 00:00:00', source = 'bazaar', source_id = 'other-source-id' WHERE url = 'https://excl-a.example.test/v1'").run()
+      memDb.prepare("UPDATE services SET registered_at = '2020-01-01 00:00:00', updated_at = '2020-01-01 00:00:00' WHERE url = 'https://excl-b.example.test/v1'").run()
+
+      embeddedIds.length = 0
+      const changesBefore2 = memDb.prepare('SELECT total_changes() AS c').get().c
+      const loaded2 = loadListings(memDb, { listingsDir: dir, embedFn })
+      const changesAfter2 = memDb.prepare('SELECT total_changes() AS c').get().c
+
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(loaded2, 2)
+      assert.equal(changesAfter2 - changesBefore2, 0, 'unchanged loadListings re-run must execute 0 SQLite writes')
+      assert.equal(embeddedIds.length, 0, 'unchanged loadListings re-run must schedule 0 embedFn calls')
+      assert.equal(
+        memDb.prepare("SELECT COUNT(*) AS c FROM services WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'unchanged loadListings re-run must preserve updated_at'
+      )
+
+      // 3. Updating a field triggers a real write and updates updated_at without calling embedFn
+      writeListing('svc-a.yaml', [
+        'name: "Exclusive A Updated"',
+        'description: "First exclusive listing"',
+        'url: "https://excl-a.example.test/v1"',
+        'protocol: L402',
+        'price_sats: 25',
+        'price_usd: 0.02',
+        'payment_asset: BTC',
+        'payment_network: Lightning',
+        'category: tools',
+        'provider: "Provider A"',
+        'input:',
+        '  type: object',
+        'output:',
+        '  type: object',
+      ].join('\n'))
+
+      embeddedIds.length = 0
+      const changesBefore3 = memDb.prepare('SELECT total_changes() AS c').get().c
+      const loaded3 = loadListings(memDb, { listingsDir: dir, embedFn })
+      const changesAfter3 = memDb.prepare('SELECT total_changes() AS c').get().c
+      await new Promise((resolve) => setImmediate(resolve))
+
+      assert.equal(loaded3, 2)
+      assert.equal(changesAfter3 - changesBefore3, 1, 'updating 1 listing must execute exactly 1 SQLite write')
+      assert.equal(embeddedIds.length, 0, 'updating an existing listing must not schedule embedFn')
+      const updatedA = memDb.prepare("SELECT name, updated_at FROM services WHERE url = 'https://excl-a.example.test/v1'").get()
+      assert.equal(updatedA.name, 'Exclusive A Updated')
+      assert.notEqual(updatedA.updated_at, '2020-01-01 00:00:00')
+
+      // Verify the remaining 10 diff-guarded columns in loadListings() each trigger a real write
+      const listingMutations = [
+        ['description', 'UPDATE services SET description = NULL WHERE url = ?', 'First exclusive listing'],
+        ['price_sats', 'UPDATE services SET price_sats = 999 WHERE url = ?', 25],
+        ['price_usd', 'UPDATE services SET price_usd = 9.99 WHERE url = ?', 0.02],
+        ['payment_asset', "UPDATE services SET payment_asset = 'ETH' WHERE url = ?", 'BTC'],
+        ['payment_network', "UPDATE services SET payment_network = 'Base' WHERE url = ?", 'Lightning'],
+        ['category', "UPDATE services SET category = 'other' WHERE url = ?", 'tools'],
+        ['input_schema', 'UPDATE services SET input_schema = NULL WHERE url = ?', '{"type":"object"}'],
+        ['output_schema', 'UPDATE services SET output_schema = NULL WHERE url = ?', '{"type":"object"}'],
+        ['provider', 'UPDATE services SET provider = NULL WHERE url = ?', 'Provider A'],
+        ['hostname', 'UPDATE services SET hostname = NULL WHERE url = ?', 'excl-a.example.test'],
+      ]
+      for (const [col, mutateSql, expectedVal] of listingMutations) {
+        memDb.prepare(mutateSql).run('https://excl-a.example.test/v1')
+        embeddedIds.length = 0
+        const beforeCol = memDb.prepare('SELECT total_changes() AS c').get().c
+        loadListings(memDb, { listingsDir: dir, embedFn })
+        const afterCol = memDb.prepare('SELECT total_changes() AS c').get().c
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.equal(afterCol - beforeCol, 1, `loadListings must update when ${col} differs`)
+        assert.equal(embeddedIds.length, 0, `updating ${col} must not schedule embedFn`)
+        const row = memDb.prepare(`SELECT ${col} AS val FROM services WHERE url = ?`).get('https://excl-a.example.test/v1')
+        assert.equal(row.val, expectedVal)
+      }
+
+      // 4. Error isolation: malformed YAML + invalid protocol DB CHECK error do not abort valid new listing
+      writeListing('malformed.yaml', ':\n  - [unclosed')
+      writeListing('bad-protocol.yaml', [
+        'name: "Invalid Protocol"',
+        'url: "https://bad-proto.example.test/v1"',
+        'protocol: INVALID_PROTO',
+      ].join('\n'))
+      writeListing('svc-c.yaml', [
+        'name: "Exclusive C"',
+        'url: "https://excl-c.example.test/v1"',
+        'protocol: MPP',
+        'category: search',
+      ].join('\n'))
+
+      embeddedIds.length = 0
+      const loaded4 = loadListings(memDb, { listingsDir: dir, embedFn })
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(loaded4, 3, 'valid listings must still load when malformed YAML and per-row DB errors exist')
+      assert.equal(embeddedIds.length, 1, 'only newly inserted valid svc-c should trigger embedFn')
+      const svcC = memDb.prepare("SELECT id, name FROM services WHERE url = 'https://excl-c.example.test/v1'").get()
+      assert.equal(svcC?.name, 'Exclusive C')
+      assert.equal(embeddedIds[0], svcC.id)
+
+      // 5. Zero valid listings parsed skips opening a transaction
+      const emptyDir = makeTempDir('402index-empty-listings-')
+      writeFileSync(join(emptyDir, 'featured.yaml'), 'featured_urls: []\n', 'utf8')
+      writeFileSync(join(emptyDir, 'broken.yaml'), ':\n  - [broken', 'utf8')
+      const txnBeforeEmpty = txnCalls
+      const loadedEmpty = loadListings(memDb, { listingsDir: emptyDir, embedFn })
+      assert.equal(loadedEmpty, 0)
+      assert.equal(txnCalls, txnBeforeEmpty, 'zero valid listings must skip opening database.transaction()')
+
+      // 6. Transaction throw schedules 0 embedFn calls
+      const throwDir = makeTempDir('402index-throw-listings-')
+      writeFileSync(join(throwDir, 'svc-d.yaml'), [
+        'name: "Exclusive D"',
+        'url: "https://excl-d.example.test/v1"',
+        'protocol: x402',
+      ].join('\n'), 'utf8')
+
+      memDb.transaction = (fn) => () => {
+        origTransaction(() => {
+          fn()
+          throw new Error('simulated commit failure')
+        })()
+      }
+      embeddedIds.length = 0
+      assert.throws(
+        () => loadListings(memDb, { listingsDir: throwDir, embedFn }),
+        /simulated commit failure/
+      )
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(embeddedIds.length, 0, 'failed transaction must schedule 0 embedFn calls')
+      assert.equal(
+        memDb.prepare("SELECT COUNT(*) AS c FROM services WHERE url = 'https://excl-d.example.test/v1'").get().c,
+        0,
+        'failed transaction must roll back inserted row'
+      )
+    } finally {
+      memDb.close()
     }
   })
 
@@ -2056,7 +2711,6 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       const pinataPinPublicId = bySlug['pinata-pin-public']
       // Wave 2C Locus MPP endpoints
       const openweatherCurrentId = bySlug['openweather-current']
-      const ofacScreenId = bySlug['ofac-screen']
       const virustotalDomainId = bySlug['virustotal-domain']
       const builtwithDomainId = bySlug['builtwith-domain']
       const mathpixOcrId = bySlug['mathpix-ocr']
@@ -2066,12 +2720,19 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       const telnyxId = bySlug.telnyx
       const judge0Id = bySlug['judge0-execute-code']
       const perplexityChatId = bySlug['perplexity-chat']
-      const braveAnswersId = bySlug['brave-mpp-answers']
       const wolframId = bySlug['wolframalpha-short-answer']
-      const tavilyMppSearchId = bySlug['tavily-mpp-search']
-      const coingeckoMppId = bySlug['coingecko-mpp-simple-price']
-      const edgarSubmissionsId = bySlug['edgar-submissions']
       const avIncomeId = bySlug['alphavantage-income-statement']
+      // Wave 3A native 1P GREEN endpoints
+      const braveLlmContextId = bySlug['brave-llm-context']
+      const firecrawlX402SearchId = bySlug['firecrawl-x402-search']
+      const exaX402Id = bySlug['exa-x402']
+      const fdEarningsId = bySlug['financial-datasets-earnings']
+      const coinmarketcapQuotesId = bySlug['coinmarketcap-quotes']
+      const alliumPricesId = bySlug['allium-prices']
+      const aisaPolymarketOiId = bySlug['aisa-polymarket-oi']
+      const takoAnswerId = bySlug['tako-answer']
+      const dripstackStockPicksId = bySlug['dripstack-stock-picks']
+      const outsideEntropyId = bySlug['outside-hardware-entropy']
       const hunterVerifierId = bySlug['hunter-email-verifier']
       const zerobounceId = bySlug['zerobounce-validate']
       const millionverifierId = bySlug['millionverifier-email']
@@ -2141,7 +2802,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         env: { GRAPH_SEARCH_ENABLED: 'true' },
       })
       assert.equal(byQ.source, 'graph')
-      assert.equal(byQ.candidates.length, 5, 'Expected all 5 Financial Datasets financial-filings x402 endpoints')
+      assert.equal(byQ.candidates.length, 9, 'Expected all 9 Financial Datasets financial-filings x402 endpoints')
       assert.ok(byQ.candidates.some(c => c.id === fdId))
       for (const c of byQ.candidates) {
         assert.equal(c.protocol, 'x402')
@@ -2235,7 +2896,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.equal(c.provider, 'OpenWeather')
       }
 
-      for (const cap of ['weather-geo', 'compliance-sanctions', 'doc-parse', 'text-nlp', 'domain-intel', 'code-sandbox', 'fact-verification']) {
+      for (const cap of ['weather-geo', 'doc-parse', 'text-nlp', 'domain-intel', 'code-sandbox', 'fact-verification']) {
         const w2cDisc = await discoverServicesV2({
           graphStore: store,
           db: testDb,
@@ -2323,17 +2984,37 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         const exaRoute = webSearch.routes.find(r => r.id === exaId)
         assert.ok(exaRoute, `[${mode}] Exa must appear in web-search routes`)
         assert.ok(exaRoute.fallbacks.length >= 4, `[${mode}] Exa must have Wave 1 + Wave 2A web-search fallbacks`)
-        // Wave 1 priority slots preserved: Parallel (10) -> Brave (20) -> Tavily (30) -> BlockRun (40)
-        assert.equal(exaRoute.fallbacks[0].id, parallelId, `[${mode}] Parallel (prio 10) must sort first`)
-        assert.equal(exaRoute.fallbacks[0].priority, 10)
-        assert.equal(exaRoute.fallbacks[1].id, braveId, `[${mode}] Brave (prio 20) must sort second`)
-        assert.equal(exaRoute.fallbacks[1].priority, 20)
-        assert.equal(exaRoute.fallbacks[2].id, tavilyId, `[${mode}] Tavily (prio 30) must sort third`)
-        assert.equal(exaRoute.fallbacks[2].priority, 30)
-        assert.equal(exaRoute.fallbacks[3].id, blockrunSearchId, `[${mode}] BlockRun Search (prio 40) must sort fourth`)
-        assert.equal(exaRoute.fallbacks[3].priority, 40)
-        assert.equal(exaRoute.fallbacks[4]?.id, serperSearchId, `[${mode}] Serper MPP (prio 50) must sort fifth without displacing Wave 1/2A slots`)
-        assert.equal(exaRoute.fallbacks[4]?.priority, 50)
+        // Wave 1 priority slots preserved: Parallel (10) -> Brave (20) -> Tavily (30) -> BlockRun (40) -> Serper (50)
+        // In graph mode, dual-rail exa-x402 shares https://api.exa.ai/search and adds a derived exact_url (prio 10) sibling.
+        const exaCuratedFallbacks = exaRoute.fallbacks.filter(f => f.fallback_source === 'curated')
+        if (mode === 'graph') {
+          const exaExact = exaRoute.fallbacks.find(f => f.id === exaX402Id)
+          assert.ok(exaExact, '[graph] Dual-rail exa-x402 must appear as exact_url fallback for Exa MPP')
+          assert.equal(exaExact.fallback_source, 'exact_url')
+          assert.equal(exaExact.priority, 10)
+        }
+        assert.equal(exaCuratedFallbacks[0].id, parallelId, `[${mode}] Parallel (prio 10) must sort first among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[0].priority, 10)
+        assert.equal(exaCuratedFallbacks[1].id, braveId, `[${mode}] Brave (prio 20) must sort second among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[1].priority, 20)
+        assert.equal(exaCuratedFallbacks[2].id, tavilyId, `[${mode}] Tavily (prio 30) must sort third among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[2].priority, 30)
+        assert.equal(exaCuratedFallbacks[3].id, blockrunSearchId, `[${mode}] BlockRun Search (prio 40) must sort fourth among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[3].priority, 40)
+        if (mode === 'sqlite-fallback') {
+          assert.equal(exaCuratedFallbacks[4]?.id, serperSearchId, `[${mode}] Serper MPP (prio 50) must sort fifth without displacing Wave 1/2A slots`)
+          assert.equal(exaCuratedFallbacks[4]?.priority, 50)
+        } else {
+          const exaAllFallbacks = await getServiceFallbacks({
+            graphStore: graphArg,
+            db: testDb,
+            serviceId: exaId,
+            limit: 50,
+            env: envArg,
+          })
+          const serperFb = exaAllFallbacks.fallbacks.find(f => f.id === serperSearchId)
+          assert.equal(serperFb?.priority, 50, '[graph] Serper MPP (prio 50) must remain a curated fallback on Exa')
+        }
         const serperRoute = webSearch.routes.find(r => r.id === serperSearchId)
         assert.ok(serperRoute, `[${mode}] Serper MPP must appear in web-search routes`)
         assert.ok(serperRoute.fallbacks.some(f => f.id === exaId), `[${mode}] Serper MPP must fall back to Exa`)
@@ -2469,23 +3150,26 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.equal(neynarRoute?.fallbacks[1]?.id, messariNewsId, `[${mode}] Messari News must be prio 20 fallback for Neynar Search`)
         assert.ok(neynarRoute?.fallbacks.some(f => f.id === grokXSearchId), `[${mode}] Grok X Search must be cross-rail fallback for Neynar Search`)
 
-        // Wave 2C newly populated capabilities & cross-rail FALLBACK_FOR chains
-        const cgMppRoute = pricing.routes.find(r => r.id === coingeckoMppId)
-        assert.ok(cgMppRoute?.fallbacks.some(f => f.id === cgSimpleId), `[${mode}] CoinGecko Locus MPP must have cross-rail fallback to CoinGecko x402`)
-        const brLlamaRoute = pricing.routes.find(r => r.id === brLlamaId)
-        assert.ok(brLlamaRoute?.fallbacks.some(f => f.id === coingeckoMppId), `[${mode}] CoinGecko Locus MPP must be cross-rail fallback for BlockRun DeFiLlama`)
-        const cgCrossRailEdge = testDb.prepare(
-          "SELECT priority FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'finance-pricing'"
-        ).get(cgSimpleId, coingeckoMppId)
-        assert.equal(cgCrossRailEdge?.priority, 50, 'CoinGecko Locus MPP edge on CoinGecko x402 must have priority 50 (preserving Wave 2A/2B top-5 slots)')
+        // Wave 3A native 1P GREEN routes & cross-rail FALLBACK_FOR chains
+        assert.ok(pricing.routes.some(r => r.id === coinmarketcapQuotesId), `[${mode}] CoinMarketCap Quotes must appear in finance-pricing routes`)
+        assert.ok(pricing.routes.some(r => r.id === alliumPricesId), `[${mode}] Allium Prices must appear in finance-pricing routes`)
+        const cgAllFallbacks = await getServiceFallbacks({
+          graphStore: graphArg,
+          db: testDb,
+          serviceId: cgSimpleId,
+          limit: 50,
+          env: envArg,
+        })
+        assert.ok(cgAllFallbacks.fallbacks.some(f => f.id === coinmarketcapQuotesId), `[${mode}] CoinMarketCap Quotes must be fallback for CoinGecko x402`)
+        assert.ok(cgAllFallbacks.fallbacks.some(f => f.id === alliumPricesId), `[${mode}] Allium Prices must be cross-rail fallback for CoinGecko x402`)
 
-        assert.ok(fdRoute.fallbacks.some(f => f.id === edgarSubmissionsId), `[${mode}] SEC EDGAR must be cross-rail fallback for Financial Datasets`)
+        assert.ok(filings.routes.some(r => r.id === fdEarningsId), `[${mode}] Financial Datasets Earnings must appear in financial-filings routes`)
+        assert.ok(filings.routes.some(r => r.id === dripstackStockPicksId), `[${mode}] DripStack Stock Picks must appear in financial-filings routes`)
         assert.ok(fdRoute.fallbacks.some(f => f.id === avIncomeId), `[${mode}] Alpha Vantage Income Statement must be cross-rail fallback for Financial Datasets`)
 
         const tavilyRoute = webSearch.routes.find(r => r.id === tavilyId)
-        const tavilyMppRoute = webSearch.routes.find(r => r.id === tavilyMppSearchId)
-        assert.ok(tavilyRoute?.fallbacks.some(f => f.id === tavilyMppSearchId), `[${mode}] Tavily MPP must be cross-rail fallback for Tavily x402`)
-        assert.ok(tavilyMppRoute?.fallbacks.some(f => f.id === tavilyId), `[${mode}] Tavily MPP must have cross-rail fallback to Tavily x402`)
+        assert.ok(webSearch.routes.some(r => r.id === exaX402Id), `[${mode}] Exa x402 must appear in web-search routes`)
+        assert.ok(tavilyRoute?.fallbacks.some(f => f.id === firecrawlX402SearchId), `[${mode}] Firecrawl x402 Search must be fallback for Tavily x402`)
 
         assert.ok(bbRoute?.fallbacks.some(f => f.id === screenshotoneId), `[${mode}] ScreenshotOne must be fallback for Browserbase`)
         assert.ok(openaiChatRoute?.fallbacks.some(f => f.id === mistralChatId), `[${mode}] Mistral Chat must be fallback for OpenAI MPP Chat`)
@@ -2524,7 +3208,8 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         })
         assert.equal(factVerification.source, mode)
         const pplxRoute = factVerification.routes.find(r => r.id === perplexityChatId)
-        assert.ok(pplxRoute?.fallbacks.some(f => f.id === braveAnswersId), `[${mode}] Brave Answers must be fallback for Perplexity Chat`)
+        assert.ok(pplxRoute?.fallbacks.some(f => f.id === braveLlmContextId), `[${mode}] Brave LLM Context must be fallback for Perplexity Chat`)
+        assert.ok(pplxRoute?.fallbacks.some(f => f.id === takoAnswerId), `[${mode}] Tako Answer must be fallback for Perplexity Chat`)
         assert.ok(pplxRoute?.fallbacks.some(f => f.id === wolframId), `[${mode}] Wolfram|Alpha must be fallback for Perplexity Chat`)
 
         const domainIntel = await getCapabilityRoutes({
@@ -2551,7 +3236,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
 
         for (const [capSlug, expectedId] of [
           ['weather-geo', openweatherCurrentId],
-          ['compliance-sanctions', ofacScreenId],
+          ['prediction-markets', aisaPolymarketOiId],
           ['doc-parse', mathpixOcrId],
           ['code-sandbox', judge0Id],
           ['ai-security', verdictAnswerGateId],
@@ -2559,6 +3244,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           ['domain-intel', satsdnsId],
           ['protocol-tooling', satringAnalyticsId],
           ['utilities', certveraId],
+          ['utilities', outsideEntropyId],
         ]) {
           const capRoutes = await getCapabilityRoutes({
             graphStore: graphArg,
@@ -2617,7 +3303,8 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         const satspipeFundingRoute = pricing.routes.find(r => r.id === satspipeFundingId)
         const heuristFundingRoute = pricing.routes.find(r => r.id === heuristFundingId)
         assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === cgSimpleId), `[${mode}] mycelia-btc-usd must fall back to CoinGecko x402`)
-        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === coingeckoMppId), `[${mode}] mycelia-btc-usd must fall back to CoinGecko MPP`)
+        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === coinmarketcapQuotesId), `[${mode}] mycelia-btc-usd must fall back to CoinMarketCap x402`)
+        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === alliumPricesId), `[${mode}] mycelia-btc-usd must fall back to Allium MPP`)
         assert.ok(satspipeFundingRoute?.fallbacks.some(f => f.id === heuristFundingId), `[${mode}] satspipe-funding-rates must fall back to Heurist Funding`)
         assert.ok(heuristFundingRoute?.fallbacks.some(f => f.id === satspipeFundingId), `[${mode}] Heurist Funding must have L402 fallback satspipe-funding-rates`)
 
@@ -2660,6 +3347,625 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
     } finally {
       await store.close()
       testDb.close()
+    }
+  })
+
+  it('Track 2E (#594): retires example-test.yaml idempotently (with/without retired_batch, empty dir, 0 extra txns) and excludes from catalog.jsonl.gz', async () => {
+    assert.equal(existsSync(join(ROOT, 'listings', 'example-test.yaml')), false, 'listings/example-test.yaml must be moved out of listings/')
+    assert.equal(existsSync(join(ROOT, 'docs', 'examples', 'example-test.yaml')), true, 'docs/examples/example-test.yaml must exist')
+
+    const runRetirementCheck = async (memDb, hasRetiredCols) => {
+      memDb.prepare(`
+        INSERT INTO services (id, name, url, protocol, source, source_id, status, hostname)
+        VALUES ('ex-test-1', 'Test Service (402 Status)', 'https://httpstat.us/402', 'x402', 'exclusive', 'example-test.yaml', 'active', 'httpstat.us')
+      `).run()
+
+      // Directory containing ONLY example-test.yaml + featured.yaml -> 0 valid listings parsed
+      const emptyDir = makeTempDir('402index-ex-retire-empty-')
+      writeFileSync(join(emptyDir, 'example-test.yaml'), 'name: "Test"\nurl: "https://httpstat.us/402"\nprotocol: x402\n', 'utf8')
+      writeFileSync(join(emptyDir, 'example-test.yml'), 'name: "Test"\nurl: "https://httpstat.us/402"\nprotocol: x402\n', 'utf8')
+      writeFileSync(join(emptyDir, 'featured.yaml'), 'featured_urls: []\n', 'utf8')
+
+      let txnCalls = 0
+      const origTransaction = memDb.transaction.bind(memDb)
+      memDb.transaction = (fn) => {
+        txnCalls++
+        return origTransaction(fn)
+      }
+
+      const loaded1 = loadListings(memDb, { listingsDir: emptyDir, embedFn: async () => {} })
+      assert.equal(loaded1, 0, 'example-test.yaml and example-test.yml must be skipped')
+      assert.equal(txnCalls, 0, 'retirement must not open an extra database.transaction() when 0 listings parsed')
+
+      const row1 = memDb.prepare("SELECT status, updated_at FROM services WHERE url = 'https://httpstat.us/402' AND protocol = 'x402'").get()
+      assert.equal(row1?.status, 'retired')
+      if (hasRetiredCols) {
+        const meta = memDb.prepare("SELECT retired_batch, retired_at FROM services WHERE url = 'https://httpstat.us/402' AND protocol = 'x402'").get()
+        assert.equal(meta?.retired_batch, 'example-test-cleanup')
+        assert.ok(meta?.retired_at, 'retired_at must be populated when column exists')
+      }
+
+      // Repeat run executes 0 writes
+      const changesBefore = memDb.prepare('SELECT total_changes() AS c').get().c
+      const loaded2 = loadListings(memDb, { listingsDir: emptyDir, embedFn: async () => {} })
+      const changesAfter = memDb.prepare('SELECT total_changes() AS c').get().c
+      assert.equal(loaded2, 0)
+      assert.equal(changesAfter - changesBefore, 0, 'repeat loadListings() must perform 0 writes for already-retired example-test row')
+
+      // Non-empty dir still opens exactly 1 transaction
+      const nonEmptyDir = makeTempDir('402index-ex-retire-nonempty-')
+      writeFileSync(join(nonEmptyDir, 'real.yaml'), 'name: "Real"\nurl: "https://real.example.test/api"\nprotocol: x402\n', 'utf8')
+      txnCalls = 0
+      const loaded3 = loadListings(memDb, { listingsDir: nonEmptyDir, embedFn: async () => {} })
+      assert.equal(loaded3, 1)
+      assert.equal(txnCalls, 1, 'non-empty loadListings() must still open exactly 1 transaction')
+
+      // Excluded from catalog.jsonl.gz snapshot
+      resetCatalogSnapshotState()
+      const snap = await buildCatalogSnapshotAsync(memDb, { mode: 'buffer' })
+      assert.ok(snap?.buffer, 'expected snapshot buffer')
+      const lines = gunzipSync(snap.buffer).toString('utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+      assert.equal(lines.some(r => r.url === 'https://httpstat.us/402'), false, 'retired httpstat.us/402 must not appear in catalog.jsonl.gz')
+      assert.equal(lines.some(r => r.url === 'https://real.example.test/api'), true, 'active exclusive listing must appear in catalog.jsonl.gz')
+    }
+
+    // 1. Minimal test DB (without retired_batch / retired_at columns)
+    const minDb = createTestDb()
+    try {
+      await runRetirementCheck(minDb, false)
+    } finally {
+      minDb.close()
+    }
+
+    // 2. Full production-like DB (with retired_batch / retired_at columns)
+    const fullDb = createRichTestDb()
+    fullDb.exec('ALTER TABLE services ADD COLUMN retired_batch TEXT; ALTER TABLE services ADD COLUMN retired_at TEXT;')
+    try {
+      await runRetirementCheck(fullDb, true)
+    } finally {
+      fullDb.close()
+    }
+  })
+
+  it('Track 2E (#594): validates :key+ templates, non-empty schema-valid L402 POST probe_body, zero priority ties, and mpp_intent persistence/hydration', async () => {
+    // 1. loadCuratedManifests() rejects probeable :key+ manifest missing input_schema.pathParams.key
+    const badCatchAllDir = makeTempDir('402index-curated-catchall-')
+    writeFileSync(join(badCatchAllDir, 'bad-storage.yaml'), [
+      'slug: bad-storage',
+      'name: Bad Catch-All Storage',
+      'provider: TestProvider',
+      'url: https://storage.example.com/:key+',
+      'protocol: MPP',
+      'http_method: PUT',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_mpp',
+      'probe_status: probeable',
+      'capabilities:',
+      '  - utilities',
+    ].join('\n'), 'utf8')
+    assert.throws(
+      () => loadCuratedManifests(badCatchAllDir),
+      /unresolved template parameter "key"/i,
+      'loadCuratedManifests must reject probeable :key+ manifest without input_schema.pathParams.key'
+    )
+
+    // 2. Reject invalid mpp_intent or mpp_intent on non-MPP manifest
+    const badIntentDir = makeTempDir('402index-curated-bad-intent-')
+    writeFileSync(join(badIntentDir, 'bad-intent.yaml'), [
+      'slug: bad-intent',
+      'name: Bad Intent',
+      'provider: TestProvider',
+      'url: https://intent.example.com/v1',
+      'protocol: x402',
+      'http_method: POST',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'mpp_intent: session',
+      'capabilities:',
+      '  - utilities',
+    ].join('\n'), 'utf8')
+    assert.throws(
+      () => loadCuratedManifests(badIntentDir),
+      /mpp_intent/i,
+      'loadCuratedManifests must reject mpp_intent on non-MPP manifest'
+    )
+
+    // 3. Validate all real manifests in listings/curated/:
+    //    - 0 L402 POST manifests with probe_body: "{}"
+    //    - every L402 POST probe_body parses as JSON satisfying input_schema.required & property types
+    //    - 0 duplicate (target, capability, priority) tuples
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+
+    const emptyL402 = []
+    for (const m of manifests) {
+      if (m.protocol === 'L402' && m.http_method === 'POST') {
+        assert.ok(typeof m.probe_body === 'string', `${m.slug}: L402 POST must have string probe_body`)
+        if (m.probe_body.trim() === '{}') emptyL402.push(m.slug)
+        const parsedBody = JSON.parse(m.probe_body)
+        assert.equal(typeof parsedBody, 'object')
+        assert.ok(parsedBody !== null && !Array.isArray(parsedBody))
+        assert.ok(Object.keys(parsedBody).length > 0, `${m.slug}: L402 POST probe_body must not be empty object`)
+        const schema = m.input_schema ? JSON.parse(m.input_schema) : null
+        if (schema && Array.isArray(schema.required)) {
+          for (const reqKey of schema.required) {
+            assert.ok(Object.prototype.hasOwnProperty.call(parsedBody, reqKey), `${m.slug}: probe_body missing required key "${reqKey}"`)
+          }
+        }
+        if (schema && schema.properties) {
+          for (const [k, v] of Object.entries(parsedBody)) {
+            const prop = schema.properties[k]
+            if (!prop?.type) continue
+            if (prop.type === 'string') assert.equal(typeof v, 'string', `${m.slug}.${k} must be string`)
+            else if (prop.type === 'integer') assert.ok(Number.isInteger(v), `${m.slug}.${k} must be integer`)
+            else if (prop.type === 'number') assert.equal(typeof v, 'number', `${m.slug}.${k} must be number`)
+            else if (prop.type === 'boolean') assert.equal(typeof v, 'boolean', `${m.slug}.${k} must be boolean`)
+            else if (prop.type === 'array') assert.ok(Array.isArray(v), `${m.slug}.${k} must be array`)
+            else if (prop.type === 'object') assert.ok(v && typeof v === 'object' && !Array.isArray(v), `${m.slug}.${k} must be object`)
+          }
+        }
+      }
+    }
+    assert.deepEqual(emptyL402, [], 'Zero curated L402 POST manifests may have probe_body: "{}"')
+
+    const seenPriorityTuples = new Map()
+    const duplicateTuples = []
+    for (const m of manifests) {
+      for (const fb of m.fallback_for) {
+        const tuple = `${fb.target}|${fb.capability}|${fb.priority}`
+        if (seenPriorityTuples.has(tuple)) {
+          duplicateTuples.push(`${tuple} (${seenPriorityTuples.get(tuple)} vs ${m.slug})`)
+        } else {
+          seenPriorityTuples.set(tuple, m.slug)
+        }
+      }
+    }
+    assert.deepEqual(duplicateTuples, [], `Zero duplicate (target, capability, priority) tuples allowed, found: ${duplicateTuples.join(', ')}`)
+
+    // 4. mpp_intent tags on manifests + real :memory: SQLite persistence, orphan reconciliation, and discovery hydration
+    for (const sessionSlug of ['conduit-mpp-rpc', 'anthropic-mpp', 'anthropic-mpp-chat', 'openai-mpp-responses', 'kernel-browsers']) {
+      assert.equal(bySlug.get(sessionSlug)?.mpp_intent, 'session', `${sessionSlug} must have mpp_intent: session`)
+    }
+    assert.equal(bySlug.get('browserbase')?.mpp_intent, null, 'browserbase must have mpp_intent: null')
+
+    const testDb = createRichTestDb()
+    try {
+      const synced = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+      const conduitId = synced.servicesBySlug['conduit-mpp-rpc']
+      const browserbaseId = synced.servicesBySlug.browserbase
+      const alchemyMppId = synced.servicesBySlug['alchemy-mpp-rpc']
+
+      assert.equal(testDb.prepare('SELECT mpp_intent FROM services WHERE id = ?').get(conduitId)?.mpp_intent, 'session')
+      assert.equal(testDb.prepare('SELECT mpp_intent FROM services WHERE id = ?').get(browserbaseId)?.mpp_intent, null)
+
+      // All 33+ Wave-A-unsettleable curated rows remain active in public directory
+      const unsettleableCount = testDb.prepare(`
+        SELECT COUNT(*) AS c FROM services
+        WHERE status = 'active'
+          AND (
+            (protocol = 'MPP' AND payment_network = 'Tempo' AND payment_asset = 'OUSD')
+            OR (protocol = 'x402' AND payment_network = 'Solana')
+            OR (protocol = 'MPP' AND payment_network = 'Stripe')
+            OR (protocol = 'MPP' AND mpp_intent = 'session')
+          )
+      `).get().c
+      assert.ok(unsettleableCount >= 31, `Expected >= 31 active unsettleable curated rows in public DB, got ${unsettleableCount}`)
+
+      // Hydrated via discoverServicesV2, getCapabilityRoutes, and getServiceFallbacks
+      const disc = await discoverServicesV2({ graphStore: null, db: testDb, q: 'Conduit', limit: 20 })
+      const conduitDisc = disc.candidates.find(c => c.id === conduitId)
+      assert.equal(conduitDisc?.mpp_intent, 'session')
+
+      const routes = await getCapabilityRoutes({ graphStore: null, db: testDb, slug: 'onchain-data', limit: 100 })
+      const conduitRoute = routes.routes.find(r => r.id === conduitId)
+      assert.equal(conduitRoute?.mpp_intent, 'session')
+      const alchemyRoute = routes.routes.find(r => r.id === alchemyMppId)
+      const conduitFbOnAlchemy = alchemyRoute?.fallbacks.find(f => f.id === conduitId)
+      assert.equal(conduitFbOnAlchemy?.mpp_intent, 'session')
+
+      const fbs = await getServiceFallbacks({ graphStore: null, db: testDb, serviceId: alchemyMppId, limit: 20 })
+      const conduitFb = fbs.fallbacks.find(f => f.id === conduitId)
+      assert.equal(conduitFb?.mpp_intent, 'session')
+
+      // Orphan reconciliation clears mpp_intent
+      const emptyCuratedDir = makeTempDir('402index-curated-orphan-intent-')
+      syncCuratedManifests({ database: testDb, manifestsDir: emptyCuratedDir })
+      assert.equal(testDb.prepare('SELECT mpp_intent FROM services WHERE id = ?').get(conduitId)?.mpp_intent, null)
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('Wave 3A (#606): validates privacy_tier schema, SQLite persistence/0-write idempotency/orphan clearing, and SQLite+LadybugDB hydration', async (t) => {
+    // 1. loadCuratedManifests accepts green | yellow | red | omitted | null and rejects invalid values
+    const validDir = makeTempDir('402index-privacy-valid-')
+    const mkYaml = (slug, url, privacyLine = '') => [
+      `slug: ${slug}`,
+      `name: "Svc ${slug}"`,
+      `provider: "Provider ${slug}"`,
+      `url: "${url}"`,
+      'protocol: x402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'price_usd: 0.01',
+      privacyLine,
+      'capabilities:',
+      '  - data-api',
+    ].filter(Boolean).join('\n')
+
+    writeFileSync(join(validDir, 'p-green.yaml'), mkYaml('p-green', 'https://green.example.test/v1', 'privacy_tier: green'), 'utf8')
+    writeFileSync(join(validDir, 'p-yellow.yaml'), mkYaml('p-yellow', 'https://yellow.example.test/v1', 'privacy_tier: yellow'), 'utf8')
+    writeFileSync(join(validDir, 'p-red.yaml'), [
+      mkYaml('p-red', 'https://red.example.test/v1', 'privacy_tier: red'),
+      'fallback_for:',
+      '  - target: p-green',
+      '    capability: data-api',
+      '    priority: 10',
+    ].join('\n'), 'utf8')
+    writeFileSync(join(validDir, 'p-null.yaml'), mkYaml('p-null', 'https://null.example.test/v1', 'privacy_tier: null'), 'utf8')
+    writeFileSync(join(validDir, 'p-omitted.yaml'), [
+      mkYaml('p-omitted', 'https://omitted.example.test/v1'),
+      'fallback_for:',
+      '  - target: p-green',
+      '    capability: data-api',
+      '    priority: 20',
+    ].join('\n'), 'utf8')
+
+    const loaded = loadCuratedManifests(validDir)
+    const loadedBySlug = new Map(loaded.map(m => [m.slug, m]))
+    assert.equal(loadedBySlug.get('p-green')?.privacy_tier, 'green')
+    assert.equal(loadedBySlug.get('p-yellow')?.privacy_tier, 'yellow')
+    assert.equal(loadedBySlug.get('p-red')?.privacy_tier, 'red')
+    assert.equal(loadedBySlug.get('p-null')?.privacy_tier, null)
+    assert.equal(loadedBySlug.get('p-omitted')?.privacy_tier, null)
+
+    for (const [label, badLine] of [
+      ['unknown string blue', 'privacy_tier: blue'],
+      ['numeric value 123', 'privacy_tier: 123'],
+      ['boolean value true', 'privacy_tier: true'],
+      ['empty string', 'privacy_tier: ""'],
+    ]) {
+      const badDir = makeTempDir('402index-privacy-bad-')
+      writeFileSync(join(badDir, 'bad.yaml'), mkYaml('bad', 'https://bad.example.test/v1', badLine), 'utf8')
+      assert.throws(
+        () => loadCuratedManifests(badDir),
+        /privacy_tier/i,
+        `loadCuratedManifests must reject invalid privacy_tier: ${label}`
+      )
+    }
+
+    // 2. Real :memory: SQLite persistence, 0-write repeat sync, update propagation, and orphan clearing
+    const testDb = createRichTestDb()
+    try {
+      const r1 = syncCuratedManifests({ database: testDb, manifestsDir: validDir })
+      assert.equal(r1.synced, 5)
+      const greenId = r1.servicesBySlug['p-green']
+      const yellowId = r1.servicesBySlug['p-yellow']
+      const redId = r1.servicesBySlug['p-red']
+      const omittedId = r1.servicesBySlug['p-omitted']
+
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(greenId)?.privacy_tier, 'green')
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(yellowId)?.privacy_tier, 'yellow')
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(redId)?.privacy_tier, 'red')
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(omittedId)?.privacy_tier, null)
+
+      testDb.exec("UPDATE services SET updated_at = '2020-01-01 00:00:00', health_status = 'healthy'")
+      const beforeRepeat = testDb.prepare('SELECT total_changes() AS c').get().c
+      const r2 = syncCuratedManifests({ database: testDb, manifestsDir: validDir })
+      const afterRepeat = testDb.prepare('SELECT total_changes() AS c').get().c
+      assert.equal(afterRepeat - beforeRepeat, 0, 'repeat sync with unchanged privacy_tier must execute 0 writes')
+      assert.equal(r2.updated, 0)
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM services WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'repeat sync must not bump updated_at'
+      )
+
+      // Update privacy_tier from yellow -> green and verify write + updated_at bump
+      writeFileSync(join(validDir, 'p-yellow.yaml'), mkYaml('p-yellow', 'https://yellow.example.test/v1', 'privacy_tier: green'), 'utf8')
+      const r3 = syncCuratedManifests({ database: testDb, manifestsDir: validDir })
+      assert.equal(r3.updated, 1)
+      const yellowAfter = testDb.prepare('SELECT privacy_tier, updated_at FROM services WHERE id = ?').get(yellowId)
+      assert.equal(yellowAfter.privacy_tier, 'green')
+      assert.notEqual(yellowAfter.updated_at, '2020-01-01 00:00:00')
+
+      // 3. Hydration in both sqlite-fallback and real :memory: LadybugDB
+      const runHydrationAssertions = async (mode, graphStore, env) => {
+        const disc = await discoverServicesV2({
+          graphStore,
+          db: testDb,
+          q: 'Svc p-',
+          protocol: 'x402',
+          capability: 'data-api',
+          maxPriceUsd: 0.05,
+          limit: 20,
+          env,
+        })
+        assert.equal(disc.source, mode)
+        const discById = new Map(disc.candidates.map(c => [c.id, c]))
+        assert.equal(discById.get(greenId)?.privacy_tier, 'green', `[${mode}] discover green`)
+        assert.equal(discById.get(redId)?.privacy_tier, 'red', `[${mode}] discover red`)
+        assert.equal(discById.get(omittedId)?.privacy_tier, null, `[${mode}] discover null`)
+
+        const routes = await getCapabilityRoutes({
+          graphStore,
+          db: testDb,
+          slug: 'data-api',
+          limit: 20,
+          env,
+        })
+        assert.equal(routes.source, mode)
+        const greenRoute = routes.routes.find(r => r.id === greenId)
+        assert.equal(greenRoute?.privacy_tier, 'green', `[${mode}] route green`)
+        assert.equal(greenRoute?.fallbacks.find(f => f.id === redId)?.privacy_tier, 'red', `[${mode}] route fallback red`)
+        assert.equal(greenRoute?.fallbacks.find(f => f.id === omittedId)?.privacy_tier, null, `[${mode}] route fallback null`)
+
+        const fbs = await getServiceFallbacks({
+          graphStore,
+          db: testDb,
+          serviceId: greenId,
+          limit: 20,
+          env,
+        })
+        assert.equal(fbs.source, mode)
+        assert.equal(fbs.fallbacks.find(f => f.id === redId)?.privacy_tier, 'red', `[${mode}] service fallback red`)
+        assert.equal(fbs.fallbacks.find(f => f.id === omittedId)?.privacy_tier, null, `[${mode}] service fallback null`)
+      }
+
+      await runHydrationAssertions('sqlite-fallback', null, { GRAPH_SEARCH_ENABLED: 'false' })
+
+      if (assertLadybugOrSkip(t)) {
+        const store = createGraphStore({ dbPath: ':memory:', env: { GRAPH_ENABLED: 'true' } })
+        await store.applySchema()
+        try {
+          const syncRes = await syncGraphOnce({
+            database: testDb,
+            graphStore: store,
+            forceFull: true,
+            env: { GRAPH_ENABLED: 'true' },
+          })
+          assert.equal(syncRes.ok, true)
+          await runHydrationAssertions('graph', store, { GRAPH_SEARCH_ENABLED: 'true' })
+        } finally {
+          await store.close()
+        }
+      }
+
+      // 4. Orphan reconciliation clears privacy_tier = NULL
+      const emptyDir = makeTempDir('402index-privacy-orphan-')
+      const rOrphan = syncCuratedManifests({ database: testDb, manifestsDir: emptyDir })
+      assert.ok(rOrphan.orphansReconciled >= 5)
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(greenId)?.privacy_tier, null)
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(redId)?.privacy_tier, null)
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('Wave 3A (#606): enforces proxy retirement, privacy_tier tagging, router capability safety, and full-protocol probe validation across listings/curated/', () => {
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+
+    // 1. All 11 deleted proxy slugs are absent
+    const deletedSlugs = [
+      'firecrawl-v2-scrape',
+      'firecrawl-v2-search',
+      'firecrawl-v2-extract',
+      'edgar-facts',
+      'edgar-fulltext-search',
+      'edgar-submissions',
+      'ofac-screen',
+      'tavily-mpp-search',
+      'tavily-mpp-crawl',
+      'coingecko-mpp-simple-price',
+      'brave-mpp-answers',
+    ]
+    for (const slug of deletedSlugs) {
+      assert.equal(bySlug.has(slug), false, `Retired proxy slug "${slug}" must be deleted`)
+    }
+
+    // 2. firecrawl replaced in place with 1P x402 scrape, parallel upgraded to /api/search
+    const fc = bySlug.get('firecrawl')
+    assert.ok(fc, 'firecrawl manifest must exist')
+    assert.equal(fc.url, 'https://api.firecrawl.dev/v1/x402/scrape')
+    assert.equal(fc.protocol, 'x402')
+    assert.equal(fc.resale_tier, 'open_x402')
+    assert.equal(fc.payment_asset, 'USDC')
+    assert.equal(fc.payment_network, 'Base')
+    assert.deepEqual(fc.capabilities, ['web-scraping'])
+    assert.equal(fc.privacy_tier, 'green')
+
+    const par = bySlug.get('parallel')
+    assert.ok(par, 'parallel manifest must exist')
+    assert.equal(par.url, 'https://parallelmpp.dev/api/search')
+    assert.equal(par.probe_body, '{"objective":"bitcoin protocol news"}')
+    assert.equal(par.privacy_tier, 'green')
+
+    // 3. Six outbound egress manifests tagged privacy_tier: red; telnyx NOT tagged red
+    const redSlugs = [
+      'agentmail',
+      'agentmail-domains',
+      'stableemail-inbox-buy',
+      'stableemail-send',
+      'stablephone-call',
+      'sms4sats-order',
+    ]
+    for (const slug of redSlugs) {
+      assert.equal(bySlug.get(slug)?.privacy_tier, 'red', `${slug} must be tagged privacy_tier: red`)
+    }
+    assert.notEqual(bySlug.get('telnyx')?.privacy_tier, 'red', 'telnyx must not be tagged privacy_tier: red')
+
+    // 4. All 37 net-new Wave 3A manifests + existing Wave 3A provider manifests carry privacy_tier: green
+    const wave3aNewSlugs = [
+      'brave-llm-context',
+      'brave-news-search',
+      'brave-videos-search',
+      'brave-images-search',
+      'brave-local-place-search',
+      'brave-local-pois',
+      'brave-local-descriptions',
+      'firecrawl-x402-search',
+      'exa-x402',
+      'exa-contents-x402',
+      'parallel-task',
+      'financial-datasets-earnings',
+      'financial-datasets-segmented-revenues',
+      'financial-datasets-company-facts',
+      'financial-datasets-metrics',
+      'coinmarketcap-quotes',
+      'coinmarketcap-listings',
+      'coinmarketcap-dex-pairs',
+      'allium-prices',
+      'allium-wallet-balances',
+      'allium-wallet-pnl',
+      'aisa-airbnb-search',
+      'aisa-polymarket-oi',
+      'aisa-google-flights',
+      'tako-answer',
+      'tako-contents',
+      'tako-visualize',
+      'nansen-mpp-profiler-balance',
+      'nansen-mpp-smart-money-dex-trades',
+      'nansen-mpp-smart-money-holdings',
+      'nansen-mpp-smart-money-netflow',
+      'nansen-mpp-tgm-flows',
+      'nansen-mpp-token-screener',
+      'stabletravel-awards',
+      'stabletravel-flight-status',
+      'dripstack-stock-picks',
+      'outside-hardware-entropy',
+    ]
+    assert.equal(wave3aNewSlugs.length, 37)
+
+    const wave3aExistingSlugs = [
+      'brave-search',
+      'exa',
+      'exa-contents',
+      'parallel',
+      'parallel-extract',
+      'parallel-responses',
+      'tako-search',
+      'stabletravel-flights',
+      'financial-datasets',
+      'financial-datasets-balance-sheets',
+      'financial-datasets-cash-flow',
+      'financial-datasets-filings',
+      'financial-datasets-insider-trades',
+      'financial-datasets-prices',
+      'financial-datasets-prices-snapshot',
+      'nansen-profiler-balance',
+      'nansen-smart-money-dex-trades',
+      'nansen-smart-money-holdings',
+      'nansen-smart-money-netflow',
+      'nansen-tgm-flows',
+      'nansen-token-screener',
+    ]
+
+    for (const slug of [...wave3aNewSlugs, ...wave3aExistingSlugs]) {
+      const m = bySlug.get(slug)
+      assert.ok(m, `Missing Wave 3A manifest: ${slug}`)
+      assert.equal(m.privacy_tier, 'green', `${slug} must carry privacy_tier: green`)
+    }
+
+    // 5. Router capability-dispatch safety & provider-specific invariants
+    for (const slug of [
+      'brave-llm-context',
+      'brave-news-search',
+      'brave-videos-search',
+      'brave-images-search',
+      'brave-local-place-search',
+      'brave-local-pois',
+      'brave-local-descriptions',
+      'parallel-task',
+    ]) {
+      assert.equal(
+        bySlug.get(slug).capabilities.includes('web-search'),
+        false,
+        `${slug} must NOT carry web-search capability`
+      )
+    }
+    assert.deepEqual(bySlug.get('firecrawl-x402-search').capabilities, ['web-search'])
+    assert.equal(bySlug.get('firecrawl-x402-search').capabilities.includes('web-scraping'), false)
+
+    for (const slug of [
+      'financial-datasets-earnings',
+      'financial-datasets-segmented-revenues',
+      'financial-datasets-company-facts',
+      'financial-datasets-metrics',
+    ]) {
+      assert.equal(bySlug.get(slug).resale_tier, 'commercial_self_serve', `${slug} must use commercial_self_serve`)
+    }
+
+    // Dual-rail Exa & Nansen never protocol: both and zero same-host fallback_for edges
+    for (const m of manifests) {
+      assert.notEqual(m.protocol, 'both', `${m.slug} must not use protocol: both`)
+      for (const fb of m.fallback_for) {
+        const target = bySlug.get(fb.target)
+        assert.notEqual(m.hostname, target.hostname, `Same-host fallback_for forbidden: ${m.slug} -> ${fb.target}`)
+      }
+    }
+
+    // 6. Full-protocol probe validation across L402, x402, and MPP
+    const wave3aNewSet = new Set(wave3aNewSlugs)
+    for (const m of manifests) {
+      if (m.probe_status !== 'probeable') continue
+      assert.equal(new URL(m.url).search, '', `${m.slug}: probeable url must not embed query strings`)
+      const schema = m.input_schema ? JSON.parse(m.input_schema) : null
+
+      if (m.http_method === 'POST' || m.http_method === 'PUT') {
+        if (wave3aNewSet.has(m.slug)) {
+          assert.equal(typeof m.probe_body, 'string', `${m.slug}: Wave 3A POST manifest must have JSON string probe_body`)
+          const parsed = JSON.parse(m.probe_body)
+          const isNonEmptyObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0
+          const isNonEmptyArr = Array.isArray(parsed) && parsed.length > 0
+          assert.ok(isNonEmptyObj || isNonEmptyArr, `${m.slug}: Wave 3A POST probe_body must be a non-empty JSON object or array`)
+        }
+        if (schema && Array.isArray(schema.required) && schema.required.length > 0) {
+          assert.equal(typeof m.probe_body, 'string', `${m.slug} (${m.protocol}): POST/PUT with input_schema.required must define probe_body`)
+          const parsed = JSON.parse(m.probe_body)
+          assert.ok(parsed && typeof parsed === 'object' && !Array.isArray(parsed), `${m.slug}: probe_body must be a JSON object when input_schema.required is set`)
+          for (const reqKey of schema.required) {
+            assert.ok(
+              Object.prototype.hasOwnProperty.call(parsed, reqKey),
+              `${m.slug} (${m.protocol}): probe_body missing required key "${reqKey}"`
+            )
+          }
+          if (schema.properties) {
+            for (const [k, v] of Object.entries(parsed)) {
+              const prop = schema.properties[k]
+              if (!prop?.type) continue
+              if (prop.type === 'string') assert.equal(typeof v, 'string', `${m.slug}.${k} must be string`)
+              else if (prop.type === 'integer') assert.ok(Number.isInteger(v), `${m.slug}.${k} must be integer`)
+              else if (prop.type === 'number') assert.equal(typeof v, 'number', `${m.slug}.${k} must be number`)
+              else if (prop.type === 'boolean') assert.equal(typeof v, 'boolean', `${m.slug}.${k} must be boolean`)
+              else if (prop.type === 'array') assert.ok(Array.isArray(v), `${m.slug}.${k} must be array`)
+              else if (prop.type === 'object') assert.ok(v && typeof v === 'object' && !Array.isArray(v), `${m.slug}.${k} must be object`)
+            }
+          }
+        }
+      }
+
+      if (m.http_method === 'GET' && schema && Array.isArray(schema.required) && schema.required.length > 0) {
+        const qp = schema.queryParams || {}
+        const pp = schema.pathParams || {}
+        for (const reqKey of schema.required) {
+          const val = Object.prototype.hasOwnProperty.call(qp, reqKey) ? qp[reqKey] : pp[reqKey]
+          const isScalar = (typeof val === 'string' && val.trim() !== '') ||
+            (typeof val === 'number' && Number.isFinite(val)) ||
+            typeof val === 'boolean'
+          assert.ok(
+            isScalar,
+            `${m.slug} (${m.protocol}): GET manifest with required "${reqKey}" must provide scalar queryParams or pathParams`
+          )
+          const prop = schema.properties?.[reqKey]
+          if (prop?.type === 'string') assert.equal(typeof val, 'string', `${m.slug}.${reqKey} must be string (quote 0x hex values in YAML)`)
+          else if (prop?.type === 'integer') assert.ok(Number.isInteger(val), `${m.slug}.${reqKey} must be integer`)
+          else if (prop?.type === 'number') assert.equal(typeof val, 'number', `${m.slug}.${reqKey} must be number`)
+          else if (prop?.type === 'boolean') assert.equal(typeof val, 'boolean', `${m.slug}.${reqKey} must be boolean`)
+        }
+      }
     }
   })
 })

@@ -31,8 +31,9 @@ export const openapiSpec = {
           { name: 'featured', in: 'query', schema: { type: 'boolean' }, description: 'Only return featured services' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
           { name: 'payment_asset', in: 'query', schema: { type: 'string' }, description: 'Filter by payment asset (e.g. BTC, USDC)' },
-          { name: 'sort', in: 'query', schema: { type: 'string', enum: Object.keys(SORT_COLUMNS) }, description: 'Sort field' },
-          { name: 'order', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'] }, description: 'Sort order' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
+          { name: 'sort', in: 'query', schema: { type: 'string', enum: Object.keys(SORT_COLUMNS) }, description: 'Sort field (omits featured override; NULLs always sort last with id ASC tiebreaker). Default directions: reliability, uptime, registered_at default to desc; name, price, latency default to asc.' },
+          { name: 'order', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'] }, description: 'Sort direction override (asc or desc). When omitted or invalid, falls back to the sort column default (desc for reliability/uptime/registered_at; asc for name/price/latency); NULLs always sort last.' },
           { name: 'payment_valid', in: 'query', schema: { type: 'boolean' }, description: 'Filter by verified paywall validity across protocols (x402: x402_payment_valid=1; L402 and MPP: health_status=healthy)' },
           { name: 'verified', in: 'query', schema: { type: 'boolean' }, description: 'Only services whose 402 challenge parsed (x402: valid payment headers, L402/MPP: healthy). This is not proof a payment settles. Domain-verified services ranked first. Recommended for agents making payment decisions.' },
           { name: 'l402_compliant', in: 'query', schema: { type: 'boolean' }, description: 'Filter L402 endpoints by spec-compliant macaroon format (true: v2_tlv/v1_binary; false: v0_text/json/unknown)' },
@@ -41,8 +42,9 @@ export const openapiSpec = {
           { name: 'exclude_templates', in: 'query', schema: { type: 'boolean' }, description: 'Exclude template, demo, and template-cluster endpoints from results' },
           { name: 'quarantined', in: 'query', schema: { type: 'boolean' }, description: 'Include services on quarantined hosts when true' },
           { name: 'l402', in: 'query', schema: { type: 'string', enum: ['require'] }, description: 'Set to "require" to immediately request an L402 payment challenge instead of using the free tier' },
+          { name: 'cursor', in: 'query', schema: { type: 'string' }, description: 'Opaque keyset pagination cursor (ordered by id ASC). Pass ?cursor= to start page 1 and follow next_cursor. Cannot be combined with offset > 0, text search (q/search), or explicit sort/order.' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Results per page' },
-          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0 }, description: 'Pagination offset' },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Pagination offset (max 10000; max 1000 for hybrid ?q=/?search= without explicit ?sort=). For deep catalog traversal, use ?cursor= (following next_cursor) or /api/v1/catalog.jsonl.gz.' },
         ],
         responses: {
           '200': {
@@ -50,28 +52,33 @@ export const openapiSpec = {
             headers: {
               'X-402index-Search-Degraded': {
                 description: 'Present when semantic search was attempted but failed. Indicates the reason the response was served from LIKE-only fallback.',
-                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable', 'vec-slow-circuit'] },
+                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable', 'vec-slow-circuit', 'vec-warming', 'vec-worker-unavailable'] },
               },
               'X-402index-Semantic-Cap': {
                 description: "'true' when semantic neighbors were truncated at the top-K boundary. Consumers should treat pagination beyond this window as unreliable. Always present on every /api/v1/services response.",
                 schema: { type: 'string', enum: ['true', 'false'] },
+              },
+              Link: {
+                description: 'RFC 8288 Link header advertising </api/v1/catalog.jsonl.gz>; rel="alternate"; type="application/gzip", plus rel="next" when cursor pagination has another page.',
+                schema: { type: 'string' },
               },
             },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
                 services: { type: 'array', items: { $ref: '#/components/schemas/Service' } },
-                total: { type: 'integer' },
+                total: { type: ['integer', 'null'], description: 'Total matching services, or null in keyset cursor mode (?cursor=). In offset mode, cached per filter set for up to 60 s (up to ~90 s at origin when layered with the 30 s response cache).' },
                 limit: { type: 'integer' },
                 offset: { type: 'integer' },
+                next_cursor: { type: ['string', 'null'], description: 'Present only in cursor mode (?cursor=). Opaque cursor for the next page, or null on the final page.' },
               },
             } } },
           },
           '400': {
-            description: 'Unsupported query parameter(s)',
+            description: 'Invalid query parameters — unsupported parameter(s), offset above cap (max 10000; max 1000 for hybrid ?q=/?search=), or invalid/incompatible ?cursor= combination',
             content: { 'application/json': { schema: {
               type: 'object',
-              required: ['error', 'unsupported_params', 'supported_params'],
+              required: ['error'],
               properties: {
                 error: { type: 'string' },
                 unsupported_params: { type: 'array', items: { type: 'string' } },
@@ -104,6 +111,12 @@ export const openapiSpec = {
               allOf: [
                 { $ref: '#/components/schemas/Service' },
                 { type: 'object', properties: {
+                  input_schema: { type: ['string', 'null'] },
+                  output_schema: { type: ['string', 'null'] },
+                  agent_spec_url: { type: ['string', 'null'] },
+                  verified: { type: ['integer', 'null'], enum: [0, 1, null] },
+                  resale_tier: { type: ['string', 'null'] },
+                  mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
                   health_checks: { type: 'array', items: { $ref: '#/components/schemas/HealthCheck' } },
                   related_services: { type: 'array', items: { type: 'object', properties: {
                     id: { type: 'string' },
@@ -203,6 +216,7 @@ export const openapiSpec = {
         tags: ['Services'],
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 }, description: 'Maximum fallback candidates to return' },
         ],
         responses: {
@@ -219,6 +233,7 @@ export const openapiSpec = {
               },
             } } },
           },
+          '400': { description: 'Invalid privacy_tier query parameter' },
           '404': { description: 'Service not found' },
         },
       },
@@ -233,6 +248,7 @@ export const openapiSpec = {
           { name: 'slug', in: 'path', required: true, schema: { type: 'string' }, description: 'Capability slug (e.g. finance-pricing)' },
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'both'] }, description: 'Filter by payment protocol / rail' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, description: 'Maximum routes to return' },
         ],
         responses: {
@@ -264,6 +280,7 @@ export const openapiSpec = {
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'both'] }, description: 'Filter by payment protocol / rail' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
           { name: 'min_reliability', in: 'query', schema: { type: 'number', minimum: 0, maximum: 100 }, description: 'Minimum reliability score (0-100)' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
           { name: 'include_templates', in: 'query', schema: { type: 'boolean', default: false }, description: 'Include template, demo, and template-cluster endpoints' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, description: 'Maximum candidates to return' },
         ],
@@ -407,6 +424,17 @@ export const openapiSpec = {
                     misses: { type: 'integer' },
                   },
                 },
+                vec_worker: {
+                  type: 'object',
+                  properties: {
+                    enabled: { type: 'boolean' },
+                    ready: { type: 'boolean' },
+                    warming: { type: 'boolean' },
+                    reconciling: { type: 'boolean' },
+                    count: { type: 'integer' },
+                    engine: { type: ['string', 'null'], enum: ['wasm-simd', 'js', null] },
+                  },
+                },
                 backup: {
                   type: 'object',
                   properties: {
@@ -467,6 +495,63 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/catalog.jsonl.gz': {
+      get: {
+        summary: 'Download pre-built gzipped NDJSON bulk catalog snapshot',
+        operationId: 'getCatalogSnapshot',
+        tags: ['Services'],
+        parameters: [
+          {
+            name: 'If-None-Match',
+            in: 'header',
+            schema: { type: 'string' },
+            description: 'ETag from a prior response for conditional 304 checks (supports strong ETags, W/ weak prefixes, comma-separated lists, and *)',
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Raw gzipped NDJSON stream of all listed services with full 33-field Service schema parity (including capabilities, related_protocols, supply_tier, and privacy_tier; no Content-Encoding header). Rebuilt hourly in the background.',
+            headers: {
+              ETag: { schema: { type: 'string' }, description: 'Strong SHA-256 ETag of the compressed snapshot bytes' },
+              'Last-Modified': { schema: { type: 'string' }, description: 'UTC timestamp when the snapshot was built' },
+              'Content-Disposition': { schema: { type: 'string' }, description: 'attachment; filename="catalog.jsonl.gz"' },
+              'Cache-Control': { schema: { type: 'string' }, description: 'public, max-age=1800, stale-while-revalidate=3600' },
+            },
+            content: {
+              'application/gzip': {
+                schema: { type: 'string', format: 'binary' },
+              },
+            },
+          },
+          '304': {
+            description: 'Not Modified — client If-None-Match matches the current snapshot ETag',
+            headers: {
+              ETag: { schema: { type: 'string' } },
+              'Last-Modified': { schema: { type: 'string' } },
+              'Cache-Control': { schema: { type: 'string' } },
+            },
+          },
+          '503': {
+            description: 'Catalog snapshot is warming up after boot; retry shortly',
+            headers: {
+              'Retry-After': { schema: { type: 'string' }, description: 'Seconds to wait before retrying (60)' },
+              'Cache-Control': { schema: { type: 'string' }, description: 'no-store' },
+            },
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    error: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+
     '/api/v1/export.csv': {
       get: {
         summary: 'Export full directory as CSV (L402 payment required)',
@@ -507,6 +592,7 @@ export const openapiSpec = {
                 reason: { type: 'string', enum: ['l402_gateway_unavailable'] },
                 message: { type: 'string' },
                 retry_after: { type: 'integer' },
+                catalog_url: { type: 'string', description: 'Free bulk NDJSON snapshot alternative (/api/v1/catalog.jsonl.gz)' },
               },
             } } },
           },
@@ -614,7 +700,7 @@ export const openapiSpec = {
               },
             } } },
           },
-          '429': { description: 'Rate limited (10 registrations per hour per IP)' },
+          '429': { description: 'Rate limited (50 registrations per hour per IP)' },
         },
       },
     },
@@ -805,384 +891,6 @@ export const openapiSpec = {
           '400': { description: 'Missing domain or verification_token' },
           '403': { description: 'Invalid token or no verified claim for this domain' },
           '404': { description: 'No claim found for this domain' },
-        },
-      },
-    },
-
-    '/api/v1/admin/domains/{domain}/reset': {
-      post: {
-        summary: 'Reset a domain verification token (admin only)',
-        operationId: 'adminResetDomain',
-        tags: ['Admin'],
-        parameters: [
-          { name: 'domain', in: 'path', required: true, schema: { type: 'string' }, description: 'Domain to reset (e.g. api.example.com)' },
-        ],
-        security: [{ bearerAuth: [] }],
-        responses: {
-          '200': {
-            description: 'Domain reset. Returns new token, hash, and instructions.',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                reset: { type: 'boolean' },
-                domain: { type: 'string' },
-                new_status: { type: 'string', enum: ['pending'] },
-                expires_at: { type: 'string', description: 'New 72-hour expiry (SQLite datetime format)' },
-                verification_token: { type: 'string', description: '64-char hex token (256 bits)' },
-                verification_hash: { type: 'string', description: 'SHA-256 of the token (place at .well-known)' },
-                verification_url: { type: 'string' },
-                instructions: { type: 'string' },
-              },
-            } } },
-          },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '404': { description: 'No claim found for this domain' },
-        },
-      },
-    },
-
-    '/api/v1/admin/backup/status': {
-      get: {
-        summary: 'Get sanitized restic backup status (admin only)',
-        operationId: 'adminGetBackupStatus',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        responses: {
-          '200': {
-            description: 'Current backup telemetry summary',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                backup: { $ref: '#/components/schemas/PublicBackupStatus' },
-              },
-            } } },
-          },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '503': { description: 'Admin auth not configured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/loss-ledger': {
-      get: {
-        summary: 'Get mirrored router_outcomes loss ledger aggregates and signed Merkle receipt root (admin only)',
-        operationId: 'adminGetLossLedger',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { name: 'days', in: 'query', schema: { type: 'string' }, description: 'Lookback window in days (1..365) or "all" (default: all-time)' },
-        ],
-        responses: {
-          '200': {
-            description: 'Aggregated loss ledger and Merkle receipt status',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                window_days: { type: ['integer', 'null'] },
-                summary: { $ref: '#/components/schemas/LossLedgerSummary' },
-                sync: { $ref: '#/components/schemas/LossLedgerSync' },
-                by_route: { type: 'array', items: { $ref: '#/components/schemas/LossLedgerRouteRow' } },
-                by_service: { type: 'array', items: { $ref: '#/components/schemas/LossLedgerServiceRow' } },
-                receipts: { $ref: '#/components/schemas/MerkleReceiptsSummary' },
-              },
-            } } },
-          },
-          '400': { description: 'Invalid days parameter' },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '503': { description: 'Admin auth not configured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/kill-switch': {
-      get: {
-        summary: 'List instant router kill switches via private mesh (admin only)',
-        operationId: 'adminListKillSwitches',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { name: 'include_inactive', in: 'query', schema: { type: 'string', enum: ['true', 'false'] }, description: 'Include inactive kill switch records' },
-        ],
-        responses: {
-          '200': {
-            description: 'Kill switches currently recorded by router',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                kill_switches: { type: 'array', items: { $ref: '#/components/schemas/KillSwitchRecord' } },
-              },
-            } } },
-          },
-          '400': { description: 'Invalid include_inactive query parameter' },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '502': { description: 'Upstream router error or invalid response' },
-          '503': { description: 'Admin auth or router internal mesh not configured' },
-          '504': { description: 'Router request timed out' },
-        },
-      },
-      post: {
-        summary: 'Activate or deactivate an instant router kill switch (admin only)',
-        operationId: 'adminSetKillSwitch',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        requestBody: {
-          required: true,
-          content: { 'application/json': { schema: {
-            type: 'object',
-            required: ['scope', 'active'],
-            properties: {
-              scope: { type: 'string', description: 'Kill switch scope: "*", "principal:<p>", or "vk:<id>"' },
-              active: { type: 'boolean', description: 'Whether the kill switch is active' },
-              reason: { type: ['string', 'null'], maxLength: 500, description: 'Optional operator reason (<= 500 chars)' },
-            },
-          } } },
-        },
-        responses: {
-          '200': {
-            description: 'Kill switch state updated',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                kill_switch: { $ref: '#/components/schemas/KillSwitchRecord' },
-              },
-            } } },
-          },
-          '400': { description: 'Invalid kill switch payload' },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '502': { description: 'Upstream router error or invalid response' },
-          '503': { description: 'Admin auth or router internal mesh not configured' },
-          '504': { description: 'Router request timed out' },
-        },
-      },
-    },
-
-    '/api/v1/admin/janitor/batches': {
-      get: {
-        summary: 'List read-only janitor undo log batch metadata summaries (admin only)',
-        operationId: 'adminListJanitorBatches',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Maximum batches to return (clamped to [1, 200])' },
-        ],
-        responses: {
-          '200': {
-            description: 'Recent janitor undo batch metadata summaries',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                batches: { type: 'array', items: { $ref: '#/components/schemas/JanitorUndoBatch' } },
-                total: { type: 'integer' },
-                limit: { type: 'integer' },
-              },
-            } } },
-          },
-          '400': { description: 'Invalid limit parameter or symlinked undo directory' },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '500': { description: 'Failed to inspect undo log directory' },
-          '503': { description: 'Admin auth not configured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/backup': {
-      post: {
-        summary: 'Trigger an immediate SQLite restic backup (admin only)',
-        operationId: 'adminRunBackup',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        responses: {
-          '200': {
-            description: 'Backup completed successfully',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                snapshot_id: { type: ['string', 'null'] },
-                bytes: { type: ['integer', 'null'] },
-                lock_ms: { type: ['integer', 'null'] },
-                duration_ms: { type: ['integer', 'null'] },
-                backup: { type: 'object' },
-              },
-            } } },
-          },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '409': { description: 'Backup or verification job already in progress' },
-          '500': { description: 'Backup failed (sanitized error)' },
-          '503': { description: 'Admin auth not configured, or backups disabled/misconfigured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/backup/verify': {
-      post: {
-        summary: 'Trigger an immediate restic backup verification (admin only)',
-        operationId: 'adminVerifyBackup',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        responses: {
-          '200': {
-            description: 'Backup verification completed successfully',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                snapshot_count: { type: ['integer', 'null'] },
-                duration_ms: { type: ['integer', 'null'] },
-                backup: { type: 'object' },
-              },
-            } } },
-          },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '409': { description: 'Backup or verification job already in progress' },
-          '500': { description: 'Backup verification failed (sanitized error)' },
-          '503': { description: 'Admin auth not configured, or backups disabled/misconfigured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/janitor/rollback/{batchId}': {
-      post: {
-        summary: 'Roll back a committed janitor batch using its applied.json undo log (admin only)',
-        operationId: 'adminJanitorRollback',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { name: 'batchId', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,80}$' }, description: 'Committed janitor batch ID' },
-        ],
-        responses: {
-          '200': {
-            description: 'Batch rolled back successfully',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                batch_id: { type: 'string' },
-                restored: {
-                  type: 'object',
-                  properties: {
-                    services: { type: 'integer' },
-                    endpoint_capabilities: { type: 'integer' },
-                    fallback_edges: { type: 'integer' },
-                  },
-                },
-                skipped_protected: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      table: { type: 'string' },
-                      service_id: { type: 'string' },
-                      reason: { type: 'string' },
-                    },
-                  },
-                },
-              },
-            } } },
-          },
-          '400': { description: 'Invalid batchId format' },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '404': { description: 'Undo log not found for batch' },
-          '409': { description: 'Janitor job in progress, batch not committed, or batch already rolled back' },
-          '503': { description: 'Admin auth not configured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/janitor/proposals': {
-      get: {
-        summary: 'List janitor proposals for operator review (admin only)',
-        operationId: 'adminListJanitorProposals',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { name: 'status', in: 'query', schema: { type: 'string', enum: ['pending', 'approved', 'rejected', 'all'], default: 'pending' }, description: 'Filter proposals by status' },
-          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Maximum proposals to return (clamped to [1, 200])' },
-          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, default: 0 }, description: 'Pagination offset (clamped >= 0)' },
-        ],
-        responses: {
-          '200': {
-            description: 'Paginated janitor proposals',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                proposals: { type: 'array', items: { $ref: '#/components/schemas/JanitorProposal' } },
-                total: { type: 'integer' },
-                limit: { type: 'integer' },
-                offset: { type: 'integer' },
-              },
-            } } },
-          },
-          '400': { description: 'Invalid status filter' },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '503': { description: 'Admin auth not configured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/janitor/proposals/{id}/approve': {
-      post: {
-        summary: 'Approve and apply a pending janitor proposal with an atomic undo log (admin only)',
-        operationId: 'adminApproveJanitorProposal',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Proposal ID' },
-        ],
-        responses: {
-          '200': {
-            description: 'Proposal approved and applied',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                id: { type: 'string' },
-                batch_id: { type: 'string' },
-                action: { type: 'string', enum: ['set_capabilities', 'approve_service', 'reject_service', 'flag_template', 'add_fallback_edge'] },
-                service_id: { type: 'string' },
-                status: { type: 'string', enum: ['approved'] },
-              },
-            } } },
-          },
-          '400': { description: 'Invalid proposal action or payload_json schema' },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '404': { description: 'Proposal not found' },
-          '409': { description: 'Janitor job in progress, proposal not pending, or target service is protected/deleted' },
-          '503': { description: 'Admin auth not configured' },
-        },
-      },
-    },
-
-    '/api/v1/admin/janitor/proposals/{id}/reject': {
-      post: {
-        summary: 'Reject a pending janitor proposal without mutating the target service (admin only)',
-        operationId: 'adminRejectJanitorProposal',
-        tags: ['Admin'],
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Proposal ID' },
-        ],
-        responses: {
-          '200': {
-            description: 'Proposal rejected',
-            content: { 'application/json': { schema: {
-              type: 'object',
-              properties: {
-                ok: { type: 'boolean' },
-                id: { type: 'string' },
-                status: { type: 'string', enum: ['rejected'] },
-              },
-            } } },
-          },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '404': { description: 'Proposal not found' },
-          '409': { description: 'Proposal is not pending' },
-          '503': { description: 'Admin auth not configured' },
         },
       },
     },
@@ -1655,6 +1363,64 @@ export const openapiSpec = {
       },
     },
 
+    '/v1/route/doc-parse': {
+      post: {
+        summary: 'Normalized PDF/image OCR and document parsing across Mistral OCR, Reducto, Mathpix, and Docling',
+        operationId: 'v1RouteDocParse',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['document_url'],
+            properties: {
+              document_url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048, description: 'Public HTTPS URL of PDF or image document to parse' },
+              page_range: {
+                type: 'object',
+                required: ['start', 'end'],
+                properties: {
+                  start: { type: 'integer', minimum: 1 },
+                  end: { type: 'integer', minimum: 1 },
+                },
+                description: 'Optional 1-indexed page range (max 10 pages)',
+              },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized document OCR output',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['doc-parse'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/DocParseData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+          '503': { description: 'No healthy OCR provider configured' },
+        },
+      },
+    },
+
     '/v1/discover': {
       get: {
         summary: 'Discover canonical routes, $0-COGS wrappers, and directory services filtered by caller caveats',
@@ -1665,6 +1431,7 @@ export const openapiSpec = {
           { name: 'q', in: 'query', schema: { type: 'string', maxLength: 200 }, description: 'Search query' },
           { name: 'capability', in: 'query', schema: { type: 'string', maxLength: 64 }, description: 'Canonical capability filter' },
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'reseller'] }, description: 'Protocol filter' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (cannot widen active key privacy_tier caveat)' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 25 }, description: 'Max service results' },
           { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
@@ -1767,10 +1534,12 @@ export const openapiSpec = {
                   type: 'object',
                   properties: {
                     paid_usd: { type: 'number' },
+                    beta_paid_usd: { type: 'number' },
                     trial_paid_usd: { type: 'number' },
                     trial_zero_cogs_usd: { type: 'number' },
                     total_usd: { type: 'number' },
                     paid_micros: { type: 'integer' },
+                    beta_paid_micros: { type: 'integer' },
                     trial_paid_micros: { type: 'integer' },
                     trial_zero_cogs_micros: { type: 'integer' },
                     total_micros: { type: 'integer' },
@@ -1785,6 +1554,7 @@ export const openapiSpec = {
                     expires_at: { type: ['string', 'null'] },
                     allowed_capabilities: { type: ['array', 'null'], items: { type: 'string' } },
                     allowed_tiers: { type: ['array', 'null'], items: { type: 'string' } },
+                    privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
                   },
                 },
               },
@@ -1862,6 +1632,7 @@ export const openapiSpec = {
           category: { type: ['string', 'null'] },
           capabilities: { type: 'array', items: { type: 'string' } },
           supply_tier: { type: ['string', 'null'] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
           provider: { type: ['string', 'null'] },
           source: { type: 'string' },
           featured: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=featured listing, 0=standard, null=unset).' },
@@ -1987,6 +1758,8 @@ export const openapiSpec = {
           price_sats: { type: ['integer', 'null'] },
           payment_asset: { type: ['string', 'null'] },
           payment_network: { type: ['string', 'null'] },
+          mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
           latency_p50_ms: { type: ['integer', 'null'] },
           reliability_score: { type: ['number', 'null'] },
           featured: { type: 'boolean' },
@@ -2021,6 +1794,8 @@ export const openapiSpec = {
           price_sats: { type: ['integer', 'null'] },
           payment_asset: { type: ['string', 'null'] },
           payment_network: { type: ['string', 'null'] },
+          mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
           latency_p50_ms: { type: ['integer', 'null'] },
           reliability_score: { type: ['number', 'null'] },
           lnget_compatible: { type: ['boolean', 'null'] },
@@ -2056,6 +1831,8 @@ export const openapiSpec = {
           price_sats: { type: ['integer', 'null'] },
           payment_asset: { type: ['string', 'null'] },
           payment_network: { type: ['string', 'null'] },
+          mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
           latency_p50_ms: { type: ['integer', 'null'] },
           reliability_score: { type: ['number', 'null'] },
           featured: { type: 'boolean' },
@@ -2098,128 +1875,6 @@ export const openapiSpec = {
           backed_off: { type: 'integer' },
           sources: { type: 'array', items: { $ref: '#/components/schemas/AggregatorHealth' } },
           error: { type: ['string', 'null'] },
-        },
-      },
-      PublicBackupStatus: {
-        type: 'object',
-        properties: {
-          enabled: { type: 'boolean' },
-          in_progress: { type: 'boolean' },
-          last_success_at: { type: ['string', 'null'], format: 'date-time' },
-          age_hours: { type: ['number', 'null'] },
-          stale: { type: 'boolean' },
-          last_lock_ms: { type: ['integer', 'null'] },
-          last_bytes: { type: ['integer', 'null'] },
-          last_snapshot_id: { type: ['string', 'null'] },
-          last_error: { type: ['string', 'null'] },
-          consecutive_failures: { type: 'integer' },
-          last_verify_at: { type: ['string', 'null'], format: 'date-time' },
-          last_verify_ok: { type: ['boolean', 'null'] },
-        },
-      },
-      LossLedgerSummary: {
-        type: 'object',
-        properties: {
-          total_outcomes: { type: 'integer' },
-          delivered_count: { type: 'integer' },
-          failed_count: { type: 'integer' },
-          settled_usd: { type: 'number' },
-          settled_sats: { type: 'integer' },
-          absorbed_loss_sats: { type: 'integer' },
-          loss_rate: { type: 'number' },
-        },
-      },
-      LossLedgerSync: {
-        type: 'object',
-        properties: {
-          since_seq: { type: 'integer' },
-          last_synced_at: { type: ['string', 'null'] },
-        },
-      },
-      LossLedgerRouteRow: {
-        type: 'object',
-        properties: {
-          route: { type: 'string' },
-          total: { type: 'integer' },
-          delivered: { type: 'integer' },
-          failed: { type: 'integer' },
-          loss_sats: { type: 'integer' },
-          settled_sats: { type: 'integer' },
-          settled_usd: { type: 'number' },
-        },
-      },
-      LossLedgerServiceRow: {
-        type: 'object',
-        properties: {
-          service_id: { type: 'string' },
-          service_name: { type: ['string', 'null'] },
-          total: { type: 'integer' },
-          delivered: { type: 'integer' },
-          failed: { type: 'integer' },
-          loss_sats: { type: 'integer' },
-          settled_sats: { type: 'integer' },
-          settled_usd: { type: 'number' },
-        },
-      },
-      MerkleReceiptsSummary: {
-        type: 'object',
-        properties: {
-          status: { type: 'string', enum: ['active', 'disabled', 'unconfigured', 'degraded'] },
-          enabled: { type: 'boolean' },
-          degraded: { type: 'boolean' },
-          error: { type: ['string', 'null'] },
-          count: { type: 'integer' },
-          latest_seq: { type: ['integer', 'null'] },
-          tree_root: { type: ['string', 'null'] },
-          public_key_id: { type: ['string', 'null'] },
-          recent_receipts: { type: 'array', items: { type: 'object' } },
-        },
-      },
-      KillSwitchRecord: {
-        type: 'object',
-        properties: {
-          scope: { type: 'string' },
-          active: { type: 'boolean' },
-          reason: { type: ['string', 'null'] },
-          actor: { type: ['string', 'null'] },
-          updated_at_ms: { type: 'integer' },
-        },
-      },
-      JanitorUndoBatch: {
-        type: 'object',
-        properties: {
-          batch_id: { type: 'string' },
-          state: { type: 'string' },
-          kind: { type: ['string', 'null'] },
-          mode: { type: ['string', 'null'] },
-          created_at: { type: ['string', 'null'] },
-          committed_at: { type: ['string', 'null'] },
-          rolled_back_at: { type: ['string', 'null'] },
-          aborted_at: { type: ['string', 'null'] },
-          abort_reason: { type: ['string', 'null'] },
-          mutation_counts: {
-            type: 'object',
-            properties: {
-              services: { type: 'integer' },
-              endpoint_capabilities: { type: 'integer' },
-              fallback_edges: { type: 'integer' },
-            },
-          },
-        },
-      },
-      JanitorProposal: {
-        type: 'object',
-        properties: {
-          id: { type: 'string' },
-          batch_id: { type: 'string' },
-          service_id: { type: 'string' },
-          action: { type: 'string', enum: ['set_capabilities', 'approve_service', 'reject_service', 'flag_template', 'add_fallback_edge'] },
-          payload_json: { type: 'string' },
-          confidence: { type: 'number' },
-          reason: { type: ['string', 'null'] },
-          status: { type: 'string', enum: ['pending', 'approved', 'rejected'] },
-          created_at: { type: 'string' },
-          reviewed_at: { type: ['string', 'null'] },
         },
       },
       V1ProviderMeta: {
@@ -2359,6 +2014,26 @@ export const openapiSpec = {
           },
           candles: { type: ['array', 'null'], items: { type: 'object', additionalProperties: true } },
           raw: { type: 'object', additionalProperties: true },
+        },
+      },
+      DocParseData: {
+        type: 'object',
+        properties: {
+          markdown: { type: 'string' },
+          pages: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                index: { type: 'integer' },
+                markdown: { type: 'string' },
+                tables: { type: 'array', items: {} },
+              },
+            },
+          },
+          tables: { type: 'array', items: {} },
+          provider_slug: { type: 'string' },
+          page_count: { type: 'integer' },
         },
       },
     },

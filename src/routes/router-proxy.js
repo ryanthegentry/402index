@@ -3,8 +3,13 @@ import https from 'node:https'
 import { redactSecrets } from '../services/outcomes-sync.js'
 
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024 // 1 MiB
-const DEFAULT_UPSTREAM_TIMEOUT_MS = 120_000
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 330_000
+const MIN_UPSTREAM_TIMEOUT_MS = 1_000
+const MAX_UPSTREAM_TIMEOUT_MS = 600_000
 const DEFAULT_RATE_LIMIT_MAX = 120
+const DEFAULT_AUTH_RATE_LIMIT_MAX = 1_200
+const MIN_AUTH_RATE_LIMIT_MAX = 1
+const MAX_AUTH_RATE_LIMIT_MAX = 100_000
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000
 const MAX_RATE_BUCKETS = 10_000
 
@@ -17,6 +22,9 @@ const ALLOWED_REQUEST_HEADERS = new Set([
   'accept-language',
   'content-type',
   'content-length',
+  'origin',
+  'access-control-request-method',
+  'access-control-request-headers',
   'payment-signature',
   'x-payment',
   'payment-authorization',
@@ -48,12 +56,46 @@ const ALLOWED_RESPONSE_HEADERS = new Set([
   'x-request-id',
   'x-content-type-options',
   'location',
+  'access-control-allow-origin',
+  'access-control-allow-methods',
+  'access-control-allow-headers',
+  'access-control-expose-headers',
+  'access-control-max-age',
+  'vary',
 ])
+
+function parseBoundedPositiveInt(raw, { min, max, fallback }) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return fallback
+  if (typeof raw === 'string' && raw.trim() === '') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+export function resolveRouterProxyTimeoutMs(env = process.env) {
+  return parseBoundedPositiveInt(env?.ROUTER_PROXY_TIMEOUT_MS, {
+    min: MIN_UPSTREAM_TIMEOUT_MS,
+    max: MAX_UPSTREAM_TIMEOUT_MS,
+    fallback: DEFAULT_UPSTREAM_TIMEOUT_MS,
+  })
+}
+
+export function resolveRouterProxyAuthRateLimitMax(env = process.env) {
+  return parseBoundedPositiveInt(env?.ROUTER_PROXY_AUTH_RATE_LIMIT_MAX, {
+    min: MIN_AUTH_RATE_LIMIT_MAX,
+    max: MAX_AUTH_RATE_LIMIT_MAX,
+    fallback: DEFAULT_AUTH_RATE_LIMIT_MAX,
+  })
+}
+
+function hasBearerAuthorization(authHeader) {
+  return typeof authHeader === 'string' && /^Bearer\s+\S+/i.test(authHeader.trim())
+}
 
 function createBoundedIpLimiter({ maxRequests, windowMs, maxBuckets = MAX_RATE_BUCKETS }) {
   const buckets = new Map()
   return {
-    check(key, nowMs = Date.now()) {
+    check(key, nowMs = Date.now(), effectiveMax = maxRequests) {
       let bucket = buckets.get(key)
       if (!bucket || nowMs >= bucket.resetAt) {
         if (!bucket && buckets.size >= maxBuckets) {
@@ -69,7 +111,7 @@ function createBoundedIpLimiter({ maxRequests, windowMs, maxBuckets = MAX_RATE_B
         buckets.set(key, bucket)
         return { allowed: true, retryAfterSec: 0 }
       }
-      if (bucket.count >= maxRequests) {
+      if (bucket.count >= effectiveMax) {
         const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - nowMs) / 1000))
         return { allowed: false, retryAfterSec }
       }
@@ -138,7 +180,7 @@ function sendJsonError(res, status, error) {
  */
 export function createRouterProxy(options = {}) {
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
-  const timeoutMs = options.timeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS
+  const explicitTimeoutMs = options.timeoutMs
   const envSource = options.env || null
   const nowFn = options.nowMs || (() => Date.now())
 
@@ -150,12 +192,45 @@ export function createRouterProxy(options = {}) {
     maxBuckets: options.rateLimit?.maxBuckets ?? MAX_RATE_BUCKETS,
   })
 
+  const explicitAuthMax = typeof options.authRateLimit === 'number'
+    ? parseBoundedPositiveInt(options.authRateLimit, {
+        min: MIN_AUTH_RATE_LIMIT_MAX,
+        max: MAX_AUTH_RATE_LIMIT_MAX,
+        fallback: DEFAULT_AUTH_RATE_LIMIT_MAX,
+      })
+    : (options.authRateLimit?.maxRequests !== undefined
+        ? parseBoundedPositiveInt(options.authRateLimit.maxRequests, {
+            min: MIN_AUTH_RATE_LIMIT_MAX,
+            max: MAX_AUTH_RATE_LIMIT_MAX,
+            fallback: DEFAULT_AUTH_RATE_LIMIT_MAX,
+          })
+        : null)
+  const authRlWindow = (typeof options.authRateLimit === 'object' && options.authRateLimit?.windowMs)
+    || rlWindow
+  const authRlMaxBuckets = (typeof options.authRateLimit === 'object' && options.authRateLimit?.maxBuckets)
+    || MAX_RATE_BUCKETS
+  const authLimiter = createBoundedIpLimiter({
+    maxRequests: explicitAuthMax ?? DEFAULT_AUTH_RATE_LIMIT_MAX,
+    windowMs: authRlWindow,
+    maxBuckets: authRlMaxBuckets,
+  })
+
   const middleware = (req, res) => {
     const env = envSource || process.env
     const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 128)
 
-    // 1. Bounded per-IP rate limit
-    const rl = limiter.check(clientIp, nowFn())
+    // Override helmet's global same-origin CORP on proxied /v1 & /mcp responses (including errors)
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin')
+
+    // 1. Bounded per-IP rate limit (separate higher bounded ceiling for Bearer auth only)
+    const isBearer = hasBearerAuthorization(req.headers.authorization)
+    const rl = isBearer
+      ? authLimiter.check(
+          clientIp,
+          nowFn(),
+          explicitAuthMax ?? resolveRouterProxyAuthRateLimitMax(env),
+        )
+      : limiter.check(clientIp, nowFn())
     if (!rl.allowed) {
       res.setHeader('Retry-After', String(rl.retryAfterSec))
       sendJsonError(res, 429, 'Too many requests')
@@ -209,6 +284,9 @@ export function createRouterProxy(options = {}) {
     const transport = target.protocol === 'https:' ? https : http
     const defaultPort = target.protocol === 'https:' ? 443 : 80
     const port = target.port ? Number(target.port) : defaultPort
+    const timeoutMs = explicitTimeoutMs !== undefined
+      ? explicitTimeoutMs
+      : resolveRouterProxyTimeoutMs(env)
 
     let bodyTooLarge = false
     let timedOut = false
@@ -285,7 +363,7 @@ export function createRouterProxy(options = {}) {
 
     // Stream request body with strict 1 MiB cap and backpressure
     let receivedBytes = 0
-    if (req.method === 'GET' || req.method === 'HEAD') {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
       proxyReq.end()
       return
     }
@@ -324,6 +402,9 @@ export function createRouterProxy(options = {}) {
     })
   }
 
-  middleware.resetRateLimits = () => limiter.reset()
+  middleware.resetRateLimits = () => {
+    limiter.reset()
+    authLimiter.reset()
+  }
   return middleware
 }

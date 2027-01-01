@@ -33,6 +33,7 @@ router.post('/claim/verify', async (req, res) => {
     if (result.error) {
       return res.status(result.status).json({ error: result.error })
     }
+    clearDiscoveryCache()
     return res.status(result.status).json(result.data)
   } catch (err) {
     console.error('[claim/verify] Error:', err.message)

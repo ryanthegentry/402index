@@ -10,6 +10,7 @@ resale_tier: open_mpp
 probe_status: probeable
 payment_asset: USDC
 payment_network: Tempo
+mpp_intent: session
 category: onchain-data
 capabilities:
   - onchain-data
