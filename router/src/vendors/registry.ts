@@ -68,6 +68,22 @@ const FORBIDDEN_WHOLESALE_HEADERS = new Set([
 ]);
 
 export type ResaleTier = 'zero_cogs_public' | 'commercial_wholesale';
+export type PrivacyTier = 'green' | 'yellow' | 'red';
+
+const PRIVACY_TIER_SET = new Set<string>(['green', 'yellow', 'red']);
+
+export function normalizePrivacyTier(raw: unknown): PrivacyTier | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return PRIVACY_TIER_SET.has(trimmed) ? (trimmed as PrivacyTier) : null;
+}
+
+export interface OAuth2ClientCredentialsConfig {
+  tokenUrl: string;
+  clientId: string;
+  clientSecret: string;
+  safetyMarginMs?: number;
+}
 
 export interface WholesaleAuthConfig {
   envVar: string;
@@ -93,6 +109,7 @@ export interface WrapperRateLimitConfig {
   minIntervalMs?: number;
   maxWaitMs?: number;
   maxQueueDepth?: number;
+  maxConcurrency?: number;
   bucketKey?: string;
 }
 
@@ -107,6 +124,7 @@ export interface ParsedUpstreamResponseMeta {
   status: number;
   headers: Headers;
   url: string;
+  bodyBytes?: Buffer;
 }
 
 export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown> {
@@ -129,6 +147,9 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   priceUsd: number;
   cogsUsd: number;
   resaleTier: ResaleTier;
+  privacyTier?: PrivacyTier;
+  binaryResponse?: boolean;
+  oauth2ClientCredentials?: OAuth2ClientCredentialsConfig;
   wholesaleAuth?: WholesaleAuthConfig;
   rateLimit: WrapperRateLimitConfig;
   cacheTtlMs?: number;
@@ -377,14 +398,74 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
   ) {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxWaitMs must be >= 0`);
   }
-  if (
-    rl.maxQueueDepth !== undefined &&
+  if (rl.maxQueueDepth !== undefined &&
     (typeof rl.maxQueueDepth !== 'number' || !Number.isInteger(rl.maxQueueDepth) || rl.maxQueueDepth < 0)
   ) {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxQueueDepth must be a non-negative integer`);
   }
+  if (
+    rl.maxConcurrency !== undefined &&
+    (typeof rl.maxConcurrency !== 'number' || !Number.isInteger(rl.maxConcurrency) || rl.maxConcurrency < 1)
+  ) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxConcurrency must be a positive integer`);
+  }
   if (rl.bucketKey !== undefined && (typeof rl.bucketKey !== 'string' || rl.bucketKey.trim().length === 0)) {
     throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.bucketKey must be a non-empty string`);
+  }
+
+  if (s.privacyTier !== undefined && (typeof s.privacyTier !== 'string' || !PRIVACY_TIER_SET.has(s.privacyTier))) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": privacyTier must be "green", "yellow", or "red"`);
+  }
+  if (s.binaryResponse !== undefined && typeof s.binaryResponse !== 'boolean') {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": binaryResponse must be a boolean`);
+  }
+  if (s.oauth2ClientCredentials !== undefined) {
+    if (!isPlainObject(s.oauth2ClientCredentials)) {
+      throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": oauth2ClientCredentials must be an object`);
+    }
+    const oa = s.oauth2ClientCredentials as Record<string, unknown>;
+    validateBaseUrl(String(oa.tokenUrl ?? ''));
+    if (
+      typeof oa.clientId !== 'string' ||
+      oa.clientId.trim().length === 0 ||
+      CONTROL_CHAR_RE.test(oa.clientId)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials.clientId must be a non-empty string without control chars`
+      );
+    }
+    if (
+      typeof oa.clientSecret !== 'string' ||
+      oa.clientSecret.trim().length === 0 ||
+      CONTROL_CHAR_RE.test(oa.clientSecret)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials.clientSecret must be a non-empty string without control chars`
+      );
+    }
+    if (
+      oa.safetyMarginMs !== undefined &&
+      (typeof oa.safetyMarginMs !== 'number' || !Number.isFinite(oa.safetyMarginMs) || oa.safetyMarginMs < 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials.safetyMarginMs must be a non-negative finite number`
+      );
+    }
+    if (s.maxRedirects !== undefined && s.maxRedirects !== 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials requires maxRedirects to be unset or 0`
+      );
+    }
+    if (s.allowCrossOriginRedirects === true) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": oauth2ClientCredentials forbids allowCrossOriginRedirects`
+      );
+    }
   }
 
   if (
@@ -476,8 +557,14 @@ export function createVendorRegistry(): VendorRegistry {
 }
 
 // =========================================================================
-// Per-Upstream Rate Limiter (Token Bucket + Min Interval + Bounded Queue)
+// Per-Upstream Rate Limiter (FIFO Concurrency + Token Bucket + Min Interval)
 // =========================================================================
+
+interface ConcurrencyWaiter {
+  active: boolean;
+  grant: () => void;
+  cleanup: () => void;
+}
 
 interface RateBucket {
   tokens: number;
@@ -485,6 +572,8 @@ interface RateBucket {
   nextAvailableMs: number;
   lastDispatchedAtMs: number | null;
   queued: number;
+  inFlight: number;
+  concurrencyWaiters: ConcurrencyWaiter[];
 }
 
 export interface UpstreamRateLimiter {
@@ -492,19 +581,40 @@ export interface UpstreamRateLimiter {
     bucketKey: string,
     config: WrapperRateLimitConfig,
     opts?: { signal?: AbortSignal }
-  ): Promise<void>;
+  ): Promise<() => void>;
 }
+
+const NOOP_RELEASE = (): void => {};
 
 export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): UpstreamRateLimiter {
   const nowFn = opts?.nowMs ?? (() => Date.now());
   const buckets = new Map<string, RateBucket>();
+
+  function makeConcurrencyRelease(bucket: RateBucket): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      while (bucket.concurrencyWaiters.length > 0) {
+        const next = bucket.concurrencyWaiters.shift()!;
+        if (next.active) {
+          next.active = false;
+          next.cleanup();
+          // Direct ownership handoff: inFlight stays unchanged while next waiter takes the permit
+          next.grant();
+          return;
+        }
+      }
+      bucket.inFlight = Math.max(0, bucket.inFlight - 1);
+    };
+  }
 
   return {
     async acquire(
       bucketKey: string,
       config: WrapperRateLimitConfig,
       acquireOpts?: { signal?: AbortSignal }
-    ): Promise<void> {
+    ): Promise<() => void> {
       const signal = acquireOpts?.signal;
       if (signal?.aborted) {
         throw new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted');
@@ -515,92 +625,195 @@ export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): Upst
       const minIntervalMs = config.minIntervalMs ?? 0;
       const maxWaitMs = config.maxWaitMs ?? DEFAULT_RATE_LIMIT_MAX_WAIT_MS;
       const maxQueueDepth = config.maxQueueDepth ?? DEFAULT_RATE_LIMIT_MAX_QUEUE_DEPTH;
-      const now = nowFn();
+      const maxConcurrency =
+        typeof config.maxConcurrency === 'number' &&
+        Number.isInteger(config.maxConcurrency) &&
+        config.maxConcurrency >= 1
+          ? config.maxConcurrency
+          : null;
+
+      const startNow = nowFn();
+      const deadlineMs = startNow + maxWaitMs;
 
       let bucket = buckets.get(bucketKey);
       if (!bucket) {
         bucket = {
           tokens: burst,
-          lastRefillMs: now,
-          nextAvailableMs: now,
+          lastRefillMs: startNow,
+          nextAvailableMs: startNow,
           lastDispatchedAtMs: null,
-          queued: 0
+          queued: 0,
+          inFlight: 0,
+          concurrencyWaiters: []
         };
         buckets.set(bucketKey, bucket);
-      } else {
+      }
+
+      let release: () => void = NOOP_RELEASE;
+
+      // Stage 1: FIFO concurrency permit acquisition (bounded by maxQueueDepth, shared deadlineMs, signal)
+      if (maxConcurrency !== null) {
+        if (bucket.inFlight < maxConcurrency && bucket.concurrencyWaiters.length === 0) {
+          bucket.inFlight += 1;
+          release = makeConcurrencyRelease(bucket);
+        } else {
+          if (bucket.queued + bucket.concurrencyWaiters.length >= maxQueueDepth) {
+            throw new VendorError(
+              'RATE_LIMITED',
+              `Upstream concurrency queue exceeded for bucket "${bucketKey}"`
+            );
+          }
+          const remainingForConcurrency = Math.max(0, deadlineMs - nowFn());
+          if (remainingForConcurrency <= 0) {
+            throw new VendorError(
+              'RATE_LIMITED',
+              `Upstream concurrency limit exceeded for bucket "${bucketKey}"`
+            );
+          }
+
+          await new Promise<void>((resolve, reject) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const removeWaiter = () => {
+              const idx = bucket!.concurrencyWaiters.indexOf(waiter);
+              if (idx !== -1) bucket!.concurrencyWaiters.splice(idx, 1);
+            };
+            const cleanup = () => {
+              if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+              }
+              if (signal) {
+                signal.removeEventListener('abort', onAbort);
+              }
+            };
+            const onAbort = () => {
+              if (!waiter.active) return;
+              waiter.active = false;
+              removeWaiter();
+              cleanup();
+              reject(new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted'));
+            };
+            const onTimeout = () => {
+              if (!waiter.active) return;
+              waiter.active = false;
+              removeWaiter();
+              cleanup();
+              reject(
+                new VendorError(
+                  'RATE_LIMITED',
+                  `Upstream concurrency limit exceeded for bucket "${bucketKey}"`
+                )
+              );
+            };
+            const waiter: ConcurrencyWaiter = {
+              active: true,
+              cleanup,
+              grant: () => {
+                resolve();
+              }
+            };
+            bucket!.concurrencyWaiters.push(waiter);
+            if (signal) {
+              if (signal.aborted) {
+                onAbort();
+                return;
+              }
+              signal.addEventListener('abort', onAbort, { once: true });
+            }
+            timer = setTimeout(onTimeout, remainingForConcurrency);
+          });
+
+          release = makeConcurrencyRelease(bucket);
+          if (signal?.aborted) {
+            release();
+            throw new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted');
+          }
+        }
+      }
+
+      // Stage 2: Token bucket + minIntervalMs against the shared remaining deadline
+      try {
+        const now = nowFn();
         const elapsedMs = Math.max(0, now - bucket.lastRefillMs);
         if (elapsedMs > 0) {
           bucket.tokens = Math.min(burst, bucket.tokens + (elapsedMs * rps) / 1000);
           bucket.lastRefillMs = now;
         }
-      }
 
-      const tokenWaitMs =
-        bucket.tokens >= 1 ? 0 : Math.ceil(((1 - bucket.tokens) / rps) * 1000);
-      const intervalWaitMs = Math.max(0, bucket.nextAvailableMs - now);
-      const waitMs = Math.max(tokenWaitMs, intervalWaitMs);
+        const tokenWaitMs =
+          bucket.tokens >= 1 ? 0 : Math.ceil(((1 - bucket.tokens) / rps) * 1000);
+        const intervalWaitMs = Math.max(0, bucket.nextAvailableMs - now);
+        const waitMs = Math.max(tokenWaitMs, intervalWaitMs);
 
-      if (waitMs === 0) {
+        if (waitMs === 0) {
+          bucket.tokens -= 1;
+          bucket.lastDispatchedAtMs = now;
+          bucket.nextAvailableMs = minIntervalMs > 0 ? now + minIntervalMs : now;
+          return release;
+        }
+
+        const remainingMs = Math.max(0, deadlineMs - now);
+        if (bucket.queued >= maxQueueDepth || waitMs > remainingMs) {
+          throw new VendorError(
+            'RATE_LIMITED',
+            `Upstream rate limit exceeded for bucket "${bucketKey}"`
+          );
+        }
+
+        // Reserve slot eagerly so concurrent callers serialize cleanly
+        const slotStepMs = minIntervalMs > 0 ? minIntervalMs : Math.ceil(1000 / rps);
         bucket.tokens -= 1;
-        bucket.lastDispatchedAtMs = now;
-        bucket.nextAvailableMs = minIntervalMs > 0 ? now + minIntervalMs : now;
-        return;
-      }
+        bucket.nextAvailableMs = Math.max(now, bucket.nextAvailableMs) + slotStepMs;
+        bucket.queued += 1;
 
-      if (bucket.queued >= maxQueueDepth || waitMs > maxWaitMs) {
-        throw new VendorError(
-          'RATE_LIMITED',
-          `Upstream rate limit exceeded for bucket "${bucketKey}"`
-        );
-      }
-
-      // Reserve slot eagerly so concurrent callers serialize cleanly
-      const slotStepMs = minIntervalMs > 0 ? minIntervalMs : Math.ceil(1000 / rps);
-      bucket.tokens -= 1;
-      bucket.nextAvailableMs = Math.max(now, bucket.nextAvailableMs) + slotStepMs;
-      bucket.queued += 1;
-
-      try {
-        await new Promise<void>((resolve, reject) => {
-          let settled = false;
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const finish = (err?: Error) => {
-            if (settled) return;
-            settled = true;
-            if (timer !== undefined) {
-              clearTimeout(timer);
-            }
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const finish = (err?: Error) => {
+              if (settled) return;
+              settled = true;
+              if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+              }
+              if (signal) {
+                signal.removeEventListener('abort', onAbort);
+              }
+              if (err) {
+                reject(err);
+              } else {
+                bucket!.lastDispatchedAtMs = nowFn();
+                resolve();
+              }
+            };
+            const onAbort = () => {
+              // Refund reserved token and roll back nextAvailableMs without violating lastDispatchedAtMs + minIntervalMs
+              bucket!.tokens = Math.min(burst, bucket!.tokens + 1);
+              const minFloor =
+                bucket!.lastDispatchedAtMs !== null && minIntervalMs > 0
+                  ? bucket!.lastDispatchedAtMs + minIntervalMs
+                  : 0;
+              bucket!.nextAvailableMs = Math.max(minFloor, bucket!.nextAvailableMs - slotStepMs);
+              finish(new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted'));
+            };
             if (signal) {
-              signal.removeEventListener('abort', onAbort);
+              if (signal.aborted) {
+                onAbort();
+                return;
+              }
+              signal.addEventListener('abort', onAbort, { once: true });
             }
-            if (err) {
-              reject(err);
-            } else {
-              bucket!.lastDispatchedAtMs = nowFn();
-              resolve();
-            }
-          };
-          const onAbort = () => {
-            // Refund reserved token and roll back nextAvailableMs without violating lastDispatchedAtMs + minIntervalMs
-            bucket!.tokens = Math.min(burst, bucket!.tokens + 1);
-            const minFloor =
-              bucket!.lastDispatchedAtMs !== null && minIntervalMs > 0
-                ? bucket!.lastDispatchedAtMs + minIntervalMs
-                : 0;
-            bucket!.nextAvailableMs = Math.max(minFloor, bucket!.nextAvailableMs - slotStepMs);
-            finish(new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted'));
-          };
-          if (signal) {
-            if (signal.aborted) {
-              onAbort();
-              return;
-            }
-            signal.addEventListener('abort', onAbort, { once: true });
-          }
-          timer = setTimeout(() => finish(), waitMs);
-        });
-      } finally {
-        bucket.queued = Math.max(0, bucket.queued - 1);
+            timer = setTimeout(() => finish(), waitMs);
+          });
+        } finally {
+          bucket.queued = Math.max(0, bucket.queued - 1);
+        }
+
+        return release;
+      } catch (err) {
+        release();
+        throw err;
       }
     }
   };

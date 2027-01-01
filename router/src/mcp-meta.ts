@@ -34,7 +34,12 @@ import {
   type InvokeDeps,
   type McpReqSurface
 } from './tools/invoke.js';
-import type { VendorRegistry, VendorWrapperSpec } from './vendors/registry.js';
+import {
+  normalizePrivacyTier,
+  type PrivacyTier,
+  type VendorRegistry,
+  type VendorWrapperSpec
+} from './vendors/registry.js';
 import { createDefaultZeroCogsRegistry, serializeZeroCogsCatalog } from './vendors/zero-cogs/index.js';
 
 const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
@@ -437,6 +442,7 @@ function catalogRowToCandidate(
     deliveryVerified: isTruthyFlag(row.delivery_verified),
     capabilities: normalizeCapabilitiesList(row.capabilities),
     supplyTier: normalizeSupplyTier(row.supply_tier),
+    privacyTier: normalizePrivacyTier(row.privacy_tier),
     inputSchema: parseBoundedInputSchema(row.input_schema),
     ...(resaleTier ? { resaleTier } : {}),
     ...(wrapperSlug ? { wrapperSlug } : {})
@@ -551,9 +557,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     });
   const vendorRegistry: VendorRegistry =
     deps.vendorRegistry ??
-    createDefaultZeroCogsRegistry({
-      openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey
-    });
+    createDefaultZeroCogsRegistry(
+      deps.config.zeroCogsKeys ?? { openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey }
+    );
   const saasResellerRoute: Route =
     deps.saasResellerRoute ??
     deps.routes.find((r) => r.name === 'saas-reseller') ??
@@ -561,6 +567,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       registry: vendorRegistry,
       vendorKeys: deps.config.vendorKeys,
       openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey,
+      zeroCogsKeys: deps.config.zeroCogsKeys,
       fetchImpl: deps.fetchImpl,
       resolveDns: deps.resolveDns,
       nowMs: deps.nowMs
@@ -913,6 +920,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         capabilities: string[];
         supply_tier: string | null;
         resale_tier: string | null;
+        privacy_tier: PrivacyTier | null;
         price_usd: number | null;
         input_schema: Record<string, unknown> | null;
         delivery_verified: boolean | null;
@@ -950,6 +958,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             capabilities: caps,
             supply_tier: 'tier1_curated',
             resale_tier: w.resale_tier,
+            privacy_tier: w.privacy_tier,
             price_usd: w.price_usd,
             input_schema: w.input_schema,
             delivery_verified: null,
@@ -1013,6 +1022,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
                 capabilities: caps,
                 supply_tier: supplyTier,
                 resale_tier: normalizeSupplyTier(row.resale_tier),
+                privacy_tier: normalizePrivacyTier(row.privacy_tier),
                 price_usd: priceUsd,
                 input_schema: parseBoundedInputSchema(row.input_schema),
                 delivery_verified:

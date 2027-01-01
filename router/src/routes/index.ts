@@ -7,6 +7,7 @@ import {
   type VendorCache,
   type VendorRegistry
 } from '../vendors/registry.js';
+import type { ZeroCogsApiKeys } from '../vendors/zero-cogs/index.js';
 import { createDirectL402Route } from './direct-l402.js';
 import { createDirectMppRoute } from './direct-mpp.js';
 import { createDirectX402Route } from './direct-x402.js';
@@ -63,6 +64,7 @@ export interface BuildRoutesOptions {
   vendorRegistry?: VendorRegistry;
   vendorKeys?: Record<string, string>;
   openMeteoCommercialApiKey?: string;
+  zeroCogsKeys?: ZeroCogsApiKeys;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   cache?: VendorCache;
@@ -99,6 +101,7 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
       registry: opts?.vendorRegistry ?? createVendorRegistry(),
       vendorKeys: opts?.vendorKeys,
       openMeteoCommercialApiKey: opts?.openMeteoCommercialApiKey,
+      zeroCogsKeys: opts?.zeroCogsKeys,
       fetchImpl: opts?.fetchImpl,
       resolveDns: opts?.resolveDns,
       cache: opts?.cache,

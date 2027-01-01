@@ -18,12 +18,14 @@ import {
   type VendorRegistry,
   type VendorWrapperSpec
 } from '../vendors/registry.js';
+import type { ZeroCogsApiKeys } from '../vendors/zero-cogs/index.js';
 import type { RedeemJob, Route, RouteQuote, UpstreamRequest } from './index.js';
 
 export interface SaasResellerRouteOptions {
   registry: VendorRegistry;
   vendorKeys?: Record<string, string>;
   openMeteoCommercialApiKey?: string;
+  zeroCogsKeys?: ZeroCogsApiKeys;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   cache?: VendorCache;
@@ -35,6 +37,15 @@ interface DatasetCacheEntry {
   dataset: unknown;
   expiresAt: number;
 }
+
+interface OAuthTokenCacheEntry {
+  accessToken: string;
+  expiresAt: number;
+}
+
+const OAUTH_TOKEN_MAX_BYTES = 64 * 1024;
+const DEFAULT_OAUTH_SAFETY_MARGIN_MS = 60_000;
+const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -96,21 +107,66 @@ function sanitizeHeaders(
 export function createSaasResellerRoute(options: SaasResellerRouteOptions): Route {
   const { registry, resolveDns } = options;
   const vendorKeys: Record<string, string> = { ...(options.vendorKeys ?? {}) };
+  const trimOpt = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+  const zc = options.zeroCogsKeys ?? {};
   const openMeteoKey =
-    typeof options.openMeteoCommercialApiKey === 'string'
-      ? options.openMeteoCommercialApiKey.trim()
-      : '';
+    trimOpt(zc.openMeteoCommercialApiKey) || trimOpt(options.openMeteoCommercialApiKey);
+  const dataGovKey = trimOpt(zc.dataGovApiKey);
+  const usptoKey = trimOpt(zc.usptoApiKey);
+  const epoConsumerKey = trimOpt(zc.epoConsumerKey);
+  const epoConsumerSecret = trimOpt(zc.epoConsumerSecret);
+  const samGovKey = trimOpt(zc.samGovApiKey);
+  const ukCompaniesHouseKey = trimOpt(zc.ukCompaniesHouseKey);
+  const nvdKey = trimOpt(zc.nvdApiKey);
+  const blsKey = trimOpt(zc.blsApiKey);
+  const eiaKey = trimOpt(zc.eiaApiKey);
+  const wtoKey = trimOpt(zc.wtoApiKey);
+  const githubAdvisoryToken = trimOpt(zc.githubAdvisoryToken);
+
+  // Explicitly exclude non-secret unpaywallEmail from redactionEnv and secretCandidates
   const redactionEnv: Record<string, string> = {
     ...vendorKeys,
-    ...(openMeteoKey ? { OPEN_METEO_COMMERCIAL_API_KEY: openMeteoKey } : {})
+    ...(openMeteoKey ? { OPEN_METEO_COMMERCIAL_API_KEY: openMeteoKey } : {}),
+    ...(dataGovKey ? { DATA_GOV_API_KEY: dataGovKey } : {}),
+    ...(usptoKey ? { USPTO_API_KEY: usptoKey } : {}),
+    ...(epoConsumerKey ? { EPO_CONSUMER_KEY: epoConsumerKey } : {}),
+    ...(epoConsumerSecret ? { EPO_CONSUMER_SECRET: epoConsumerSecret } : {}),
+    ...(samGovKey ? { SAM_GOV_API_KEY: samGovKey } : {}),
+    ...(ukCompaniesHouseKey ? { UK_COMPANIES_HOUSE_KEY: ukCompaniesHouseKey } : {}),
+    ...(nvdKey ? { NVD_API_KEY: nvdKey } : {}),
+    ...(blsKey ? { BLS_API_KEY: blsKey } : {}),
+    ...(eiaKey ? { EIA_API_KEY: eiaKey } : {}),
+    ...(wtoKey ? { WTO_API_KEY: wtoKey } : {}),
+    ...(githubAdvisoryToken ? { GITHUB_ADVISORY_TOKEN: githubAdvisoryToken } : {})
   };
+  const zeroCogsSecretCandidates: string[] = [
+    openMeteoKey,
+    dataGovKey,
+    usptoKey,
+    epoConsumerKey,
+    epoConsumerSecret,
+    samGovKey,
+    ukCompaniesHouseKey,
+    nvdKey,
+    blsKey,
+    eiaKey,
+    wtoKey,
+    githubAdvisoryToken,
+    ukCompaniesHouseKey ? Buffer.from(`${ukCompaniesHouseKey}:`, 'utf8').toString('base64') : '',
+    epoConsumerKey && epoConsumerSecret
+      ? Buffer.from(`${epoConsumerKey}:${epoConsumerSecret}`, 'utf8').toString('base64')
+      : ''
+  ].filter((s) => s.length > 0);
+
   const defaultFetchImpl = options.fetchImpl;
   const nowFn = options.nowMs ?? (() => Date.now());
   const cache = options.cache ?? createVendorCache({ nowMs: nowFn });
   const rateLimiter = options.rateLimiter ?? createUpstreamRateLimiter({ nowMs: nowFn });
-  // Instance-scoped dataset cache + single-flight deduplication map (never module-global)
+  // Instance-scoped dataset & OAuth2 token caches + single-flight deduplication maps (never module-global)
   const datasetStore = new Map<string, DatasetCacheEntry>();
   const datasetInFlight = new Map<string, Promise<unknown>>();
+  const oauthTokenStore = new Map<string, OAuthTokenCacheEntry>();
+  const oauthTokenInFlight = new Map<string, Promise<string>>();
 
   function resolveWholesaleKey(spec: VendorWrapperSpec): string | null {
     if (spec.resaleTier !== 'commercial_wholesale') return null;
@@ -122,15 +178,132 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
     return trimmed.length > 0 ? trimmed : null;
   }
 
-  function scrubError(err: unknown): never {
+  function scrubExtraSecrets(text: string, extraSecrets?: readonly string[]): string {
+    if (!extraSecrets || extraSecrets.length === 0) return text;
+    let out = text;
+    for (const secret of extraSecrets) {
+      if (!secret) continue;
+      out = out.split(secret).join('[REDACTED]');
+      try {
+        const encoded = encodeURIComponent(secret);
+        if (encoded && encoded !== secret) {
+          out = out.split(encoded).join('[REDACTED]');
+        }
+      } catch {
+        // ignore invalid surrogate sequences
+      }
+    }
+    return out;
+  }
+
+  function scrubError(err: unknown, extraSecrets?: readonly string[]): never {
     if (err instanceof VendorError) {
-      throw new VendorError(err.code, sanitizeBackupText(err.message, redactionEnv), {
+      const cleaned = scrubExtraSecrets(
+        sanitizeBackupText(scrubExtraSecrets(err.message, extraSecrets), redactionEnv),
+        extraSecrets
+      );
+      throw new VendorError(err.code, cleaned, {
         status: err.status,
         details: err.details
       });
     }
-    const msg = sanitizeBackupText(err instanceof Error ? err.message : String(err), redactionEnv);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = scrubExtraSecrets(
+      sanitizeBackupText(scrubExtraSecrets(rawMsg, extraSecrets), redactionEnv),
+      extraSecrets
+    );
     throw new VendorError('UPSTREAM_HTTP_ERROR', msg);
+  }
+
+  async function resolveOAuth2AccessToken(
+    spec: VendorWrapperSpec,
+    effectiveTimeoutMs: number,
+    fetchImplOverride?: typeof fetch
+  ): Promise<string> {
+    const oauthCfg = spec.oauth2ClientCredentials!;
+    const oauthKey = `${spec.slug}:${oauthCfg.tokenUrl}`;
+    const existing = oauthTokenStore.get(oauthKey);
+    if (existing) {
+      if (nowFn() < existing.expiresAt) {
+        return existing.accessToken;
+      }
+      oauthTokenStore.delete(oauthKey);
+    }
+
+    let inFlight = oauthTokenInFlight.get(oauthKey);
+    if (!inFlight) {
+      const basicAuth = Buffer.from(`${oauthCfg.clientId}:${oauthCfg.clientSecret}`, 'utf8').toString('base64');
+      const tokenUrlOrigin = new URL(oauthCfg.tokenUrl).origin;
+      const loadToken = (async () => {
+        const tokenRes = await safeFetch(oauthCfg.tokenUrl, {
+          baseUrl: tokenUrlOrigin,
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basicAuth}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json'
+          },
+          body: 'grant_type=client_credentials',
+          maxBytes: OAUTH_TOKEN_MAX_BYTES,
+          maxRedirects: 0,
+          allowCrossOriginRedirects: false,
+          timeoutMs: effectiveTimeoutMs,
+          fetchImpl: fetchImplOverride ?? defaultFetchImpl,
+          resolveDns
+        });
+        if (!tokenRes.ok) {
+          throw new VendorError('UPSTREAM_HTTP_ERROR', `OAuth2 token endpoint returned HTTP ${tokenRes.status}`, {
+            status: tokenRes.status
+          });
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(tokenRes.bodyText);
+        } catch {
+          throw new VendorError('PARSE_ERROR', `Failed to parse OAuth2 token response for "${spec.slug}"`);
+        }
+        if (!isPlainObject(parsed)) {
+          throw new VendorError('PARSE_ERROR', `OAuth2 token response must be a JSON object for "${spec.slug}"`);
+        }
+        const rawToken = parsed.access_token;
+        if (typeof rawToken !== 'string' || rawToken.trim().length === 0 || CONTROL_CHAR_RE.test(rawToken)) {
+          throw new VendorError('PARSE_ERROR', `OAuth2 token response missing valid access_token for "${spec.slug}"`);
+        }
+        const accessToken = rawToken.trim();
+        const rawExpiresIn = parsed.expires_in;
+        let expiresInSec: number | null = null;
+        if (typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) && rawExpiresIn > 0) {
+          expiresInSec = rawExpiresIn;
+        } else if (typeof rawExpiresIn === 'string' && rawExpiresIn.trim().length > 0) {
+          const n = Number(rawExpiresIn.trim());
+          if (Number.isFinite(n) && n > 0) {
+            expiresInSec = n;
+          }
+        }
+        if (expiresInSec === null) {
+          throw new VendorError('PARSE_ERROR', `OAuth2 token response missing valid expires_in for "${spec.slug}"`);
+        }
+        const safetyMarginMs = oauthCfg.safetyMarginMs ?? DEFAULT_OAUTH_SAFETY_MARGIN_MS;
+        const ttlMs = expiresInSec * 1000;
+        const effectiveTtlMs =
+          ttlMs > safetyMarginMs ? Math.max(0, ttlMs - safetyMarginMs) : Math.floor(expiresInSec * 500);
+        oauthTokenStore.set(oauthKey, {
+          accessToken,
+          expiresAt: nowFn() + effectiveTtlMs
+        });
+        return accessToken;
+      })();
+
+      const tracked = loadToken.finally(() => {
+        if (oauthTokenInFlight.get(oauthKey) === tracked) {
+          oauthTokenInFlight.delete(oauthKey);
+        }
+      });
+      oauthTokenInFlight.set(oauthKey, tracked);
+      inFlight = tracked;
+    }
+
+    return inFlight;
   }
 
   function resolveWrapper(candidate: Candidate): VendorWrapperSpec | undefined {
@@ -226,7 +399,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         const canonicalReqJson = canonicalJson(canonicalReqPayload);
 
         // Defense in depth: ensure no vendor/commercial secret ever enters quote payload or URL
-        const secretCandidates = [wholesaleKey, openMeteoKey].filter(
+        const secretCandidates = [wholesaleKey, ...zeroCogsSecretCandidates].filter(
           (s): s is string => typeof s === 'string' && s.length > 0
         );
         for (const secretVal of secretCandidates) {
@@ -291,6 +464,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         }
       }
 
+      let activeOAuthToken: string | null = null;
+      const oauthKey = spec.oauth2ClientCredentials
+        ? `${spec.slug}:${spec.oauth2ClientCredentials.tokenUrl}`
+        : null;
+
       try {
         const rawJobParams = job.wrapper_params ?? job.params;
         let validatedParams: Record<string, unknown> | undefined;
@@ -327,10 +505,15 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             ? Math.min(opts.timeoutMs, wrapperTimeoutMs)
             : wrapperTimeoutMs;
 
-        const stripHeaders =
-          isWholesale && spec.wholesaleAuth
-            ? new Set([spec.wholesaleAuth.headerName.toLowerCase()])
-            : undefined;
+        const stripHeaderList: string[] = [];
+        if (isWholesale && spec.wholesaleAuth) {
+          stripHeaderList.push(spec.wholesaleAuth.headerName.toLowerCase());
+        }
+        if (spec.oauth2ClientCredentials) {
+          stripHeaderList.push('authorization');
+        }
+        const stripHeaders = stripHeaderList.length > 0 ? new Set(stripHeaderList) : undefined;
+        const hasCredentialLockdown = isWholesale || Boolean(spec.oauth2ClientCredentials);
 
         const executeUpstreamFetch = async () => {
           const baseHeaders = sanitizeHeaders(job.headers, stripHeaders);
@@ -351,22 +534,40 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
               : wholesaleKey;
             finalHeaders[spec.wholesaleAuth.headerName] = authValue;
           }
+          if (spec.oauth2ClientCredentials) {
+            activeOAuthToken = await resolveOAuth2AccessToken(
+              spec,
+              effectiveTimeoutMs,
+              opts.fetchImpl
+            );
+            finalHeaders['Authorization'] = `Bearer ${activeOAuthToken}`;
+          }
 
-          return safeFetch(preparedReq.url, {
+          const res = await safeFetch(preparedReq.url, {
             baseUrl: validatedUrl.origin,
             method: preparedReq.method ?? job.http_method,
             headers: Object.keys(finalHeaders).length > 0 ? finalHeaders : undefined,
             body: preparedReq.body ?? undefined,
             timeoutMs: effectiveTimeoutMs,
             maxBytes: spec.maxBytes,
-            maxRedirects: isWholesale ? 0 : (spec.maxRedirects ?? 0),
-            allowCrossOriginRedirects: isWholesale ? false : spec.allowCrossOriginRedirects === true,
+            maxRedirects: hasCredentialLockdown ? 0 : (spec.maxRedirects ?? 0),
+            allowCrossOriginRedirects: hasCredentialLockdown ? false : spec.allowCrossOriginRedirects === true,
+            binaryResponse: spec.binaryResponse === true,
             fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
             resolveDns
           });
+
+          if (res.status === 401 && oauthKey && activeOAuthToken) {
+            const cachedTok = oauthTokenStore.get(oauthKey);
+            if (cachedTok && cachedTok.accessToken === activeOAuthToken) {
+              oauthTokenStore.delete(oauthKey);
+            }
+          }
+
+          return res;
         };
 
-        // Shared static-dataset cache path (e.g. OFAC SDN CSV) with single-flight dedup
+        // Shared static-dataset cache path (e.g. OFAC SDN CSV, EPSS gzip) with single-flight dedup
         if (spec.datasetCache) {
           const dc = spec.datasetCache;
           const datasetKey = buildCacheKey({
@@ -396,8 +597,13 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           let inFlight = datasetInFlight.get(datasetKey);
           if (!inFlight) {
             const loadPromise = (async () => {
-              await rateLimiter.acquire(bucketKey, spec.rateLimit);
-              const res = await executeUpstreamFetch();
+              const release = await rateLimiter.acquire(bucketKey, spec.rateLimit);
+              let res;
+              try {
+                res = await executeUpstreamFetch();
+              } finally {
+                if (typeof release === 'function') release();
+              }
               if (!res.ok) {
                 throw new VendorError('UPSTREAM_HTTP_ERROR', `Upstream returned HTTP ${res.status}`, {
                   status: res.status
@@ -406,7 +612,12 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
               let dataset: unknown;
               try {
                 dataset = dc.parseDataset(
-                  { status: res.status, headers: res.headers, url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString) },
+                  {
+                    status: res.status,
+                    headers: res.headers,
+                    url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString),
+                    ...(res.bodyBytes !== undefined ? { bodyBytes: res.bodyBytes } : {})
+                  },
                   res.bodyText
                 );
               } catch (err) {
@@ -469,9 +680,13 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           }
         }
 
-        await rateLimiter.acquire(bucketKey, spec.rateLimit);
-
-        const res = await executeUpstreamFetch();
+        const release = await rateLimiter.acquire(bucketKey, spec.rateLimit);
+        let res;
+        try {
+          res = await executeUpstreamFetch();
+        } finally {
+          if (typeof release === 'function') release();
+        }
 
         const statusAccepted = res.ok || (spec.acceptedStatuses?.includes(res.status) ?? false);
         if (!statusAccepted) {
@@ -483,7 +698,12 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         let parsed: unknown;
         try {
           parsed = spec.parseResponse(
-            { status: res.status, headers: res.headers, url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString) },
+            {
+              status: res.status,
+              headers: res.headers,
+              url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString),
+              ...(res.bodyBytes !== undefined ? { bodyBytes: res.bodyBytes } : {})
+            },
             res.bodyText,
             validatedParams
           );
@@ -511,7 +731,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           headers: { 'content-type': 'application/json', 'x-402index-cache': 'MISS' }
         });
       } catch (err) {
-        scrubError(err);
+        scrubError(err, activeOAuthToken ? [activeOAuthToken] : undefined);
       }
     }
   };

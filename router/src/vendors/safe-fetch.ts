@@ -53,6 +53,7 @@ export interface SafeFetchOptions {
   resolveDns?: ResolveDnsFn;
   signal?: AbortSignal;
   userAgent?: string;
+  binaryResponse?: boolean;
 }
 
 export interface SafeFetchResponse {
@@ -61,6 +62,7 @@ export interface SafeFetchResponse {
   headers: Headers;
   url: string;
   bodyText: string;
+  bodyBytes?: Buffer;
   byteLength: number;
 }
 
@@ -322,6 +324,7 @@ const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set([
   'x-api-key',
   'api-key',
   'apikey',
+  'ocp-apim-subscription-key',
   'x-auth-token',
   'x-access-token',
   'payment-signature',
@@ -373,8 +376,9 @@ async function readBodyWithCapAndSignal(
   res: Response,
   maxBytes: number,
   controller: AbortController,
-  isTimedOut: () => boolean
-): Promise<{ bodyText: string; byteLength: number }> {
+  isTimedOut: () => boolean,
+  binaryResponse = false
+): Promise<{ bodyText: string; bodyBytes?: Buffer; byteLength: number }> {
   // Upfront Content-Length fast rejection
   const clHeader = res.headers.get('content-length');
   if (clHeader !== null && clHeader.trim() !== '') {
@@ -464,11 +468,25 @@ async function readBodyWithCapAndSignal(
       }
     }
 
-    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const bodyBuf = Buffer.concat(chunks);
+    if (binaryResponse) {
+      return { bodyText: '', bodyBytes: bodyBuf, byteLength: totalBytes };
+    }
+    const bodyText = bodyBuf.toString('utf8');
     return { bodyText, byteLength: totalBytes };
   }
 
   // Fallback for non-streaming mock responses
+  if (binaryResponse) {
+    const ab = await res.arrayBuffer();
+    const bodyBytes = Buffer.from(ab);
+    const byteLength = bodyBytes.byteLength;
+    if (byteLength > maxBytes) {
+      controller.abort(new VendorError('RESPONSE_TOO_LARGE', `Upstream response exceeds ${maxBytes} bytes`));
+      throw new VendorError('RESPONSE_TOO_LARGE', `Upstream response exceeds maxBytes (${maxBytes})`);
+    }
+    return { bodyText: '', bodyBytes, byteLength };
+  }
   const text = await res.text();
   const byteLength = Buffer.byteLength(text, 'utf8');
   if (byteLength > maxBytes) {
@@ -594,11 +612,12 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
         continue;
       }
 
-      const { bodyText, byteLength } = await readBodyWithCapAndSignal(
+      const { bodyText, bodyBytes, byteLength } = await readBodyWithCapAndSignal(
         res,
         maxBytes,
         controller,
-        () => timedOut
+        () => timedOut,
+        opts.binaryResponse === true
       );
 
       return {
@@ -607,6 +626,7 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
         headers: res.headers,
         url: validated.toString(),
         bodyText,
+        ...(bodyBytes !== undefined ? { bodyBytes } : {}),
         byteLength
       };
     }

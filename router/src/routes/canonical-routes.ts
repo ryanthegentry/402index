@@ -251,6 +251,7 @@ export function buildZeroCogsCandidate(
     capabilities: [spec.capability],
     supplyTier: 'tier1_curated',
     resaleTier: spec.resaleTier,
+    privacyTier: spec.privacyTier ?? null,
     wrapperSlug: spec.slug,
     inputSchema: spec.inputSchema
   };

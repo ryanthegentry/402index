@@ -12,7 +12,11 @@ import { resolveToken, type AuthPrincipal } from '../auth.js';
 import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
 import { microsToUsd } from '../spend-caps.js';
 import { resolveApiBases, toCapabilitySlug } from '../quote.js';
-import type { VendorRegistry } from '../vendors/registry.js';
+import {
+  normalizePrivacyTier,
+  type PrivacyTier,
+  type VendorRegistry
+} from '../vendors/registry.js';
 import { serializeZeroCogsCatalog } from '../vendors/zero-cogs/index.js';
 import { createSaasResellerRoute } from './saas-reseller.js';
 import type { Route } from './index.js';
@@ -454,6 +458,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
+      zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: invokeDeps.fetchImpl,
       resolveDns: invokeDeps.resolveDns,
       nowMs: deps.nowMs
@@ -1429,6 +1434,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       capabilities: string[];
       supply_tier: string | null;
       resale_tier: string | null;
+      privacy_tier: PrivacyTier | null;
       price_usd: number | null;
       source: 'zero-cogs' | 'directory';
     };
@@ -1462,6 +1468,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           capabilities: caps,
           supply_tier: 'tier1_curated',
           resale_tier: w.resale_tier,
+          privacy_tier: w.privacy_tier,
           price_usd: w.price_usd,
           source: 'zero-cogs'
         },
@@ -1517,6 +1524,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
               capabilities: caps,
               supply_tier: supplyTier,
               resale_tier: typeof row.resale_tier === 'string' ? row.resale_tier : null,
+              privacy_tier: normalizePrivacyTier(row.privacy_tier),
               price_usd: priceUsd,
               source: 'directory'
             });
