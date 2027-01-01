@@ -60,6 +60,7 @@ import {
   createDefaultZeroCogsRegistry,
   serializeZeroCogsCatalog
 } from './vendors/zero-cogs/index.js';
+import { registerPaidGreenWrappers } from './vendors/paid-green/index.js';
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
 import { attributionContext, type InvokeDeps } from './tools/invoke.js';
@@ -242,9 +243,17 @@ export function createRouterApp(
 
   const vendorRegistry =
     overrides.vendorRegistry ??
-    createDefaultZeroCogsRegistry(
-      config.zeroCogsKeys ?? { openMeteoCommercialApiKey: config.openMeteoCommercialApiKey }
-    );
+    (() => {
+      const reg = createDefaultZeroCogsRegistry(
+        config.zeroCogsKeys ?? { openMeteoCommercialApiKey: config.openMeteoCommercialApiKey }
+      );
+      registerPaidGreenWrappers(reg, {
+        vendorKeys: config.vendorKeys,
+        privacyTenantSalt: config.privacyTenantSalt,
+        doclingBaseUrl: config.doclingBaseUrl
+      });
+      return reg;
+    })();
 
   const stripePlans = createStripePlansService(routerDb, {
     config,
@@ -273,6 +282,7 @@ export function createRouterApp(
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry,
       vendorKeys: config.vendorKeys,
+      privacyTenantSalt: config.privacyTenantSalt,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: overrides.fetchImpl,
@@ -291,6 +301,7 @@ export function createRouterApp(
     createSaasResellerRoute({
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
+      privacyTenantSalt: config.privacyTenantSalt,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: overrides.fetchImpl,

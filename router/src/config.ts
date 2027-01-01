@@ -24,6 +24,7 @@ import {
 } from './billing/stripe-plans.js';
 import { assertX402TopupBootSafety } from './routes/x402-topup.js';
 import { usdToMicros } from './spend-caps.js';
+import { validateInternalBaseUrl } from './vendors/safe-fetch.js';
 
 export { assertStripeBootSafety, assertX402TopupBootSafety, isLiveStripeKey };
 
@@ -147,6 +148,10 @@ export interface RouterConfig {
   tempoRpcUrl: string;
   // Opt-in Track 2 commercial wholesale vendor keys loaded from VENDOR_KEY_[A-Z0-9_]+
   vendorKeys: Record<string, string>;
+  // Optional server-side HMAC-SHA256 salt for opaque vendor tenant identifiers (e.g. Exa userIdentifier)
+  privacyTenantSalt: string;
+  // Optional self-hosted Docling internal base URL (e.g. http://docling.railway.internal:5001)
+  doclingBaseUrl: string;
   // Reseller spread in basis points (default 500 = 5%, range 0..10000)
   spreadBps: number;
   // Default zero-COGS fee in micro-USD (default 2000 = $0.002, range 1..1000000)
@@ -471,6 +476,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
       vendorKeys[key] = trimmed;
     }
   }
+  const privacyTenantSalt = (env.PRIVACY_TENANT_SALT ?? '').trim();
+  const doclingBaseUrlRaw = (env.DOCLING_BASE_URL ?? '').trim().replace(/\/+$/, '');
+  const doclingBaseUrl = doclingBaseUrlRaw.length > 0 ? validateInternalBaseUrl(doclingBaseUrlRaw).toString().replace(/\/+$/, '') : '';
 
   const stripeLiveBillingEnabled = parseStrictBooleanFlag(
     env.STRIPE_LIVE_BILLING_ENABLED,
@@ -609,6 +617,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     privy,
     tempoRpcUrl: parseTempoRpcUrl(env.TEMPO_RPC_URL),
     vendorKeys,
+    privacyTenantSalt,
+    doclingBaseUrl,
     spreadBps: parseStrictIntRange(
       env.ROUTER_SPREAD_BPS,
       'ROUTER_SPREAD_BPS',

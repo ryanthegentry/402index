@@ -58,11 +58,13 @@ export interface RedeemJob {
   headers?: Record<string, string> | null;
   wrapper_params?: Record<string, unknown> | null;
   params?: Record<string, unknown> | null;
+  principal?: string;
 }
 
 export interface BuildRoutesOptions {
   vendorRegistry?: VendorRegistry;
   vendorKeys?: Record<string, string>;
+  privacyTenantSalt?: string;
   openMeteoCommercialApiKey?: string;
   zeroCogsKeys?: ZeroCogsApiKeys;
   fetchImpl?: typeof fetch;
@@ -100,6 +102,7 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
     createSaasResellerRoute({
       registry: opts?.vendorRegistry ?? createVendorRegistry(),
       vendorKeys: opts?.vendorKeys,
+      privacyTenantSalt: opts?.privacyTenantSalt,
       openMeteoCommercialApiKey: opts?.openMeteoCommercialApiKey,
       zeroCogsKeys: opts?.zeroCogsKeys,
       fetchImpl: opts?.fetchImpl,

@@ -6,6 +6,10 @@ import { fetchCandidates, isLocusProxyHost, type Candidate } from '../quote.js';
 import { filterSettleableRouteNames } from '../settlement/index.js';
 import { usdToMicros } from '../spend-caps.js';
 import type { VendorRegistry, VendorWrapperSpec } from '../vendors/registry.js';
+import {
+  computeWholesaleBuyerPriceMicros,
+  isWholesaleSpecConfigured
+} from '../vendors/paid-green/index.js';
 import type { UpstreamRequest } from './index.js';
 import type { CandidateRequestResolver, InvokeDeps } from '../tools/invoke.js';
 
@@ -14,7 +18,8 @@ export const CANONICAL_ROUTE_SLUGS = [
   'web-scrape',
   'company-filings',
   'compliance-check',
-  'crypto-market'
+  'crypto-market',
+  'doc-parse'
 ] as const;
 
 export type CanonicalRouteSlug = (typeof CANONICAL_ROUTE_SLUGS)[number];
@@ -156,6 +161,41 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
         interval: { type: 'string', enum: ['1m', '5m', '15m', '1h', '4h', '1d'] },
         start_time_ms: { type: 'integer', minimum: 1 },
         end_time_ms: { type: 'integer', minimum: 1 },
+        max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
+      }
+    }
+  },
+  {
+    slug: 'doc-parse',
+    path: '/v1/route/doc-parse',
+    name: 'Normalized Document OCR & Parsing',
+    description: 'Normalized PDF/image OCR and document parsing to markdown, pages, and tables across Mistral OCR, Reducto, Mathpix, and Docling with automatic failover.',
+    capabilities: ['doc-parse'],
+    supply_tier: 'tier1_curated',
+    protocols: ['reseller'],
+    min_price_usd: 0.005,
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['document_url'],
+      properties: {
+        document_url: {
+          type: 'string',
+          format: 'uri',
+          minLength: 1,
+          maxLength: 2048,
+          description: 'Public HTTPS URL of PDF or image document to parse'
+        },
+        page_range: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['start', 'end'],
+          properties: {
+            start: { type: 'integer', minimum: 1 },
+            end: { type: 'integer', minimum: 1 }
+          },
+          description: 'Optional 1-indexed page range (max 10 pages across commercial OCR providers)'
+        },
         max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
       }
     }
@@ -389,6 +429,36 @@ const cryptoMarketBodySchema = z
     interval: z.enum(['1m', '5m', '15m', '1h', '4h', '1d']).optional(),
     start_time_ms: z.number().int().positive().optional(),
     end_time_ms: z.number().int().positive().optional(),
+    max_price_usd: maxPriceOptional
+  })
+  .strict();
+
+const docParseBodySchema = z
+  .object({
+    document_url: z
+      .string()
+      .transform((s) => s.trim())
+      .refine(
+        (s) => s.length >= 1 && s.length <= 2048 && !CONTROL_CHAR_RE.test(s),
+        'document_url must be a valid https: URL'
+      )
+      .refine((s) => {
+        try {
+          const parsed = new URL(s);
+          return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+        } catch {
+          return false;
+        }
+      }, 'document_url must use https: scheme without userinfo'),
+    page_range: z
+      .object({
+        start: z.number().int().min(1).max(10_000),
+        end: z.number().int().min(1).max(10_000)
+      })
+      .strict()
+      .refine((r) => r.end >= r.start, 'page_range.end must be >= page_range.start')
+      .refine((r) => r.end - r.start + 1 <= 10, 'page_range span must be <= 10 pages')
+      .optional(),
     max_price_usd: maxPriceOptional
   })
   .strict();
@@ -833,6 +903,25 @@ function normalizeCryptoMarketResponse(
   };
 }
 
+function normalizeDocParseResponse(rawText: string, winningSlug: string) {
+  const parsed = parseJsonSafe(rawText);
+  const obj = isPlainObject(parsed) ? parsed : {};
+  const markdown = typeof obj.markdown === 'string' ? obj.markdown : '';
+  const pages = Array.isArray(obj.pages) ? obj.pages : [];
+  const tables = Array.isArray(obj.tables) ? obj.tables : [];
+  const pageCount =
+    typeof obj.page_count === 'number' && Number.isFinite(obj.page_count) && obj.page_count >= 0
+      ? Math.trunc(obj.page_count)
+      : pages.length;
+  return {
+    markdown,
+    pages,
+    tables,
+    provider_slug: typeof obj.provider_slug === 'string' && obj.provider_slug ? obj.provider_slug : winningSlug,
+    page_count: pageCount
+  };
+}
+
 // =========================================================================
 // Main Canonical Route Planner
 // =========================================================================
@@ -845,6 +934,7 @@ export interface CanonicalRoutePlan {
   candidatesOverride: Candidate[];
   resolveCandidateRequest: CandidateRequestResolver;
   reserveFloorMicros?: number;
+  maxFailoverHops?: number;
   normalizeResponse: (rawText: string, winningServiceId: string) => Record<string, unknown>;
 }
 
@@ -910,19 +1000,24 @@ export async function planCanonicalRoute(
     maxPriceUsd: number,
     orderedSlugs: string[],
     paramsForSlug: (wrapperSlug: string) => Record<string, unknown> | null,
-    normalizeResponse: (rawText: string, winningServiceId: string) => Record<string, unknown>
+    normalizeResponse: (rawText: string, winningServiceId: string) => Record<string, unknown>,
+    planOpts?: { maxFailoverHops?: number }
   ): CanonicalRoutePlanResult => {
     const candidates: Candidate[] = [];
     let maxChainMicros = 0;
     for (const wSlug of orderedSlugs) {
       const spec = ctx.vendorRegistry.get(wSlug);
       if (!spec) continue;
+      if (!isWholesaleSpecConfigured(spec, ctx.deps.config.vendorKeys)) continue;
       const mapped = paramsForSlug(wSlug);
       if (!mapped) continue;
       const degraded = loadDegradedRoutesForService(ctx.deps.routerDb, spec.slug, ctx.nowMs);
       if (degraded.includes('*') || degraded.includes('saas-reseller')) continue;
       candidates.push(buildZeroCogsCandidate(spec, degraded));
-      const specMicros = usdToMicros(spec.priceUsd, { allowZero: true });
+      const specMicros =
+        spec.resaleTier === 'commercial_wholesale'
+          ? computeWholesaleBuyerPriceMicros(spec, ctx.deps.config.spreadBps)
+          : usdToMicros(spec.priceUsd, { allowZero: true }) || ctx.deps.config.zeroCogsFeeMicros;
       if (specMicros > maxChainMicros) maxChainMicros = specMicros;
     }
     if (candidates.length === 0) {
@@ -930,7 +1025,7 @@ export async function planCanonicalRoute(
         ok: false,
         status: 503,
         code: 'NO_CANDIDATES',
-        error: `No healthy zero-COGS providers available for canonical route "${slug}"`
+        error: `No healthy providers available for canonical route "${slug}"`
       };
     }
     const chained = attachFallbackChain(candidates);
@@ -953,6 +1048,7 @@ export async function planCanonicalRoute(
       candidatesOverride: chained,
       resolveCandidateRequest,
       reserveFloorMicros: maxChainMicros > 0 ? maxChainMicros : undefined,
+      ...(planOpts?.maxFailoverHops !== undefined ? { maxFailoverHops: planOpts.maxFailoverHops } : {}),
       normalizeResponse
     };
   };
@@ -1263,7 +1359,58 @@ export async function planCanonicalRoute(
     );
   }
 
-  // 5. POST /v1/route/crypto-market
+  // 5. POST /v1/route/doc-parse
+  if (slug === 'doc-parse') {
+    const parsed = docParseBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        error: parsed.error.issues.map((i) => i.message).join('; ')
+      };
+    }
+    const { document_url, page_range, max_price_usd } = parsed.data;
+    const maxPriceUsd = max_price_usd ?? DEFAULT_CANONICAL_MAX_PRICE_USD;
+    const chain = ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse'];
+    return buildZeroCogsPlan(
+      'doc-parse',
+      maxPriceUsd,
+      chain,
+      (wrapperSlug) => {
+        if (wrapperSlug === 'mistral-ocr') {
+          return {
+            document_url,
+            ...(page_range
+              ? {
+                  pages: Array.from(
+                    { length: page_range.end - page_range.start + 1 },
+                    (_, i) => page_range.start - 1 + i
+                  )
+                }
+              : {})
+          };
+        }
+        if (wrapperSlug === 'reducto-parse' || wrapperSlug === 'docling-parse') {
+          return {
+            document_url,
+            ...(page_range ? { page_range } : {})
+          };
+        }
+        if (wrapperSlug === 'mathpix-ocr') {
+          return {
+            document_url,
+            ...(page_range ? { page_ranges: `${page_range.start}-${page_range.end}` } : {})
+          };
+        }
+        return null;
+      },
+      (rawText, winningServiceId) => normalizeDocParseResponse(rawText, winningServiceId),
+      { maxFailoverHops: 3 }
+    );
+  }
+
+  // 6. POST /v1/route/crypto-market
   const parsed = cryptoMarketBodySchema.safeParse(rawBody);
   if (!parsed.success) {
     return {

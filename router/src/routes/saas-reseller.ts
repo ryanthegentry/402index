@@ -1,3 +1,4 @@
+import { createHash, createHmac } from 'node:crypto';
 import { sanitizeBackupText } from '../backup.js';
 import type { Candidate } from '../quote.js';
 import { canonicalJson } from '../receipts.js';
@@ -5,6 +6,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   VendorError,
   safeFetch,
+  validatePublicCallerUrl,
   validateUpstreamUrl,
   type ResolveDnsFn
 } from '../vendors/safe-fetch.js';
@@ -12,6 +14,8 @@ import {
   buildCacheKey,
   createUpstreamRateLimiter,
   createVendorCache,
+  isWholesaleKeyValidForAuth,
+  splitPairSecret,
   type BuiltUpstreamRequest,
   type UpstreamRateLimiter,
   type VendorCache,
@@ -24,6 +28,7 @@ import type { RedeemJob, Route, RouteQuote, UpstreamRequest } from './index.js';
 export interface SaasResellerRouteOptions {
   registry: VendorRegistry;
   vendorKeys?: Record<string, string>;
+  privacyTenantSalt?: string;
   openMeteoCommercialApiKey?: string;
   zeroCogsKeys?: ZeroCogsApiKeys;
   fetchImpl?: typeof fetch;
@@ -46,6 +51,17 @@ interface OAuthTokenCacheEntry {
 const OAUTH_TOKEN_MAX_BYTES = 64 * 1024;
 const DEFAULT_OAUTH_SAFETY_MARGIN_MS = 60_000;
 const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
+const ASYNC_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_ASYNC_POLLS = 30;
+const DEFAULT_ASYNC_POLL_INTERVAL_MS = 1_500;
+
+function sleepUnref(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -122,10 +138,12 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
   const eiaKey = trimOpt(zc.eiaApiKey);
   const wtoKey = trimOpt(zc.wtoApiKey);
   const githubAdvisoryToken = trimOpt(zc.githubAdvisoryToken);
+  const privacyTenantSalt = trimOpt(options.privacyTenantSalt);
 
   // Explicitly exclude non-secret unpaywallEmail from redactionEnv and secretCandidates
   const redactionEnv: Record<string, string> = {
     ...vendorKeys,
+    ...(privacyTenantSalt ? { PRIVACY_TENANT_SALT: privacyTenantSalt } : {}),
     ...(openMeteoKey ? { OPEN_METEO_COMMERCIAL_API_KEY: openMeteoKey } : {}),
     ...(dataGovKey ? { DATA_GOV_API_KEY: dataGovKey } : {}),
     ...(usptoKey ? { USPTO_API_KEY: usptoKey } : {}),
@@ -139,7 +157,22 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
     ...(wtoKey ? { WTO_API_KEY: wtoKey } : {}),
     ...(githubAdvisoryToken ? { GITHUB_ADVISORY_TOKEN: githubAdvisoryToken } : {})
   };
+  const derivedVendorSecrets: string[] = [];
+  for (const rawVal of Object.values(vendorKeys)) {
+    const trimmed = trimOpt(rawVal);
+    if (!trimmed) continue;
+    derivedVendorSecrets.push(trimmed);
+    const pair = splitPairSecret(trimmed);
+    if (pair) {
+      if (pair[0].length >= 4) derivedVendorSecrets.push(pair[0]);
+      if (pair[1].length >= 4) derivedVendorSecrets.push(pair[1]);
+      const b64 = Buffer.from(trimmed, 'utf8').toString('base64');
+      if (b64.length >= 4) derivedVendorSecrets.push(b64);
+    }
+  }
   const zeroCogsSecretCandidates: string[] = [
+    privacyTenantSalt,
+    ...derivedVendorSecrets,
     openMeteoKey,
     dataGovKey,
     usptoKey,
@@ -170,12 +203,39 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
 
   function resolveWholesaleKey(spec: VendorWrapperSpec): string | null {
     if (spec.resaleTier !== 'commercial_wholesale') return null;
-    const envVar = spec.wholesaleAuth?.envVar;
-    if (!envVar) return null;
-    const raw = vendorKeys[envVar];
-    if (typeof raw !== 'string') return null;
-    const trimmed = raw.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    const auth = spec.wholesaleAuth;
+    if (!auth?.envVar) return null;
+    const raw = vendorKeys[auth.envVar];
+    if (!isWholesaleKeyValidForAuth(auth, raw)) return null;
+    return raw.trim();
+  }
+
+  function getWholesaleStripHeaders(spec: VendorWrapperSpec): string[] {
+    if (spec.resaleTier !== 'commercial_wholesale' || !spec.wholesaleAuth) return [];
+    const auth = spec.wholesaleAuth;
+    if (auth.mode === undefined || auth.mode === 'header') {
+      return [auth.headerName.toLowerCase()];
+    }
+    if (auth.mode === 'basic_pair' || auth.mode === 'goplus_token') {
+      return ['authorization'];
+    }
+    if (auth.mode === 'split_headers') {
+      return [auth.headerNames[0].toLowerCase(), auth.headerNames[1].toLowerCase()];
+    }
+    return [];
+  }
+
+  async function validateCallerUrls(
+    spec: VendorWrapperSpec,
+    params: Record<string, unknown> | undefined
+  ): Promise<void> {
+    if (!spec.callerUrlFields || !params) return;
+    for (const field of spec.callerUrlFields) {
+      const val = params[field];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        await validatePublicCallerUrl(val, { resolveDns });
+      }
+    }
   }
 
   function scrubExtraSecrets(text: string, extraSecrets?: readonly string[]): string {
@@ -306,6 +366,108 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
     return inFlight;
   }
 
+  async function resolveGoPlusAccessToken(
+    spec: VendorWrapperSpec,
+    wholesaleKey: string,
+    effectiveTimeoutMs: number,
+    fetchImplOverride?: typeof fetch
+  ): Promise<{ token: string; cacheKey: string | null }> {
+    const wa = spec.wholesaleAuth!;
+    if (wa.mode !== 'goplus_token') {
+      throw new VendorError('VALIDATION_ERROR', `Wrapper "${spec.slug}" is not configured for goplus_token`);
+    }
+    if (!wholesaleKey.includes(':')) {
+      return { token: wholesaleKey, cacheKey: null };
+    }
+    const pair = splitPairSecret(wholesaleKey);
+    if (!pair) {
+      throw new VendorError('VALIDATION_ERROR', `Malformed GoPlus credential pair for "${spec.slug}"`);
+    }
+    const [appKey, appSecret] = pair;
+    const cacheKey = `goplus:${wa.envVar}:${wa.tokenUrl}`;
+    const existing = oauthTokenStore.get(cacheKey);
+    if (existing) {
+      if (nowFn() < existing.expiresAt) {
+        return { token: existing.accessToken, cacheKey };
+      }
+      oauthTokenStore.delete(cacheKey);
+    }
+
+    let inFlight = oauthTokenInFlight.get(cacheKey);
+    if (!inFlight) {
+      const tokenUrlOrigin = new URL(wa.tokenUrl).origin;
+      const loadToken = (async () => {
+        const time = Math.floor(nowFn() / 1000);
+        const sign = createHash('sha1').update(`${appKey}${time}${appSecret}`, 'utf8').digest('hex');
+        const tokenRes = await safeFetch(wa.tokenUrl, {
+          baseUrl: tokenUrlOrigin,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          body: JSON.stringify({ app_key: appKey, time, sign }),
+          maxBytes: OAUTH_TOKEN_MAX_BYTES,
+          maxRedirects: 0,
+          allowCrossOriginRedirects: false,
+          timeoutMs: effectiveTimeoutMs,
+          fetchImpl: fetchImplOverride ?? defaultFetchImpl,
+          resolveDns
+        });
+        if (!tokenRes.ok) {
+          throw new VendorError('UPSTREAM_HTTP_ERROR', `GoPlus token endpoint returned HTTP ${tokenRes.status}`, {
+            status: tokenRes.status
+          });
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(tokenRes.bodyText);
+        } catch {
+          throw new VendorError('PARSE_ERROR', `Failed to parse GoPlus token response for "${spec.slug}"`);
+        }
+        if (!isPlainObject(parsed) || parsed.code !== 1 || !isPlainObject(parsed.result)) {
+          throw new VendorError('UPSTREAM_HTTP_ERROR', `GoPlus token exchange failed for "${spec.slug}"`);
+        }
+        const rawToken = parsed.result.access_token;
+        if (typeof rawToken !== 'string' || rawToken.trim().length === 0 || CONTROL_CHAR_RE.test(rawToken)) {
+          throw new VendorError('PARSE_ERROR', `GoPlus token response missing valid access_token for "${spec.slug}"`);
+        }
+        const accessToken = rawToken.trim();
+        const rawExpiresIn = parsed.result.expires_in;
+        let expiresInSec: number | null = null;
+        if (typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) && rawExpiresIn > 0) {
+          expiresInSec = rawExpiresIn;
+        } else if (typeof rawExpiresIn === 'string' && rawExpiresIn.trim().length > 0) {
+          const n = Number(rawExpiresIn.trim());
+          if (Number.isFinite(n) && n > 0) expiresInSec = n;
+        }
+        if (expiresInSec === null) {
+          throw new VendorError('PARSE_ERROR', `GoPlus token response missing valid expires_in for "${spec.slug}"`);
+        }
+        const safetyMarginMs = wa.safetyMarginMs ?? DEFAULT_OAUTH_SAFETY_MARGIN_MS;
+        const ttlMs = expiresInSec * 1000;
+        const effectiveTtlMs =
+          ttlMs > safetyMarginMs ? Math.max(0, ttlMs - safetyMarginMs) : Math.floor(expiresInSec * 500);
+        oauthTokenStore.set(cacheKey, {
+          accessToken,
+          expiresAt: nowFn() + effectiveTtlMs
+        });
+        return accessToken;
+      })();
+
+      const tracked = loadToken.finally(() => {
+        if (oauthTokenInFlight.get(cacheKey) === tracked) {
+          oauthTokenInFlight.delete(cacheKey);
+        }
+      });
+      oauthTokenInFlight.set(cacheKey, tracked);
+      inFlight = tracked;
+    }
+
+    const token = await inFlight;
+    return { token, cacheKey };
+  }
+
   function resolveWrapper(candidate: Candidate): VendorWrapperSpec | undefined {
     const candidateTier =
       typeof candidate.resaleTier === 'string' && candidate.resaleTier.trim().length > 0
@@ -376,13 +538,25 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         const wrapperParams = isPlainObject(parsed.data)
           ? (parsed.data as Record<string, unknown>)
           : undefined;
+        await validateCallerUrls(spec, wrapperParams);
         const built = spec.buildRequest(parsed.data);
         const method = (built.method ?? spec.httpMethod).toUpperCase();
-        const validatedUrl = await validateUpstreamUrl(built.url, allowedBaseUrls(spec), { resolveDns });
-        const stripHeaders =
-          isWholesale && spec.wholesaleAuth
-            ? new Set([spec.wholesaleAuth.headerName.toLowerCase()])
-            : undefined;
+        const validatedUrl = await validateUpstreamUrl(built.url, allowedBaseUrls(spec), {
+          resolveDns,
+          allowPrivateBaseUrl: spec.allowPrivateBaseUrl === true
+        });
+        if (
+          isWholesale &&
+          spec.wholesaleAuth?.mode === 'query_param' &&
+          validatedUrl.searchParams.has(spec.wholesaleAuth.paramName)
+        ) {
+          throw new VendorError(
+            'VALIDATION_ERROR',
+            `Wrapper "${spec.slug}" must not include auth query param "${spec.wholesaleAuth.paramName}" in quote URL`
+          );
+        }
+        const stripHeaderList = getWholesaleStripHeaders(spec);
+        const stripHeaders = stripHeaderList.length > 0 ? new Set(stripHeaderList) : undefined;
         const headers = sanitizeHeaders(built.headers, stripHeaders);
 
         const canonicalReqPayload: Record<string, unknown> = {
@@ -465,6 +639,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       }
 
       let activeOAuthToken: string | null = null;
+      let activeDynamicTokenKey: string | null = null;
       const oauthKey = spec.oauth2ClientCredentials
         ? `${spec.slug}:${spec.oauth2ClientCredentials.tokenUrl}`
         : null;
@@ -494,8 +669,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             : undefined;
         }
 
+        await validateCallerUrls(spec, validatedParams);
+
         const validatedUrl = await validateUpstreamUrl(job.redeem_url, allowedBaseUrls(spec), {
-          resolveDns
+          resolveDns,
+          allowPrivateBaseUrl: spec.allowPrivateBaseUrl === true
         });
         const safeUrlString = validatedUrl.toString();
         const bucketKey = spec.rateLimit.bucketKey ?? validatedUrl.hostname.toLowerCase();
@@ -504,16 +682,75 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
             ? Math.min(opts.timeoutMs, wrapperTimeoutMs)
             : wrapperTimeoutMs;
+        const redeemDeadlineMs = nowFn() + effectiveTimeoutMs;
 
-        const stripHeaderList: string[] = [];
-        if (isWholesale && spec.wholesaleAuth) {
-          stripHeaderList.push(spec.wholesaleAuth.headerName.toLowerCase());
-        }
+        const stripHeaderList = getWholesaleStripHeaders(spec);
         if (spec.oauth2ClientCredentials) {
           stripHeaderList.push('authorization');
         }
         const stripHeaders = stripHeaderList.length > 0 ? new Set(stripHeaderList) : undefined;
-        const hasCredentialLockdown = isWholesale || Boolean(spec.oauth2ClientCredentials);
+        const hasCredentialLockdown =
+          isWholesale || Boolean(spec.oauth2ClientCredentials) || spec.allowPrivateBaseUrl === true;
+        const hideResolvedUrl = Boolean(spec.prepareFetch) || spec.wholesaleAuth?.mode === 'query_param';
+
+        const tenantHmac =
+          privacyTenantSalt.length > 0 &&
+          typeof job.principal === 'string' &&
+          job.principal.trim().length > 0
+            ? createHmac('sha256', privacyTenantSalt).update(job.principal.trim(), 'utf8').digest('hex')
+            : undefined;
+
+        const applyAuthAndBuildRequest = async (
+          targetUrl: string,
+          targetHeaders: Record<string, string> | undefined,
+          timeoutBudgetMs: number
+        ): Promise<{ url: string; headers: Record<string, string> }> => {
+          const finalHeaders = sanitizeHeaders(targetHeaders, stripHeaders) ?? {};
+          let finalUrl = targetUrl;
+
+          if (isWholesale && spec.wholesaleAuth && wholesaleKey) {
+            const wa = spec.wholesaleAuth;
+            if (wa.mode === undefined || wa.mode === 'header') {
+              finalHeaders[wa.headerName] = wa.scheme
+                ? `${wa.scheme.trim()} ${wholesaleKey}`
+                : wholesaleKey;
+            } else if (wa.mode === 'basic_pair') {
+              const encoded = Buffer.from(wholesaleKey, 'utf8').toString('base64');
+              finalHeaders['Authorization'] = `Basic ${encoded}`;
+            } else if (wa.mode === 'split_headers') {
+              const pair = splitPairSecret(wholesaleKey);
+              if (!pair) {
+                throw new VendorError('VALIDATION_ERROR', `Malformed split_headers credential for "${spec.slug}"`);
+              }
+              finalHeaders[wa.headerNames[0]] = pair[0];
+              finalHeaders[wa.headerNames[1]] = pair[1];
+            } else if (wa.mode === 'query_param') {
+              const authUrl = new URL(targetUrl);
+              authUrl.searchParams.set(wa.paramName, wholesaleKey);
+              finalUrl = authUrl.toString();
+            } else if (wa.mode === 'goplus_token') {
+              const gp = await resolveGoPlusAccessToken(
+                spec,
+                wholesaleKey,
+                timeoutBudgetMs,
+                opts.fetchImpl
+              );
+              activeOAuthToken = gp.token;
+              activeDynamicTokenKey = gp.cacheKey;
+              finalHeaders['Authorization'] = gp.token;
+            }
+          }
+          if (spec.oauth2ClientCredentials) {
+            activeOAuthToken = await resolveOAuth2AccessToken(
+              spec,
+              timeoutBudgetMs,
+              opts.fetchImpl
+            );
+            activeDynamicTokenKey = oauthKey;
+            finalHeaders['Authorization'] = `Bearer ${activeOAuthToken}`;
+          }
+          return { url: finalUrl, headers: finalHeaders };
+        };
 
         const executeUpstreamFetch = async () => {
           const baseHeaders = sanitizeHeaders(job.headers, stripHeaders);
@@ -524,26 +761,16 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             body: job.body ?? undefined
           };
           const preparedReq = spec.prepareFetch
-            ? spec.prepareFetch(baseReq, validatedParams)
+            ? spec.prepareFetch(baseReq, validatedParams, tenantHmac ? { tenantHmac } : undefined)
             : baseReq;
 
-          const finalHeaders = sanitizeHeaders(preparedReq.headers, stripHeaders) ?? {};
-          if (isWholesale && spec.wholesaleAuth && wholesaleKey) {
-            const authValue = spec.wholesaleAuth.scheme
-              ? `${spec.wholesaleAuth.scheme.trim()} ${wholesaleKey}`
-              : wholesaleKey;
-            finalHeaders[spec.wholesaleAuth.headerName] = authValue;
-          }
-          if (spec.oauth2ClientCredentials) {
-            activeOAuthToken = await resolveOAuth2AccessToken(
-              spec,
-              effectiveTimeoutMs,
-              opts.fetchImpl
-            );
-            finalHeaders['Authorization'] = `Bearer ${activeOAuthToken}`;
-          }
+          const { url: fetchUrl, headers: finalHeaders } = await applyAuthAndBuildRequest(
+            preparedReq.url,
+            preparedReq.headers,
+            effectiveTimeoutMs
+          );
 
-          const res = await safeFetch(preparedReq.url, {
+          const res = await safeFetch(fetchUrl, {
             baseUrl: validatedUrl.origin,
             method: preparedReq.method ?? job.http_method,
             headers: Object.keys(finalHeaders).length > 0 ? finalHeaders : undefined,
@@ -552,15 +779,16 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             maxBytes: spec.maxBytes,
             maxRedirects: hasCredentialLockdown ? 0 : (spec.maxRedirects ?? 0),
             allowCrossOriginRedirects: hasCredentialLockdown ? false : spec.allowCrossOriginRedirects === true,
+            allowPrivateBaseUrl: spec.allowPrivateBaseUrl === true,
             binaryResponse: spec.binaryResponse === true,
             fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
             resolveDns
           });
 
-          if (res.status === 401 && oauthKey && activeOAuthToken) {
-            const cachedTok = oauthTokenStore.get(oauthKey);
+          if (res.status === 401 && activeDynamicTokenKey && activeOAuthToken) {
+            const cachedTok = oauthTokenStore.get(activeDynamicTokenKey);
             if (cachedTok && cachedTok.accessToken === activeOAuthToken) {
-              oauthTokenStore.delete(oauthKey);
+              oauthTokenStore.delete(activeDynamicTokenKey);
             }
           }
 
@@ -615,7 +843,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
                   {
                     status: res.status,
                     headers: res.headers,
-                    url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString),
+                    url: hideResolvedUrl ? safeUrlString : (res.url || safeUrlString),
                     ...(res.bodyBytes !== undefined ? { bodyBytes: res.bodyBytes } : {})
                   },
                   res.bodyText
@@ -688,6 +916,85 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           if (typeof release === 'function') release();
         }
 
+        // Bounded post-permit async polling (permit is already released above)
+        if (spec.asyncPoll) {
+          if (!res.ok) {
+            throw new VendorError('UPSTREAM_HTTP_ERROR', `Upstream returned HTTP ${res.status}`, {
+              status: res.status
+            });
+          }
+          const ap = spec.asyncPoll;
+          const submitMeta = {
+            status: res.status,
+            headers: res.headers,
+            url: hideResolvedUrl ? safeUrlString : (res.url || safeUrlString),
+            ...(res.bodyBytes !== undefined ? { bodyBytes: res.bodyBytes } : {})
+          };
+          if (!ap.isComplete(submitMeta, res.bodyText)) {
+            const jobId = ap.extractJobId(submitMeta, res.bodyText);
+            if (typeof jobId !== 'string' || !ASYNC_JOB_ID_RE.test(jobId)) {
+              throw new VendorError('PARSE_ERROR', `Invalid async job ID returned by "${spec.slug}"`);
+            }
+            const pollPath = ap.buildPollPath(jobId);
+            const pollUrlObj = new URL(pollPath, validatedUrl.origin);
+            if (pollUrlObj.origin !== validatedUrl.origin) {
+              throw new VendorError('SSRF_BLOCKED', `Async poll URL origin mismatch for "${spec.slug}"`);
+            }
+            const maxPolls = Math.min(MAX_ASYNC_POLLS, Math.max(1, Math.floor(ap.maxPolls ?? MAX_ASYNC_POLLS)));
+            const pollIntervalMs = Math.max(1, Math.floor(ap.pollIntervalMs ?? DEFAULT_ASYNC_POLL_INTERVAL_MS));
+
+            let completed = false;
+            for (let attempt = 0; attempt < maxPolls; attempt++) {
+              const remainingBeforeSleep = redeemDeadlineMs - nowFn();
+              if (remainingBeforeSleep <= 0) {
+                throw new VendorError('UPSTREAM_TIMEOUT', `Async poll deadline exceeded for "${spec.slug}"`);
+              }
+              await sleepUnref(Math.min(pollIntervalMs, remainingBeforeSleep));
+
+              const remainingForPoll = redeemDeadlineMs - nowFn();
+              if (remainingForPoll <= 0) {
+                throw new VendorError('UPSTREAM_TIMEOUT', `Async poll deadline exceeded for "${spec.slug}"`);
+              }
+
+              const { url: pollFetchUrl, headers: pollHeaders } = await applyAuthAndBuildRequest(
+                pollUrlObj.toString(),
+                { Accept: 'application/json' },
+                remainingForPoll
+              );
+              const pollRes = await safeFetch(pollFetchUrl, {
+                baseUrl: validatedUrl.origin,
+                method: 'GET',
+                headers: Object.keys(pollHeaders).length > 0 ? pollHeaders : undefined,
+                timeoutMs: remainingForPoll,
+                maxBytes: spec.maxBytes,
+                maxRedirects: 0,
+                allowCrossOriginRedirects: false,
+                allowPrivateBaseUrl: spec.allowPrivateBaseUrl === true,
+                fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
+                resolveDns
+              });
+              if (!pollRes.ok) {
+                throw new VendorError('UPSTREAM_HTTP_ERROR', `Upstream poll returned HTTP ${pollRes.status}`, {
+                  status: pollRes.status
+                });
+              }
+              const pollMeta = {
+                status: pollRes.status,
+                headers: pollRes.headers,
+                url: safeUrlString
+              };
+              if (ap.isComplete(pollMeta, pollRes.bodyText)) {
+                res = pollRes;
+                completed = true;
+                break;
+              }
+            }
+            if (!completed) {
+              throw new VendorError('UPSTREAM_TIMEOUT', `Async poll exhausted maxPolls (${maxPolls}) for "${spec.slug}"`);
+            }
+          }
+        }
+
         const statusAccepted = res.ok || (spec.acceptedStatuses?.includes(res.status) ?? false);
         if (!statusAccepted) {
           throw new VendorError('UPSTREAM_HTTP_ERROR', `Upstream returned HTTP ${res.status}`, {
@@ -701,7 +1008,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             {
               status: res.status,
               headers: res.headers,
-              url: spec.prepareFetch ? safeUrlString : (res.url || safeUrlString),
+              url: hideResolvedUrl ? safeUrlString : (res.url || safeUrlString),
               ...(res.bodyBytes !== undefined ? { bodyBytes: res.bodyBytes } : {})
             },
             res.bodyText,

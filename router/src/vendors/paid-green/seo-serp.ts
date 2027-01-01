@@ -1,0 +1,489 @@
+import { z } from 'zod';
+import {
+  VendorError,
+  isWholesaleKeyValidForAuth,
+  type VendorRegistry
+} from '../registry.js';
+
+// Wave 3C Module 1: SEO & SERP wrappers (6 total)
+// - DataForSEO (4): dataforseo-serp, dataforseo-keywords, dataforseo-backlinks, dataforseo-onpage
+// - Serper (2): serper-search, serper-news
+// All keys flow strictly through opts.vendorKeys.
+
+const MIN_MS = 60_000;
+const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
+const LANG_CODE_RE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
+const COUNTRY_CODE_RE = /^[a-z]{2}$/i;
+const DOMAIN_OR_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._:/?=&%-]{0,252}$/;
+
+const JSON_POST_HEADERS = Object.freeze({
+  'Content-Type': 'application/json',
+  Accept: 'application/json'
+});
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function parseJsonObject(bodyText: string, label: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    throw new VendorError('PARSE_ERROR', `${label}: invalid JSON response`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new VendorError('PARSE_ERROR', `${label}: response must be a JSON object`);
+  }
+  return parsed;
+}
+
+function safeNonEmptyString(maxLen: number, field: string) {
+  return z
+    .string()
+    .refine((s) => !CONTROL_CHAR_RE.test(s), `${field} must not contain control characters`)
+    .transform((s) => s.trim())
+    .pipe(z.string().min(1, `${field} is required`).max(maxLen, `${field} must be <= ${maxLen} chars`));
+}
+
+function httpsUrlString(field: string) {
+  return safeNonEmptyString(2048, field).refine((s) => {
+    try {
+      const u = new URL(s);
+      return u.protocol === 'https:' && !u.username && !u.password;
+    } catch {
+      return false;
+    }
+  }, `${field} must be a valid https: URL without userinfo`);
+}
+
+function assertDataForSeoSuccess(data: Record<string, unknown>, slug: string): Record<string, unknown> {
+  if (data.status_code !== 20000) {
+    const msg = typeof data.status_message === 'string' ? data.status_message : `status_code=${String(data.status_code)}`;
+    throw new VendorError('UPSTREAM_HTTP_ERROR', `${slug} upstream error: ${msg}`);
+  }
+  const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  if (tasks.length === 0 || !isPlainObject(tasks[0])) {
+    throw new VendorError('UPSTREAM_HTTP_ERROR', `${slug} upstream returned no tasks`);
+  }
+  const task = tasks[0];
+  if (task.status_code !== 20000) {
+    const msg = typeof task.status_message === 'string' ? task.status_message : `task status_code=${String(task.status_code)}`;
+    throw new VendorError('UPSTREAM_HTTP_ERROR', `${slug} task error: ${msg}`);
+  }
+  return task;
+}
+
+export function registerSeoSerpWrappers(
+  registry: VendorRegistry,
+  opts?: { vendorKeys?: Record<string, string> }
+): void {
+  const vendorKeys = opts?.vendorKeys ?? {};
+
+  const dfsAuth = { mode: 'basic_pair' as const, envVar: 'VENDOR_KEY_DATAFORSEO' };
+  if (isWholesaleKeyValidForAuth(dfsAuth, vendorKeys[dfsAuth.envVar])) {
+    const dfsRateLimit = {
+      bucketKey: 'api.dataforseo.com',
+      requestsPerSecond: 10,
+      burst: 20,
+      minIntervalMs: 100
+    };
+
+    // 1. dataforseo-serp
+    registry.register({
+      slug: 'dataforseo-serp',
+      name: 'DataForSEO Google Organic SERP',
+      provider: 'DataForSEO',
+      description: 'Live Google organic SERP results (capped at depth <= 20) via DataForSEO.',
+      capability: 'web-seo-audit',
+      upstreamBaseUrl: 'https://api.dataforseo.com',
+      httpMethod: 'POST',
+      priceUsd: 0.005,
+      cogsUsd: 0.002,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: dfsAuth,
+      rateLimit: dfsRateLimit,
+      cacheTtlMs: 10 * MIN_MS,
+      maxRedirects: 0,
+      timeoutMs: 25_000,
+      paramsSchema: z
+        .object({
+          keyword: safeNonEmptyString(300, 'keyword'),
+          location_code: z.number().int().min(1).max(999_999).optional().default(2840),
+          language_code: z.string().trim().regex(LANG_CODE_RE, 'invalid language_code').optional().default('en'),
+          device: z.enum(['desktop', 'mobile']).optional().default('desktop'),
+          depth: z.number().int().min(1).max(20).optional().default(10)
+        })
+        .strict(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['keyword'],
+        properties: {
+          keyword: { type: 'string', minLength: 1, maxLength: 300 },
+          location_code: { type: 'integer', minimum: 1, default: 2840 },
+          language_code: { type: 'string', default: 'en' },
+          device: { type: 'string', enum: ['desktop', 'mobile'], default: 'desktop' },
+          depth: { type: 'integer', minimum: 1, maximum: 20, default: 10 }
+        }
+      },
+      buildRequest(params) {
+        return {
+          url: 'https://api.dataforseo.com/v3/serp/google/organic/live/advanced',
+          method: 'POST',
+          headers: { ...JSON_POST_HEADERS },
+          body: JSON.stringify([
+            {
+              keyword: params.keyword,
+              location_code: params.location_code,
+              language_code: params.language_code,
+              device: params.device,
+              depth: params.depth
+            }
+          ])
+        };
+      },
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'dataforseo-serp');
+        const task = assertDataForSeoSuccess(data, 'dataforseo-serp');
+        const resultArr = Array.isArray(task.result) ? task.result : [];
+        const first = isPlainObject(resultArr[0]) ? resultArr[0] : {};
+        return {
+          provider: 'dataforseo',
+          keyword: first.keyword ?? null,
+          se_results_count: first.se_results_count ?? null,
+          items: Array.isArray(first.items) ? first.items.slice(0, 20) : []
+        };
+      }
+    });
+
+    // 2. dataforseo-keywords
+    registry.register({
+      slug: 'dataforseo-keywords',
+      name: 'DataForSEO Keyword Search Volume',
+      provider: 'DataForSEO',
+      description: 'Google Ads keyword search volume, CPC, and competition metrics (capped at <= 20 keywords).',
+      capability: 'web-seo-audit',
+      upstreamBaseUrl: 'https://api.dataforseo.com',
+      httpMethod: 'POST',
+      priceUsd: 0.06,
+      cogsUsd: 0.05,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: dfsAuth,
+      rateLimit: dfsRateLimit,
+      cacheTtlMs: 30 * MIN_MS,
+      maxRedirects: 0,
+      timeoutMs: 25_000,
+      paramsSchema: z
+        .object({
+          keywords: z.array(safeNonEmptyString(200, 'keyword')).min(1).max(20),
+          location_code: z.number().int().min(1).max(999_999).optional().default(2840),
+          language_code: z.string().trim().regex(LANG_CODE_RE, 'invalid language_code').optional().default('en')
+        })
+        .strict(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['keywords'],
+        properties: {
+          keywords: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 20,
+            items: { type: 'string', minLength: 1, maxLength: 200 }
+          },
+          location_code: { type: 'integer', minimum: 1, default: 2840 },
+          language_code: { type: 'string', default: 'en' }
+        }
+      },
+      buildRequest(params) {
+        return {
+          url: 'https://api.dataforseo.com/v3/keywords_data/google_ads/search_volume/live',
+          method: 'POST',
+          headers: { ...JSON_POST_HEADERS },
+          body: JSON.stringify([
+            {
+              keywords: params.keywords,
+              location_code: params.location_code,
+              language_code: params.language_code
+            }
+          ])
+        };
+      },
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'dataforseo-keywords');
+        const task = assertDataForSeoSuccess(data, 'dataforseo-keywords');
+        return {
+          provider: 'dataforseo',
+          results: Array.isArray(task.result) ? task.result.slice(0, 20) : []
+        };
+      }
+    });
+
+    // 3. dataforseo-backlinks
+    registry.register({
+      slug: 'dataforseo-backlinks',
+      name: 'DataForSEO Backlinks Summary',
+      provider: 'DataForSEO',
+      description: 'Domain/URL backlink profile summary including referring domains and rank metrics.',
+      capability: 'web-seo-audit',
+      upstreamBaseUrl: 'https://api.dataforseo.com',
+      httpMethod: 'POST',
+      priceUsd: 0.025,
+      cogsUsd: 0.02,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: dfsAuth,
+      rateLimit: dfsRateLimit,
+      cacheTtlMs: 30 * MIN_MS,
+      maxRedirects: 0,
+      timeoutMs: 25_000,
+      paramsSchema: z
+        .object({
+          target: safeNonEmptyString(253, 'target').refine(
+            (s) => DOMAIN_OR_TARGET_RE.test(s),
+            'target must be a valid domain or URL'
+          ),
+          include_subdomains: z.boolean().optional().default(true)
+        })
+        .strict(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['target'],
+        properties: {
+          target: { type: 'string', minLength: 1, maxLength: 253 },
+          include_subdomains: { type: 'boolean', default: true }
+        }
+      },
+      buildRequest(params) {
+        return {
+          url: 'https://api.dataforseo.com/v3/backlinks/summary/live',
+          method: 'POST',
+          headers: { ...JSON_POST_HEADERS },
+          body: JSON.stringify([
+            {
+              target: params.target,
+              include_subdomains: params.include_subdomains
+            }
+          ])
+        };
+      },
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'dataforseo-backlinks');
+        const task = assertDataForSeoSuccess(data, 'dataforseo-backlinks');
+        const resultArr = Array.isArray(task.result) ? task.result : [];
+        return {
+          provider: 'dataforseo',
+          summary: isPlainObject(resultArr[0]) ? resultArr[0] : null
+        };
+      }
+    });
+
+    // 4. dataforseo-onpage
+    registry.register({
+      slug: 'dataforseo-onpage',
+      name: 'DataForSEO On-Page Instant Audit',
+      provider: 'DataForSEO',
+      description: 'Single-URL instant technical SEO and on-page audit via DataForSEO.',
+      capability: 'web-seo-audit',
+      upstreamBaseUrl: 'https://api.dataforseo.com',
+      httpMethod: 'POST',
+      priceUsd: 0.01,
+      cogsUsd: 0.005,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: dfsAuth,
+      callerUrlFields: ['url'],
+      rateLimit: dfsRateLimit,
+      cacheTtlMs: 15 * MIN_MS,
+      maxRedirects: 0,
+      timeoutMs: 30_000,
+      paramsSchema: z
+        .object({
+          url: httpsUrlString('url'),
+          enable_javascript: z.boolean().optional().default(false)
+        })
+        .strict(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['url'],
+        properties: {
+          url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048 },
+          enable_javascript: { type: 'boolean', default: false }
+        }
+      },
+      buildRequest(params) {
+        return {
+          url: 'https://api.dataforseo.com/v3/on_page/instant_pages',
+          method: 'POST',
+          headers: { ...JSON_POST_HEADERS },
+          body: JSON.stringify([
+            {
+              url: params.url,
+              enable_javascript: params.enable_javascript
+            }
+          ])
+        };
+      },
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'dataforseo-onpage');
+        const task = assertDataForSeoSuccess(data, 'dataforseo-onpage');
+        const resultArr = Array.isArray(task.result) ? task.result : [];
+        const first = isPlainObject(resultArr[0]) ? resultArr[0] : {};
+        return {
+          provider: 'dataforseo',
+          items: Array.isArray(first.items) ? first.items.slice(0, 5) : []
+        };
+      }
+    });
+  }
+
+  const serperAuth = { mode: 'header' as const, envVar: 'VENDOR_KEY_SERPER', headerName: 'X-API-KEY' };
+  if (isWholesaleKeyValidForAuth(serperAuth, vendorKeys[serperAuth.envVar])) {
+    const serperRateLimit = {
+      bucketKey: 'google.serper.dev',
+      requestsPerSecond: 10,
+      burst: 20,
+      minIntervalMs: 100
+    };
+
+    // 5. serper-search
+    registry.register({
+      slug: 'serper-search',
+      name: 'Serper Google Web Search',
+      provider: 'Serper',
+      description: 'Fast Google web search results (capped at num <= 20) via Serper.',
+      capability: 'web-search',
+      upstreamBaseUrl: 'https://google.serper.dev',
+      httpMethod: 'POST',
+      priceUsd: 0.003,
+      cogsUsd: 0.001,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: serperAuth,
+      rateLimit: serperRateLimit,
+      cacheTtlMs: 10 * MIN_MS,
+      maxRedirects: 0,
+      timeoutMs: 15_000,
+      paramsSchema: z
+        .object({
+          q: safeNonEmptyString(500, 'q'),
+          num: z.number().int().min(1).max(20).optional().default(10),
+          gl: z.string().trim().regex(COUNTRY_CODE_RE, 'gl must be 2-letter country code').optional(),
+          hl: z.string().trim().regex(LANG_CODE_RE, 'hl must be valid language code').optional()
+        })
+        .strict(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['q'],
+        properties: {
+          q: { type: 'string', minLength: 1, maxLength: 500 },
+          num: { type: 'integer', minimum: 1, maximum: 20, default: 10 },
+          gl: { type: 'string', minLength: 2, maxLength: 2 },
+          hl: { type: 'string' }
+        }
+      },
+      buildRequest(params) {
+        return {
+          url: 'https://google.serper.dev/search',
+          method: 'POST',
+          headers: { ...JSON_POST_HEADERS },
+          body: JSON.stringify({
+            q: params.q,
+            num: params.num,
+            ...(params.gl ? { gl: params.gl.toLowerCase() } : {}),
+            ...(params.hl ? { hl: params.hl } : {})
+          })
+        };
+      },
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'serper-search');
+        if (
+          (typeof data.statusCode === 'number' && data.statusCode >= 400) ||
+          (typeof data.message === 'string' && !Array.isArray(data.organic))
+        ) {
+          throw new VendorError('UPSTREAM_HTTP_ERROR', `serper-search error: ${String(data.message ?? data.statusCode)}`);
+        }
+        return {
+          provider: 'serper',
+          organic: Array.isArray(data.organic) ? data.organic.slice(0, 20) : [],
+          knowledgeGraph: isPlainObject(data.knowledgeGraph) ? data.knowledgeGraph : null,
+          answerBox: isPlainObject(data.answerBox) ? data.answerBox : null
+        };
+      }
+    });
+
+    // 6. serper-news
+    registry.register({
+      slug: 'serper-news',
+      name: 'Serper Google News Search',
+      provider: 'Serper',
+      description: 'Real-time Google News search results (capped at num <= 20) via Serper.',
+      capability: 'social-news',
+      upstreamBaseUrl: 'https://google.serper.dev',
+      httpMethod: 'POST',
+      priceUsd: 0.003,
+      cogsUsd: 0.001,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: serperAuth,
+      rateLimit: serperRateLimit,
+      cacheTtlMs: 5 * MIN_MS,
+      maxRedirects: 0,
+      timeoutMs: 15_000,
+      paramsSchema: z
+        .object({
+          q: safeNonEmptyString(500, 'q'),
+          num: z.number().int().min(1).max(20).optional().default(10),
+          gl: z.string().trim().regex(COUNTRY_CODE_RE, 'gl must be 2-letter country code').optional(),
+          hl: z.string().trim().regex(LANG_CODE_RE, 'hl must be valid language code').optional(),
+          tbs: z.enum(['qdr:h', 'qdr:d', 'qdr:w', 'qdr:m', 'qdr:y']).optional()
+        })
+        .strict(),
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['q'],
+        properties: {
+          q: { type: 'string', minLength: 1, maxLength: 500 },
+          num: { type: 'integer', minimum: 1, maximum: 20, default: 10 },
+          gl: { type: 'string', minLength: 2, maxLength: 2 },
+          hl: { type: 'string' },
+          tbs: { type: 'string', enum: ['qdr:h', 'qdr:d', 'qdr:w', 'qdr:m', 'qdr:y'] }
+        }
+      },
+      buildRequest(params) {
+        return {
+          url: 'https://google.serper.dev/news',
+          method: 'POST',
+          headers: { ...JSON_POST_HEADERS },
+          body: JSON.stringify({
+            q: params.q,
+            num: params.num,
+            ...(params.gl ? { gl: params.gl.toLowerCase() } : {}),
+            ...(params.hl ? { hl: params.hl } : {}),
+            ...(params.tbs ? { tbs: params.tbs } : {})
+          })
+        };
+      },
+      parseResponse(_res, bodyText) {
+        const data = parseJsonObject(bodyText, 'serper-news');
+        if (
+          (typeof data.statusCode === 'number' && data.statusCode >= 400) ||
+          (typeof data.message === 'string' && !Array.isArray(data.news))
+        ) {
+          throw new VendorError('UPSTREAM_HTTP_ERROR', `serper-news error: ${String(data.message ?? data.statusCode)}`);
+        }
+        return {
+          provider: 'serper',
+          news: Array.isArray(data.news) ? data.news.slice(0, 20) : []
+        };
+      }
+    });
+  }
+}

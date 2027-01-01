@@ -26,6 +26,7 @@ import {
   executeDirectLedgerCall,
   executeLegacyInvoke,
   isTokenExpired,
+  isZeroPiiAccount,
   killSwitchMessage,
   principalOf,
   quoteDirectCandidates,
@@ -35,12 +36,19 @@ import {
   type McpReqSurface
 } from './tools/invoke.js';
 import {
+  isPrivacyTierAllowed,
   normalizePrivacyTier,
   type PrivacyTier,
   type VendorRegistry,
   type VendorWrapperSpec
 } from './vendors/registry.js';
 import { createDefaultZeroCogsRegistry, serializeZeroCogsCatalog } from './vendors/zero-cogs/index.js';
+import {
+  computeWholesaleBuyerPriceMicros,
+  isWholesaleSpecConfigured,
+  registerPaidGreenWrappers,
+  serializeWholesaleCatalog
+} from './vendors/paid-green/index.js';
 
 const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
 const SERVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -93,7 +101,8 @@ function scoreLocalDiscoverMatch(
 const ZERO_COGS_CANONICAL_FALLBACKS: Partial<Record<CanonicalRouteSlug, readonly string[]>> = {
   'company-filings': ['sec-edgar-submissions', 'sec-edgar-fulltext-search', 'gleif-lei-lookup', 'gleif-lei-search', 'fr-annuaire-entreprises'],
   'compliance-check': ['ofac-sdn-screen', 'eu-vies-vat-check', 'cisa-kev-search'],
-  'crypto-market': ['hyperliquid-mids', 'hyperliquid-perp-meta', 'hyperliquid-candles', 'mempool-fees', 'mempool-address', 'blockscout-address']
+  'crypto-market': ['hyperliquid-mids', 'hyperliquid-perp-meta', 'hyperliquid-candles', 'mempool-fees', 'mempool-address', 'blockscout-address'],
+  'doc-parse': ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse']
 };
 
 interface DiscoverCacheEntry {
@@ -463,13 +472,17 @@ function fallbackDescriptorFromRow(row: Record<string, unknown>, idx: number) {
   };
 }
 
-function fallbackDescriptorFromSpec(spec: VendorWrapperSpec, idx: number) {
+function fallbackDescriptorFromSpec(spec: VendorWrapperSpec, idx: number, spreadBps?: number) {
+  const buyerPriceUsd =
+    spec.resaleTier === 'commercial_wholesale'
+      ? microsToUsd(computeWholesaleBuyerPriceMicros(spec, spreadBps))
+      : spec.priceUsd;
   return {
     id: spec.slug,
     name: spec.name,
     url: spec.upstreamBaseUrl,
     protocol: 'reseller',
-    price_usd: spec.priceUsd,
+    price_usd: buyerPriceUsd,
     hops: idx + 1,
     priority: idx + 1
   };
@@ -557,15 +570,24 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     });
   const vendorRegistry: VendorRegistry =
     deps.vendorRegistry ??
-    createDefaultZeroCogsRegistry(
-      deps.config.zeroCogsKeys ?? { openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey }
-    );
+    (() => {
+      const reg = createDefaultZeroCogsRegistry(
+        deps.config.zeroCogsKeys ?? { openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey }
+      );
+      registerPaidGreenWrappers(reg, {
+        vendorKeys: deps.config.vendorKeys,
+        privacyTenantSalt: deps.config.privacyTenantSalt,
+        doclingBaseUrl: deps.config.doclingBaseUrl
+      });
+      return reg;
+    })();
   const saasResellerRoute: Route =
     deps.saasResellerRoute ??
     deps.routes.find((r) => r.name === 'saas-reseller') ??
     createSaasResellerRoute({
       registry: vendorRegistry,
       vendorKeys: deps.config.vendorKeys,
+      privacyTenantSalt: deps.config.privacyTenantSalt,
       openMeteoCommercialApiKey: deps.config.openMeteoCommercialApiKey,
       zeroCogsKeys: deps.config.zeroCogsKeys,
       fetchImpl: deps.fetchImpl,
@@ -908,8 +930,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
       const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
 
-      // 2. Eligible in-process $0-COGS wrappers
+      // 2. Eligible in-process $0-COGS + active commercial wholesale wrappers
+      const zeroPii = isZeroPiiAccount(deps.routerDb, auth?.principal ?? principalOf(mcpReq));
       const localCatalog = serializeZeroCogsCatalog(vendorRegistry);
+      const wholesaleCatalog = serializeWholesaleCatalog(vendorRegistry, deps.config.vendorKeys, {
+        spreadBps: deps.config.spreadBps
+      });
       type DiscoveredServiceItem = {
         id: string;
         name: string;
@@ -927,15 +953,20 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         delivery_rate: number | null;
         latency_p50_ms: number | null;
         reliability_score: number | null;
-        source: 'zero-cogs' | 'directory';
+        source: 'zero-cogs' | 'wholesale' | 'directory';
       };
 
+      const combinedLocal = [
+        ...localCatalog.wrappers.map((w) => ({ w, source: 'zero-cogs' as const })),
+        ...wholesaleCatalog.wrappers.map((w) => ({ w, source: 'wholesale' as const }))
+      ];
       const scoredLocalServices: { item: DiscoveredServiceItem; score: number; idx: number }[] = [];
       const localIds = new Set<string>();
-      for (let idx = 0; idx < localCatalog.wrappers.length; idx++) {
-        const w = localCatalog.wrappers[idx];
+      for (let idx = 0; idx < combinedLocal.length; idx++) {
+        const { w, source } = combinedLocal[idx];
         const caps = [w.capability];
         if (!checkCandidateCaveats(auth, caps, 'tier1_curated').ok) continue;
+        if (!isPrivacyTierAllowed(zeroPii, w.privacy_tier)) continue;
         if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
         if (protocolFilter && protocolFilter !== 'reseller') continue;
         if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
@@ -965,7 +996,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             delivery_rate: null,
             latency_p50_ms: null,
             reliability_score: null,
-            source: 'zero-cogs'
+            source
           },
           score,
           idx
@@ -999,7 +1030,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
               const caps = normalizeCapabilitiesList(row.capabilities);
               const supplyTier = normalizeSupplyTier(row.supply_tier);
+              const privacyTier = normalizePrivacyTier(row.privacy_tier);
               if (!checkCandidateCaveats(auth, caps, supplyTier).ok) continue;
+              if (!isPrivacyTierAllowed(zeroPii, privacyTier)) continue;
               if (capabilityFilter && caps.length > 0 && !caps.includes(capabilityFilter)) continue;
 
               const proto = asNullableString(row.protocol) ?? 'unknown';
@@ -1111,6 +1144,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       }
 
       const quoteAuth = makeReadOnlyQuoteAuth(auth, mcpReq);
+      const zeroPii = isZeroPiiAccount(deps.routerDb, quoteAuth.principal);
       const maxPriceUsd = args.max_price_usd ?? 1.0;
       const nowMs = currentNowMs();
       let degraded = false;
@@ -1157,8 +1191,13 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         } else {
           const specs = zeroCogsSlugs
             .map((s) => vendorRegistry.get(s))
-            .filter((s): s is VendorWrapperSpec => Boolean(s));
-          fallbackChain = specs.map((s, idx) => fallbackDescriptorFromSpec(s, idx));
+            .filter(
+              (s): s is VendorWrapperSpec =>
+                Boolean(s) &&
+                isWholesaleSpecConfigured(s!, deps.config.vendorKeys) &&
+                isPrivacyTierAllowed(zeroPii, s!.privacyTier)
+            );
+          fallbackChain = specs.map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
         }
 
         if (args.params !== undefined) {
@@ -1250,6 +1289,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         if (localSpec) {
           const caveat = checkCandidateCaveats(auth, [localSpec.capability], 'tier1_curated');
           if (!caveat.ok) return errResult(`${caveat.code}: ${caveat.message}`);
+          if (!isPrivacyTierAllowed(zeroPii, localSpec.privacyTier)) {
+            return errResult(
+              `PRIVACY_TIER_DENIED: service "${localSpec.slug}" privacy_tier "${localSpec.privacyTier}" is blocked for zero-PII accounts`
+            );
+          }
 
           const candidate = buildZeroCogsCandidate(localSpec, loadActiveDegradedRoutes(deps.routerDb, localSpec.slug, nowMs));
           const qRes = await quoteDirectCandidates(effectiveDeps, {
@@ -1263,9 +1307,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             skipDegrade: true
           });
 
-          const specPriceMicros = usdToMicros(localSpec.priceUsd, { allowZero: true });
           const feeMicros =
-            specPriceMicros > 0 ? specPriceMicros : deps.config.zeroCogsFeeMicros;
+            localSpec.resaleTier === 'commercial_wholesale'
+              ? computeWholesaleBuyerPriceMicros(localSpec, deps.config.spreadBps)
+              : usdToMicros(localSpec.priceUsd, { allowZero: true }) || deps.config.zeroCogsFeeMicros;
           const quote = qRes.ok
             ? {
                 firm: true,
@@ -1288,9 +1333,14 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
           const siblings = vendorRegistry
             .findByCapability(localSpec.capability)
-            .filter((s) => s.slug !== localSpec.slug)
+            .filter(
+              (s) =>
+                s.slug !== localSpec.slug &&
+                isWholesaleSpecConfigured(s, deps.config.vendorKeys) &&
+                isPrivacyTierAllowed(zeroPii, s.privacyTier)
+            )
             .slice(0, 5)
-            .map((s, idx) => fallbackDescriptorFromSpec(s, idx));
+            .map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
 
           const payload = {
             target: {
@@ -1326,6 +1376,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         }
         const caveat = checkCandidateCaveats(auth, candidate.capabilities, candidate.supplyTier);
         if (!caveat.ok) return errResult(`${caveat.code}: ${caveat.message}`);
+        if (!isPrivacyTierAllowed(zeroPii, candidate.privacyTier)) {
+          return errResult(
+            `PRIVACY_TIER_DENIED: service "${candidate.id}" privacy_tier "${candidate.privacyTier}" is blocked for zero-PII accounts`
+          );
+        }
 
         const shouldLiveQuote =
           args.params !== undefined ||
@@ -1424,7 +1479,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           if (!isWaveASettleableCatalogRow(r)) return false;
           const caps = normalizeCapabilitiesList(r.capabilities);
           const tier = normalizeSupplyTier(r.supply_tier);
-          return checkCandidateCaveats(auth, caps, tier).ok;
+          if (!checkCandidateCaveats(auth, caps, tier).ok) return false;
+          return isPrivacyTierAllowed(zeroPii, normalizePrivacyTier(r.privacy_tier));
         });
         if (eligibleRows.length > 0) {
           topRow = eligibleRows[0];
@@ -1447,15 +1503,25 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
       const eligibleLocal =
         localSpecs.length > 0
-          ? localSpecs.filter((s) => checkCandidateCaveats(auth, [s.capability], 'tier1_curated').ok)
+          ? localSpecs.filter(
+              (s) =>
+                checkCandidateCaveats(auth, [s.capability], 'tier1_curated').ok &&
+                isWholesaleSpecConfigured(s, deps.config.vendorKeys) &&
+                isPrivacyTierAllowed(zeroPii, s.privacyTier)
+            )
           : [];
 
       if (!topRow && eligibleLocal.length > 0) {
         inputSchema = structuredClone(eligibleLocal[0].inputSchema);
-        fallbackChain = eligibleLocal.slice(1, 6).map((s, idx) => fallbackDescriptorFromSpec(s, idx));
+        fallbackChain = eligibleLocal
+          .slice(1, 6)
+          .map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
         quote = {
           firm: false,
-          price_usd: eligibleLocal[0].priceUsd,
+          price_usd:
+            eligibleLocal[0].resaleTier === 'commercial_wholesale'
+              ? microsToUsd(computeWholesaleBuyerPriceMicros(eligibleLocal[0], deps.config.spreadBps))
+              : eligibleLocal[0].priceUsd,
           protocol: 'reseller'
         };
       }
@@ -1565,6 +1631,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           canonicalSlug = 'web-search';
         } else if (lowerCap === 'web-scrape' && typeof args.params?.url === 'string') {
           canonicalSlug = 'web-scrape';
+        } else if (lowerCap === 'doc-parse' && typeof args.params?.document_url === 'string') {
+          canonicalSlug = 'doc-parse';
         }
       }
 
@@ -1623,6 +1691,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           resolveCandidateRequest: plan.resolveCandidateRequest,
           extraRoutes,
           reserveFloorMicros: plan.reserveFloorMicros,
+          maxFailoverHops: plan.maxFailoverHops,
           attribution
         });
 

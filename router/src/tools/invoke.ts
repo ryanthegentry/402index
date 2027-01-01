@@ -47,7 +47,12 @@ import {
 import { buildUpstreamRequest, RequestBuildError } from '../request-builder.js';
 import { readAndValidateResponse } from '../response-validator.js';
 import { VendorError, type ResolveDnsFn } from '../vendors/safe-fetch.js';
-import type { VendorRegistry } from '../vendors/registry.js';
+import {
+  isPrivacyTierAllowed,
+  normalizePrivacyTier,
+  type PrivacyTier,
+  type VendorRegistry
+} from '../vendors/registry.js';
 
 // The MRTR state machine, multirail edition. Cold call: pick a candidate from
 // the live index, quote it over the configured routes (direct first — cheaper,
@@ -87,6 +92,7 @@ export interface DirectLedgerCallOptions {
   extraRoutes?: Route[];
   attribution?: AttributionInfo;
   reserveFloorMicros?: number;
+  maxFailoverHops?: number;
   skipDegrade?: boolean;
 }
 
@@ -141,6 +147,18 @@ const DEFAULT_REDEEM_TIMEOUT_MS = 300_000; // an impatient redeem burns the cred
 const MAX_PAY_TIMEOUT_MS = 120_000; // upper bound for push/swap settlement payment wait
 const DEFAULT_BETA_MAX_PRICE_MICROS = 250_000; // $0.25/call fallback if grant_method is beta_*
 const URL_SHAPED_CAPABILITY_RE = /(?:^[a-z][a-z0-9+.-]*:\/\/)|:\/\//i;
+
+/**
+ * Returns true if the account has no Stripe customer linked (zero-PII `402a_` account).
+ * Fail-closed: missing account rows or empty `stripe_customer_id` are treated as zero-PII.
+ */
+export function isZeroPiiAccount(db: Database, accountId: string | null | undefined): boolean {
+  if (typeof accountId !== 'string' || accountId.trim().length === 0) return true;
+  const row = db
+    .prepare('SELECT stripe_customer_id FROM accounts WHERE account_id = ?')
+    .get(accountId.trim()) as { stripe_customer_id: string | null } | undefined;
+  return !row || typeof row.stripe_customer_id !== 'string' || row.stripe_customer_id.trim().length === 0;
+}
 
 interface AccountBetaPolicy {
   maxPriceMicros: number | null;
@@ -265,6 +283,7 @@ interface FailoverCandidateDescriptor {
   capabilities?: string[];
   supplyTier?: string | null;
   resaleTier?: string | null;
+  privacyTier?: PrivacyTier | null;
   wrapperSlug?: string | null;
   inputSchema?: Record<string, unknown> | null;
 }
@@ -572,6 +591,7 @@ function toFailoverDescriptors(primaryId: string, fallbacks: Candidate[] | undef
       ...(Array.isArray(fb.capabilities) && fb.capabilities.length > 0 ? { capabilities: fb.capabilities } : {}),
       ...(fb.supplyTier !== undefined ? { supplyTier: fb.supplyTier } : {}),
       ...(fb.resaleTier !== undefined ? { resaleTier: fb.resaleTier } : {}),
+      ...(fb.privacyTier !== undefined ? { privacyTier: normalizePrivacyTier(fb.privacyTier) } : {}),
       ...(fb.wrapperSlug !== undefined ? { wrapperSlug: fb.wrapperSlug } : {}),
       ...(fb.inputSchema !== undefined ? { inputSchema: fb.inputSchema } : {})
     });
@@ -602,6 +622,7 @@ function parseStoredFailoverChain(raw: string | null | undefined): FailoverCandi
           : {}),
         ...(typeof d.supplyTier === 'string' || d.supplyTier === null ? { supplyTier: d.supplyTier as string | null } : {}),
         ...(typeof d.resaleTier === 'string' || d.resaleTier === null ? { resaleTier: d.resaleTier as string | null } : {}),
+        ...(d.privacyTier !== undefined ? { privacyTier: normalizePrivacyTier(d.privacyTier) } : {}),
         ...(typeof d.wrapperSlug === 'string' || d.wrapperSlug === null ? { wrapperSlug: d.wrapperSlug as string | null } : {}),
         ...(d.inputSchema && typeof d.inputSchema === 'object' && !Array.isArray(d.inputSchema)
           ? { inputSchema: d.inputSchema as Record<string, unknown> }
@@ -687,6 +708,9 @@ function isCallerInputRedeemError(err: unknown): boolean {
       typeof err.status === 'number' &&
       err.status >= 400 &&
       err.status < 500 &&
+      err.status !== 401 &&
+      err.status !== 402 &&
+      err.status !== 403 &&
       err.status !== 429
     ) {
       return true;
@@ -728,7 +752,7 @@ function shouldDegradeOnRedeemError(err: unknown): boolean {
     return false;
   }
   if (!(err instanceof VendorError)) return true;
-  if (err.code === 'VALIDATION_ERROR' || err.code === 'RATE_LIMITED') {
+  if (err.code === 'VALIDATION_ERROR' || err.code === 'RATE_LIMITED' || err.code === 'SSRF_BLOCKED') {
     return false;
   }
   if (
@@ -736,6 +760,9 @@ function shouldDegradeOnRedeemError(err: unknown): boolean {
     typeof err.status === 'number' &&
     err.status >= 400 &&
     err.status < 500 &&
+    err.status !== 401 &&
+    err.status !== 402 &&
+    err.status !== 403 &&
     err.status !== 429
   ) {
     return false;
@@ -891,18 +918,34 @@ async function prepareJob(
     return { ok: false, error: `NO_CANDIDATES: no healthy, payable endpoint matches "${args.capability}" under $${effectiveMaxPriceUsd}` };
   }
 
+  const zeroPii = isZeroPiiAccount(deps.routerDb, limits.principal);
   const candidates: Candidate[] = [];
   let firstCaveatDenial: { code: 'CAPABILITY_DENIED' | 'TIER_DENIED'; message: string } | null = null;
+  let firstPrivacyDenial: { code: 'PRIVACY_TIER_DENIED'; message: string } | null = null;
   for (const candidate of rawCandidates) {
     const check = checkCandidateCaveats(auth, candidate.capabilities, candidate.supplyTier);
-    if (check.ok) {
-      candidates.push(candidate);
-    } else if (!firstCaveatDenial) {
-      firstCaveatDenial = check;
+    if (!check.ok) {
+      if (!firstCaveatDenial) firstCaveatDenial = check;
+      continue;
     }
+    if (!isPrivacyTierAllowed(zeroPii, candidate.privacyTier)) {
+      if (!firstPrivacyDenial) {
+        firstPrivacyDenial = {
+          code: 'PRIVACY_TIER_DENIED',
+          message: `candidate "${candidate.id}" privacy_tier "${candidate.privacyTier}" is blocked for zero-PII accounts`
+        };
+      }
+      continue;
+    }
+    candidates.push(candidate);
   }
-  if (candidates.length === 0 && firstCaveatDenial) {
-    return { ok: false, error: `${firstCaveatDenial.code}: ${firstCaveatDenial.message}` };
+  if (candidates.length === 0) {
+    if (firstCaveatDenial) {
+      return { ok: false, error: `${firstCaveatDenial.code}: ${firstCaveatDenial.message}` };
+    }
+    if (firstPrivacyDenial) {
+      return { ok: false, error: `${firstPrivacyDenial.code}: ${firstPrivacyDenial.message}` };
+    }
   }
 
   const failures: string[] = [];
@@ -1003,7 +1046,11 @@ async function prepareJob(
     }
   }
 
-  for (const candidate of orderedCandidates.slice(0, MAX_DEAD_CANDIDATES)) {
+  const candidateScanLimit = overrides?.candidatesOverride
+    ? Math.max(MAX_DEAD_CANDIDATES, Math.min(orderedCandidates.length, 4))
+    : MAX_DEAD_CANDIDATES;
+
+  for (const candidate of orderedCandidates.slice(0, candidateScanLimit)) {
     let upstream: UpstreamRequest;
     const isReseller = isResellerCandidate(candidate);
     if (overrides?.resolveCandidateRequest) {
@@ -1813,7 +1860,8 @@ async function redeemAndValidateHop(
   settlement: Settlement,
   timeoutMs: number,
   secretEnv: Record<string, string | undefined>,
-  excludedHost: string | null
+  excludedHost: string | null,
+  principal: string
 ): Promise<HopRedeemOutcome> {
   const route = deps.routes.find((r) => r.name === hop.route);
   let text: string | undefined;
@@ -1837,7 +1885,8 @@ async function redeemAndValidateHop(
           body: hop.body,
           credential: hop.credential,
           headers: hop.headers,
-          wrapper_params: hop.wrapperParams ?? null
+          wrapper_params: hop.wrapperParams ?? null,
+          principal
         },
         { proof: settlement.proof },
         { timeoutMs, fetchImpl: deps.fetchImpl, excludedHost }
@@ -1918,6 +1967,7 @@ async function executeJob(
     auth?: AuthPrincipal;
     resolveCandidateRequest?: CandidateRequestResolver;
     attribution?: AttributionInfo;
+    maxFailoverHops?: number;
   }
 ) {
   const secretEnv = secretEnvFromConfig(deps.config);
@@ -2422,7 +2472,8 @@ async function executeJob(
         settlement,
         hopTimeoutMs,
         secretEnv,
-        betaPolicy.excludedHost
+        betaPolicy.excludedHost,
+        opts.principal
       );
       m.stageTimings.redeem_ms = (m.stageTimings.redeem_ms ?? 0) + redeemOut.redeemMs;
 
@@ -2568,12 +2619,17 @@ async function executeJob(
     let lastCredentialId = primaryRes.credentialId;
 
     const failoverChain = m.failoverCandidates ?? [];
+    const zeroPii = isZeroPiiAccount(deps.routerDb, opts.principal);
+    const maxFailoverHops =
+      typeof opts.maxFailoverHops === 'number' && Number.isInteger(opts.maxFailoverHops)
+        ? Math.max(0, Math.min(3, opts.maxFailoverHops))
+        : MAX_FAILOVER_HOPS;
     let fallbackAttempts = 0;
     const isStructuredParamsMode = m.args.input === undefined;
 
     if (!primaryRes.isCallerInputError && failoverChain.length > 0) {
       for (const fb of failoverChain) {
-        if (fallbackAttempts >= MAX_FAILOVER_HOPS) break;
+        if (fallbackAttempts >= maxFailoverHops) break;
         if (absorbedLossMicros > 0 && absorbedLossMicros >= maxFailoverLossMicros) break;
         const remainingBeforeFb = deadlineMs - currentNowMs(deps);
         if (remainingBeforeFb <= 0) break;
@@ -2603,6 +2659,7 @@ async function executeJob(
         }
         const fbCaveat = checkCandidateCaveats(opts.auth, fb.capabilities, fb.supplyTier);
         if (!fbCaveat.ok) continue;
+        if (!isPrivacyTierAllowed(zeroPii, fb.privacyTier)) continue;
 
         if (m.usedZeroCogsTrial && fb.resaleTier?.toLowerCase() !== 'zero_cogs_public') {
           continue;
@@ -2636,6 +2693,7 @@ async function executeJob(
           capabilities: fb.capabilities,
           supplyTier: fb.supplyTier ?? null,
           resaleTier: fb.resaleTier ?? null,
+          privacyTier: fb.privacyTier ?? null,
           wrapperSlug: fb.wrapperSlug ?? null,
           inputSchema: fb.inputSchema ?? null
         };
@@ -2983,6 +3041,7 @@ function parseErrorCodeAndStatus(rawError: string): { code: string; status: numb
     case 'KILL_SWITCH_ACTIVE':
     case 'CAPABILITY_DENIED':
     case 'TIER_DENIED':
+    case 'PRIVACY_TIER_DENIED':
     case 'TRIAL_ENDPOINT_NOT_ALLOWED':
     case 'BETA_PRICE_CAP_EXCEEDED':
     case 'SELF_ROUTING_BLOCKED':
@@ -3389,7 +3448,8 @@ export async function executeDirectLedgerCall(
       mandated: false,
       auth,
       resolveCandidateRequest: options.resolveCandidateRequest,
-      attribution: options.attribution
+      attribution: options.attribution,
+      maxFailoverHops: options.maxFailoverHops
     }
   );
 

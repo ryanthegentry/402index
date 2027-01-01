@@ -1359,6 +1359,64 @@ export const openapiSpec = {
       },
     },
 
+    '/v1/route/doc-parse': {
+      post: {
+        summary: 'Normalized PDF/image OCR and document parsing across Mistral OCR, Reducto, Mathpix, and Docling',
+        operationId: 'v1RouteDocParse',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['document_url'],
+            properties: {
+              document_url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048, description: 'Public HTTPS URL of PDF or image document to parse' },
+              page_range: {
+                type: 'object',
+                required: ['start', 'end'],
+                properties: {
+                  start: { type: 'integer', minimum: 1 },
+                  end: { type: 'integer', minimum: 1 },
+                },
+                description: 'Optional 1-indexed page range (max 10 pages)',
+              },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized document OCR output',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['doc-parse'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/DocParseData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+          '503': { description: 'No healthy OCR provider configured' },
+        },
+      },
+    },
+
     '/v1/discover': {
       get: {
         summary: 'Discover canonical routes, $0-COGS wrappers, and directory services filtered by caller caveats',
@@ -1949,6 +2007,26 @@ export const openapiSpec = {
           },
           candles: { type: ['array', 'null'], items: { type: 'object', additionalProperties: true } },
           raw: { type: 'object', additionalProperties: true },
+        },
+      },
+      DocParseData: {
+        type: 'object',
+        properties: {
+          markdown: { type: 'string' },
+          pages: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                index: { type: 'integer' },
+                markdown: { type: 'string' },
+                tables: { type: 'array', items: {} },
+              },
+            },
+          },
+          tables: { type: 'array', items: {} },
+          provider_slug: { type: 'string' },
+          page_count: { type: 'integer' },
         },
       },
     },
