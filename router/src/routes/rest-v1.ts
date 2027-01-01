@@ -19,6 +19,13 @@ import {
 import { microsToUsd } from '../spend-caps.js';
 import { resolveApiBases, toCapabilitySlug } from '../quote.js';
 import {
+  isHealthyEligibleCatalogRow,
+  mergeDiscoverServices,
+  scoreLocalDiscoverMatch,
+  tokenizeDiscoverQuery,
+  tokenizeDiscoverWords
+} from '../discover-helpers.js';
+import {
   isPrivacyTierAllowed,
   normalizePrivacyTier,
   type VendorRegistry
@@ -32,6 +39,7 @@ import {
   checkCandidateCaveats,
   executeDirectLedgerCall,
   isZeroPiiAccount,
+  parseResponseData,
   quoteDirectCandidates,
   type AttributionInfo,
   type InvokeDeps
@@ -82,64 +90,6 @@ const DISCOVER_UPSTREAM_TIMEOUT_MS = 5_000;
 const DISCOVER_UPSTREAM_MAX_BYTES = 512 * 1024;
 const ALLOWED_DISCOVER_QUERY_KEYS = new Set(['q', 'capability', 'protocol', 'max_price_usd', 'limit', 'privacy_tier']);
 const ALLOWED_DISCOVER_PROTOCOLS = new Set(['l402', 'x402', 'mpp', 'reseller']);
-const EXCLUDED_DISCOVER_TIERS = new Set(['quarantined', 'template', 'rejected', 'disabled']);
-
-function isTruthyFlag(val: unknown): boolean {
-  return val === true || val === 1;
-}
-
-function isExcludedDiscoverRow(row: Record<string, unknown>): boolean {
-  const tier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
-  if (tier && EXCLUDED_DISCOVER_TIERS.has(tier)) return true;
-  if (isTruthyFlag(row.is_template) || isTruthyFlag(row.is_demo) || isTruthyFlag(row.provider_deleted)) {
-    return true;
-  }
-  if (
-    typeof row.status === 'string' &&
-    row.status.trim().length > 0 &&
-    row.status.trim().toLowerCase() !== 'active'
-  ) {
-    return true;
-  }
-  if (row.health_status === 'down' || row.health_status === 'unhealthy') {
-    return true;
-  }
-  return false;
-}
-
-function tokenizeDiscoverQuery(q: string): string[] {
-  return [...new Set(q.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))];
-}
-
-function scoreLocalDiscoverMatch(
-  qLower: string,
-  qSlug: string,
-  qTokens: string[],
-  item: { slug: string; capabilities: string[]; hay: string }
-): number {
-  if (qTokens.length === 0) return 1;
-  const slugLower = item.slug.toLowerCase();
-  const exactMatch =
-    slugLower === qLower ||
-    (qSlug.length > 0 && slugLower === qSlug) ||
-    item.capabilities.some((c) => {
-      const cl = c.toLowerCase();
-      return cl === qLower || (qSlug.length > 0 && cl === qSlug);
-    });
-  const phraseMatch = item.hay.includes(qLower);
-  const idCapHay = `${slugLower} ${item.capabilities.join(' ').toLowerCase()}`;
-  let matchedTokens = 0;
-  let idCapHits = 0;
-  for (const tok of qTokens) {
-    if (item.hay.includes(tok)) {
-      matchedTokens += 1;
-      if (idCapHay.includes(tok)) idCapHits += 1;
-    }
-  }
-  const threshold = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length / 2);
-  if (!exactMatch && !phraseMatch && matchedTokens < threshold) return 0;
-  return (exactMatch ? 100 : 0) + (phraseMatch ? 50 : 0) + matchedTokens * 10 + idCapHits * 5;
-}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -1143,17 +1093,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
 
-      let parsedData: unknown;
-      if (canonicalPlan) {
-        parsedData = canonicalPlan.normalizeResponse(execResult.text, execResult.serviceId);
-      } else {
-        parsedData = execResult.text;
-        try {
-          parsedData = JSON.parse(execResult.text);
-        } catch {
-          // non-JSON text stays string
-        }
-      }
+      const parsedData: unknown = canonicalPlan
+        ? canonicalPlan.normalizeResponse(execResult.text, execResult.serviceId)
+        : parseResponseData(execResult.text);
 
       const payload: Record<string, unknown> = {
         ok: true,
@@ -1460,6 +1402,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const qLower = q.toLowerCase();
     const qSlug = q ? toCapabilitySlug(q) : '';
+    const qSeq = q ? tokenizeDiscoverWords(q) : [];
     const qTokens = q ? tokenizeDiscoverQuery(q) : [];
 
     // 1. Filter & score canonical routes by query + caveats
@@ -1470,11 +1413,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) continue;
       if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
       if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
-      const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
-      const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+      const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
         slug: cr.slug,
         capabilities: cr.capabilities,
-        hay
+        fields: [cr.name, cr.description]
       });
       if (score <= 0) continue;
       scoredCanonicalRoutes.push({ item: cr, score, idx });
@@ -1506,8 +1448,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       ...localCatalog.wrappers.map((w) => ({ w, source: 'zero-cogs' as const })),
       ...wholesaleCatalog.wrappers.map((w) => ({ w, source: 'wholesale' as const }))
     ];
+    const localIds = new Set(combinedLocal.map(({ w }) => w.slug));
     const scoredLocalServices: { item: RestDiscoverService; score: number; idx: number }[] = [];
-    const localIds = new Set<string>();
 
     for (let idx = 0; idx < combinedLocal.length; idx++) {
       const { w, source } = combinedLocal[idx];
@@ -1517,14 +1459,12 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
       if (protocolFilter && protocolFilter !== 'reseller') continue;
       if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
-      const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
-      const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+      const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
         slug: w.slug,
         capabilities: caps,
-        hay
+        fields: [w.name, w.provider, w.description]
       });
       if (score <= 0) continue;
-      localIds.add(w.slug);
       scoredLocalServices.push({
         item: {
           id: w.slug,
@@ -1544,7 +1484,6 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
     }
     scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
-    const localServices = scoredLocalServices.map((s) => s.item);
 
     // 3. Bounded upstream index discovery with headroom, hygiene filtering, and semantic preservation
     const upstreamServices: RestDiscoverService[] = [];
@@ -1566,9 +1505,17 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         } else {
           const seenUpstreamIds = new Set<string>();
           for (const row of upstreamRes.candidates) {
-            const id = typeof row.id === 'string' ? row.id : '';
-            if (!id || localIds.has(id) || seenUpstreamIds.has(id)) continue;
-            if (isExcludedDiscoverRow(row)) continue;
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            const wrapperSlug = typeof row.wrapper_slug === 'string' ? row.wrapper_slug.trim() : '';
+            if (
+              !id ||
+              localIds.has(id) ||
+              (wrapperSlug.length > 0 && localIds.has(wrapperSlug)) ||
+              seenUpstreamIds.has(id)
+            ) {
+              continue;
+            }
+            if (!isHealthyEligibleCatalogRow(row)) continue;
             const caps = Array.isArray(row.capabilities)
               ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
               : [];
@@ -1605,23 +1552,32 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       }
     }
 
-    const total = localServices.length + upstreamServices.length;
-    let sliced: RestDiscoverService[];
-    if (localServices.length === 0) {
-      sliced = upstreamServices.slice(0, limit);
-    } else if (upstreamServices.length === 0) {
-      sliced = localServices.slice(0, limit);
-    } else if (total <= limit) {
-      sliced = [...upstreamServices, ...localServices];
-    } else {
-      const targetLocal = Math.min(
-        localServices.length,
-        limit >= 3 ? Math.max(1, Math.floor(limit / 3)) : Math.floor(limit / 2)
-      );
-      const dirTake = Math.min(upstreamServices.length, limit - targetLocal);
-      const localTake = Math.min(localServices.length, limit - dirTake);
-      sliced = [...upstreamServices.slice(0, dirTake), ...localServices.slice(0, localTake)];
-    }
+    const total = scoredLocalServices.length + upstreamServices.length;
+    const sliced = mergeDiscoverServices({
+      upstream: upstreamServices,
+      local: scoredLocalServices,
+      limit,
+      hasQuery: qSeq.length > 0,
+      scoreUpstream: (item) =>
+        scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+          slug: item.id,
+          capabilities: item.capabilities,
+          fields: [item.name, item.provider, item.description]
+        }),
+      blendRest: (up, loc, rem) => {
+        if (rem <= 0) return [];
+        if (loc.length === 0) return up.slice(0, rem);
+        if (up.length === 0) return loc.slice(0, rem);
+        if (up.length + loc.length <= rem) return [...up, ...loc];
+        const targetLocal = Math.min(
+          loc.length,
+          rem >= 3 ? Math.max(1, Math.floor(rem / 3)) : Math.floor(rem / 2)
+        );
+        const dirTake = Math.min(up.length, rem - targetLocal);
+        const localTake = Math.min(loc.length, rem - dirTake);
+        return [...up.slice(0, dirTake), ...loc.slice(0, localTake)];
+      }
+    });
 
     recordAppAttribution(db, {
       accountId: ctx.accountId,

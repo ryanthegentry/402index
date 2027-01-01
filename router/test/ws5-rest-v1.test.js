@@ -1258,4 +1258,131 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     const balBody = await inv2.json();
     assert.deepEqual(sortedKeys(balBody), sortedKeys(balSchema.properties));
   });
+
+  test('GET /v1/discover parity: word-boundary "X API" ranking, localIds/wrapper_slug dedup, and degraded/unknown health filtering', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v2/discover')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-forex-api',
+                name: 'Forex API',
+                provider: 'FX Data',
+                description: 'Real-time FX quotes via Forex API',
+                url: 'https://forex.example/rates',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['finance-pricing'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-index-api',
+                name: 'Index API',
+                provider: 'Index Provider',
+                description: 'Market index snapshots via Index API',
+                url: 'https://index.example/feed',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['finance-pricing'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-degraded-x',
+                name: 'Degraded X API',
+                provider: 'X API',
+                description: 'Degraded X API endpoint',
+                url: 'https://degraded.example/x',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['social-news'],
+                supply_tier: 'tier1_curated',
+                health_status: 'degraded',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-unknown-x',
+                name: 'Unknown X API',
+                provider: 'X API',
+                description: 'Unknown health X API endpoint',
+                url: 'https://unknown.example/x',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['social-news'],
+                supply_tier: 'tier1_curated',
+                health_status: 'unknown',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-missing-health-x',
+                name: 'Missing Health X API',
+                provider: 'X API',
+                description: 'Missing health_status X API endpoint',
+                url: 'https://missing.example/x',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['social-news'],
+                supply_tier: 'tier1_curated',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-dir-wayback',
+                wrapper_slug: 'wayback-cdx',
+                name: 'Wayback Machine CDX API Mirror',
+                provider: 'Internet Archive',
+                description: 'Directory mirror of Wayback Machine CDX API',
+                url: 'https://web.archive.org/cdx',
+                protocol: 'reseller',
+                rails: ['reseller'],
+                capabilities: ['web-monitoring'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.01
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        VENDOR_KEY_X_READ: 'test-x-read-token'
+      },
+      overrides: { fetchImpl: mockFetch }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '75'.repeat(16) });
+
+    const res = await fetch(`${router.baseUrl}/v1/discover?q=${encodeURIComponent('X API')}&limit=20`, {
+      headers: { Authorization: `Bearer ${acct.token}` }
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    const ids = body.services.map((s) => s.id);
+    assert.deepEqual(
+      ids.slice(0, 3),
+      ['x-search-recent', 'x-post-lookup', 'x-user-lookup'],
+      `REST /v1/discover must rank X wrappers ahead of Forex/Index API, got: ${JSON.stringify(ids)}`
+    );
+    assert.equal(ids.includes('wayback-cdx'), false, 'wayback-cdx must be excluded');
+    assert.equal(ids.includes('svc-dir-wayback'), false, 'wrapper_slug duplicate of rejected local wrapper must be excluded');
+    assert.equal(ids.includes('svc-degraded-x'), false, 'degraded row must be excluded');
+    assert.equal(ids.includes('svc-unknown-x'), false, 'unknown health row must be excluded');
+    assert.equal(ids.includes('svc-missing-health-x'), false, 'missing health_status row must be excluded');
+    assert.equal(
+      body.canonical_routes.some((cr) => cr.slug === 'web-scrape'),
+      false,
+      'web-scrape must be excluded from canonical_routes'
+    );
+    assert.ok(ids.includes('svc-forex-api'), 'healthy semantic upstream rows remain after strong matches');
+    assert.ok(ids.includes('svc-index-api'), 'healthy semantic upstream rows remain after strong matches');
+  });
 });
