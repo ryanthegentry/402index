@@ -22,7 +22,7 @@ input_schema:
   required:
     - market
   queryParams:
-    market: 0x0000000000000000000000000000000000000000
+    market: "0x0000000000000000000000000000000000000000"
 fallback_for:
   - target: blockrun-polymarket
     capability: prediction-markets

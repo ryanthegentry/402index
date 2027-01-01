@@ -3959,6 +3959,11 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
             isScalar,
             `${m.slug} (${m.protocol}): GET manifest with required "${reqKey}" must provide scalar queryParams or pathParams`
           )
+          const prop = schema.properties?.[reqKey]
+          if (prop?.type === 'string') assert.equal(typeof val, 'string', `${m.slug}.${reqKey} must be string (quote 0x hex values in YAML)`)
+          else if (prop?.type === 'integer') assert.ok(Number.isInteger(val), `${m.slug}.${reqKey} must be integer`)
+          else if (prop?.type === 'number') assert.equal(typeof val, 'number', `${m.slug}.${reqKey} must be number`)
+          else if (prop?.type === 'boolean') assert.equal(typeof val, 'boolean', `${m.slug}.${reqKey} must be boolean`)
         }
       }
     }
