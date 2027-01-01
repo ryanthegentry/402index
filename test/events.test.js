@@ -1,5 +1,6 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import dns from 'dns'
 import Database from 'better-sqlite3'
 import { emit } from '../src/services/events.js'
 import { createWebhooksTable, registerWebhook } from '../src/services/webhooks.js'
@@ -73,6 +74,7 @@ describe('emit service.new webhook sanitization vs internal notify (#631)', () =
   let originalResendKey
   let originalNotifyEnabled
   let originalFetch
+  let lookupMock
 
   beforeEach(() => {
     db = createTestDb()
@@ -81,6 +83,9 @@ describe('emit service.new webhook sanitization vs internal notify (#631)', () =
     originalResendKey = process.env.RESEND_API_KEY
     originalNotifyEnabled = process.env.NOTIFY_REGISTRATIONS_ENABLED
     originalFetch = globalThis.fetch
+    lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ])
 
     delete process.env.NOSTR_PRIVATE_KEY
     delete process.env.NOSTR_RELAY_URLS
@@ -90,6 +95,7 @@ describe('emit service.new webhook sanitization vs internal notify (#631)', () =
   })
 
   afterEach(() => {
+    lookupMock?.mock.restore()
     globalThis.fetch = originalFetch
     resetNotifyState()
     if (originalPrivKey !== undefined) process.env.NOSTR_PRIVATE_KEY = originalPrivKey
