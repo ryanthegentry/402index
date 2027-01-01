@@ -1,0 +1,25 @@
+slug: nansen-mpp-smart-money-holdings
+name: Nansen Smart Money Holdings (MPP)
+description: Aggregated token holdings and balance changes for labeled Smart Money entities over Nansen MPP.
+url: https://api.nansen.ai/api/v1/smart-money/holdings
+protocol: MPP
+http_method: POST
+provider: Nansen
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.05
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"chains\":[\"ethereum\"]}"
+input_schema:
+  type: object
+  properties:
+    chains:
+      type: array
+  required:
+    - chains

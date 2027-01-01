@@ -1,7 +1,7 @@
 slug: parallel
 name: "Parallel Search"
 description: "Agent-native web search and research API returning grounded snippets and citations via MPP."
-url: "https://parallelmpp.dev/v1beta/search"
+url: "https://parallelmpp.dev/api/search"
 protocol: "MPP"
 http_method: "POST"
 provider: "Parallel"
@@ -10,6 +10,7 @@ resale_tier: "open_mpp"
 probe_status: "probeable"
 payment_asset: "USDC"
 payment_network: "Tempo"
+privacy_tier: "green"
 category: "web-search"
 capabilities:
   - web-search

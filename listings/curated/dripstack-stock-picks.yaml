@@ -1,0 +1,26 @@
+slug: dripstack-stock-picks
+name: DripStack Newsletter Stock Picks
+description: Structured equity stock picks and investment theses extracted from financial research newsletters over DripStack x402.
+url: https://dripstack.com/api/v2/x402/sources/{sourceSlug}/stock-picks
+protocol: x402
+http_method: GET
+provider: DripStack
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: financial-filings
+capabilities:
+  - financial-filings
+  - social-news
+input_schema:
+  type: object
+  properties:
+    sourceSlug:
+      type: string
+  required:
+    - sourceSlug
+  pathParams:
+    sourceSlug: bytesbeyondborders.substack.com

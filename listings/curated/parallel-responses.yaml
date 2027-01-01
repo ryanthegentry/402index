@@ -10,6 +10,7 @@ resale_tier: open_mpp
 probe_status: probeable
 payment_asset: USDC
 payment_network: Tempo
+privacy_tier: green
 category: web-search
 capabilities:
   - web-search

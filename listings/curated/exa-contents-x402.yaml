@@ -1,0 +1,28 @@
+slug: exa-contents-x402
+name: Exa Contents Extraction (x402)
+description: Retrieve cleaned full-page text and structured contents for URLs via native Exa x402 on Base.
+url: https://api.exa.ai/contents
+protocol: x402
+http_method: POST
+provider: Exa
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: web-scraping
+capabilities:
+  - web-scraping
+probe_body: '{"urls":["https://example.com"]}'
+input_schema:
+  type: object
+  properties:
+    urls:
+      type: array
+  required:
+    - urls
+fallback_for:
+  - target: apify
+    capability: web-scraping
+    priority: 30

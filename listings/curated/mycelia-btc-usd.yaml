@@ -21,9 +21,6 @@ fallback_for:
   - target: coingecko-simple-price
     capability: finance-pricing
     priority: 60
-  - target: coingecko-mpp-simple-price
-    capability: finance-pricing
-    priority: 20
   - target: blockrun-defillama-prices
     capability: finance-pricing
     priority: 50

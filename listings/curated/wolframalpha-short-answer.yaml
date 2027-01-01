@@ -31,6 +31,3 @@ fallback_for:
   - target: perplexity-chat
     capability: fact-verification
     priority: 20
-  - target: brave-mpp-answers
-    capability: fact-verification
-    priority: 20

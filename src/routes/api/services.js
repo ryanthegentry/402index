@@ -38,7 +38,7 @@ import { extractHostname } from '../../services/url-normalize.js'
 
 const router = Router()
 
-const PUBLIC_DETAIL_EXTRA_COLUMNS = 'input_schema, output_schema, agent_spec_url, verified, resale_tier, mpp_intent'
+const PUBLIC_DETAIL_EXTRA_COLUMNS = 'input_schema, output_schema, agent_spec_url, verified, resale_tier, mpp_intent, privacy_tier'
 export const PUBLIC_DETAIL_COLUMNS = `${API_COLUMNS}, ${PUBLIC_DETAIL_EXTRA_COLUMNS}`
 
 const SORTED_SUPPORTED_SERVICE_QUERY_PARAMS = [...SUPPORTED_SERVICE_QUERY_PARAMS].sort()

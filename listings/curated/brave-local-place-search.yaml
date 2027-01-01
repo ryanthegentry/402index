@@ -1,0 +1,27 @@
+slug: brave-local-place-search
+name: Brave Local Place Search
+description: Local business and place search returning location IDs, addresses, and ratings over Brave x402.
+url: https://search.agent.s.brave.app/res/v1/local/place_search
+protocol: x402
+http_method: GET
+provider: Brave
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.005
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: weather-geo
+capabilities:
+  - weather-geo
+  - data-api
+input_schema:
+  type: object
+  properties:
+    q:
+      type: string
+  required:
+    - q
+  queryParams:
+    q: coffee shop Austin

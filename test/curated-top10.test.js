@@ -262,7 +262,7 @@ describe('Curated Group A YAML manifests validation', () => {
     const wave2c = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'MPP' && isLocusMpp(m))
     const wave2d = manifests.filter(m => !WAVE1_SLUGS.has(m.slug) && m.protocol === 'L402')
     assert.ok(wave2a.length >= 40, `Expected >= 40 Wave 2A native x402 manifests, got ${wave2a.length}`)
-    assert.ok(wave2b.length >= 40 && wave2b.length <= 55, `Expected 40..55 Wave 2B Tempo MPP manifests, got ${wave2b.length}`)
+    assert.ok(wave2b.length >= 40 && wave2b.length <= 85, `Expected 40..85 Wave 2B/3A Tempo MPP manifests, got ${wave2b.length}`)
     assert.ok(wave2c.length >= 35 && wave2c.length <= 50, `Expected 35..50 Wave 2C Locus MPP manifests, got ${wave2c.length}`)
     assert.ok(wave2d.length >= 25 && wave2d.length <= 40, `Expected 25..40 Wave 2D native L402 manifests, got ${wave2d.length}`)
     assert.equal(
@@ -413,9 +413,9 @@ describe('Curated Group A YAML manifests validation', () => {
         }
       }
     }
-    assert.ok(wave2cProviders.size >= 30, `Expected >= 30 distinct Wave 2C upstream brands, got ${wave2cProviders.size}`)
-    assert.ok(wave2cHosts.size >= 30, `Expected >= 30 distinct Wave 2C Locus namespaces, got ${wave2cHosts.size}`)
-    for (const meteredSlug of ['ofac-screen', 'mistral-chat', 'grok-chat', 'groq-chat', 'deepseek-chat', 'perplexity-chat', 'tavily-mpp-search', 'deepl-translate', 'replicate-run']) {
+    assert.ok(wave2cProviders.size >= 26, `Expected >= 26 distinct Wave 2C upstream brands, got ${wave2cProviders.size}`)
+    assert.ok(wave2cHosts.size >= 28, `Expected >= 28 distinct Wave 2C Locus namespaces, got ${wave2cHosts.size}`)
+    for (const meteredSlug of ['mistral-chat', 'grok-chat', 'groq-chat', 'deepseek-chat', 'perplexity-chat', 'deepl-translate', 'replicate-run']) {
       assert.ok(bySlug.has(meteredSlug), `Missing expected Wave 2C manifest: ${meteredSlug}`)
       assert.equal(bySlug.get(meteredSlug).price_usd, null, `Metered Wave 2C manifest ${meteredSlug} must omit price_usd`)
     }
@@ -513,13 +513,13 @@ describe('Curated Group A YAML manifests validation', () => {
 
     // Verify specific audited Wave 1 endpoints and sample Wave 2A probe URLs
     assert.equal(bySlug.get('exa').url, 'https://api.exa.ai/search')
-    assert.equal(bySlug.get('parallel').url, 'https://parallelmpp.dev/v1beta/search')
+    assert.equal(bySlug.get('parallel').url, 'https://parallelmpp.dev/api/search')
     assert.equal(bySlug.get('brave-search').url, 'https://search.agent.s.brave.app/res/v1/web/search')
     assert.equal(
       resolveProbeUrl(bySlug.get('brave-search').url, bySlug.get('brave-search').input_schema),
       'https://search.agent.s.brave.app/res/v1/web/search?q=bitcoin'
     )
-    assert.equal(bySlug.get('firecrawl').url, 'https://firecrawl.mpp.tempo.xyz/v1/scrape')
+    assert.equal(bySlug.get('firecrawl').url, 'https://api.firecrawl.dev/v1/x402/scrape')
     assert.equal(bySlug.get('apify').url, 'https://agi.apify.com/v2/acts')
     assert.equal(bySlug.get('browserbase').url, 'https://mpp.browserbase.com/v1/sessions')
     assert.equal(bySlug.get('financial-datasets').url, 'https://api.financialdatasets.ai/financials/income-statements')
@@ -2711,7 +2711,6 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       const pinataPinPublicId = bySlug['pinata-pin-public']
       // Wave 2C Locus MPP endpoints
       const openweatherCurrentId = bySlug['openweather-current']
-      const ofacScreenId = bySlug['ofac-screen']
       const virustotalDomainId = bySlug['virustotal-domain']
       const builtwithDomainId = bySlug['builtwith-domain']
       const mathpixOcrId = bySlug['mathpix-ocr']
@@ -2721,12 +2720,19 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       const telnyxId = bySlug.telnyx
       const judge0Id = bySlug['judge0-execute-code']
       const perplexityChatId = bySlug['perplexity-chat']
-      const braveAnswersId = bySlug['brave-mpp-answers']
       const wolframId = bySlug['wolframalpha-short-answer']
-      const tavilyMppSearchId = bySlug['tavily-mpp-search']
-      const coingeckoMppId = bySlug['coingecko-mpp-simple-price']
-      const edgarSubmissionsId = bySlug['edgar-submissions']
       const avIncomeId = bySlug['alphavantage-income-statement']
+      // Wave 3A native 1P GREEN endpoints
+      const braveLlmContextId = bySlug['brave-llm-context']
+      const firecrawlX402SearchId = bySlug['firecrawl-x402-search']
+      const exaX402Id = bySlug['exa-x402']
+      const fdEarningsId = bySlug['financial-datasets-earnings']
+      const coinmarketcapQuotesId = bySlug['coinmarketcap-quotes']
+      const alliumPricesId = bySlug['allium-prices']
+      const aisaPolymarketOiId = bySlug['aisa-polymarket-oi']
+      const takoAnswerId = bySlug['tako-answer']
+      const dripstackStockPicksId = bySlug['dripstack-stock-picks']
+      const outsideEntropyId = bySlug['outside-hardware-entropy']
       const hunterVerifierId = bySlug['hunter-email-verifier']
       const zerobounceId = bySlug['zerobounce-validate']
       const millionverifierId = bySlug['millionverifier-email']
@@ -2796,7 +2802,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         env: { GRAPH_SEARCH_ENABLED: 'true' },
       })
       assert.equal(byQ.source, 'graph')
-      assert.equal(byQ.candidates.length, 5, 'Expected all 5 Financial Datasets financial-filings x402 endpoints')
+      assert.equal(byQ.candidates.length, 9, 'Expected all 9 Financial Datasets financial-filings x402 endpoints')
       assert.ok(byQ.candidates.some(c => c.id === fdId))
       for (const c of byQ.candidates) {
         assert.equal(c.protocol, 'x402')
@@ -2890,7 +2896,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.equal(c.provider, 'OpenWeather')
       }
 
-      for (const cap of ['weather-geo', 'compliance-sanctions', 'doc-parse', 'text-nlp', 'domain-intel', 'code-sandbox', 'fact-verification']) {
+      for (const cap of ['weather-geo', 'doc-parse', 'text-nlp', 'domain-intel', 'code-sandbox', 'fact-verification']) {
         const w2cDisc = await discoverServicesV2({
           graphStore: store,
           db: testDb,
@@ -2978,17 +2984,37 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         const exaRoute = webSearch.routes.find(r => r.id === exaId)
         assert.ok(exaRoute, `[${mode}] Exa must appear in web-search routes`)
         assert.ok(exaRoute.fallbacks.length >= 4, `[${mode}] Exa must have Wave 1 + Wave 2A web-search fallbacks`)
-        // Wave 1 priority slots preserved: Parallel (10) -> Brave (20) -> Tavily (30) -> BlockRun (40)
-        assert.equal(exaRoute.fallbacks[0].id, parallelId, `[${mode}] Parallel (prio 10) must sort first`)
-        assert.equal(exaRoute.fallbacks[0].priority, 10)
-        assert.equal(exaRoute.fallbacks[1].id, braveId, `[${mode}] Brave (prio 20) must sort second`)
-        assert.equal(exaRoute.fallbacks[1].priority, 20)
-        assert.equal(exaRoute.fallbacks[2].id, tavilyId, `[${mode}] Tavily (prio 30) must sort third`)
-        assert.equal(exaRoute.fallbacks[2].priority, 30)
-        assert.equal(exaRoute.fallbacks[3].id, blockrunSearchId, `[${mode}] BlockRun Search (prio 40) must sort fourth`)
-        assert.equal(exaRoute.fallbacks[3].priority, 40)
-        assert.equal(exaRoute.fallbacks[4]?.id, serperSearchId, `[${mode}] Serper MPP (prio 50) must sort fifth without displacing Wave 1/2A slots`)
-        assert.equal(exaRoute.fallbacks[4]?.priority, 50)
+        // Wave 1 priority slots preserved: Parallel (10) -> Brave (20) -> Tavily (30) -> BlockRun (40) -> Serper (50)
+        // In graph mode, dual-rail exa-x402 shares https://api.exa.ai/search and adds a derived exact_url (prio 10) sibling.
+        const exaCuratedFallbacks = exaRoute.fallbacks.filter(f => f.fallback_source === 'curated')
+        if (mode === 'graph') {
+          const exaExact = exaRoute.fallbacks.find(f => f.id === exaX402Id)
+          assert.ok(exaExact, '[graph] Dual-rail exa-x402 must appear as exact_url fallback for Exa MPP')
+          assert.equal(exaExact.fallback_source, 'exact_url')
+          assert.equal(exaExact.priority, 10)
+        }
+        assert.equal(exaCuratedFallbacks[0].id, parallelId, `[${mode}] Parallel (prio 10) must sort first among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[0].priority, 10)
+        assert.equal(exaCuratedFallbacks[1].id, braveId, `[${mode}] Brave (prio 20) must sort second among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[1].priority, 20)
+        assert.equal(exaCuratedFallbacks[2].id, tavilyId, `[${mode}] Tavily (prio 30) must sort third among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[2].priority, 30)
+        assert.equal(exaCuratedFallbacks[3].id, blockrunSearchId, `[${mode}] BlockRun Search (prio 40) must sort fourth among curated fallbacks`)
+        assert.equal(exaCuratedFallbacks[3].priority, 40)
+        if (mode === 'sqlite-fallback') {
+          assert.equal(exaCuratedFallbacks[4]?.id, serperSearchId, `[${mode}] Serper MPP (prio 50) must sort fifth without displacing Wave 1/2A slots`)
+          assert.equal(exaCuratedFallbacks[4]?.priority, 50)
+        } else {
+          const exaAllFallbacks = await getServiceFallbacks({
+            graphStore: graphArg,
+            db: testDb,
+            serviceId: exaId,
+            limit: 50,
+            env: envArg,
+          })
+          const serperFb = exaAllFallbacks.fallbacks.find(f => f.id === serperSearchId)
+          assert.equal(serperFb?.priority, 50, '[graph] Serper MPP (prio 50) must remain a curated fallback on Exa')
+        }
         const serperRoute = webSearch.routes.find(r => r.id === serperSearchId)
         assert.ok(serperRoute, `[${mode}] Serper MPP must appear in web-search routes`)
         assert.ok(serperRoute.fallbacks.some(f => f.id === exaId), `[${mode}] Serper MPP must fall back to Exa`)
@@ -3124,23 +3150,26 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         assert.equal(neynarRoute?.fallbacks[1]?.id, messariNewsId, `[${mode}] Messari News must be prio 20 fallback for Neynar Search`)
         assert.ok(neynarRoute?.fallbacks.some(f => f.id === grokXSearchId), `[${mode}] Grok X Search must be cross-rail fallback for Neynar Search`)
 
-        // Wave 2C newly populated capabilities & cross-rail FALLBACK_FOR chains
-        const cgMppRoute = pricing.routes.find(r => r.id === coingeckoMppId)
-        assert.ok(cgMppRoute?.fallbacks.some(f => f.id === cgSimpleId), `[${mode}] CoinGecko Locus MPP must have cross-rail fallback to CoinGecko x402`)
-        const brLlamaRoute = pricing.routes.find(r => r.id === brLlamaId)
-        assert.ok(brLlamaRoute?.fallbacks.some(f => f.id === coingeckoMppId), `[${mode}] CoinGecko Locus MPP must be cross-rail fallback for BlockRun DeFiLlama`)
-        const cgCrossRailEdge = testDb.prepare(
-          "SELECT priority FROM fallback_edges WHERE from_service_id = ? AND to_service_id = ? AND capability_slug = 'finance-pricing'"
-        ).get(cgSimpleId, coingeckoMppId)
-        assert.equal(cgCrossRailEdge?.priority, 50, 'CoinGecko Locus MPP edge on CoinGecko x402 must have priority 50 (preserving Wave 2A/2B top-5 slots)')
+        // Wave 3A native 1P GREEN routes & cross-rail FALLBACK_FOR chains
+        assert.ok(pricing.routes.some(r => r.id === coinmarketcapQuotesId), `[${mode}] CoinMarketCap Quotes must appear in finance-pricing routes`)
+        assert.ok(pricing.routes.some(r => r.id === alliumPricesId), `[${mode}] Allium Prices must appear in finance-pricing routes`)
+        const cgAllFallbacks = await getServiceFallbacks({
+          graphStore: graphArg,
+          db: testDb,
+          serviceId: cgSimpleId,
+          limit: 50,
+          env: envArg,
+        })
+        assert.ok(cgAllFallbacks.fallbacks.some(f => f.id === coinmarketcapQuotesId), `[${mode}] CoinMarketCap Quotes must be fallback for CoinGecko x402`)
+        assert.ok(cgAllFallbacks.fallbacks.some(f => f.id === alliumPricesId), `[${mode}] Allium Prices must be cross-rail fallback for CoinGecko x402`)
 
-        assert.ok(fdRoute.fallbacks.some(f => f.id === edgarSubmissionsId), `[${mode}] SEC EDGAR must be cross-rail fallback for Financial Datasets`)
+        assert.ok(filings.routes.some(r => r.id === fdEarningsId), `[${mode}] Financial Datasets Earnings must appear in financial-filings routes`)
+        assert.ok(filings.routes.some(r => r.id === dripstackStockPicksId), `[${mode}] DripStack Stock Picks must appear in financial-filings routes`)
         assert.ok(fdRoute.fallbacks.some(f => f.id === avIncomeId), `[${mode}] Alpha Vantage Income Statement must be cross-rail fallback for Financial Datasets`)
 
         const tavilyRoute = webSearch.routes.find(r => r.id === tavilyId)
-        const tavilyMppRoute = webSearch.routes.find(r => r.id === tavilyMppSearchId)
-        assert.ok(tavilyRoute?.fallbacks.some(f => f.id === tavilyMppSearchId), `[${mode}] Tavily MPP must be cross-rail fallback for Tavily x402`)
-        assert.ok(tavilyMppRoute?.fallbacks.some(f => f.id === tavilyId), `[${mode}] Tavily MPP must have cross-rail fallback to Tavily x402`)
+        assert.ok(webSearch.routes.some(r => r.id === exaX402Id), `[${mode}] Exa x402 must appear in web-search routes`)
+        assert.ok(tavilyRoute?.fallbacks.some(f => f.id === firecrawlX402SearchId), `[${mode}] Firecrawl x402 Search must be fallback for Tavily x402`)
 
         assert.ok(bbRoute?.fallbacks.some(f => f.id === screenshotoneId), `[${mode}] ScreenshotOne must be fallback for Browserbase`)
         assert.ok(openaiChatRoute?.fallbacks.some(f => f.id === mistralChatId), `[${mode}] Mistral Chat must be fallback for OpenAI MPP Chat`)
@@ -3179,7 +3208,8 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         })
         assert.equal(factVerification.source, mode)
         const pplxRoute = factVerification.routes.find(r => r.id === perplexityChatId)
-        assert.ok(pplxRoute?.fallbacks.some(f => f.id === braveAnswersId), `[${mode}] Brave Answers must be fallback for Perplexity Chat`)
+        assert.ok(pplxRoute?.fallbacks.some(f => f.id === braveLlmContextId), `[${mode}] Brave LLM Context must be fallback for Perplexity Chat`)
+        assert.ok(pplxRoute?.fallbacks.some(f => f.id === takoAnswerId), `[${mode}] Tako Answer must be fallback for Perplexity Chat`)
         assert.ok(pplxRoute?.fallbacks.some(f => f.id === wolframId), `[${mode}] Wolfram|Alpha must be fallback for Perplexity Chat`)
 
         const domainIntel = await getCapabilityRoutes({
@@ -3206,7 +3236,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
 
         for (const [capSlug, expectedId] of [
           ['weather-geo', openweatherCurrentId],
-          ['compliance-sanctions', ofacScreenId],
+          ['prediction-markets', aisaPolymarketOiId],
           ['doc-parse', mathpixOcrId],
           ['code-sandbox', judge0Id],
           ['ai-security', verdictAnswerGateId],
@@ -3214,6 +3244,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           ['domain-intel', satsdnsId],
           ['protocol-tooling', satringAnalyticsId],
           ['utilities', certveraId],
+          ['utilities', outsideEntropyId],
         ]) {
           const capRoutes = await getCapabilityRoutes({
             graphStore: graphArg,
@@ -3272,7 +3303,8 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         const satspipeFundingRoute = pricing.routes.find(r => r.id === satspipeFundingId)
         const heuristFundingRoute = pricing.routes.find(r => r.id === heuristFundingId)
         assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === cgSimpleId), `[${mode}] mycelia-btc-usd must fall back to CoinGecko x402`)
-        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === coingeckoMppId), `[${mode}] mycelia-btc-usd must fall back to CoinGecko MPP`)
+        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === coinmarketcapQuotesId), `[${mode}] mycelia-btc-usd must fall back to CoinMarketCap x402`)
+        assert.ok(myceliaPriceRoute?.fallbacks.some(f => f.id === alliumPricesId), `[${mode}] mycelia-btc-usd must fall back to Allium MPP`)
         assert.ok(satspipeFundingRoute?.fallbacks.some(f => f.id === heuristFundingId), `[${mode}] satspipe-funding-rates must fall back to Heurist Funding`)
         assert.ok(heuristFundingRoute?.fallbacks.some(f => f.id === satspipeFundingId), `[${mode}] Heurist Funding must have L402 fallback satspipe-funding-rates`)
 
@@ -3517,7 +3549,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
             OR (protocol = 'MPP' AND mpp_intent = 'session')
           )
       `).get().c
-      assert.ok(unsettleableCount >= 34, `Expected >= 34 active unsettleable curated rows in public DB, got ${unsettleableCount}`)
+      assert.ok(unsettleableCount >= 31, `Expected >= 31 active unsettleable curated rows in public DB, got ${unsettleableCount}`)
 
       // Hydrated via discoverServicesV2, getCapabilityRoutes, and getServiceFallbacks
       const disc = await discoverServicesV2({ graphStore: null, db: testDb, q: 'Conduit', limit: 20 })
@@ -3541,6 +3573,394 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       assert.equal(testDb.prepare('SELECT mpp_intent FROM services WHERE id = ?').get(conduitId)?.mpp_intent, null)
     } finally {
       testDb.close()
+    }
+  })
+
+  it('Wave 3A (#606): validates privacy_tier schema, SQLite persistence/0-write idempotency/orphan clearing, and SQLite+LadybugDB hydration', async (t) => {
+    // 1. loadCuratedManifests accepts green | yellow | red | omitted | null and rejects invalid values
+    const validDir = makeTempDir('402index-privacy-valid-')
+    const mkYaml = (slug, url, privacyLine = '') => [
+      `slug: ${slug}`,
+      `name: "Svc ${slug}"`,
+      `provider: "Provider ${slug}"`,
+      `url: "${url}"`,
+      'protocol: x402',
+      'http_method: GET',
+      'supply_tier: tier1_curated',
+      'resale_tier: open_x402',
+      'probe_status: probeable',
+      'price_usd: 0.01',
+      privacyLine,
+      'capabilities:',
+      '  - data-api',
+    ].filter(Boolean).join('\n')
+
+    writeFileSync(join(validDir, 'p-green.yaml'), mkYaml('p-green', 'https://green.example.test/v1', 'privacy_tier: green'), 'utf8')
+    writeFileSync(join(validDir, 'p-yellow.yaml'), mkYaml('p-yellow', 'https://yellow.example.test/v1', 'privacy_tier: yellow'), 'utf8')
+    writeFileSync(join(validDir, 'p-red.yaml'), [
+      mkYaml('p-red', 'https://red.example.test/v1', 'privacy_tier: red'),
+      'fallback_for:',
+      '  - target: p-green',
+      '    capability: data-api',
+      '    priority: 10',
+    ].join('\n'), 'utf8')
+    writeFileSync(join(validDir, 'p-null.yaml'), mkYaml('p-null', 'https://null.example.test/v1', 'privacy_tier: null'), 'utf8')
+    writeFileSync(join(validDir, 'p-omitted.yaml'), [
+      mkYaml('p-omitted', 'https://omitted.example.test/v1'),
+      'fallback_for:',
+      '  - target: p-green',
+      '    capability: data-api',
+      '    priority: 20',
+    ].join('\n'), 'utf8')
+
+    const loaded = loadCuratedManifests(validDir)
+    const loadedBySlug = new Map(loaded.map(m => [m.slug, m]))
+    assert.equal(loadedBySlug.get('p-green')?.privacy_tier, 'green')
+    assert.equal(loadedBySlug.get('p-yellow')?.privacy_tier, 'yellow')
+    assert.equal(loadedBySlug.get('p-red')?.privacy_tier, 'red')
+    assert.equal(loadedBySlug.get('p-null')?.privacy_tier, null)
+    assert.equal(loadedBySlug.get('p-omitted')?.privacy_tier, null)
+
+    for (const [label, badLine] of [
+      ['unknown string blue', 'privacy_tier: blue'],
+      ['numeric value 123', 'privacy_tier: 123'],
+      ['boolean value true', 'privacy_tier: true'],
+      ['empty string', 'privacy_tier: ""'],
+    ]) {
+      const badDir = makeTempDir('402index-privacy-bad-')
+      writeFileSync(join(badDir, 'bad.yaml'), mkYaml('bad', 'https://bad.example.test/v1', badLine), 'utf8')
+      assert.throws(
+        () => loadCuratedManifests(badDir),
+        /privacy_tier/i,
+        `loadCuratedManifests must reject invalid privacy_tier: ${label}`
+      )
+    }
+
+    // 2. Real :memory: SQLite persistence, 0-write repeat sync, update propagation, and orphan clearing
+    const testDb = createRichTestDb()
+    try {
+      const r1 = syncCuratedManifests({ database: testDb, manifestsDir: validDir })
+      assert.equal(r1.synced, 5)
+      const greenId = r1.servicesBySlug['p-green']
+      const yellowId = r1.servicesBySlug['p-yellow']
+      const redId = r1.servicesBySlug['p-red']
+      const omittedId = r1.servicesBySlug['p-omitted']
+
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(greenId)?.privacy_tier, 'green')
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(yellowId)?.privacy_tier, 'yellow')
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(redId)?.privacy_tier, 'red')
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(omittedId)?.privacy_tier, null)
+
+      testDb.exec("UPDATE services SET updated_at = '2020-01-01 00:00:00', health_status = 'healthy'")
+      const beforeRepeat = testDb.prepare('SELECT total_changes() AS c').get().c
+      const r2 = syncCuratedManifests({ database: testDb, manifestsDir: validDir })
+      const afterRepeat = testDb.prepare('SELECT total_changes() AS c').get().c
+      assert.equal(afterRepeat - beforeRepeat, 0, 'repeat sync with unchanged privacy_tier must execute 0 writes')
+      assert.equal(r2.updated, 0)
+      assert.equal(
+        testDb.prepare("SELECT COUNT(*) AS c FROM services WHERE updated_at != '2020-01-01 00:00:00'").get().c,
+        0,
+        'repeat sync must not bump updated_at'
+      )
+
+      // Update privacy_tier from yellow -> green and verify write + updated_at bump
+      writeFileSync(join(validDir, 'p-yellow.yaml'), mkYaml('p-yellow', 'https://yellow.example.test/v1', 'privacy_tier: green'), 'utf8')
+      const r3 = syncCuratedManifests({ database: testDb, manifestsDir: validDir })
+      assert.equal(r3.updated, 1)
+      const yellowAfter = testDb.prepare('SELECT privacy_tier, updated_at FROM services WHERE id = ?').get(yellowId)
+      assert.equal(yellowAfter.privacy_tier, 'green')
+      assert.notEqual(yellowAfter.updated_at, '2020-01-01 00:00:00')
+
+      // 3. Hydration in both sqlite-fallback and real :memory: LadybugDB
+      const runHydrationAssertions = async (mode, graphStore, env) => {
+        const disc = await discoverServicesV2({
+          graphStore,
+          db: testDb,
+          q: 'Svc p-',
+          protocol: 'x402',
+          capability: 'data-api',
+          maxPriceUsd: 0.05,
+          limit: 20,
+          env,
+        })
+        assert.equal(disc.source, mode)
+        const discById = new Map(disc.candidates.map(c => [c.id, c]))
+        assert.equal(discById.get(greenId)?.privacy_tier, 'green', `[${mode}] discover green`)
+        assert.equal(discById.get(redId)?.privacy_tier, 'red', `[${mode}] discover red`)
+        assert.equal(discById.get(omittedId)?.privacy_tier, null, `[${mode}] discover null`)
+
+        const routes = await getCapabilityRoutes({
+          graphStore,
+          db: testDb,
+          slug: 'data-api',
+          limit: 20,
+          env,
+        })
+        assert.equal(routes.source, mode)
+        const greenRoute = routes.routes.find(r => r.id === greenId)
+        assert.equal(greenRoute?.privacy_tier, 'green', `[${mode}] route green`)
+        assert.equal(greenRoute?.fallbacks.find(f => f.id === redId)?.privacy_tier, 'red', `[${mode}] route fallback red`)
+        assert.equal(greenRoute?.fallbacks.find(f => f.id === omittedId)?.privacy_tier, null, `[${mode}] route fallback null`)
+
+        const fbs = await getServiceFallbacks({
+          graphStore,
+          db: testDb,
+          serviceId: greenId,
+          limit: 20,
+          env,
+        })
+        assert.equal(fbs.source, mode)
+        assert.equal(fbs.fallbacks.find(f => f.id === redId)?.privacy_tier, 'red', `[${mode}] service fallback red`)
+        assert.equal(fbs.fallbacks.find(f => f.id === omittedId)?.privacy_tier, null, `[${mode}] service fallback null`)
+      }
+
+      await runHydrationAssertions('sqlite-fallback', null, { GRAPH_SEARCH_ENABLED: 'false' })
+
+      if (assertLadybugOrSkip(t)) {
+        const store = createGraphStore({ dbPath: ':memory:', env: { GRAPH_ENABLED: 'true' } })
+        await store.applySchema()
+        try {
+          const syncRes = await syncGraphOnce({
+            database: testDb,
+            graphStore: store,
+            forceFull: true,
+            env: { GRAPH_ENABLED: 'true' },
+          })
+          assert.equal(syncRes.ok, true)
+          await runHydrationAssertions('graph', store, { GRAPH_SEARCH_ENABLED: 'true' })
+        } finally {
+          await store.close()
+        }
+      }
+
+      // 4. Orphan reconciliation clears privacy_tier = NULL
+      const emptyDir = makeTempDir('402index-privacy-orphan-')
+      const rOrphan = syncCuratedManifests({ database: testDb, manifestsDir: emptyDir })
+      assert.ok(rOrphan.orphansReconciled >= 5)
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(greenId)?.privacy_tier, null)
+      assert.equal(testDb.prepare('SELECT privacy_tier FROM services WHERE id = ?').get(redId)?.privacy_tier, null)
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('Wave 3A (#606): enforces proxy retirement, privacy_tier tagging, router capability safety, and full-protocol probe validation across listings/curated/', () => {
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+
+    // 1. All 11 deleted proxy slugs are absent
+    const deletedSlugs = [
+      'firecrawl-v2-scrape',
+      'firecrawl-v2-search',
+      'firecrawl-v2-extract',
+      'edgar-facts',
+      'edgar-fulltext-search',
+      'edgar-submissions',
+      'ofac-screen',
+      'tavily-mpp-search',
+      'tavily-mpp-crawl',
+      'coingecko-mpp-simple-price',
+      'brave-mpp-answers',
+    ]
+    for (const slug of deletedSlugs) {
+      assert.equal(bySlug.has(slug), false, `Retired proxy slug "${slug}" must be deleted`)
+    }
+
+    // 2. firecrawl replaced in place with 1P x402 scrape, parallel upgraded to /api/search
+    const fc = bySlug.get('firecrawl')
+    assert.ok(fc, 'firecrawl manifest must exist')
+    assert.equal(fc.url, 'https://api.firecrawl.dev/v1/x402/scrape')
+    assert.equal(fc.protocol, 'x402')
+    assert.equal(fc.resale_tier, 'open_x402')
+    assert.equal(fc.payment_asset, 'USDC')
+    assert.equal(fc.payment_network, 'Base')
+    assert.deepEqual(fc.capabilities, ['web-scraping'])
+    assert.equal(fc.privacy_tier, 'green')
+
+    const par = bySlug.get('parallel')
+    assert.ok(par, 'parallel manifest must exist')
+    assert.equal(par.url, 'https://parallelmpp.dev/api/search')
+    assert.equal(par.probe_body, '{"objective":"bitcoin protocol news"}')
+    assert.equal(par.privacy_tier, 'green')
+
+    // 3. Six outbound egress manifests tagged privacy_tier: red; telnyx NOT tagged red
+    const redSlugs = [
+      'agentmail',
+      'agentmail-domains',
+      'stableemail-inbox-buy',
+      'stableemail-send',
+      'stablephone-call',
+      'sms4sats-order',
+    ]
+    for (const slug of redSlugs) {
+      assert.equal(bySlug.get(slug)?.privacy_tier, 'red', `${slug} must be tagged privacy_tier: red`)
+    }
+    assert.notEqual(bySlug.get('telnyx')?.privacy_tier, 'red', 'telnyx must not be tagged privacy_tier: red')
+
+    // 4. All 37 net-new Wave 3A manifests + existing Wave 3A provider manifests carry privacy_tier: green
+    const wave3aNewSlugs = [
+      'brave-llm-context',
+      'brave-news-search',
+      'brave-videos-search',
+      'brave-images-search',
+      'brave-local-place-search',
+      'brave-local-pois',
+      'brave-local-descriptions',
+      'firecrawl-x402-search',
+      'exa-x402',
+      'exa-contents-x402',
+      'parallel-task',
+      'financial-datasets-earnings',
+      'financial-datasets-segmented-revenues',
+      'financial-datasets-company-facts',
+      'financial-datasets-metrics',
+      'coinmarketcap-quotes',
+      'coinmarketcap-listings',
+      'coinmarketcap-dex-pairs',
+      'allium-prices',
+      'allium-wallet-balances',
+      'allium-wallet-pnl',
+      'aisa-airbnb-search',
+      'aisa-polymarket-oi',
+      'aisa-google-flights',
+      'tako-answer',
+      'tako-contents',
+      'tako-visualize',
+      'nansen-mpp-profiler-balance',
+      'nansen-mpp-smart-money-dex-trades',
+      'nansen-mpp-smart-money-holdings',
+      'nansen-mpp-smart-money-netflow',
+      'nansen-mpp-tgm-flows',
+      'nansen-mpp-token-screener',
+      'stabletravel-awards',
+      'stabletravel-flight-status',
+      'dripstack-stock-picks',
+      'outside-hardware-entropy',
+    ]
+    assert.equal(wave3aNewSlugs.length, 37)
+
+    const wave3aExistingSlugs = [
+      'brave-search',
+      'exa',
+      'exa-contents',
+      'parallel',
+      'parallel-extract',
+      'parallel-responses',
+      'tako-search',
+      'stabletravel-flights',
+      'financial-datasets',
+      'financial-datasets-balance-sheets',
+      'financial-datasets-cash-flow',
+      'financial-datasets-filings',
+      'financial-datasets-insider-trades',
+      'financial-datasets-prices',
+      'financial-datasets-prices-snapshot',
+      'nansen-profiler-balance',
+      'nansen-smart-money-dex-trades',
+      'nansen-smart-money-holdings',
+      'nansen-smart-money-netflow',
+      'nansen-tgm-flows',
+      'nansen-token-screener',
+    ]
+
+    for (const slug of [...wave3aNewSlugs, ...wave3aExistingSlugs]) {
+      const m = bySlug.get(slug)
+      assert.ok(m, `Missing Wave 3A manifest: ${slug}`)
+      assert.equal(m.privacy_tier, 'green', `${slug} must carry privacy_tier: green`)
+    }
+
+    // 5. Router capability-dispatch safety & provider-specific invariants
+    for (const slug of [
+      'brave-llm-context',
+      'brave-news-search',
+      'brave-videos-search',
+      'brave-images-search',
+      'brave-local-place-search',
+      'brave-local-pois',
+      'brave-local-descriptions',
+      'parallel-task',
+    ]) {
+      assert.equal(
+        bySlug.get(slug).capabilities.includes('web-search'),
+        false,
+        `${slug} must NOT carry web-search capability`
+      )
+    }
+    assert.deepEqual(bySlug.get('firecrawl-x402-search').capabilities, ['web-search'])
+    assert.equal(bySlug.get('firecrawl-x402-search').capabilities.includes('web-scraping'), false)
+
+    for (const slug of [
+      'financial-datasets-earnings',
+      'financial-datasets-segmented-revenues',
+      'financial-datasets-company-facts',
+      'financial-datasets-metrics',
+    ]) {
+      assert.equal(bySlug.get(slug).resale_tier, 'commercial_self_serve', `${slug} must use commercial_self_serve`)
+    }
+
+    // Dual-rail Exa & Nansen never protocol: both and zero same-host fallback_for edges
+    for (const m of manifests) {
+      assert.notEqual(m.protocol, 'both', `${m.slug} must not use protocol: both`)
+      for (const fb of m.fallback_for) {
+        const target = bySlug.get(fb.target)
+        assert.notEqual(m.hostname, target.hostname, `Same-host fallback_for forbidden: ${m.slug} -> ${fb.target}`)
+      }
+    }
+
+    // 6. Full-protocol probe validation across L402, x402, and MPP
+    const wave3aNewSet = new Set(wave3aNewSlugs)
+    for (const m of manifests) {
+      if (m.probe_status !== 'probeable') continue
+      assert.equal(new URL(m.url).search, '', `${m.slug}: probeable url must not embed query strings`)
+      const schema = m.input_schema ? JSON.parse(m.input_schema) : null
+
+      if (m.http_method === 'POST' || m.http_method === 'PUT') {
+        if (wave3aNewSet.has(m.slug)) {
+          assert.equal(typeof m.probe_body, 'string', `${m.slug}: Wave 3A POST manifest must have JSON string probe_body`)
+          const parsed = JSON.parse(m.probe_body)
+          const isNonEmptyObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0
+          const isNonEmptyArr = Array.isArray(parsed) && parsed.length > 0
+          assert.ok(isNonEmptyObj || isNonEmptyArr, `${m.slug}: Wave 3A POST probe_body must be a non-empty JSON object or array`)
+        }
+        if (schema && Array.isArray(schema.required) && schema.required.length > 0) {
+          assert.equal(typeof m.probe_body, 'string', `${m.slug} (${m.protocol}): POST/PUT with input_schema.required must define probe_body`)
+          const parsed = JSON.parse(m.probe_body)
+          assert.ok(parsed && typeof parsed === 'object' && !Array.isArray(parsed), `${m.slug}: probe_body must be a JSON object when input_schema.required is set`)
+          for (const reqKey of schema.required) {
+            assert.ok(
+              Object.prototype.hasOwnProperty.call(parsed, reqKey),
+              `${m.slug} (${m.protocol}): probe_body missing required key "${reqKey}"`
+            )
+          }
+          if (schema.properties) {
+            for (const [k, v] of Object.entries(parsed)) {
+              const prop = schema.properties[k]
+              if (!prop?.type) continue
+              if (prop.type === 'string') assert.equal(typeof v, 'string', `${m.slug}.${k} must be string`)
+              else if (prop.type === 'integer') assert.ok(Number.isInteger(v), `${m.slug}.${k} must be integer`)
+              else if (prop.type === 'number') assert.equal(typeof v, 'number', `${m.slug}.${k} must be number`)
+              else if (prop.type === 'boolean') assert.equal(typeof v, 'boolean', `${m.slug}.${k} must be boolean`)
+              else if (prop.type === 'array') assert.ok(Array.isArray(v), `${m.slug}.${k} must be array`)
+              else if (prop.type === 'object') assert.ok(v && typeof v === 'object' && !Array.isArray(v), `${m.slug}.${k} must be object`)
+            }
+          }
+        }
+      }
+
+      if (m.http_method === 'GET' && schema && Array.isArray(schema.required) && schema.required.length > 0) {
+        const qp = schema.queryParams || {}
+        const pp = schema.pathParams || {}
+        for (const reqKey of schema.required) {
+          const val = Object.prototype.hasOwnProperty.call(qp, reqKey) ? qp[reqKey] : pp[reqKey]
+          const isScalar = (typeof val === 'string' && val.trim() !== '') ||
+            (typeof val === 'number' && Number.isFinite(val)) ||
+            typeof val === 'boolean'
+          assert.ok(
+            isScalar,
+            `${m.slug} (${m.protocol}): GET manifest with required "${reqKey}" must provide scalar queryParams or pathParams`
+          )
+        }
+      }
     }
   })
 })
