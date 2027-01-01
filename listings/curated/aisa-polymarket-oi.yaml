@@ -1,0 +1,29 @@
+slug: aisa-polymarket-oi
+name: AIsa Polymarket Open Interest
+description: Query live Polymarket prediction market open interest by market contract address via AIsa MPP.
+url: https://api.aisa.one/apis/v1/polymarket/oi
+protocol: MPP
+http_method: GET
+provider: AIsa
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: prediction-markets
+capabilities:
+  - prediction-markets
+input_schema:
+  type: object
+  properties:
+    market:
+      type: string
+  required:
+    - market
+  queryParams:
+    market: "0x0000000000000000000000000000000000000000"
+fallback_for:
+  - target: blockrun-polymarket
+    capability: prediction-markets
+    priority: 10

@@ -1,0 +1,30 @@
+slug: allium-wallet-pnl
+name: Allium Wallet PnL
+description: Realized and unrealized profit-and-loss analytics for onchain wallet addresses across chains via Allium MPP.
+url: https://agents.allium.so/api/v1/developer/wallet/pnl
+protocol: MPP
+http_method: POST
+provider: Allium
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.02
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: '[{"chain":"ethereum","address":"0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"}]'
+input_schema:
+  type: array
+  items:
+    type: object
+    properties:
+      chain:
+        type: string
+      address:
+        type: string
+    required:
+      - chain
+      - address

@@ -42,6 +42,3 @@ fallback_for:
   - target: serper-mpp-search
     capability: web-search
     priority: 50
-  - target: tavily-mpp-search
-    capability: web-search
-    priority: 10

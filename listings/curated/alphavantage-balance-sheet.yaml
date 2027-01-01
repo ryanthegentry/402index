@@ -26,6 +26,3 @@ fallback_for:
   - target: financial-datasets-balance-sheets
     capability: financial-filings
     priority: 20
-  - target: edgar-facts
-    capability: financial-filings
-    priority: 20

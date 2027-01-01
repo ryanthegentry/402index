@@ -37,6 +37,7 @@ const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE'])
 const ALLOWED_RESALE_TIERS = new Set(['open_mpp', 'open_x402', 'open_l402', 'commercial_self_serve', 'zero_cogs_public'])
 const ALLOWED_PROBE_STATUSES = new Set(['probeable', 'unprobeable'])
 const ALLOWED_MPP_INTENTS = new Set(['charge', 'session'])
+const ALLOWED_PRIVACY_TIERS = new Set(['green', 'yellow', 'red'])
 const CANONICAL_CAPABILITY_SET = new Set(CANONICAL_CAPABILITIES)
 const VALID_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const JSON_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
@@ -299,6 +300,14 @@ function validateManifestDoc(rawDoc, file) {
     mppIntent = rawDoc.mpp_intent.trim()
   }
 
+  let privacyTier = null
+  if (rawDoc.privacy_tier !== undefined && rawDoc.privacy_tier !== null) {
+    if (typeof rawDoc.privacy_tier !== 'string' || !ALLOWED_PRIVACY_TIERS.has(rawDoc.privacy_tier.trim())) {
+      throw new Error(`[curated] ${file}: invalid privacy_tier "${rawDoc.privacy_tier}"`)
+    }
+    privacyTier = rawDoc.privacy_tier.trim()
+  }
+
   let probeBody = null
   if (rawDoc.probe_body !== undefined && rawDoc.probe_body !== null) {
     if (typeof rawDoc.probe_body === 'string') {
@@ -401,6 +410,7 @@ function validateManifestDoc(rawDoc, file) {
     payment_asset: paymentAsset,
     payment_network: paymentNetwork,
     mpp_intent: mppIntent,
+    privacy_tier: privacyTier,
     probe_body: probeBody,
     input_schema: inputSchema,
     output_schema: outputSchema,
@@ -488,12 +498,12 @@ function getStmts(database) {
       upsertService: database.prepare(`
         INSERT INTO services (
           id, name, description, url, protocol, price_sats, price_usd,
-          payment_asset, payment_network, mpp_intent, category, input_schema, output_schema,
+          payment_asset, payment_network, mpp_intent, privacy_tier, category, input_schema, output_schema,
           provider, source, source_id, http_method, probe_body, probe_status,
           hostname, status, is_template, is_demo, supply_tier, resale_tier
         ) VALUES (
           @id, @name, @description, @url, @protocol, @price_sats, @price_usd,
-          @payment_asset, @payment_network, @mpp_intent, @category, @input_schema, @output_schema,
+          @payment_asset, @payment_network, @mpp_intent, @privacy_tier, @category, @input_schema, @output_schema,
           @provider, 'curated', @source_id, @http_method, @probe_body, @probe_status,
           @hostname, 'active', 0, 0, 'tier1_curated', @resale_tier
         )
@@ -506,6 +516,7 @@ function getStmts(database) {
           payment_asset = CASE WHEN services.domain_verified = 1 THEN services.payment_asset ELSE excluded.payment_asset END,
           payment_network = CASE WHEN services.domain_verified = 1 THEN services.payment_network ELSE excluded.payment_network END,
           mpp_intent = excluded.mpp_intent,
+          privacy_tier = excluded.privacy_tier,
           http_method = CASE WHEN services.domain_verified = 1 THEN services.http_method ELSE excluded.http_method END,
           provider = CASE WHEN services.domain_verified = 1 THEN services.provider ELSE excluded.provider END,
           input_schema = excluded.input_schema,
@@ -545,6 +556,7 @@ function getStmts(database) {
               )
             )
             OR services.mpp_intent IS NOT excluded.mpp_intent
+            OR services.privacy_tier IS NOT excluded.privacy_tier
             OR services.input_schema IS NOT excluded.input_schema
             OR services.output_schema IS NOT excluded.output_schema
             OR services.probe_body IS NOT excluded.probe_body
@@ -570,6 +582,7 @@ function getStmts(database) {
         SET supply_tier = NULL,
             resale_tier = NULL,
             mpp_intent = NULL,
+            privacy_tier = NULL,
             source_id = NULL,
             source = @source,
             status = @status,
@@ -664,6 +677,7 @@ export function syncCuratedManifests({
         payment_asset: manifest.payment_asset,
         payment_network: manifest.payment_network,
         mpp_intent: manifest.mpp_intent,
+        privacy_tier: manifest.privacy_tier,
         category: manifest.category,
         input_schema: manifest.input_schema,
         output_schema: manifest.output_schema,

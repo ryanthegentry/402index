@@ -1,0 +1,25 @@
+slug: aisa-airbnb-search
+name: AIsa Airbnb Search
+description: Search short-term rental listings, nightly rates, and availability by location via AIsa MPP.
+url: https://api.aisa.one/apis/v1/airbnb/search
+protocol: MPP
+http_method: GET
+provider: AIsa
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+privacy_tier: green
+category: data-api
+capabilities:
+  - data-api
+input_schema:
+  type: object
+  properties:
+    location:
+      type: string
+  required:
+    - location
+  queryParams:
+    location: Austin

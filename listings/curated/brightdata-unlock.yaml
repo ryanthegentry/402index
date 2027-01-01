@@ -29,6 +29,3 @@ fallback_for:
   - target: apify
     capability: web-scraping
     priority: 20
-  - target: firecrawl-v2-scrape
-    capability: web-scraping
-    priority: 10

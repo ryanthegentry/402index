@@ -416,16 +416,36 @@ describe('OpenAPI & api-docs hygiene, 39-key detail schema, sort defaults, and 5
     assert.match(servicesSection, /reliability/i)
   })
 
-  it('GET /api/v1/services/{id} 200 schema declares exact 40 public keys via allOf', () => {
+  it('GET /api/v1/services/{id} 200 schema declares exact 41 public keys via allOf', () => {
     const schema200 = openapiSpec.paths['/api/v1/services/{id}'].get.responses['200'].content['application/json'].schema
     assert.equal(schema200.allOf.length, 2)
     assert.equal(schema200.allOf[0].$ref, '#/components/schemas/Service')
     const baseKeys = Object.keys(openapiSpec.components.schemas.Service.properties)
     const extraKeys = Object.keys(schema200.allOf[1].properties)
     const combined = new Set([...baseKeys, ...extraKeys])
-    assert.equal(combined.size, 40, `Expected 40 detail keys, got ${combined.size}`)
-    for (const k of ['input_schema', 'output_schema', 'agent_spec_url', 'verified', 'resale_tier', 'mpp_intent', 'health_checks', 'related_services']) {
+    assert.equal(combined.size, 41, `Expected 41 detail keys, got ${combined.size}`)
+    for (const k of ['input_schema', 'output_schema', 'agent_spec_url', 'verified', 'resale_tier', 'mpp_intent', 'privacy_tier', 'health_checks', 'related_services']) {
       assert.ok(extraKeys.includes(k), `Detail schema missing ${k}`)
+    }
+    assert.deepEqual(schema200.allOf[1].properties.privacy_tier, {
+      type: ['string', 'null'],
+      enum: ['green', 'yellow', 'red', null],
+    })
+  })
+
+  it('DiscoveryCandidate, FallbackCandidate, and CapabilityRoute declare privacy_tier enum (#606)', () => {
+    const { DiscoveryCandidate, FallbackCandidate, CapabilityRoute, Service } = openapiSpec.components.schemas
+    assert.equal(Object.prototype.hasOwnProperty.call(Service.properties, 'privacy_tier'), false, 'Service schema must remain 32 keys without privacy_tier')
+    for (const [name, schema] of [
+      ['DiscoveryCandidate', DiscoveryCandidate],
+      ['FallbackCandidate', FallbackCandidate],
+      ['CapabilityRoute', CapabilityRoute],
+    ]) {
+      assert.deepEqual(
+        schema.properties.privacy_tier,
+        { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+        `${name} must declare privacy_tier enum`
+      )
     }
   })
 })

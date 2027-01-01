@@ -10,6 +10,7 @@ resale_tier: open_l402
 probe_status: probeable
 payment_asset: BTC
 payment_network: Lightning
+privacy_tier: red
 category: sms-phone
 capabilities:
   - sms-phone
