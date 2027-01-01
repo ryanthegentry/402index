@@ -35,6 +35,17 @@ import {
   type X402TopupRateLimitConfig
 } from './routes/x402-topup.js';
 import {
+  assertZapriteBootSafety,
+  createZapriteService,
+  ZapriteBillingError,
+  type ZapriteClient
+} from './billing/zaprite.js';
+import {
+  createZapriteTopupRouter,
+  createZapriteWebhooksRouter,
+  type ZapriteRateLimitConfig
+} from './routes/zaprite-topup.js';
+import {
   createRestV1Router,
   extractAttributionHeaders,
   type RestV1RateLimitConfig
@@ -103,6 +114,7 @@ export interface RouterOverrides {
   trialStripeImpl?: TrialSetupIntentStripeLike;
   stripeBillingImpl?: StripeBillingLike;
   x402Facilitator?: X402FacilitatorClient;
+  zapriteClient?: ZapriteClient;
   backup?: BackupControllerOverrides;
   nowMs?: () => number;
   spendCapStore?: SpendCapStore;
@@ -111,6 +123,8 @@ export interface RouterOverrides {
   deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   x402TopupRateLimit?: X402TopupRateLimitConfig;
+  zapriteTopupRateLimit?: ZapriteRateLimitConfig;
+  zapriteWebhookRateLimit?: ZapriteRateLimitConfig;
   restV1RateLimit?: RestV1RateLimitConfig;
   accountCreateRateLimit?: RestV1RateLimitConfig;
   betaRedeemRateLimit?: BetaRateLimitConfig;
@@ -212,6 +226,7 @@ export function createRouterApp(
 } {
   assertStripeBootSafety(config);
   assertX402TopupBootSafety(config);
+  assertZapriteBootSafety(config);
   const routerDb = openRouterDb(config.dataDir);
   const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
   const billingLedger =
@@ -260,6 +275,16 @@ export function createRouterApp(
     billingLedger,
     spendCapStore,
     stripeImpl: overrides.stripeBillingImpl,
+    nowMs: overrides.nowMs
+  });
+  const zapriteService = createZapriteService(routerDb, {
+    config,
+    billingLedger,
+    spendCapStore,
+    stripePlans,
+    zapriteClient: overrides.zapriteClient,
+    fetchImpl: overrides.fetchImpl,
+    resolveDns: overrides.resolveDns,
     nowMs: overrides.nowMs
   });
   const overageRetryScheduler =
@@ -339,6 +364,16 @@ export function createRouterApp(
       billingLedger,
       spendCapStore,
       stripePlans,
+      nowMs: overrides.nowMs
+    })
+  );
+
+  app.use(
+    '/webhooks/zaprite',
+    createZapriteWebhooksRouter({
+      config,
+      zapriteService,
+      rateLimit: overrides.zapriteWebhookRateLimit,
       nowMs: overrides.nowMs
     })
   );
@@ -941,6 +976,94 @@ export function createRouterApp(
         res.json({ ok: true, ...result });
       } catch (err) {
         handleStripeBillingError(res, err);
+      }
+    }
+  );
+
+  const handleZapriteInternalError = (res: Response, err: unknown): void => {
+    if (res.headersSent || res.writableEnded) return;
+    if (err instanceof ZapriteBillingError) {
+      res.status(err.status).json({
+        ok: false,
+        code: err.code,
+        error: err.code,
+        detail: sanitizeBackupText(err.message, backupSecretEnv)
+      });
+      return;
+    }
+    handleAccountsError(res, err);
+  };
+
+  app.post(
+    '/internal/accounts/:accountId/billing/zaprite/order',
+    requireInternalControlAuth,
+    internalJsonParser,
+    internalJsonErrorHandler,
+    async (req: Request, res: Response) => {
+      try {
+        if (config.zapriteTopupEnabled !== true) {
+          res.status(403).json({ ok: false, error: 'FEATURE_DISABLED' });
+          return;
+        }
+        const accountId = assertValidAccountId(String(req.params.accountId));
+        const killStatus = await spendCapStore.isKilled({ principal: accountId, vkId: null });
+        if (killStatus.killed) {
+          res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
+          return;
+        }
+        const rawIdem = req.headers['idempotency-key'];
+        if (Array.isArray(rawIdem)) {
+          res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
+          return;
+        }
+        const result = await zapriteService.createTopupOrder({
+          accountId,
+          body: req.body,
+          idempotencyKey: rawIdem
+        });
+        if (result.replayed) {
+          res.setHeader('Idempotency-Replayed', 'true');
+          res.status(200).json({ ok: true, ...result.order, replayed: true });
+          return;
+        }
+        res.status(201).json({
+          ok: true,
+          ...result.order,
+          ...(result.quote !== undefined ? { quote: result.quote } : {}),
+          replayed: false
+        });
+      } catch (err) {
+        handleZapriteInternalError(res, err);
+      }
+    }
+  );
+
+  app.get(
+    '/internal/accounts/:accountId/billing/zaprite/orders/:orderId',
+    requireInternalControlAuth,
+    async (req: Request, res: Response) => {
+      try {
+        if (config.zapriteTopupEnabled !== true) {
+          res.status(403).json({ ok: false, error: 'FEATURE_DISABLED' });
+          return;
+        }
+        const accountId = assertValidAccountId(String(req.params.accountId));
+        const result = await zapriteService.getTopupOrder({
+          accountId,
+          orderId: String(req.params.orderId ?? ''),
+          bypassCooldown: false
+        });
+        if (!result) {
+          res.status(404).json({ ok: false, error: 'ORDER_NOT_FOUND' });
+          return;
+        }
+        res.status(200).json({
+          ok: true,
+          ...result.order,
+          balance: result.balance
+        });
+      } catch (err) {
+        handleZapriteInternalError(res, err);
       }
     }
   );
@@ -1748,6 +1871,18 @@ export function createRouterApp(
       fetchImpl: overrides.fetchImpl,
       resolveDns: overrides.resolveDns,
       rateLimit: overrides.x402TopupRateLimit,
+      nowMs: overrides.nowMs
+    })
+  );
+
+  mcpApp.use(
+    createZapriteTopupRouter({
+      db: routerDb,
+      config,
+      spendCapStore,
+      accountsService,
+      zapriteService,
+      rateLimit: overrides.zapriteTopupRateLimit,
       nowMs: overrides.nowMs
     })
   );

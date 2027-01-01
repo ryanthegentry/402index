@@ -62,6 +62,9 @@ export function redactSecrets(text, extraSecret) {
   out = out.replace(/\bvk_[A-Za-z0-9_-]+\.[A-Za-z0-9_+/=-]+/g, '[REDACTED_TOKEN]')
   // Redact Authorization Bearer values
   out = out.replace(/(Bearer\s+)[^\s"',;}\]]+/gi, '$1[REDACTED]')
+  // Redact Zaprite webhook path tokens and checkout #access= fragments
+  out = out.replace(/\/webhooks\/zaprite\/[^/\s?"'#]+/gi, '/webhooks/zaprite/[REDACTED]')
+  out = out.replace(/#access=[^&\s"'<>]+/gi, '#access=[REDACTED]')
   return out
 }
 
@@ -519,6 +522,76 @@ export async function getReceiptProof({
     baseUrl,
     method: 'GET',
     path: `/v1/receipts/${encodeURIComponent(String(seq))}/proof`,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function createZapriteTopup({
+  baseUrl,
+  packId,
+  amountUsd,
+  paymentMethod,
+  includeQuote,
+  idempotencyKey,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  const hasPack = packId !== undefined && packId !== null
+  const hasUsd = amountUsd !== undefined && amountUsd !== null
+  if (hasPack === hasUsd) {
+    throw new Error('Provide either --pack <pack_id> or --usd <int>, not both')
+  }
+
+  const body = {}
+  if (hasPack) body.pack_id = packId
+  if (hasUsd) body.amount_usd = amountUsd
+  if (paymentMethod !== undefined) body.payment_method = paymentMethod
+  if (includeQuote !== undefined) body.include_quote = Boolean(includeQuote)
+
+  const headers = {}
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey
+  }
+
+  return apiRequest({
+    baseUrl,
+    method: 'POST',
+    path: '/v1/billing/topup/zaprite',
+    body,
+    headers,
+    token,
+    env,
+    homeDir,
+    fetchImpl,
+    timeoutMs,
+    requireAuth: true,
+  })
+}
+
+export async function getZapriteTopupStatus({
+  baseUrl,
+  orderId,
+  token,
+  env,
+  homeDir,
+  fetchImpl,
+  timeoutMs,
+}) {
+  if (!orderId || typeof orderId !== 'string' || !orderId.trim()) {
+    throw new Error('topup status requires an <order-id>')
+  }
+  return apiRequest({
+    baseUrl,
+    method: 'GET',
+    path: `/v1/billing/topup/zaprite/${encodeURIComponent(orderId.trim())}`,
     token,
     env,
     homeDir,
