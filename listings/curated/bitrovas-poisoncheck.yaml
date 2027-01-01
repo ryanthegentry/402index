@@ -1,0 +1,34 @@
+slug: bitrovas-poisoncheck
+name: Bitrovas Address Poisoning Check (L402)
+description: Detect lookalike address poisoning attacks by comparing candidate addresses against expected destinations over Bitcoin Lightning (L402).
+url: https://api.bitrovas.ch/v1/poisoncheck
+protocol: L402
+http_method: POST
+provider: Bitrovas
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 21
+payment_asset: BTC
+payment_network: Lightning
+category: token-security
+capabilities:
+  - token-security
+probe_body: "{\"used\":\"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\",\"expected\":\"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\"}"
+input_schema:
+  type: object
+  properties:
+    used:
+      type: string
+    expected:
+      type: string
+  required:
+    - used
+    - expected
+fallback_for:
+  - target: satsentry-tx-privacy
+    capability: token-security
+    priority: 10
+  - target: satsentry-utxo-hygiene
+    capability: token-security
+    priority: 20

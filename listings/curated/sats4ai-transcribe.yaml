@@ -1,0 +1,36 @@
+slug: sats4ai-transcribe
+name: Sats4AI Audio Transcription (L402)
+description: Speech-to-text audio transcription with timestamped segments, optional speaker diarization, and SRT/VTT outputs over Bitcoin Lightning (L402).
+url: https://sats4ai.com/api/l402/transcribe-audio
+protocol: L402
+http_method: POST
+provider: Sats4AI
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: voice-speech
+capabilities:
+  - voice-speech
+probe_body: "{\"file\":\"UklGRmQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"type\":\"audio/wav\"}"
+input_schema:
+  type: object
+  properties:
+    file:
+      type: string
+    type:
+      type: string
+    language:
+      type: string
+    timestamps:
+      type: boolean
+    diarize:
+      type: boolean
+  required:
+    - file
+    - type
+fallback_for:
+  - target: assemblyai-mpp-transcribe
+    capability: voice-speech
+    priority: 10

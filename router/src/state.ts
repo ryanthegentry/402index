@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import type { PrivacyTier } from './macaroon.js';
 
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -17,6 +18,17 @@ export interface StatePayload {
   issuedAt: number;
   ttlSeconds: number;
   nonce: string;
+  vkId?: string | null;
+  candidateCapabilities?: string[];
+  candidateSupplyTier?: string | null;
+  candidatePrivacyTier?: PrivacyTier | null;
+  toolSchemaHash?: string | null;
+  billingMode?: 'ledger';
+  reservedMicros?: number;
+  overageAuthorizedMicros?: number;
+  usedZeroCogsTrial?: boolean;
+  usedPaidTrial?: boolean;
+  usedBetaPaid?: boolean;
 }
 
 export type StateErrorCode = 'INTEGRITY' | 'EXPIRED' | 'PRINCIPAL' | 'DIGEST' | 'REPLAY';
@@ -67,6 +79,72 @@ export function mintState(keyHex: string, payload: StatePayload): string {
 function isStatePayload(value: unknown): value is StatePayload {
   if (value === null || typeof value !== 'object') return false;
   const p = value as Record<string, unknown>;
+  if (
+    p.vkId !== undefined &&
+    p.vkId !== null &&
+    (typeof p.vkId !== 'string' || p.vkId.length === 0)
+  ) {
+    return false;
+  }
+  if (
+    p.candidateCapabilities !== undefined &&
+    (!Array.isArray(p.candidateCapabilities) ||
+      !p.candidateCapabilities.every((item) => typeof item === 'string'))
+  ) {
+    return false;
+  }
+  if (
+    p.candidateSupplyTier !== undefined &&
+    p.candidateSupplyTier !== null &&
+    typeof p.candidateSupplyTier !== 'string'
+  ) {
+    return false;
+  }
+  if (
+    p.candidatePrivacyTier !== undefined &&
+    p.candidatePrivacyTier !== null &&
+    p.candidatePrivacyTier !== 'green' &&
+    p.candidatePrivacyTier !== 'yellow' &&
+    p.candidatePrivacyTier !== 'red'
+  ) {
+    return false;
+  }
+  if (
+    p.toolSchemaHash !== undefined &&
+    p.toolSchemaHash !== null &&
+    typeof p.toolSchemaHash !== 'string'
+  ) {
+    return false;
+  }
+  if (p.billingMode !== undefined && p.billingMode !== 'ledger') {
+    return false;
+  }
+  if (
+    p.overageAuthorizedMicros !== undefined &&
+    (typeof p.overageAuthorizedMicros !== 'number' ||
+      !Number.isSafeInteger(p.overageAuthorizedMicros) ||
+      p.overageAuthorizedMicros < 0)
+  ) {
+    return false;
+  }
+  if (
+    p.reservedMicros !== undefined &&
+    (typeof p.reservedMicros !== 'number' ||
+      !Number.isSafeInteger(p.reservedMicros) ||
+      p.reservedMicros < 0 ||
+      (p.reservedMicros === 0 && !(typeof p.overageAuthorizedMicros === 'number' && p.overageAuthorizedMicros > 0)))
+  ) {
+    return false;
+  }
+  if (p.usedZeroCogsTrial !== undefined && typeof p.usedZeroCogsTrial !== 'boolean') {
+    return false;
+  }
+  if (p.usedPaidTrial !== undefined && typeof p.usedPaidTrial !== 'boolean') {
+    return false;
+  }
+  if (p.usedBetaPaid !== undefined && typeof p.usedBetaPaid !== 'boolean') {
+    return false;
+  }
   return (
     typeof p.principal === 'string' &&
     typeof p.upstream === 'string' &&
@@ -109,7 +187,7 @@ export function verifyState(
   keyHex: string,
   db: Database.Database,
   blob: string,
-  expect: { principal: string; argsDigest: string; now?: number }
+  expect: { principal: string; argsDigest: string; vkId?: string | null; now?: number }
 ): StatePayload {
   const key = parseKey(keyHex);
   const payload = decodeState(key, blob);
@@ -120,6 +198,9 @@ export function verifyState(
   }
   if (payload.principal !== expect.principal) {
     throw new StateError('PRINCIPAL', 'state was issued to a different principal');
+  }
+  if (expect.vkId !== undefined && (payload.vkId ?? null) !== (expect.vkId ?? null)) {
+    throw new StateError('PRINCIPAL', 'state was issued to a different verification key');
   }
   if (payload.argsDigest !== expect.argsDigest) {
     throw new StateError('DIGEST', 'state was issued for different tool arguments');

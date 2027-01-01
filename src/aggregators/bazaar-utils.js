@@ -1,5 +1,8 @@
 import { randomUUID } from 'crypto'
 import { normalizeUrl } from '../services/url-normalize.js'
+import { MAX_PRICE_USD } from '../services/detect-protocol.js'
+
+const NON_USD_NATIVE_ASSETS = new Set(['xno', 'xrp', 'ada', 'lovelace'])
 
 /**
  * Friendly network name for a Bazaar network id. x402 v1 items name the network ('base');
@@ -115,11 +118,30 @@ export function normalizeItem(item) {
   if (!rawUrl) throw new Error('missing resource URL')
   const url = normalizeUrl(rawUrl)
 
+  const paymentNetwork = mapNetworkToPaymentNetwork(accept.network || 'base')
+  const networkLower = String(accept.network || '').trim().toLowerCase()
+  const assetLower = String(accept.asset || '').trim().toLowerCase()
+  const extraNameLower = String(accept.extra?.name || '').trim().toLowerCase()
+  const isNonUsdNative =
+    networkLower === 'nano' ||
+    networkLower.startsWith('nano:') ||
+    paymentNetwork.toLowerCase() === 'nano' ||
+    NON_USD_NATIVE_ASSETS.has(assetLower) ||
+    NON_USD_NATIVE_ASSETS.has(extraNameLower)
+
   // x402 v2 items (#353) moved these fields: the price is `amount`, the
   // description and service name sit on the item, and the Bazaar declaration
   // is `extensions.bazaar.info`. v2 first, v1 as the fallback.
-  const maxAmount = accept.amount ?? accept.maxAmountRequired
-  const priceUsd = maxAmount ? parseFloat(maxAmount) / 1e6 : null
+  const maxAmount = (accept.amount != null && String(accept.amount).trim() !== '')
+    ? accept.amount
+    : accept.maxAmountRequired
+  let priceUsd = null
+  if (!isNonUsdNative && maxAmount != null && String(maxAmount).trim() !== '') {
+    const parsed = parseFloat(maxAmount) / 1e6
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_PRICE_USD) {
+      priceUsd = parsed
+    }
+  }
 
   const paymentAsset = accept.extra?.name || 'USDC'
 
@@ -141,7 +163,7 @@ export function normalizeItem(item) {
     url,
     price_usd: priceUsd,
     payment_asset: paymentAsset,
-    payment_network: mapNetworkToPaymentNetwork(accept.network || 'base'),
+    payment_network: paymentNetwork,
     category: categorizeFromDescription(description) || 'uncategorized',
     input_schema: input ? JSON.stringify(input) : null,
     output_schema: output ? JSON.stringify(output) : null,

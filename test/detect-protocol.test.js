@@ -125,6 +125,39 @@ describe('detectProtocol — MPP', () => {
     assert.equal(result[0].details.expires, '2026-03-18T20:04:59.811Z')
     assert.ok(result[0].details.description.includes('generation'))
   })
+
+  it('detects MPP in multi-scheme WWW-Authenticate header after Bearer', () => {
+    const result = detectProtocol({
+      wwwAuthenticate: 'Bearer realm="x", Payment id="ch-bearer", realm="x", method="tempo", intent="charge", request="eyJ0ZXN0IjoxfQ"',
+    })
+    assert.equal(result.length, 1)
+    assert.equal(result[0].protocol, 'MPP')
+    assert.equal(result[0].valid, true)
+    assert.equal(result[0].details.id, 'ch-bearer')
+  })
+
+  it('detects lowercase payment scheme with unquoted method=tempo and intent=charge', () => {
+    const result = detectProtocol({
+      wwwAuthenticate: 'payment id=ch-unq, realm=tempo.xyz, method=tempo, intent=charge, request=eyJ0ZXN0IjoxfQ',
+    })
+    assert.equal(result.length, 1)
+    assert.equal(result[0].protocol, 'MPP')
+    assert.equal(result[0].valid, true)
+    assert.equal(result[0].details.method, 'tempo')
+    assert.equal(result[0].details.intent, 'charge')
+  })
+
+  it('detects both L402 and MPP in combined WWW-Authenticate while keeping L402 first', () => {
+    const result = detectProtocol({
+      wwwAuthenticate: `L402 macaroon="${VALID_L402_MACAROON}", invoice="${VALID_L402_INVOICE}", Payment id="ch-both", realm="tempo.xyz", method="tempo", intent="charge", request="eyJ0ZXN0IjoxfQ"`,
+    })
+    assert.equal(result.length, 2)
+    assert.equal(result[0].protocol, 'L402')
+    assert.equal(result[0].valid, true)
+    assert.equal(result[1].protocol, 'MPP')
+    assert.equal(result[1].valid, true)
+    assert.equal(result[1].details.id, 'ch-both')
+  })
 })
 
 // ─── x402 Detection ───────────────────────────────────────────────────────────

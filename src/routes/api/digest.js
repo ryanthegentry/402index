@@ -1,11 +1,13 @@
 import { Router } from 'express'
-import { mcpAllTime } from '../../services/query-log-rollup.js'
+import { mcpAllTime, MCP_USER_AGENT_PREDICATE } from '../../services/query-log-rollup.js'
 import { healthRuns24h } from '../../services/scheduler-events.js'
 import db from '../../db.js'
 import { getExcludedHosts, quarantineSummary } from '../../services/visibility.js'
 import { bazaarPassMeta } from '../../aggregators/bazaar-presence.js'
 import { getProvider } from '../../services/l402-provider.js'
 import { createStatsCache, runStepsAsync, ttlFromEnv } from '../../services/stats-cache.js'
+import { getPublicBackupStatus } from '../../services/backup.js'
+import { getAggregatorsHealth } from '../../aggregators/watchdog.js'
 
 const router = Router()
 
@@ -247,15 +249,19 @@ export function* computeDigestData(database = db, { chunkRows = SCAN_CHUNK_ROWS 
   const queriesToday = database.prepare(
     "SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now')"
   ).get().c
+  yield
   const queries7d = database.prepare(
     "SELECT COUNT(*) as c FROM query_log WHERE timestamp > datetime('now', '-7 days')"
   ).get().c
+  yield
   const uniqueAgentsToday = database.prepare(
     "SELECT COUNT(DISTINCT user_agent) as c FROM query_log WHERE timestamp > date('now')"
   ).get().c
+  yield
   const mcpToday = database.prepare(
-    "SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now') AND user_agent LIKE '%402index-mcp%'"
+    `SELECT COUNT(*) as c FROM query_log WHERE timestamp > date('now') AND ${MCP_USER_AGENT_PREDICATE}`
   ).get().c
+  yield
   // Raw rows are kept 30 days; older ones live in query_log_daily (see query-log-rollup.js).
   const mcpSummary = mcpAllTime(database)
   yield
@@ -269,6 +275,7 @@ export function* computeDigestData(database = db, { chunkRows = SCAN_CHUNK_ROWS 
      GROUP BY query_text
      ORDER BY count DESC LIMIT 20`
   ).all()
+  yield
   const zeroResults = database.prepare(
     `SELECT query_text as term, filters, COUNT(*) as count
      FROM query_log
@@ -278,6 +285,7 @@ export function* computeDigestData(database = db, { chunkRows = SCAN_CHUNK_ROWS 
      GROUP BY query_text
      ORDER BY count DESC LIMIT 10`
   ).all()
+  yield
   const topAgents = database.prepare(
     `SELECT user_agent as agent, COUNT(*) as count
      FROM query_log
@@ -384,6 +392,8 @@ router.get('/digest', async (req, res) => {
       generated_at: generatedAt,
       ...snapshot,
       payments,
+      backup: getPublicBackupStatus(),
+      aggregators: getAggregatorsHealth(db),
     })
   } catch (err) {
     console.error('GET /api/v1/digest error:', err)

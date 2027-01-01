@@ -1,0 +1,26 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ryanthegentry/402index-router",
+  "title": "402index Meta-Router",
+  "description": "Discover, quote, and invoke paid L402, x402, and MPP APIs via 402index.io with delivery receipts.",
+  "repository": {
+    "url": "https://github.com/ryanthegentry/402index",
+    "source": "github",
+    "subfolder": "router"
+  },
+  "version": "0.1.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://402index.io/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer <vk>.<macaroon> API key minted at https://402index.io/console (format: Bearer vk_...)",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

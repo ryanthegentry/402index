@@ -1,14 +1,16 @@
 import { layout } from './layout.js'
 import { escapeHtml, healthDot, protocolBadge, formatPrice, sourceLink, verifiedBadge } from './helpers.js'
 
-export function homePage({ services, total, limit, offset, filters, stats, categories, btcUsdRate }) {
+export function homePage({ services, total, limit, offset, maxOffset, filters, stats, categories, btcUsdRate }) {
   const currentPage = Math.floor(offset / limit) + 1
   const totalPages = Math.ceil(total / limit)
 
-  const rows = services.map(s => `
-    <tr onclick="location.href='/service/${escapeHtml(s.id)}'">
+  const rows = services.map(s => {
+    const serviceHref = `/service/${escapeHtml(encodeURIComponent(s.id))}`
+    return `
+    <tr data-href="${serviceHref}" onclick="if(!event.target.closest('a,button')&&!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey)location.href=this.dataset.href">
       <td>
-        <span class="svc-name">${escapeHtml(s.name)}${verifiedBadge(s)}</span>
+        <a href="${serviceHref}" class="svc-name">${escapeHtml(s.name)}${verifiedBadge(s)}</a>
         <span class="svc-url">${escapeHtml(s.url)}</span>
       </td>
       <td>${protocolBadge(s.protocol)}</td>
@@ -18,7 +20,8 @@ export function homePage({ services, total, limit, offset, filters, stats, categ
       <td class="latency">${s.latency_p50_ms != null ? s.latency_p50_ms + 'ms' : '—'}</td>
       <td><span class="source-tag">${sourceLink(s.source)}</span></td>
     </tr>
-  `).join('')
+  `
+  }).join('')
 
   const catOptions = categories.map(c =>
     `<option value="${escapeHtml(c.category)}"${filters.category === c.category ? ' selected' : ''}>${escapeHtml(c.category)} (${c.count})</option>`
@@ -103,7 +106,7 @@ export function homePage({ services, total, limit, offset, filters, stats, categ
         <span>
           ${offset > 0 ? `<a href="/directory?${buildQuery(filters, { offset: prevOffset, limit })}">Prev</a>` : ''}
           Page ${currentPage} of ${totalPages}
-          ${nextOffset < total ? `<a href="/directory?${buildQuery(filters, { offset: nextOffset, limit })}">Next</a>` : ''}
+          ${nextOffset < total && (maxOffset == null || nextOffset <= maxOffset) ? `<a href="/directory?${buildQuery(filters, { offset: nextOffset, limit })}">Next</a>` : ''}
         </span>
       </div>
     </div>

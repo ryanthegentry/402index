@@ -55,6 +55,8 @@ export function httpLabel(req) {
   let path
   if (req.route && req.route.path !== undefined) path = (req.baseUrl || '') + String(req.route.path)
   else path = qi === -1 ? url : url.slice(0, qi)
+  path = path.replace(/\/webhooks\/zaprite\/[^/\s?"'#]+/gi, '/webhooks/zaprite/[REDACTED]')
+  path = path.replace(/#access=[^&\s"'<>]+/gi, '#access=[REDACTED]')
   if (path.length > 120) path = path.slice(0, 120) + '…'
   let keys = ''
   if (qi !== -1) {

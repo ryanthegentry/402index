@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 // Store original fetch — we stub it to prevent live OpenAI calls
 const originalFetch = globalThis.fetch
 
-let db, SQLITE_VEC_AVAILABLE, logQuery
+let db, SQLITE_VEC_AVAILABLE, logQuery, flushQueryLog
 let queryServices, queryServicesHybrid, buildServiceQuery, buildHybridComparator, API_COLUMNS
 let embedQuery, cosineSimilarity, getCircuitState, resetCircuit, resetQueryEmbeddingCache
 let startServer, stopServer, API
@@ -93,6 +93,7 @@ before(async () => {
   db = dbMod.default
   SQLITE_VEC_AVAILABLE = dbMod.SQLITE_VEC_AVAILABLE
   logQuery = dbMod.logQuery
+  flushQueryLog = dbMod.flushQueryLog
 
   ;({ resetQueryEmbeddingCache } = await import('../src/services/embeddings.js'))
 
@@ -339,9 +340,11 @@ describe('Group B — timeouts and graceful fallback (#150)', () => {
   })
 
   it('B8: logQuery persists degradedReason to query_log table', async () => {
-    // Insert a log entry with a degraded reason via logQuery
+    // Insert a log entry with a degraded reason via logQuery and flush async buffer
+    flushQueryLog()
     const before = db.prepare('SELECT MAX(id) as maxId FROM query_log').get()
     logQuery({ queryText: 'test-b8', degradedReason: 'embed-error' })
+    flushQueryLog()
     const row = db.prepare('SELECT degraded_reason FROM query_log WHERE id > ?').get(before.maxId || 0)
     assert.ok(row, 'query_log row should exist')
     assert.equal(row.degraded_reason, 'embed-error', 'degraded_reason column should persist the reason code')
@@ -668,9 +671,9 @@ describe('Group H — overlap dedup: overlap service beyond likeCap exercised by
 
 // ─── GROUP I: likeCap boundary arithmetic (#162 P7) ──────────────────────────
 
-describe('Group I — likeCap boundary: parametric tests for offset+limit combos (#162)', () => {
-  for (const [offset, rawLimit] of [[0, 50], [950, 100], [0, 200], [1500, 50]]) {
-    const likeCap = Math.max(1000, offset + rawLimit)
+describe('Group I — likeCap boundary: parametric tests for offset+limit combos (#162, #555)', () => {
+  for (const [offset, rawLimit] of [[0, 50], [950, 100], [0, 200], [1000, 200]]) {
+    const likeCap = Math.min(1200, Math.max(1000, offset + rawLimit))
     const totalServices = likeCap + 50 // enough to exceed likeCap
 
     it(`T-likecap-boundary (offset=${offset}, rawLimit=${rawLimit}): likeCap=${likeCap}, total stable, no dups across pages`, async () => {
@@ -988,6 +991,73 @@ describe('Group P12 — Non-ASCII normalization: NOCASE replication + NFC-normal
       const r2 = await queryServicesHybrid(db, { q: 'caf\u00e9', rawLimit: 50 }, API_COLUMNS)
       const ids2 = r2.services.map(s => s.id)
       assert.deepEqual(ids1, ids2, 'result order must be stable across identical calls')
+    } finally {
+      cleanup()
+    }
+  })
+})
+
+describe('Group P13 — search & health_status aliases across hybrid search, /api/v1/services, query_log, and /api/v2/discover (#479)', () => {
+  it('queryServicesHybrid({ search }) runs LIKE + semantic-only union without leaking search into noQOpts', async () => {
+    cleanup()
+    insertService('norm-search-like', 'WeatherBot Alias', { description: 'Direct LIKE match for weather', health_status: 'healthy' })
+    insertService('norm-search-sem', 'Atmospheric Telemetry', { description: 'Barometric and wind readings', health_status: 'healthy' })
+    insertService('norm-search-down', 'WeatherBot Down', { description: 'Unhealthy weather service', health_status: 'down' })
+    insertEmbedding('norm-search-sem', WEATHER_SERVICE_VEC)
+    stubEmbedQuery(WEATHER_QUERY_VEC)
+
+    try {
+      const result = await queryServicesHybrid(db, { search: 'weather', health_status: 'healthy', rawLimit: 50 }, API_COLUMNS)
+      const ids = result.services.map(s => s.id)
+      assert.ok(ids.includes('norm-search-like'), `LIKE match must appear via search alias, got: ${ids.join(', ')}`)
+      if (SQLITE_VEC_AVAILABLE) {
+        assert.ok(ids.includes('norm-search-sem'), `Semantic-only match must NOT be filtered out by leaked search in noQOpts, got: ${ids.join(', ')}`)
+      }
+      assert.ok(!ids.includes('norm-search-down'), 'health_status=healthy alias must filter out down services')
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('GET /api/v1/services?search=...&health_status=healthy logs canonical query_text/filters and survives repeated array params', async () => {
+    cleanup()
+    insertService('norm-http-ok', 'AliasHttpSearch', { description: 'Healthy API', health_status: 'healthy' })
+    insertService('norm-http-down', 'AliasHttpSearchDown', { description: 'Down API', health_status: 'down' })
+    stubOpenAIOnly(async () => ({ ok: false, status: 500, json: async () => ({}) }))
+
+    try {
+      flushQueryLog()
+      const beforeId = db.prepare('SELECT COALESCE(MAX(id), 0) AS maxId FROM query_log').get().maxId
+      const res = await originalFetch(`${API}/api/v1/services?search=AliasHttpSearch&health_status=healthy`)
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.deepEqual(body.services.map(s => s.id), ['norm-http-ok'])
+
+      flushQueryLog()
+      const logRow = db.prepare('SELECT query_text, filters FROM query_log WHERE id > ? ORDER BY id DESC LIMIT 1').get(beforeId)
+      assert.ok(logRow, 'query_log row should be written')
+      assert.equal(logRow.query_text, 'AliasHttpSearch')
+      const loggedFilters = JSON.parse(logRow.filters)
+      assert.equal(loggedFilters.health, 'healthy')
+      assert.equal(loggedFilters.search, undefined)
+      assert.equal(loggedFilters.health_status, undefined)
+
+      // Repeated Express 5 array params (?search=a&search=b&health_status=healthy&health_status=down) return 200 without 500
+      const arrRes = await originalFetch(`${API}/api/v1/services?search=AliasHttpSearch&search=other&health_status=healthy&health_status=down`)
+      assert.equal(arrRes.status, 200)
+      const arrBody = await arrRes.json()
+      assert.deepEqual(arrBody.services.map(s => s.id), ['norm-http-ok'])
+
+      // GET /api/v2/discover?search=... resolves q and honors canonical q precedence
+      const v2Search = await originalFetch(`${API}/api/v2/discover?search=AliasHttpSearch`)
+      assert.equal(v2Search.status, 200)
+      const v2Body = await v2Search.json()
+      assert.ok(v2Body.candidates.some(c => c.id === 'norm-http-ok'), 'GET /api/v2/discover must support ?search= alias')
+
+      const v2Precedence = await originalFetch(`${API}/api/v2/discover?q=AliasHttpSearchDown&search=AliasHttpSearch`)
+      assert.equal(v2Precedence.status, 200)
+      const v2PrecBody = await v2Precedence.json()
+      assert.ok(v2PrecBody.candidates.every(c => c.id !== 'norm-http-ok'), 'Canonical q must take precedence over search in /api/v2/discover')
     } finally {
       cleanup()
     }

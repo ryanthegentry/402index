@@ -10,7 +10,6 @@ import { startInvokeRouter, UPSTREAM_TEXT } from './helpers/invoke-harness.js';
 const ARGS = { capability: 'llm-completion claude-fable', input: 'Reply with exactly: pong', max_price_usd: 1.0 };
 const MIN_ENV = { ROUTER_STATE_KEY: 'ab'.repeat(32) };
 
-// startInvokeRouter with auth-mode env applied for the duration of the router.
 async function startAuthRouter(extraEnv = {}, overrides = {}) {
   const applied = { ROUTER_AUTH_MODE: 'required', ...extraEnv };
   const saved = {};
@@ -33,7 +32,6 @@ async function startAuthRouter(extraEnv = {}, overrides = {}) {
   }
 }
 
-// Raw wire call carrying an Authorization header; returns HTTP status + body.
 let rpcId = 9000;
 async function callAuthed(baseUrl, args, { token, clientName = 'wire-test-agent', inputResponses, requestState } = {}) {
   rpcId += 1;
@@ -81,6 +79,16 @@ const settledOk = {
   })
 };
 
+function fundPrincipal(r, principal, amountMicros = 100_000_000) {
+  r.billingLedger.creditAccount({
+    accountId: principal,
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros,
+    refId: `seed:${principal}:${Math.random()}`
+  });
+}
+
 test('T10a: config refuses a non-loopback bind without auth required', async () => {
   const { loadConfig } = await import('../dist/config.js');
   assert.throws(
@@ -94,7 +102,6 @@ test('T10a: config refuses a non-loopback bind without auth required', async () 
   const local = loadConfig(MIN_ENV);
   assert.equal(local.authMode, 'off');
   assert.equal(local.bindHost, '127.0.0.1');
-  // Railway hands the listen port over as PORT; ROUTER_PORT still wins locally
   assert.equal(loadConfig({ ...MIN_ENV, PORT: '8080' }).port, 8080);
   assert.equal(loadConfig({ ...MIN_ENV, PORT: '8080', ROUTER_PORT: '4402' }).port, 4402);
 });
@@ -106,7 +113,7 @@ test('T10b: unauthenticated and garbage-token requests to /mcp get HTTP 401 and 
   assert.equal(bare.status, 401, JSON.stringify(bare.body).slice(0, 200));
   const garbage = await callAuthed(r.baseUrl, ARGS, { token: '402r_' + 'ff'.repeat(24) });
   assert.equal(garbage.status, 401);
-  assert.equal(r.billing.calls.authorize.length, 0, 'no card hold on an unauthenticated request');
+  assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS n FROM billing_reservations').get().n, 0);
 });
 
 test('T10c: the token names the principal; clientInfo cannot impersonate', async (t) => {
@@ -114,14 +121,11 @@ test('T10c: the token names the principal; clientInfo cannot impersonate', async
   t.after(r.close);
   const { issueToken } = await import('../dist/auth.js');
   const aliceToken = issueToken(r.routerDb, 'alice');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
-  // clientInfo claims a principal with no card; if clientInfo won, this would
-  // be a registration elicitation. The token's principal (alice, card on file)
-  // must win, so it is a consent elicitation.
+  fundPrincipal(r, 'alice');
   const res = await callAuthed(r.baseUrl, ARGS, { token: aliceToken, clientName: 'mallory' });
   assert.equal(res.status, 200);
   assert.equal(res.body.result.resultType, 'input_required', JSON.stringify(res.body).slice(0, 300));
-  assert.ok(res.body.result.inputRequests.consent, 'consent flow for the token principal, not registration for the claimed one');
+  assert.ok(res.body.result.inputRequests.consent, 'consent flow for the token principal');
 });
 
 test('T10d: revocation by value takes effect without a restart', async (t) => {
@@ -129,7 +133,7 @@ test('T10d: revocation by value takes effect without a restart', async (t) => {
   t.after(r.close);
   const { issueToken, revokeToken } = await import('../dist/auth.js');
   const token = issueToken(r.routerDb, 'alice');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  fundPrincipal(r, 'alice');
   const before = await callAuthed(r.baseUrl, ARGS, { token });
   assert.equal(before.status, 200, 'token works before revocation');
   assert.equal(revokeToken(r.routerDb, token), true);
@@ -137,21 +141,16 @@ test('T10d: revocation by value takes effect without a restart', async (t) => {
   assert.equal(after.status, 401, 'revoked token is refused on the very next request');
 });
 
-test('T10e: another principal\'s token cannot spend against this principal\'s mandate', async (t) => {
+test('T10e: another principal\'s token cannot spend against alice\'s ledger balance', async (t) => {
   const r = await startAuthRouter({}, { adapter: settledOk });
   t.after(r.close);
   const { issueToken } = await import('../dist/auth.js');
-  // alice holds a generous standing budget; bob holds a card and his own token
-  r.routerDb
-    .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
-    .run();
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('bob', 'pm_card_bob');
+  fundPrincipal(r, 'alice', 50_000_000);
   const bobToken = issueToken(r.routerDb, 'bob');
   const res = await callAuthed(r.baseUrl, ARGS, { token: bobToken, clientName: 'alice' });
   assert.equal(res.status, 200);
-  assert.equal(res.body.result.resultType, 'input_required', 'bob has no mandate, so bob gets the consent round');
-  const alice = r.routerDb.prepare("SELECT spent_usd FROM mandates WHERE principal = 'alice'").get();
-  assert.equal(alice.spent_usd, 0, 'alice\'s mandate is untouched');
+  assert.equal(res.body.result.isError, true, 'bob has no funded ledger account');
+  assert.equal(r.billingLedger.getBalance('alice').paidMicros, 50_000_000, 'alice\'s balance is untouched');
 });
 
 test('T10f: a token-scoped per-job cap rejects the job before any money moves', async (t) => {
@@ -159,7 +158,7 @@ test('T10f: a token-scoped per-job cap rejects the job before any money moves', 
   t.after(r.close);
   const { issueToken } = await import('../dist/auth.js');
   const token = issueToken(r.routerDb, 'alice', { maxSatsPerJob: 100 });
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  fundPrincipal(r, 'alice');
   const res = await callAuthed(r.baseUrl, ARGS, { token });
   assert.equal(res.status, 200);
   assert.ok(res.body.result.isError, JSON.stringify(res.body).slice(0, 300));
@@ -172,15 +171,12 @@ test('T10g: the per-principal total cap counts only that principal\'s ledger row
   const { issueToken } = await import('../dist/auth.js');
   const aliceToken = issueToken(r.routerDb, 'alice');
   const bobToken = issueToken(r.routerDb, 'bob');
-  for (const p of ['alice', 'bob']) {
-    r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run(p, `pm_card_${p}`);
-  }
-  // alice has already spent 600 sats; the 580-sat job would take her to 1180 > 1000
+  fundPrincipal(r, 'alice');
+  fundPrincipal(r, 'bob');
   r.routerDb.prepare('INSERT INTO spend_ledger (sats, upstream, principal) VALUES (600, ?, ?)').run('https://example.com', 'alice');
   const aliceRes = await callAuthed(r.baseUrl, ARGS, { token: aliceToken });
   assert.ok(aliceRes.body.result.isError, JSON.stringify(aliceRes.body).slice(0, 300));
   assert.match(aliceRes.body.result.content[0].text, /PRINCIPAL_TOTAL_CAP/);
-  // bob has spent nothing; the same job proceeds to consent
   const bobRes = await callAuthed(r.baseUrl, ARGS, { token: bobToken });
   assert.equal(bobRes.body.result.resultType, 'input_required', JSON.stringify(bobRes.body).slice(0, 300));
 });
@@ -190,30 +186,28 @@ test('T10i: a host allow-list refuses requests for unlisted hosts before auth ru
   t.after(r.close);
   const { issueToken } = await import('../dist/auth.js');
   const token = issueToken(r.routerDb, 'alice');
-  // the harness calls via 127.0.0.1:<port>, which is not on the list. The
-  // check is the SDK's app-wide host validation (403), configured from
-  // ROUTER_ALLOWED_HOSTS — it covers /mcp, /health, and /setup alike.
   const res = await callAuthed(r.baseUrl, ARGS, { token });
   assert.equal(res.status, 403, JSON.stringify(res.body).slice(0, 200));
   const health = await fetch(`${r.baseUrl}/health`);
   assert.equal(health.status, 403, 'app-wide, not just /mcp');
-  // an unset list (default) keeps serving on localhost — every other test here
 });
 
-test('T10h: a mandated settlement records the token principal on the ledger row', async (t) => {
+test('T10h: a direct ledger settlement records the token principal on the ledger row', async (t) => {
   const r = await startAuthRouter({}, { adapter: settledOk });
   t.after(r.close);
-  const { issueToken } = await import('../dist/auth.js');
-  const token = issueToken(r.routerDb, 'alice');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  const { issueVerificationKey } = await import('../dist/auth.js');
+  const accountId = 'acct_' + '11'.repeat(16);
+  const nowMs = Date.now();
   r.routerDb
-    .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
-    .run();
+    .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+    .run(accountId, nowMs, nowMs);
+  fundPrincipal(r, accountId);
+  const { token } = issueVerificationKey(r.routerDb, accountId, { encryptionKeyHex: 'ab'.repeat(32) });
   const res = await callAuthed(r.baseUrl, ARGS, { token });
   assert.equal(res.status, 200);
   assert.ok(!res.body.result.isError, JSON.stringify(res.body).slice(0, 400));
   assert.match(res.body.result.content[0].text, new RegExp(UPSTREAM_TEXT.slice(0, 10)));
   const row = r.routerDb.prepare('SELECT principal, sats FROM spend_ledger ORDER BY id DESC LIMIT 1').get();
-  assert.equal(row.principal, 'alice', 'spend is attributed to the token principal');
+  assert.equal(row.principal, accountId, 'spend is attributed to the token principal');
   assert.equal(row.sats, 580);
 });

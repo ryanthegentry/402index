@@ -22,6 +22,7 @@
 // still watching them.
 import { probeEndpoint } from '../services/probe-endpoint.js'
 import { ACTIVE, QUARANTINE_ENABLED, recordQuarantineEvent } from '../services/visibility.js'
+import { resolveProbeUrl, resolveProbeBody } from './probe-resolve.js'
 
 export const SAMPLE = 5
 export const ENTER = 3
@@ -35,8 +36,8 @@ export const MIN_GAP_MINUTES = 45
 const HOST_CONCURRENCY = 16
 const MIN_ROWS = 5
 
-async function defaultProbe(url, method, body) {
-  const r = await probeEndpoint(url, { method: method || 'GET', body: body || '{}', followRedirects: true })
+async function defaultProbe(url, method, body, { signal = null } = {}) {
+  const r = await probeEndpoint(url, { method: method || 'GET', body: body || '{}', timeoutMs: 5000, followRedirects: true, signal })
   return r.errorMessage ? null : r.httpStatus
 }
 
@@ -47,10 +48,11 @@ const hoursSince = ts => (ts ? (Date.now() - Date.parse(ts.replace(' ', 'T') + '
 /**
  * Discover failing hosts and advance every tracked host's state.
  * @param {object} database
- * @param {{ probe?: (url: string, method?: string, body?: string) => Promise<number|null> }} [opts]
+ * @param {{ probe?: (url: string, method?: string, body?: string, opts?: { signal?: AbortSignal|null }) => Promise<number|null>, minGapMinutes?: number, signal?: AbortSignal|null, onProbeStart?: (key: string, url: string) => void, onProbeEnd?: (key: string) => void }} [opts]
  */
-export async function evaluateQuarantine(database, { probe = defaultProbe, minGapMinutes = MIN_GAP_MINUTES } = {}) {
+export async function evaluateQuarantine(database, { probe = defaultProbe, minGapMinutes = MIN_GAP_MINUTES, signal = null, onProbeStart = null, onProbeEnd = null } = {}) {
   if (!QUARANTINE_ENABLED) return { evaluated: 0 }
+  if (signal?.aborted) return { evaluated: 0, entered: [], released: [], held: [], watching: 0, quarantined: 0 }
 
   // A host's streak advances at most once per MIN_GAP_MINUTES. Runs start at every boot, and on
   // 2026-10-27 three deploys in 25 minutes walked 102 hosts through "3 failing runs" — the rule
@@ -73,8 +75,13 @@ export async function evaluateQuarantine(database, { probe = defaultProbe, minGa
     HAVING COUNT(*) >= ${MIN_ROWS} AND SUM(health_status = 'healthy') = 0 AND SUM(health_status = 'down') * 2 >= COUNT(*)
   `).all().map(r => r.hostname).filter(h => !known.has(h))
 
+  const serviceCols = new Set(database.prepare('PRAGMA table_info(services)').all().map(c => c.name))
+  const hasInputSchema = serviceCols.has('input_schema')
+  const hasProbeStatus = serviceCols.has('probe_status')
+  const sampleCols = hasInputSchema ? 'url, http_method, probe_body, input_schema' : 'url, http_method, probe_body'
+  const probeStatusFilter = hasProbeStatus ? " AND (probe_status = 'probeable' OR probe_status IS NULL)" : ''
   const sampleRows = database.prepare(
-    `SELECT url, http_method, probe_body FROM services WHERE hostname = ? AND ${ACTIVE} ORDER BY random() LIMIT ${SAMPLE}`
+    `SELECT ${sampleCols} FROM services WHERE hostname = ? AND ${ACTIVE}${probeStatusFilter} ORDER BY random() LIMIT ${SAMPLE}`
   )
   const activeRows = database.prepare(`SELECT COUNT(*) AS c FROM services WHERE hostname = ? AND ${ACTIVE}`)
   const write = database.prepare(`
@@ -101,15 +108,33 @@ export async function evaluateQuarantine(database, { probe = defaultProbe, minGa
     ...candidates.map(h => ({ hostname: h, state: null, fail_streak: 0, pass_streak: 0, entered_at: null })),
   ]
 
+  let probeSeq = 0
+
   // Hosts are independent, so probe up to HOST_CONCURRENCY of them at once: on 2026-10-27 the
   // first run found 386 candidate hosts, and probing them one by one held the sweep ~20 min.
   // A host's own probes stay sequential. State writes are synchronous, so workers never interleave.
   async function evaluateHost(host) {
-    const targets = [{ url: `https://${host.hostname}/`, http_method: 'GET', probe_body: null }, ...sampleRows.all(host.hostname)]
+    if (signal?.aborted) return
+    const targets = [{ url: `https://${host.hostname}/`, http_method: 'GET', probe_body: null, input_schema: null }, ...sampleRows.all(host.hostname)]
     const statuses = []
     for (const t of targets) {
-      try { statuses.push(await probe(t.url, t.http_method, t.probe_body)) } catch { statuses.push(null) }
+      if (signal?.aborted) return
+      const resolvedUrl = resolveProbeUrl(t.url, t.input_schema)
+      const upperMethod = (t.http_method || '').toUpperCase()
+      const hasBodyMethod = upperMethod === 'POST' || upperMethod === 'PUT'
+      const resolvedBody = hasBodyMethod ? resolveProbeBody(t.probe_body, t.input_schema) : t.probe_body
+      const probeKey = `quarantine:${++probeSeq}`
+      onProbeStart?.(probeKey, resolvedUrl)
+      try {
+        statuses.push(await probe(resolvedUrl, t.http_method, resolvedBody, { signal }))
+      } catch {
+        statuses.push(null)
+      } finally {
+        onProbeEnd?.(probeKey)
+      }
+      if (signal?.aborted) return
     }
+    if (signal?.aborted) return
     summary.evaluated++
     const fails = !statuses.some(ok)
     const passes = statuses.includes(402)
@@ -165,8 +190,8 @@ export async function evaluateQuarantine(database, { probe = defaultProbe, minGa
   }
   let next = 0
   await Promise.all(Array.from({ length: Math.min(HOST_CONCURRENCY, hosts.length) }, async () => {
-    while (next < hosts.length) await evaluateHost(hosts[next++])
+    while (!signal?.aborted && next < hosts.length) await evaluateHost(hosts[next++])
   }))
-  if (summary.evaluated > 0) console.log(`[quarantine] evaluated ${summary.evaluated} hosts: quarantined=${summary.quarantined} held=${summary.held.length} watching=${summary.watching} entered=${summary.entered.length} released=${summary.released.length}`)
+  if (!signal?.aborted && summary.evaluated > 0) console.log(`[quarantine] evaluated ${summary.evaluated} hosts: quarantined=${summary.quarantined} held=${summary.held.length} watching=${summary.watching} entered=${summary.entered.length} released=${summary.released.length}`)
   return summary
 }

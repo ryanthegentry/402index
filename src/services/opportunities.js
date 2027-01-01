@@ -8,6 +8,29 @@ import { LISTED } from './visibility.js'
 
 const ACTIVE_FILTER = LISTED
 
+export const OPPORTUNITY_PROTOCOLS = ['L402', 'x402', 'MPP']
+
+const PROTOCOL_ALLOWLIST = new Map([
+  ['l402', 'L402'],
+  ['x402', 'x402'],
+  ['mpp', 'MPP'],
+])
+
+/**
+ * Normalize an untrusted protocol filter to one of 'L402', 'x402', or 'MPP'.
+ * Returns null for non-strings, arrays, empty strings, or unknown values.
+ */
+export function normalizeOpportunityProtocol(raw) {
+  if (typeof raw !== 'string') return null
+  return PROTOCOL_ALLOWLIST.get(raw.trim().toLowerCase()) ?? null
+}
+
+function formatOrList(items) {
+  if (items.length <= 1) return items[0] || ''
+  if (items.length === 2) return `${items[0]} or ${items[1]}`
+  return `${items.slice(0, -1).join(', ')}, or ${items[items.length - 1]}`
+}
+
 /**
  * Find ecosystem opportunities (gaps) for developers.
  * @param {Database} db
@@ -15,158 +38,129 @@ const ACTIVE_FILTER = LISTED
  * @returns {Array<object>} Array of opportunity objects
  */
 export function findOpportunities(db, { protocol } = {}) {
-  const protocolClause = protocol ? ` AND protocol = '${protocol === 'L402' ? 'L402' : 'x402'}'` : ''
-  const opportunities = []
+  const normalizedProtocol = normalizeOpportunityProtocol(protocol)
+  const protocolClause = normalizedProtocol ? ' AND protocol = ?' : ''
+  const protocolParams = normalizedProtocol ? [normalizedProtocol] : []
 
-  // 1. Category gaps: categories with <=2 healthy endpoints but >0 total
-  const gaps = db.prepare(`
-    SELECT category,
-      COUNT(*) as total,
-      SUM(CASE WHEN health_status = 'healthy' THEN 1 ELSE 0 END) as healthy,
-      SUM(CASE WHEN protocol = 'L402' THEN 1 ELSE 0 END) as l402_count,
-      SUM(CASE WHEN protocol = 'x402' THEN 1 ELSE 0 END) as x402_count
+  // Single-scan aggregation per category avoids N+1 per-category queries
+  // (which collapsed onto idx_services_active_protocol_id and locked the event loop).
+  const rows = db.prepare(`
+    SELECT category, url, health_status, protocol
     FROM services
     WHERE ${ACTIVE_FILTER} AND category IS NOT NULL${protocolClause}
-    GROUP BY category
-    HAVING healthy <= 2 AND total >= 3
-    ORDER BY total DESC
-  `).all()
+  `).all(...protocolParams)
+
+  const byCategory = new Map()
+  for (const row of rows) {
+    let stats = byCategory.get(row.category)
+    if (!stats) {
+      stats = {
+        category: row.category,
+        total: 0,
+        healthy: 0,
+        down_count: 0,
+        l402_count: 0,
+        x402_count: 0,
+        mpp_count: 0,
+        hosts: new Set(),
+      }
+      byCategory.set(row.category, stats)
+    }
+    stats.total++
+    if (row.health_status === 'healthy') stats.healthy++
+    else if (row.health_status === 'down') stats.down_count++
+    if (row.protocol === 'L402') stats.l402_count++
+    else if (row.protocol === 'x402') stats.x402_count++
+    else if (row.protocol === 'MPP') stats.mpp_count++
+    try {
+      stats.hosts.add(new URL(row.url).hostname)
+    } catch { /* skip */ }
+  }
+
+  const categories = [...byCategory.values()]
+  const opportunities = []
+  const gapCategories = new Set()
+
+  // 1. Category gaps: categories with <=2 healthy endpoints and >=3 total
+  const gaps = categories
+    .filter(row => row.healthy <= 2 && row.total >= 3)
+    .sort((a, b) => b.total - a.total)
 
   for (const row of gaps) {
-    const providers = getProviders(db, row.category, protocolClause)
+    gapCategories.add(row.category)
     opportunities.push({
       type: 'gap',
       category: row.category,
       total_endpoints: row.total,
       healthy_endpoints: row.healthy,
-      protocol_coverage: { L402: row.l402_count, x402: row.x402_count },
-      provider_count: providers.size,
-      providers: [...providers],
+      protocol_coverage: { L402: row.l402_count, x402: row.x402_count, MPP: row.mpp_count },
+      provider_count: row.hosts.size,
+      providers: [...row.hosts],
       suggestion: `Only ${row.healthy} of ${row.total} endpoints are healthy in ${row.category}. Opportunity for a reliable provider.`,
     })
   }
 
-  // 2. Protocol gaps: categories with only one protocol
-  if (!protocol) {
-    const protocolGaps = db.prepare(`
-      SELECT category,
-        COUNT(*) as total,
-        SUM(CASE WHEN health_status = 'healthy' THEN 1 ELSE 0 END) as healthy,
-        SUM(CASE WHEN protocol = 'L402' THEN 1 ELSE 0 END) as l402_count,
-        SUM(CASE WHEN protocol = 'x402' THEN 1 ELSE 0 END) as x402_count
-      FROM services
-      WHERE ${ACTIVE_FILTER} AND category IS NOT NULL
-      GROUP BY category
-      HAVING (l402_count = 0 OR x402_count = 0) AND total >= 2
-      ORDER BY total DESC
-    `).all()
+  // 2. Protocol gaps: categories missing at least one of L402, x402, MPP
+  if (!normalizedProtocol) {
+    const protocolGaps = categories
+      .filter(row => (row.l402_count === 0 || row.x402_count === 0 || row.mpp_count === 0) && row.total >= 2 && !gapCategories.has(row.category))
+      .sort((a, b) => b.total - a.total)
 
     for (const row of protocolGaps) {
-      // Skip if already flagged as gap
-      if (opportunities.some(o => o.category === row.category && o.type === 'gap')) continue
-
-      const missing = row.l402_count === 0 ? 'L402' : 'x402'
-      const present = row.l402_count === 0 ? 'x402' : 'L402'
-      const providers = getProviders(db, row.category, '')
+      const coverage = { L402: row.l402_count, x402: row.x402_count, MPP: row.mpp_count }
+      const present = OPPORTUNITY_PROTOCOLS.filter(p => coverage[p] > 0)
+      const missing = OPPORTUNITY_PROTOCOLS.filter(p => coverage[p] === 0)
+      const missingText = formatOrList(missing)
+      const suggestion = present.length > 0
+        ? `${row.category} has ${present.map(p => `${coverage[p]} ${p}`).join(', ')} but no ${missingText} endpoints. ${missingText} provider needed.`
+        : `${row.category} has ${row.total} endpoints but no ${missingText} endpoints. ${missingText} provider needed.`
       opportunities.push({
         type: 'protocol_gap',
         category: row.category,
         total_endpoints: row.total,
         healthy_endpoints: row.healthy,
-        protocol_coverage: { L402: row.l402_count, x402: row.x402_count },
-        provider_count: providers.size,
-        providers: [...providers],
-        suggestion: `${row.category} has ${row[missing === 'L402' ? 'x402_count' : 'l402_count']} ${present} but no ${missing} endpoints. ${missing} provider needed.`,
+        protocol_coverage: coverage,
+        provider_count: row.hosts.size,
+        providers: [...row.hosts],
+        suggestion,
       })
     }
   }
 
-  // 3. Single-provider categories (>=2 endpoints, all same host)
-  const allCategories = db.prepare(`
-    SELECT category, url
-    FROM services
-    WHERE ${ACTIVE_FILTER} AND category IS NOT NULL${protocolClause}
-  `).all()
-
-  const categoryHosts = new Map()
-  for (const row of allCategories) {
-    let host
-    try { host = new URL(row.url).hostname } catch { continue }
-    if (!categoryHosts.has(row.category)) categoryHosts.set(row.category, new Set())
-    categoryHosts.get(row.category).add(host)
-  }
-
-  for (const [category, hosts] of categoryHosts) {
-    if (hosts.size === 1) {
-      // Get count for this category
-      const countRow = db.prepare(`
-        SELECT COUNT(*) as total,
-          SUM(CASE WHEN health_status = 'healthy' THEN 1 ELSE 0 END) as healthy,
-          SUM(CASE WHEN protocol = 'L402' THEN 1 ELSE 0 END) as l402_count,
-          SUM(CASE WHEN protocol = 'x402' THEN 1 ELSE 0 END) as x402_count
-        FROM services
-        WHERE ${ACTIVE_FILTER} AND category = ?${protocolClause}
-      `).get(category)
-
-      if (countRow.total < 2) continue // Not interesting for single-endpoint categories
-      if (opportunities.some(o => o.category === category && o.type === 'single_provider')) continue
-
+  // 3. Single-provider categories (>=2 endpoints, all valid URLs on same host)
+  for (const row of categories) {
+    if (row.hosts.size === 1 && row.total >= 2) {
+      const providers = [...row.hosts]
       opportunities.push({
         type: 'single_provider',
-        category,
-        total_endpoints: countRow.total,
-        healthy_endpoints: countRow.healthy,
-        protocol_coverage: { L402: countRow.l402_count, x402: countRow.x402_count },
+        category: row.category,
+        total_endpoints: row.total,
+        healthy_endpoints: row.healthy,
+        protocol_coverage: { L402: row.l402_count, x402: row.x402_count, MPP: row.mpp_count },
         provider_count: 1,
-        providers: [...hosts],
-        suggestion: `All ${countRow.total} endpoints in ${category} are from ${[...hosts][0]}. Diversity opportunity.`,
+        providers,
+        suggestion: `All ${row.total} endpoints in ${row.category} are from ${providers[0]}. Diversity opportunity.`,
       })
     }
   }
 
   // 4. Failing services: categories with >=2 down endpoints
-  const failing = db.prepare(`
-    SELECT category,
-      COUNT(*) as total,
-      SUM(CASE WHEN health_status = 'healthy' THEN 1 ELSE 0 END) as healthy,
-      SUM(CASE WHEN health_status = 'down' THEN 1 ELSE 0 END) as down_count,
-      SUM(CASE WHEN protocol = 'L402' THEN 1 ELSE 0 END) as l402_count,
-      SUM(CASE WHEN protocol = 'x402' THEN 1 ELSE 0 END) as x402_count
-    FROM services
-    WHERE ${ACTIVE_FILTER} AND category IS NOT NULL${protocolClause}
-    GROUP BY category
-    HAVING down_count >= 2
-    ORDER BY down_count DESC
-  `).all()
+  const failing = categories
+    .filter(row => row.down_count >= 2)
+    .sort((a, b) => b.down_count - a.down_count)
 
   for (const row of failing) {
-    if (opportunities.some(o => o.category === row.category && o.type === 'failing')) continue
-
-    const providers = getProviders(db, row.category, protocolClause)
     opportunities.push({
       type: 'failing',
       category: row.category,
       total_endpoints: row.total,
       healthy_endpoints: row.healthy,
-      protocol_coverage: { L402: row.l402_count, x402: row.x402_count },
-      provider_count: providers.size,
-      providers: [...providers],
+      protocol_coverage: { L402: row.l402_count, x402: row.x402_count, MPP: row.mpp_count },
+      provider_count: row.hosts.size,
+      providers: [...row.hosts],
       suggestion: `${row.down_count} endpoints in ${row.category} are down. Replacement opportunity.`,
     })
   }
 
   return opportunities
-}
-
-function getProviders(db, category, protocolClause) {
-  const rows = db.prepare(`
-    SELECT url FROM services
-    WHERE ${ACTIVE_FILTER} AND category = ?${protocolClause}
-  `).all(category)
-
-  const hosts = new Set()
-  for (const row of rows) {
-    try { hosts.add(new URL(row.url).hostname) } catch { /* skip */ }
-  }
-  return hosts
 }

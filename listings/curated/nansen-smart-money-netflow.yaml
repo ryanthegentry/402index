@@ -1,0 +1,35 @@
+slug: nansen-smart-money-netflow
+name: Nansen Smart Money Netflow
+description: Net token inflows and outflows across labeled Smart Money wallets via Nansen x402.
+url: https://api.nansen.ai/api/v1/smart-money/netflow
+protocol: x402
+http_method: POST
+provider: Nansen
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.05
+payment_asset: USDC
+payment_network: Base
+privacy_tier: green
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"chains\":[\"ethereum\"]}"
+input_schema:
+  type: object
+  properties:
+    chains:
+      type: array
+  required:
+    - chains
+fallback_for:
+  - target: dune
+    capability: onchain-data
+    priority: 10
+  - target: messari-assets-details
+    capability: onchain-data
+    priority: 10
+  - target: heurist-aixbt
+    capability: onchain-data
+    priority: 10

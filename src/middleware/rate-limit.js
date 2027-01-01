@@ -97,8 +97,20 @@ export const digestLimiter = rateLimit({
  * Both limits are arrow functions evaluated per-request so the env vars take effect
  * immediately without a server restart (e.g. in tests that set them after module import).
  */
+function scalarQueryParam(val) {
+  const raw = Array.isArray(val) ? val[0] : val
+  if (raw === undefined || raw === null) return undefined
+  return String(raw)
+}
+
 function isQueryRequest(req) {
-  return Boolean(req.query.q) && req.query.q !== '*' && req.l402Verified !== true
+  if (req.l402Verified === true) return false
+  const rawQ = scalarQueryParam(req.query.q)
+  const rawSearch = scalarQueryParam(req.query.search)
+  const effectiveQ = (rawQ !== undefined && rawQ.trim() !== '')
+    ? rawQ
+    : (rawSearch !== undefined && rawSearch.trim() !== '' ? rawSearch : undefined)
+  return Boolean(effectiveQ) && effectiveQ !== '*'
 }
 
 export const queryRateLimiterMin = rateLimit({

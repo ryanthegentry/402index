@@ -10,7 +10,8 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
 import db from '../src/db.js'
-import { checkService, runHealthChecks } from '../src/health/checker.js'
+import * as checker from '../src/health/checker.js'
+const { checkService } = checker
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -57,7 +58,7 @@ function buildSpecCompliantMacaroon() {
 }
 const specCompliantMacaroon = buildSpecCompliantMacaroon()
 
-function mockResponse(status, headers = {}) {
+function mockResponse(status, headers = {}, body = '') {
   return {
     status,
     ok: status >= 200 && status < 300,
@@ -65,7 +66,7 @@ function mockResponse(status, headers = {}) {
       get(name) { return headers[name.toLowerCase()] || null },
       entries() { return Object.entries(headers) },
     },
-    text: async () => '',
+    text: async () => body,
   }
 }
 
@@ -351,5 +352,108 @@ describe('Health checker dedup: single-probe dual-update', () => {
     // Sibling x402 should NOT have http_method changed
     const x402Updated = getService(x402Svc.id)
     assert.notEqual(x402Updated.http_method, 'POST', 'sibling x402 should NOT have http_method promoted to POST')
+  })
+
+  it('x402 primary -> L402 sibling populates l402_compliant and l402_format (#335)', async () => {
+    const sharedUrl = `https://${TEST_PREFIX}-x402-to-l402.example.com/api`
+    const x402Svc = insertTestService({ protocol: 'x402', url: sharedUrl })
+    const l402Svc = insertTestService({ protocol: 'L402', url: sharedUrl })
+
+    const validPayment = makePaymentHeader()
+    globalThis.fetch = async () => mockResponse(402, {
+      'payment-required': validPayment,
+      'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
+    })
+
+    await checkService({
+      ...x402Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      consecutive_latency_spikes: 0,
+      x402_payment_valid: null,
+    }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
+
+    const l402Updated = getService(l402Svc.id)
+    assert.equal(l402Updated.health_status, 'healthy')
+    assert.equal(l402Updated.l402_format, 'v2_tlv')
+    assert.equal(l402Updated.l402_compliant, 1, 'L402 sibling must have l402_compliant populated')
+    assert.equal(l402Updated.lnget_compatible, 1)
+
+    const x402Updated = getService(x402Svc.id)
+    assert.equal(x402Updated.l402_compliant, null, 'x402 primary must keep l402_compliant=null')
+  })
+
+  it('L402 primary -> x402 sibling repeat check preserves x402_facilitator_reachable and x402_asset_known (#335)', async () => {
+    const sharedUrl = `https://${TEST_PREFIX}-l402-to-x402.example.com/api`
+    const l402Svc = insertTestService({ protocol: 'L402', url: sharedUrl })
+    const x402Svc = insertTestService({ protocol: 'x402', url: sharedUrl })
+    const facUrl = `https://fac-sib-${x402Svc.id}.example.com/verify`
+
+    const v1Body = JSON.stringify({
+      x402Version: 1,
+      accepts: [{
+        payTo: '0x1234567890abcdef1234567890abcdef12345678',
+        asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+        network: 'eip155:8453',
+        maxAmountRequired: '1000000',
+        extra: { facilitatorUrl: facUrl },
+      }],
+    })
+
+    globalThis.fetch = async (url, opts) => {
+      if (url === facUrl) return mockResponse(200, {})
+      if (opts?.method === 'HEAD') return mockResponse(405, {})
+      return mockResponse(402, {
+        'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
+        'content-type': 'application/json',
+      }, v1Body)
+    }
+
+    // First sweep: populates both L402 primary and x402 sibling (V1 body)
+    await checkService({
+      ...l402Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      consecutive_latency_spikes: 0,
+      x402_payment_valid: null,
+    }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
+
+    const x402First = getService(x402Svc.id)
+    assert.equal(x402First.x402_payment_valid, 1)
+    assert.equal(x402First.x402_facilitator_reachable, 1)
+    assert.equal(x402First.x402_asset_known, 1)
+
+    // Repeat sweep on L402 primary: x402 sibling loaded via getSiblings must preserve facilitator + asset flags
+    await checkService({
+      ...l402Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      consecutive_latency_spikes: 0,
+      x402_payment_valid: null,
+    }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
+
+    const x402Second = getService(x402Svc.id)
+    assert.equal(x402Second.x402_payment_valid, 1)
+    assert.equal(x402Second.x402_facilitator_reachable, 1, 'repeat check must NOT wipe sibling x402_facilitator_reachable')
+    assert.equal(x402Second.x402_asset_known, 1, 'repeat check must NOT wipe sibling x402_asset_known')
+
+    // Also verify getSiblings SQL projection and HEAD-402 fast-path preservation for x402 siblings
+    assert.equal(typeof checker.SIBLINGS_SQL, 'string', 'SIBLINGS_SQL should be exported')
+    assert.ok(checker.SIBLINGS_SQL.includes('x402_facilitator_reachable'), 'getSiblings must select x402_facilitator_reachable')
+    assert.ok(checker.SIBLINGS_SQL.includes('x402_asset_known'), 'getSiblings must select x402_asset_known')
+    const [sibRow] = db.prepare(checker.SIBLINGS_SQL).all(sharedUrl, l402Svc.id)
+    assert.equal(sibRow.x402_facilitator_reachable, 1)
+    assert.equal(sibRow.x402_asset_known, 1)
+
+    assert.equal(typeof checker.buildProtocolFields, 'function', 'buildProtocolFields should be exported')
+    const head402FastPath = await checker.buildProtocolFields(
+      'x402',
+      { protocol: 'x402', valid: true, details: {} },
+      { httpStatus: 402, errorMessage: null, paymentRequired: null, responseBody: null, detection: [] },
+      sibRow,
+    )
+    assert.equal(head402FastPath.x402PaymentValid, 1)
+    assert.equal(head402FastPath.x402FacilitatorReachable, 1)
+    assert.equal(head402FastPath.x402AssetKnown, 1)
   })
 })

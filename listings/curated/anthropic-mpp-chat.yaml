@@ -1,0 +1,34 @@
+slug: anthropic-mpp-chat
+name: Anthropic Claude Chat Completions (MPP)
+description: OpenAI-compatible Claude chat completions endpoint billed via Tempo MPP sessions.
+url: https://anthropic.mpp.tempo.xyz/v1/chat/completions
+protocol: MPP
+http_method: POST
+provider: Anthropic
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+mpp_intent: session
+category: ai-inference
+capabilities:
+  - ai-inference
+probe_body: "{\"model\":\"claude-sonnet-4-6\",\"max_completion_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    max_completion_tokens:
+      type: integer
+    messages:
+      type: array
+  required:
+    - model
+    - max_completion_tokens
+    - messages
+fallback_for:
+  - target: openai-mpp-responses
+    capability: ai-inference
+    priority: 10

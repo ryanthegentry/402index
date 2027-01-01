@@ -1,5 +1,7 @@
 // OpenAPI 3.1 spec for the 402 Index API — served at GET /api/v1/openapi.json
 
+import { VALID_SOURCE, SORT_COLUMNS } from './queries/service-params.js'
+
 export const openapiSpec = {
   openapi: '3.1.0',
   info: {
@@ -20,39 +22,67 @@ export const openapiSpec = {
         parameters: [
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP'] }, description: 'Filter by payment protocol' },
           { name: 'category', in: 'query', schema: { type: 'string' }, description: 'Filter by category (prefix match — "crypto" matches "crypto/nft")' },
-          { name: 'health', in: 'query', schema: { type: 'string', enum: ['healthy', 'degraded', 'down', 'unknown'] }, description: 'Filter by health status' },
-          { name: 'source', in: 'query', schema: { type: 'string', enum: ['bazaar', 'satring', 'l402apps', 'sponge', 'l402directory', 'mpp', 'discovery', 'self-registered'] }, description: 'Filter by data source' },
-          { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Hybrid semantic + LIKE search. When q is present and no explicit sort is specified, results are re-ranked using a 5-tier composite: (A) exact name match, (B) LIKE name, (C) LIKE description, (D) cosine similarity from embeddings, (E) default order. Semantic search requires embeddings to be backfilled. Falls back to LIKE-only if the embedding service is unavailable.' },
+          { name: 'health', in: 'query', schema: { type: 'string', enum: ['healthy', 'degraded', 'down', 'unknown'] }, description: 'Filter by health status (alias: health_status)' },
+          { name: 'health_status', in: 'query', schema: { type: 'string', enum: ['healthy', 'degraded', 'down', 'unknown'] }, description: 'Alias for health (health takes precedence when both are provided)' },
+          { name: 'source', in: 'query', schema: { type: 'string', enum: [...VALID_SOURCE].sort() }, description: 'Filter by data source (matches standalone and merged multi-source rows)' },
+          { name: 'probe_status', in: 'query', schema: { type: 'string', enum: ['probeable', 'unprobeable'] }, description: 'Filter by probe status (probeable or unprobeable)' },
+          { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Hybrid semantic + LIKE search (alias: search). When q is present and no explicit sort is specified, results are re-ranked using a 5-tier composite: (A) exact name match, (B) LIKE name, (C) LIKE description, (D) cosine similarity from embeddings, (E) default order. Semantic search requires embeddings to be backfilled. Falls back to LIKE-only if the embedding service is unavailable.' },
+          { name: 'search', in: 'query', schema: { type: 'string' }, description: 'Alias for q (q takes precedence when both are provided)' },
           { name: 'featured', in: 'query', schema: { type: 'boolean' }, description: 'Only return featured services' },
-          { name: 'sort', in: 'query', schema: { type: 'string', enum: ['name', 'price', 'latency', 'uptime', 'reliability'] }, description: 'Sort field' },
-          { name: 'order', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'] }, description: 'Sort order' },
-          { name: 'payment_valid', in: 'query', schema: { type: 'boolean' }, description: 'Only x402 services with verified payment requirements' },
+          { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'payment_asset', in: 'query', schema: { type: 'string' }, description: 'Filter by payment asset (e.g. BTC, USDC)' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
+          { name: 'sort', in: 'query', schema: { type: 'string', enum: Object.keys(SORT_COLUMNS) }, description: 'Sort field (omits featured override; NULLs always sort last with id ASC tiebreaker). Default directions: reliability, uptime, registered_at default to desc; name, price, latency default to asc.' },
+          { name: 'order', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'] }, description: 'Sort direction override (asc or desc). When omitted or invalid, falls back to the sort column default (desc for reliability/uptime/registered_at; asc for name/price/latency); NULLs always sort last.' },
+          { name: 'payment_valid', in: 'query', schema: { type: 'boolean' }, description: 'Filter by verified paywall validity across protocols (x402: x402_payment_valid=1; L402 and MPP: health_status=healthy)' },
           { name: 'verified', in: 'query', schema: { type: 'boolean' }, description: 'Only services whose 402 challenge parsed (x402: valid payment headers, L402/MPP: healthy). This is not proof a payment settles. Domain-verified services ranked first. Recommended for agents making payment decisions.' },
+          { name: 'l402_compliant', in: 'query', schema: { type: 'boolean' }, description: 'Filter L402 endpoints by spec-compliant macaroon format (true: v2_tlv/v1_binary; false: v0_text/json/unknown)' },
           { name: 'l402_format', in: 'query', schema: { type: 'string', enum: ['v2_tlv', 'v1_binary', 'v0_text', 'json', 'unknown'] }, description: 'Filter L402 endpoints by macaroon token format' },
           { name: 'lnget_compatible', in: 'query', schema: { type: 'boolean' }, description: 'Filter L402 endpoints by lnget client compatibility' },
+          { name: 'exclude_templates', in: 'query', schema: { type: 'boolean' }, description: 'Exclude template, demo, and template-cluster endpoints from results' },
+          { name: 'quarantined', in: 'query', schema: { type: 'boolean' }, description: 'Include services on quarantined hosts when true' },
+          { name: 'l402', in: 'query', schema: { type: 'string', enum: ['require'] }, description: 'Set to "require" to immediately request an L402 payment challenge instead of using the free tier' },
+          { name: 'cursor', in: 'query', schema: { type: 'string' }, description: 'Opaque keyset pagination cursor (ordered by id ASC). Pass ?cursor= to start page 1 and follow next_cursor. Cannot be combined with offset > 0, text search (q/search), or explicit sort/order.' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Results per page' },
-          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0 }, description: 'Pagination offset' },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Pagination offset (max 10000; max 1000 for hybrid ?q=/?search= without explicit ?sort=). For deep catalog traversal, use ?cursor= (following next_cursor) or /api/v1/catalog.jsonl.gz.' },
         ],
         responses: {
           '200': {
-            description: 'Paginated list of services',
+            description: 'Paginated list of services. On /api/v1/services and /api/v1/services/{id}, the 7 boolean-like flag fields (featured, domain_verified, x402_payment_valid, x402_asset_known, x402_facilitator_reachable, l402_compliant, lnget_compatible) use SQLite integer 0/1/null encoding (unlike JSON booleans on /api/v2/discover and /api/v1/capabilities/{slug}/routes). l402_compliant is derived from l402_format (1=binary v2_tlv/v1_binary, 0=legacy/non-binary v0_text/json/unknown, null=non-L402 or unprobed) and reflects macaroon format only — payment-hash mismatches degrade health_status and populate l402_degrade_reason. x402_facilitator_reachable is only measured when an x402 challenge explicitly declares a facilitator URL; null means no facilitator URL was declared (unmeasured, not unreachable).',
             headers: {
               'X-402index-Search-Degraded': {
                 description: 'Present when semantic search was attempted but failed. Indicates the reason the response was served from LIKE-only fallback.',
-                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable'] },
+                schema: { type: 'string', enum: ['no-api-key', 'embed-timeout', 'embed-error', 'circuit-open', 'vec-deadline', 'vec-unavailable', 'vec-slow-circuit', 'vec-warming', 'vec-worker-unavailable'] },
               },
               'X-402index-Semantic-Cap': {
                 description: "'true' when semantic neighbors were truncated at the top-K boundary. Consumers should treat pagination beyond this window as unreliable. Always present on every /api/v1/services response.",
                 schema: { type: 'string', enum: ['true', 'false'] },
+              },
+              Link: {
+                description: 'RFC 8288 Link header advertising </api/v1/catalog.jsonl.gz>; rel="alternate"; type="application/gzip", plus rel="next" when cursor pagination has another page.',
+                schema: { type: 'string' },
               },
             },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
                 services: { type: 'array', items: { $ref: '#/components/schemas/Service' } },
-                total: { type: 'integer' },
+                total: { type: ['integer', 'null'], description: 'Total matching services, or null in keyset cursor mode (?cursor=). In offset mode, cached per filter set for up to 60 s (up to ~90 s at origin when layered with the 30 s response cache).' },
                 limit: { type: 'integer' },
                 offset: { type: 'integer' },
+                next_cursor: { type: ['string', 'null'], description: 'Present only in cursor mode (?cursor=). Opaque cursor for the next page, or null on the final page.' },
+              },
+            } } },
+          },
+          '400': {
+            description: 'Invalid query parameters — unsupported parameter(s), offset above cap (max 10000; max 1000 for hybrid ?q=/?search=), or invalid/incompatible ?cursor= combination',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              required: ['error'],
+              properties: {
+                error: { type: 'string' },
+                unsupported_params: { type: 'array', items: { type: 'string' } },
+                supported_params: { type: 'array', items: { type: 'string' } },
               },
             } } },
           },
@@ -72,15 +102,21 @@ export const openapiSpec = {
         operationId: 'getService',
         tags: ['Services'],
         parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Full service UUID (prefixes are not supported)' },
         ],
         responses: {
           '200': {
-            description: 'Service with health check history',
+            description: 'Service with health check history. On /api/v1/services and /api/v1/services/{id}, boolean-like flag fields (featured, domain_verified, x402_payment_valid, x402_asset_known, x402_facilitator_reachable, l402_compliant, lnget_compatible) use SQLite integer 0/1/null encoding; l402_compliant reflects binary macaroon format only (derived from l402_format; payment-hash mismatches degrade health_status and populate l402_degrade_reason); x402_facilitator_reachable: null means no facilitator URL was declared (unmeasured, not unreachable).',
             content: { 'application/json': { schema: {
               allOf: [
                 { $ref: '#/components/schemas/Service' },
                 { type: 'object', properties: {
+                  input_schema: { type: ['string', 'null'] },
+                  output_schema: { type: ['string', 'null'] },
+                  agent_spec_url: { type: ['string', 'null'] },
+                  verified: { type: ['integer', 'null'], enum: [0, 1, null] },
+                  resale_tier: { type: ['string', 'null'] },
+                  mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
                   health_checks: { type: 'array', items: { $ref: '#/components/schemas/HealthCheck' } },
                   related_services: { type: 'array', items: { type: 'object', properties: {
                     id: { type: 'string' },
@@ -106,7 +142,7 @@ export const openapiSpec = {
         operationId: 'editService',
         tags: ['Domain Verification'],
         parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Full service UUID (prefixes are not supported)' },
         ],
         requestBody: {
           required: true,
@@ -142,7 +178,7 @@ export const openapiSpec = {
         operationId: 'deleteService',
         tags: ['Domain Verification'],
         parameters: [
-          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Full service UUID (prefixes are not supported)' },
         ],
         requestBody: {
           required: true,
@@ -173,6 +209,99 @@ export const openapiSpec = {
       },
     },
 
+    '/api/v1/services/{id}/fallbacks': {
+      get: {
+        summary: 'Get cross-host and cross-rail fallback endpoints for a service',
+        operationId: 'getServiceFallbacks',
+        tags: ['Services'],
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 }, description: 'Maximum fallback candidates to return' },
+        ],
+        responses: {
+          '200': {
+            description: 'Ranked deduplicated fallback candidates',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                service_id: { type: 'string' },
+                fallbacks: { type: 'array', items: { $ref: '#/components/schemas/FallbackCandidate' } },
+                total: { type: 'integer' },
+                source: { type: 'string', enum: ['graph', 'sqlite-fallback'] },
+                degraded_reason: { type: ['string', 'null'], enum: ['graph-disabled', 'graph-unavailable', 'graph-rebuilding', 'graph-error', null] },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid privacy_tier query parameter' },
+          '404': { description: 'Service not found' },
+        },
+      },
+    },
+
+    '/api/v1/capabilities/{slug}/routes': {
+      get: {
+        summary: 'Get ranked non-template routes and fallbacks for a capability',
+        operationId: 'getCapabilityRoutes',
+        tags: ['Discovery'],
+        parameters: [
+          { name: 'slug', in: 'path', required: true, schema: { type: 'string' }, description: 'Capability slug (e.g. finance-pricing)' },
+          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'both'] }, description: 'Filter by payment protocol / rail' },
+          { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, description: 'Maximum routes to return' },
+        ],
+        responses: {
+          '200': {
+            description: 'Ranked capability routes with attached fallback alternatives',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                capability: { type: 'string' },
+                routes: { type: 'array', items: { $ref: '#/components/schemas/CapabilityRoute' } },
+                total: { type: 'integer' },
+                source: { type: 'string', enum: ['graph', 'sqlite-fallback'] },
+                degraded_reason: { type: ['string', 'null'], enum: ['graph-disabled', 'graph-unavailable', 'graph-rebuilding', 'graph-error', null] },
+              },
+            } } },
+          },
+        },
+      },
+    },
+
+    '/api/v2/discover': {
+      get: {
+        summary: 'Strict graph-backed multi-rail endpoint discovery for agents',
+        operationId: 'discoverServicesV2',
+        tags: ['Discovery'],
+        parameters: [
+          { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Case-insensitive text search across name, description, and URL (alias: search)' },
+          { name: 'capability', in: 'query', schema: { type: 'string' }, description: 'Capability slug or category name' },
+          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'both'] }, description: 'Filter by payment protocol / rail' },
+          { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'min_reliability', in: 'query', schema: { type: 'number', minimum: 0, maximum: 100 }, description: 'Minimum reliability score (0-100)' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
+          { name: 'include_templates', in: 'query', schema: { type: 'boolean', default: false }, description: 'Include template, demo, and template-cluster endpoints' },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, description: 'Maximum candidates to return' },
+        ],
+        responses: {
+          '200': {
+            description: 'Ranked non-template discovery candidates',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                candidates: { type: 'array', items: { $ref: '#/components/schemas/DiscoveryCandidate' } },
+                total: { type: 'integer' },
+                limit: { type: 'integer' },
+                source: { type: 'string', enum: ['graph', 'sqlite-fallback'] },
+                degraded_reason: { type: ['string', 'null'], enum: ['graph-disabled', 'graph-unavailable', 'graph-rebuilding', 'graph-error', null] },
+              },
+            } } },
+          },
+        },
+      },
+    },
+
     '/api/v1/services/bulk-delete': {
       post: {
         summary: 'Bulk soft-delete listings by verified domain owner',
@@ -182,9 +311,14 @@ export const openapiSpec = {
           required: true,
           content: { 'application/json': { schema: {
             type: 'object',
-            required: ['ids', 'domain', 'verification_token'],
+            required: ['domain', 'verification_token'],
+            anyOf: [
+              { required: ['service_ids'] },
+              { required: ['ids'] },
+            ],
             properties: {
-              ids: { type: 'array', items: { type: 'integer' }, maxItems: 25, description: 'Service IDs to delete (max 25)' },
+              service_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 25, description: 'Service UUIDs to delete (max 25; primary field)' },
+              ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 25, description: 'Accepted alias for service_ids (service_ids takes precedence when both are provided)' },
               domain: { type: 'string', description: 'Verified domain' },
               verification_token: { type: 'string', description: 'Token from domain claim' },
             },
@@ -196,13 +330,13 @@ export const openapiSpec = {
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
-                deleted: { type: 'array', items: { type: 'integer' }, description: 'IDs successfully deleted' },
-                skipped: { type: 'array', items: { type: 'integer' }, description: 'IDs skipped (wrong domain, not found, already deleted)' },
+                deleted: { type: 'array', items: { type: 'string' }, description: 'Service IDs successfully deleted' },
+                skipped: { type: 'array', items: { type: 'string' }, description: 'Service IDs skipped (wrong domain, not found, malformed URL)' },
                 reasons: { type: 'object', additionalProperties: { type: 'string' }, description: 'Reason each skipped ID was skipped' },
               },
             } } },
           },
-          '400': { description: 'Missing fields, ids not an array, empty ids, or exceeds 25 limit' },
+          '400': { description: 'Missing fields, service_ids/ids not a non-empty array of non-empty strings, or exceeds 25 limit' },
           '403': { description: 'Invalid token or unverified domain' },
         },
       },
@@ -270,6 +404,71 @@ export const openapiSpec = {
                     misses: { type: 'integer' },
                   },
                 },
+                vec_circuit: {
+                  type: 'object',
+                  properties: {
+                    state: { type: 'string', enum: ['closed', 'open'] },
+                    opened_at: { type: ['string', 'null'], format: 'date-time' },
+                    cooldown_until: { type: ['string', 'null'], format: 'date-time' },
+                    last_slow_ms: { type: ['integer', 'null'] },
+                    trips: { type: 'integer' },
+                    trip_ms: { type: 'integer' },
+                    cooldown_ms: { type: 'integer' },
+                  },
+                },
+                vec_knn_cache: {
+                  type: 'object',
+                  properties: {
+                    size: { type: 'integer' },
+                    hits: { type: 'integer' },
+                    misses: { type: 'integer' },
+                  },
+                },
+                vec_worker: {
+                  type: 'object',
+                  properties: {
+                    enabled: { type: 'boolean' },
+                    ready: { type: 'boolean' },
+                    warming: { type: 'boolean' },
+                    reconciling: { type: 'boolean' },
+                    count: { type: 'integer' },
+                    engine: { type: ['string', 'null'], enum: ['wasm-simd', 'js', null] },
+                  },
+                },
+                backup: {
+                  type: 'object',
+                  properties: {
+                    enabled: { type: 'boolean' },
+                    in_progress: { type: 'boolean' },
+                    last_success_at: { type: ['string', 'null'], format: 'date-time' },
+                    age_hours: { type: ['number', 'null'] },
+                    stale: { type: 'boolean' },
+                    last_lock_ms: { type: ['integer', 'null'] },
+                    last_bytes: { type: ['integer', 'null'] },
+                    last_snapshot_id: { type: ['string', 'null'] },
+                    last_error: { type: ['string', 'null'] },
+                    consecutive_failures: { type: 'integer' },
+                    last_verify_at: { type: ['string', 'null'], format: 'date-time' },
+                    last_verify_ok: { type: ['boolean', 'null'] },
+                  },
+                },
+                graph: {
+                  type: 'object',
+                  properties: {
+                    available: { type: 'boolean' },
+                    enabled: { type: 'boolean' },
+                    ready: { type: 'boolean' },
+                    syncing: { type: 'boolean' },
+                    last_sync_at: { type: ['string', 'null'], format: 'date-time' },
+                    last_sync_duration_ms: { type: ['integer', 'null'] },
+                    last_error: { type: ['string', 'null'] },
+                    endpoints: { type: ['integer', 'null'] },
+                    capabilities: { type: ['integer', 'null'] },
+                    hosts: { type: ['integer', 'null'] },
+                    outcomes: { type: ['integer', 'null'] },
+                    fallback_edges: { type: ['integer', 'null'] },
+                  },
+                },
               },
             } } },
           },
@@ -291,6 +490,63 @@ export const openapiSpec = {
                 categories: { type: 'object', additionalProperties: { $ref: '#/components/schemas/Category' } },
               },
             } } },
+          },
+        },
+      },
+    },
+
+    '/api/v1/catalog.jsonl.gz': {
+      get: {
+        summary: 'Download pre-built gzipped NDJSON bulk catalog snapshot',
+        operationId: 'getCatalogSnapshot',
+        tags: ['Services'],
+        parameters: [
+          {
+            name: 'If-None-Match',
+            in: 'header',
+            schema: { type: 'string' },
+            description: 'ETag from a prior response for conditional 304 checks (supports strong ETags, W/ weak prefixes, comma-separated lists, and *)',
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Raw gzipped NDJSON stream of all listed services with full 33-field Service schema parity (including capabilities, related_protocols, supply_tier, and privacy_tier; no Content-Encoding header). Rebuilt hourly in the background.',
+            headers: {
+              ETag: { schema: { type: 'string' }, description: 'Strong SHA-256 ETag of the compressed snapshot bytes' },
+              'Last-Modified': { schema: { type: 'string' }, description: 'UTC timestamp when the snapshot was built' },
+              'Content-Disposition': { schema: { type: 'string' }, description: 'attachment; filename="catalog.jsonl.gz"' },
+              'Cache-Control': { schema: { type: 'string' }, description: 'public, max-age=1800, stale-while-revalidate=3600' },
+            },
+            content: {
+              'application/gzip': {
+                schema: { type: 'string', format: 'binary' },
+              },
+            },
+          },
+          '304': {
+            description: 'Not Modified — client If-None-Match matches the current snapshot ETag',
+            headers: {
+              ETag: { schema: { type: 'string' } },
+              'Last-Modified': { schema: { type: 'string' } },
+              'Cache-Control': { schema: { type: 'string' } },
+            },
+          },
+          '503': {
+            description: 'Catalog snapshot is warming up after boot; retry shortly',
+            headers: {
+              'Retry-After': { schema: { type: 'string' }, description: 'Seconds to wait before retrying (60)' },
+              'Cache-Control': { schema: { type: 'string' }, description: 'no-store' },
+            },
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    error: { type: 'string' },
+                  },
+                },
+              },
+            },
           },
         },
       },
@@ -336,6 +592,7 @@ export const openapiSpec = {
                 reason: { type: 'string', enum: ['l402_gateway_unavailable'] },
                 message: { type: 'string' },
                 retry_after: { type: 'integer' },
+                catalog_url: { type: 'string', description: 'Free bulk NDJSON snapshot alternative (/api/v1/catalog.jsonl.gz)' },
               },
             } } },
           },
@@ -443,7 +700,7 @@ export const openapiSpec = {
               },
             } } },
           },
-          '429': { description: 'Rate limited (10 registrations per hour per IP)' },
+          '429': { description: 'Rate limited (50 registrations per hour per IP)' },
         },
       },
     },
@@ -454,7 +711,7 @@ export const openapiSpec = {
         operationId: 'listOpportunities',
         tags: ['Discovery'],
         parameters: [
-          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402'] }, description: 'Filter opportunities by protocol' },
+          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP'] }, description: 'Filter opportunities by protocol' },
         ],
         responses: {
           '200': {
@@ -638,34 +895,51 @@ export const openapiSpec = {
       },
     },
 
-    '/api/v1/admin/domains/{domain}/reset': {
-      post: {
-        summary: 'Reset a domain verification token (admin only)',
-        operationId: 'adminResetDomain',
-        tags: ['Admin'],
-        parameters: [
-          { name: 'domain', in: 'path', required: true, schema: { type: 'string' }, description: 'Domain to reset (e.g. api.example.com)' },
-        ],
+    '/api/v1/digest': {
+      get: {
+        summary: 'Operational daily digest of directory health, traffic, backups, and aggregators',
+        operationId: 'getDigest',
+        tags: ['System'],
         security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'fresh', in: 'query', schema: { type: 'string', enum: ['1'] }, description: 'Set to 1 to bypass the digest stats cache' },
+        ],
         responses: {
           '200': {
-            description: 'Domain reset. Returns new token, hash, and instructions.',
+            description: 'Operational digest payload',
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
-                reset: { type: 'boolean' },
-                domain: { type: 'string' },
-                new_status: { type: 'string', enum: ['pending'] },
-                expires_at: { type: 'string', description: 'New 72-hour expiry (SQLite datetime format)' },
-                verification_token: { type: 'string', description: '64-char hex token (256 bits)' },
-                verification_hash: { type: 'string', description: 'SHA-256 of the token (place at .well-known)' },
-                verification_url: { type: 'string' },
-                instructions: { type: 'string' },
+                generated_at: { type: 'string', format: 'date-time' },
+                health_runs: {
+                  type: 'object',
+                  properties: {
+                    skipped_24h: { type: 'integer' },
+                    skip_reasons: { type: 'object', additionalProperties: { type: 'integer' } },
+                    completed_24h: { type: 'integer' },
+                    last_completed_at: { type: ['string', 'null'] },
+                    last_completed: { type: ['string', 'null'] },
+                    aborted_24h: { type: 'integer' },
+                    last_aborted_at: { type: ['string', 'null'] },
+                    last_aborted: { type: ['string', 'null'] },
+                  },
+                },
+                quarantine: { type: 'object' },
+                bazaar: { type: 'object' },
+                totals: { type: 'object' },
+                registrations: { type: 'object' },
+                traffic: { type: 'object' },
+                search_intelligence: { type: 'object' },
+                health_changes: { type: 'object' },
+                payments: { type: 'object' },
+                backup: { type: 'object' },
+                aggregators: { $ref: '#/components/schemas/AggregatorHealthSummary' },
               },
             } } },
           },
-          '401': { description: 'Missing or invalid admin authorization' },
-          '404': { description: 'No claim found for this domain' },
+          '401': { description: 'Missing or invalid digest bearer token' },
+          '429': { description: 'Rate limited (10 requests per hour per IP)' },
+          '503': { description: 'Digest API not configured or digest stats unavailable' },
         },
       },
     },
@@ -781,9 +1055,566 @@ export const openapiSpec = {
       },
     },
 
+    '/v1/invoke': {
+      post: {
+        summary: 'Execute any capability or $0-COGS wrapper in a single round-trip via prepaid ledger billing',
+        operationId: 'v1Invoke',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL (http/https, query & fragment stripped)' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution analytics' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['capability'],
+            properties: {
+              capability: { type: 'string', description: 'Canonical capability slug or $0-COGS wrapper slug' },
+              input: { type: 'string', description: 'Optional plain-text input (mutually exclusive with params)' },
+              params: { type: 'object', additionalProperties: true, description: 'Optional structured parameters (mutually exclusive with input)' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000, default: 1.0, description: 'Maximum USD budget for this invocation' },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Invocation delivered and settled',
+            headers: {
+              'Cache-Control': { schema: { type: 'string', enum: ['no-store'] } },
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record' },
+            },
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                capability: { type: 'string' },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { description: 'Parsed JSON response body or raw text' },
+                raw_text: { type: 'string' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid JSON body or validation error' },
+          '401': { description: 'Missing or invalid Bearer <vk>.<macaroon> token' },
+          '402': { description: 'Insufficient balance or trial exhausted' },
+          '403': { description: 'Account frozen, killed, spend cap exceeded, or caveat denied' },
+          '409': { description: 'Idempotency key conflict or request in flight' },
+          '429': { description: 'Rate limit exceeded' },
+          '502': { description: 'Upstream provider failed (buyer charged $0)' },
+          '503': { description: 'No healthy payable provider available' },
+        },
+      },
+    },
+
+    '/v1/route/web-search': {
+      post: {
+        summary: 'Normalized web search across Exa, Parallel, Brave Search, and compatible web-search fallbacks',
+        operationId: 'v1RouteWebSearch',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['query'],
+            properties: {
+              query: { type: 'string', minLength: 1, maxLength: 500 },
+              num_results: { type: 'integer', minimum: 1, maximum: 20, default: 10 },
+              freshness: { type: 'string', enum: ['day', 'week', 'month', 'year'] },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized web search results',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['web-search'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/WebSearchData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/web-scrape': {
+      post: {
+        summary: 'Normalized webpage scraping to markdown/text/html across Firecrawl, Apify, and compatible fallbacks',
+        operationId: 'v1RouteWebScrape',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['url'],
+            properties: {
+              url: { type: 'string', format: 'uri', description: 'Target http/https URL to scrape' },
+              format: { type: 'string', enum: ['markdown', 'text', 'html'], default: 'markdown' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized webpage scrape output',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['web-scrape'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/WebScrapeData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/company-filings': {
+      post: {
+        summary: 'Normalized company filings and legal entity records across SEC EDGAR, GLEIF LEI, and France Annuaire des Entreprises',
+        operationId: 'v1RouteCompanyFilings',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['ticker_or_lei'],
+            properties: {
+              ticker_or_lei: { type: 'string', minLength: 1, maxLength: 200, description: 'SEC CIK (1-10 digits), 20-char LEI, ticker, or company name' },
+              filing_type: { type: 'string', description: 'Optional SEC form filter (e.g. 10-K, 10-Q)' },
+              limit: { type: 'integer', minimum: 1, maximum: 50, default: 10 },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized company filings and entity metadata',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['company-filings'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/CompanyFilingsData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/compliance-check': {
+      post: {
+        summary: 'Normalized sanctions screening, EU/XI VIES VAT validation, and CISA KEV vulnerability lookup',
+        operationId: 'v1RouteComplianceCheck',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['entity_name_or_vat'],
+            properties: {
+              entity_name_or_vat: { type: 'string', minLength: 2, maxLength: 200 },
+              jurisdiction: { type: 'string', description: 'Optional 2-letter country/VIES prefix' },
+              check_type: { type: 'string', enum: ['auto', 'sanctions', 'vat', 'kev'], default: 'auto' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized compliance check result',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['compliance-check'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/ComplianceCheckData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error (including invalid VAT format for check_type=vat)' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/crypto-market': {
+      post: {
+        summary: 'Normalized crypto prices, perp funding/OI, OHLCV candles, Bitcoin mempool fees, and BTC/EVM address balances',
+        operationId: 'v1RouteCryptoMarket',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['symbol'],
+            properties: {
+              symbol: { type: 'string', minLength: 1, maxLength: 128, description: 'Hyperliquid coin symbol (e.g. BTC), 0x EVM address, or Bitcoin address' },
+              metric: { type: 'string', enum: ['price', 'perp', 'candles', 'fees', 'address'], default: 'price' },
+              chain: { type: 'string', enum: ['ethereum', 'base', 'optimism', 'arbitrum', 'polygon'] },
+              interval: { type: 'string', enum: ['1m', '5m', '15m', '1h', '4h', '1d'] },
+              start_time_ms: { type: 'integer' },
+              end_time_ms: { type: 'integer' },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized crypto market or on-chain result',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['crypto-market'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/CryptoMarketData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error or incompatible input shape' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+        },
+      },
+    },
+
+    '/v1/route/doc-parse': {
+      post: {
+        summary: 'Normalized PDF/image OCR and document parsing across Mistral OCR, Reducto, Mathpix, and Docling',
+        operationId: 'v1RouteDocParse',
+        tags: ['Canonical Routes'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['document_url'],
+            properties: {
+              document_url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048, description: 'Public HTTPS URL of PDF or image document to parse' },
+              page_range: {
+                type: 'object',
+                required: ['start', 'end'],
+                properties: {
+                  start: { type: 'integer', minimum: 1 },
+                  end: { type: 'integer', minimum: 1 },
+                },
+                description: 'Optional 1-indexed page range (max 10 pages)',
+              },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Normalized document OCR output',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                route: { type: 'string', enum: ['doc-parse'] },
+                provider: { $ref: '#/components/schemas/V1ProviderMeta' },
+                data: { $ref: '#/components/schemas/DocParseData' },
+                billing: { $ref: '#/components/schemas/V1BillingSummary' },
+                receipt: { $ref: '#/components/schemas/V1MerkleReceiptSummary' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '402': { description: 'Insufficient balance' },
+          '403': { description: 'Forbidden (frozen, killed, or caveat denied)' },
+          '409': { description: 'Idempotency conflict' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'All providers failed ($0 charged)' },
+          '503': { description: 'No healthy OCR provider configured' },
+        },
+      },
+    },
+
+    '/v1/discover': {
+      get: {
+        summary: 'Discover canonical routes, $0-COGS wrappers, and directory services filtered by caller caveats',
+        operationId: 'v1Discover',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'q', in: 'query', schema: { type: 'string', maxLength: 200 }, description: 'Search query' },
+          { name: 'capability', in: 'query', schema: { type: 'string', maxLength: 64 }, description: 'Canonical capability filter' },
+          { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'reseller'] }, description: 'Protocol filter' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (cannot widen active key privacy_tier caveat)' },
+          { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 25 }, description: 'Max service results' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        responses: {
+          '200': {
+            description: 'Merged caveat-filtered discovery catalog',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                canonical_routes: { type: 'array', items: { type: 'object' } },
+                services: { type: 'array', items: { type: 'object' } },
+                total: { type: 'integer' },
+                degraded: { type: 'boolean' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid or disallowed query parameter' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen or killed' },
+          '429': { description: 'Rate limited' },
+        },
+      },
+    },
+
+    '/v1/quote': {
+      post: {
+        summary: 'Probe a firm price quote for a canonical route, capability, or wrapper without reserving or settling funds',
+        operationId: 'v1Quote',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: {
+            type: 'object',
+            required: ['capability'],
+            properties: {
+              capability: { type: 'string', description: 'Canonical route slug, capability slug, or $0-COGS wrapper slug' },
+              input: { type: 'string' },
+              params: { type: 'object', additionalProperties: true },
+              max_price_usd: { type: 'number', minimum: 0, maximum: 1000, default: 1.0 },
+            },
+          } } },
+        },
+        responses: {
+          '200': {
+            description: 'Firm quote returned with zero reservations or charges',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                capability: { type: 'string' },
+                service_id: { type: 'string' },
+                upstream: { type: 'string' },
+                rail: { type: 'string' },
+                route: { type: 'string' },
+                quoted_usd: { type: 'number' },
+                quoted_micros: { type: 'integer' },
+                cogs_usd: { type: 'number' },
+                expires_at: { type: ['integer', 'null'] },
+                candidates_considered: { type: 'integer' },
+              },
+            } } },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen, killed, or caveat denied' },
+          '429': { description: 'Rate limited' },
+          '502': { description: 'Upstream quote failed' },
+          '503': { description: 'No healthy payable provider available' },
+        },
+      },
+    },
+
+    '/v1/account/balance': {
+      get: {
+        summary: 'Read prepaid USD/micros balance buckets and active key caveat bounds for the authenticated account',
+        operationId: 'v1AccountBalance',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        responses: {
+          '200': {
+            description: 'Account balances and key caveat summary (Cache-Control: no-store)',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                account_id: { type: 'string' },
+                balance: {
+                  type: 'object',
+                  properties: {
+                    paid_usd: { type: 'number' },
+                    beta_paid_usd: { type: 'number' },
+                    trial_paid_usd: { type: 'number' },
+                    trial_zero_cogs_usd: { type: 'number' },
+                    total_usd: { type: 'number' },
+                    paid_micros: { type: 'integer' },
+                    beta_paid_micros: { type: 'integer' },
+                    trial_paid_micros: { type: 'integer' },
+                    trial_zero_cogs_micros: { type: 'integer' },
+                    total_micros: { type: 'integer' },
+                  },
+                },
+                key: {
+                  type: 'object',
+                  properties: {
+                    vk_id: { type: 'string' },
+                    max_usd_per_run: { type: ['number', 'null'] },
+                    max_usd_daily: { type: ['number', 'null'] },
+                    expires_at: { type: ['string', 'null'] },
+                    allowed_capabilities: { type: ['array', 'null'], items: { type: 'string' } },
+                    allowed_tiers: { type: ['array', 'null'], items: { type: 'string' } },
+                    privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+                  },
+                },
+              },
+            } } },
+          },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen or killed' },
+          '429': { description: 'Rate limited' },
+        },
+      },
+    },
+
+    '/v1/receipts/{seq}/proof': {
+      get: {
+        summary: 'Fetch tenant-scoped RFC 6962 Merkle inclusion proof and Ed25519 Signed Tree Head for a delivery receipt',
+        operationId: 'v1ReceiptProof',
+        tags: ['Execution Gateway'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'seq', in: 'path', required: true, schema: { type: 'integer', minimum: 1 }, description: 'Monotonic receipt sequence number' },
+          { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
+          { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title' },
+        ],
+        responses: {
+          '200': {
+            description: 'Signed bilateral receipt Merkle inclusion proof',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                seq: { type: 'integer' },
+                tree_size: { type: 'integer' },
+                payload: { type: 'object' },
+                leaf_hash: { type: 'string' },
+                tree_root: { type: 'string' },
+                proof: { type: 'array', items: { type: 'object' } },
+                signature: { type: 'string' },
+                public_key_id: { type: 'string' },
+                public_key_pem: { type: 'string' },
+              },
+            } } },
+          },
+          '400': { description: 'Invalid receipt sequence number' },
+          '401': { description: 'Unauthorized' },
+          '403': { description: 'Account frozen or killed' },
+          '404': { description: 'Receipt not found or owned by another tenant' },
+          '429': { description: 'Rate limited' },
+          '503': { description: 'Merkle receipts are disabled' },
+        },
+      },
+    },
+
   },
 
   components: {
+    securitySchemes: {
+      bearerAuth: {
+        type: 'http',
+        scheme: 'bearer',
+      },
+    },
     schemas: {
       Service: {
         type: 'object',
@@ -799,22 +1630,28 @@ export const openapiSpec = {
           payment_asset: { type: ['string', 'null'] },
           payment_network: { type: ['string', 'null'] },
           category: { type: ['string', 'null'] },
+          capabilities: { type: 'array', items: { type: 'string' } },
+          supply_tier: { type: ['string', 'null'] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
           provider: { type: ['string', 'null'] },
           source: { type: 'string' },
-          featured: { type: ['integer', 'null'] },
+          featured: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=featured listing, 0=standard, null=unset).' },
           health_status: { type: ['string', 'null'], enum: ['healthy', 'degraded', 'down', 'unknown', null] },
+          probe_status: { type: ['string', 'null'], enum: ['probeable', 'unprobeable', null], description: 'Whether generic health probes can elicit an HTTP 402 payment challenge (probeable or unprobeable).' },
           uptime_30d: { type: ['number', 'null'] },
           latency_p50_ms: { type: ['integer', 'null'] },
           last_checked: { type: ['string', 'null'], format: 'date-time' },
           registered_at: { type: ['string', 'null'], format: 'date-time' },
           http_method: { type: ['string', 'null'] },
           reliability_score: { type: ['number', 'null'] },
-          x402_payment_valid: { type: ['integer', 'null'] },
-          domain_verified: { type: ['integer', 'null'], enum: [0, 1, null], description: 'Provider proved domain ownership via .well-known DNS challenge' },
-          x402_facilitator_reachable: { type: ['integer', 'null'] },
-          x402_asset_known: { type: ['integer', 'null'] },
+          x402_payment_valid: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=valid x402 payment requirements parsed, 0=invalid or missing 402 challenge, null=non-x402 or unprobed).' },
+          domain_verified: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=provider proved domain ownership via .well-known DNS challenge, 0=not verified, null=unset).' },
+          x402_facilitator_reachable: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=declared facilitator URL responded <500, 0=declared facilitator URL unreachable). Only measured when an x402 challenge explicitly declares a facilitator URL; null means no facilitator URL was declared (unmeasured, NOT unreachable).' },
+          x402_asset_known: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=recognized payment asset such as USDC or known native asset, 0=unrecognized asset, null=non-x402 or unmeasured).' },
+          l402_compliant: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} derived from l402_format (1=binary v2_tlv/v1_binary, 0=legacy/non-binary v0_text/json/unknown, null=non-L402 or unprobed). Reflects binary macaroon format only — payment-hash mismatches degrade health_status and populate l402_degrade_reason. Consumers should prefer l402_format and lnget_compatible.' },
+          l402_degrade_reason: { type: ['string', 'null'], description: 'Reason an L402 endpoint was degraded during challenge validation (for example, payment-hash mismatch between macaroon and invoice); null when not degraded for an L402 validation error.' },
           l402_format: { type: ['string', 'null'], enum: ['v2_tlv', 'v1_binary', 'v0_text', 'json', 'unknown', null], description: 'L402 macaroon token format. See github.com/lightninglabs/L402/blob/master/macaroon-spec.md' },
-          lnget_compatible: { type: ['integer', 'null'], enum: [1, 0, null], description: 'Whether this endpoint works with Lightning Labs lnget client (1=yes, 0=no, null=not L402)' },
+          lnget_compatible: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} indicating whether this endpoint works with Lightning Labs lnget client (1=v2_tlv compatible, 0=non-v2_tlv L402, null=non-L402 or unprobed).' },
           related_protocols: { type: 'array', items: { type: 'string' }, description: 'Other payment protocols this URL is also registered under (e.g. if an L402 service also has an x402 listing)' },
         },
       },
@@ -891,11 +1728,312 @@ export const openapiSpec = {
             properties: {
               L402: { type: 'integer' },
               x402: { type: 'integer' },
+              MPP: { type: 'integer' },
             },
           },
           provider_count: { type: 'integer' },
           providers: { type: 'array', items: { type: 'string' } },
           suggestion: { type: 'string' },
+        },
+      },
+      DiscoveryCandidate: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          description: { type: ['string', 'null'] },
+          url: { type: 'string' },
+          protocol: { type: 'string' },
+          rails: { type: 'array', items: { type: 'string' } },
+          category: { type: ['string', 'null'] },
+          capabilities: { type: 'array', items: { type: 'string' } },
+          supply_tier: { type: 'string' },
+          resale_tier: { type: ['string', 'null'] },
+          provider: { type: ['string', 'null'] },
+          source: { type: ['string', 'null'] },
+          health_status: { type: 'string' },
+          http_method: { type: ['string', 'null'] },
+          input_schema: { type: ['object', 'null'] },
+          price_usd: { type: ['number', 'null'] },
+          price_sats: { type: ['integer', 'null'] },
+          payment_asset: { type: ['string', 'null'] },
+          payment_network: { type: ['string', 'null'] },
+          mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+          latency_p50_ms: { type: ['integer', 'null'] },
+          reliability_score: { type: ['number', 'null'] },
+          featured: { type: 'boolean' },
+          domain_verified: { type: 'boolean' },
+          verified: { type: 'boolean' },
+          x402_payment_valid: { type: ['boolean', 'null'] },
+          lnget_compatible: { type: ['boolean', 'null'] },
+          authority_score: { type: 'number' },
+          delivery_verified: { type: 'boolean' },
+          delivery_rate: { type: ['number', 'null'] },
+          outcomes_count: { type: 'integer' },
+          loss_sats: { type: 'integer' },
+        },
+      },
+      FallbackCandidate: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          url: { type: 'string' },
+          protocol: { type: 'string' },
+          rails: { type: 'array', items: { type: 'string' } },
+          category: { type: ['string', 'null'] },
+          capabilities: { type: 'array', items: { type: 'string' } },
+          supply_tier: { type: 'string' },
+          resale_tier: { type: ['string', 'null'] },
+          provider: { type: ['string', 'null'] },
+          health_status: { type: 'string' },
+          http_method: { type: ['string', 'null'] },
+          input_schema: { type: ['object', 'null'] },
+          price_usd: { type: ['number', 'null'] },
+          price_sats: { type: ['integer', 'null'] },
+          payment_asset: { type: ['string', 'null'] },
+          payment_network: { type: ['string', 'null'] },
+          mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+          latency_p50_ms: { type: ['integer', 'null'] },
+          reliability_score: { type: ['number', 'null'] },
+          lnget_compatible: { type: ['boolean', 'null'] },
+          authority_score: { type: 'number' },
+          delivery_verified: { type: 'boolean' },
+          delivery_rate: { type: ['number', 'null'] },
+          outcomes_count: { type: 'integer' },
+          loss_sats: { type: 'integer' },
+          hops: { type: 'integer' },
+          priority: { type: 'integer' },
+          fallback_source: { type: 'string' },
+        },
+      },
+      CapabilityRoute: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          name: { type: 'string' },
+          description: { type: ['string', 'null'] },
+          url: { type: 'string' },
+          protocol: { type: 'string' },
+          rails: { type: 'array', items: { type: 'string' } },
+          category: { type: ['string', 'null'] },
+          capabilities: { type: 'array', items: { type: 'string' } },
+          supply_tier: { type: 'string' },
+          resale_tier: { type: ['string', 'null'] },
+          provider: { type: ['string', 'null'] },
+          source: { type: ['string', 'null'] },
+          health_status: { type: 'string' },
+          http_method: { type: ['string', 'null'] },
+          input_schema: { type: ['object', 'null'] },
+          price_usd: { type: ['number', 'null'] },
+          price_sats: { type: ['integer', 'null'] },
+          payment_asset: { type: ['string', 'null'] },
+          payment_network: { type: ['string', 'null'] },
+          mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+          latency_p50_ms: { type: ['integer', 'null'] },
+          reliability_score: { type: ['number', 'null'] },
+          featured: { type: 'boolean' },
+          domain_verified: { type: 'boolean' },
+          verified: { type: 'boolean' },
+          x402_payment_valid: { type: ['boolean', 'null'] },
+          lnget_compatible: { type: ['boolean', 'null'] },
+          authority_score: { type: 'number' },
+          delivery_verified: { type: 'boolean' },
+          delivery_rate: { type: ['number', 'null'] },
+          outcomes_count: { type: 'integer' },
+          loss_sats: { type: 'integer' },
+          fallbacks: { type: 'array', items: { $ref: '#/components/schemas/FallbackCandidate' } },
+        },
+      },
+      AggregatorHealth: {
+        type: 'object',
+        properties: {
+          source: { type: 'string' },
+          status: { type: 'string', enum: ['disabled', 'backed_off', 'failing', 'ok', 'unknown'] },
+          last_run_at: { type: ['string', 'null'], format: 'date-time' },
+          last_success_at: { type: ['string', 'null'], format: 'date-time' },
+          last_error: { type: ['string', 'null'] },
+          last_http_status: { type: ['integer', 'null'] },
+          consecutive_failures: { type: 'integer' },
+          backoff_until: { type: ['string', 'null'], format: 'date-time' },
+          in_backoff: { type: 'boolean' },
+          last_api_count: { type: ['integer', 'null'] },
+          last_db_count: { type: ['integer', 'null'] },
+          last_drift_pct: { type: ['number', 'null'] },
+          updated_at: { type: ['string', 'null'], format: 'date-time' },
+        },
+      },
+      AggregatorHealthSummary: {
+        type: 'object',
+        properties: {
+          total: { type: 'integer' },
+          ok: { type: 'integer' },
+          failing: { type: 'integer' },
+          backed_off: { type: 'integer' },
+          sources: { type: 'array', items: { $ref: '#/components/schemas/AggregatorHealth' } },
+          error: { type: ['string', 'null'] },
+        },
+      },
+      V1ProviderMeta: {
+        type: 'object',
+        properties: {
+          service_id: { type: 'string' },
+          upstream: { type: 'string' },
+          rail: { type: 'string' },
+          route: { type: 'string' },
+        },
+      },
+      V1BillingSummary: {
+        type: 'object',
+        properties: {
+          charged_usd: { type: 'number' },
+          charged_micros: { type: 'integer' },
+          paid_sats: { type: 'integer' },
+          latency_ms: { type: 'integer' },
+        },
+      },
+      V1MerkleReceiptSummary: {
+        type: 'object',
+        properties: {
+          receipt_seq: { type: 'integer' },
+          buyer_vk_id: { type: ['string', 'null'] },
+          tool_schema_hash: { type: ['string', 'null'] },
+          leaf_hash: { type: 'string' },
+          tree_root: { type: 'string' },
+          signature: { type: 'string' },
+          public_key_id: { type: 'string' },
+        },
+      },
+      WebSearchData: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          results: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                url: { type: 'string' },
+                snippet: { type: 'string' },
+                published_at: { type: ['string', 'null'] },
+              },
+            },
+          },
+        },
+      },
+      WebScrapeData: {
+        type: 'object',
+        properties: {
+          url: { type: 'string' },
+          markdown: { type: 'string' },
+          metadata: {
+            type: 'object',
+            properties: {
+              title: { type: ['string', 'null'] },
+              description: { type: ['string', 'null'] },
+              source_url: { type: ['string', 'null'] },
+            },
+          },
+          status: { type: 'integer' },
+        },
+      },
+      CompanyFilingsData: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          provider_slug: { type: 'string' },
+          entity: {
+            type: 'object',
+            properties: {
+              name: { type: ['string', 'null'] },
+              identifier: { type: ['string', 'null'] },
+              identifier_type: { type: 'string', enum: ['cik', 'lei', 'siren', 'ticker', 'query'] },
+              jurisdiction: { type: ['string', 'null'] },
+              status: { type: ['string', 'null'] },
+            },
+          },
+          filings: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                form: { type: ['string', 'null'] },
+                filed_at: { type: ['string', 'null'] },
+                accession_number: { type: ['string', 'null'] },
+                description: { type: ['string', 'null'] },
+                entity_name: { type: ['string', 'null'] },
+              },
+            },
+          },
+        },
+      },
+      ComplianceCheckData: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          check_type: { type: 'string', enum: ['sanctions', 'vat', 'kev'] },
+          provider_slug: { type: 'string' },
+          matched: { type: 'boolean' },
+          valid: { type: ['boolean', 'null'] },
+          matches: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: ['string', 'null'] },
+                name: { type: ['string', 'null'] },
+                category: { type: ['string', 'null'] },
+                status: { type: ['string', 'null'] },
+                details: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+        },
+      },
+      CryptoMarketData: {
+        type: 'object',
+        properties: {
+          symbol: { type: 'string' },
+          metric: { type: 'string' },
+          provider_slug: { type: 'string' },
+          price_usd: { type: ['number', 'null'] },
+          funding_rate: { type: ['number', 'null'] },
+          open_interest: { type: ['number', 'null'] },
+          fee_rates_sat_vb: { type: ['object', 'null'], additionalProperties: { type: ['number', 'null'] } },
+          balance: {
+            type: ['object', 'null'],
+            properties: {
+              confirmed: { type: ['string', 'null'] },
+              unit: { type: ['string', 'null'] },
+              chain: { type: ['string', 'null'] },
+            },
+          },
+          candles: { type: ['array', 'null'], items: { type: 'object', additionalProperties: true } },
+          raw: { type: 'object', additionalProperties: true },
+        },
+      },
+      DocParseData: {
+        type: 'object',
+        properties: {
+          markdown: { type: 'string' },
+          pages: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                index: { type: 'integer' },
+                markdown: { type: 'string' },
+                tables: { type: 'array', items: {} },
+              },
+            },
+          },
+          tables: { type: 'array', items: {} },
+          provider_slug: { type: 'string' },
+          page_count: { type: 'integer' },
         },
       },
     },

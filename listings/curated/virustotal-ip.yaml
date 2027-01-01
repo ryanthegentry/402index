@@ -1,0 +1,28 @@
+slug: virustotal-ip
+name: VirusTotal IP Threat Report (MPP)
+description: Retrieve multi-engine threat intelligence, ASN context, and reputation verdicts for an IP address via VirusTotal over Locus MPP.
+url: https://virustotal.mpp.paywithlocus.com/virustotal/ip-report
+protocol: MPP
+http_method: POST
+provider: VirusTotal
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.055
+payment_asset: USDC
+payment_network: Tempo
+category: domain-intel
+capabilities:
+  - domain-intel
+probe_body: "{\"ip\":\"8.8.8.8\"}"
+input_schema:
+  type: object
+  properties:
+    ip:
+      type: string
+  required:
+    - ip
+fallback_for:
+  - target: ipinfo-lite
+    capability: domain-intel
+    priority: 10

@@ -1,0 +1,34 @@
+slug: serper-mpp-news
+name: Serper Google News Search (MPP)
+description: Real-time Google News headline and article search billed per query over Tempo MPP.
+url: https://serper.mpp.tempo.xyz/news
+protocol: MPP
+http_method: POST
+provider: Serper
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.001
+payment_asset: OUSD
+payment_network: Tempo
+category: social-news
+capabilities:
+  - social-news
+  - web-search
+probe_body: "{\"q\":\"bitcoin\"}"
+input_schema:
+  type: object
+  properties:
+    q:
+      type: string
+    num:
+      type: integer
+  required:
+    - q
+fallback_for:
+  - target: neynar-cast-search
+    capability: social-news
+    priority: 30
+  - target: stablesocial-tiktok-search
+    capability: social-news
+    priority: 10

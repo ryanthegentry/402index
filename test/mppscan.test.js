@@ -283,4 +283,476 @@ describe('pollMppscan', () => {
     assert.equal(result.new, 0)
     assert.equal(result.swept, 0)
   })
+
+  it('issues GET with encoded tRPC input query param and Accept header', async () => {
+    const calls = []
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, method: opts?.method, headers: opts?.headers, signal: opts?.signal })
+      return {
+        ok: true,
+        json: async () => MPPSCAN_FIXTURE,
+      }
+    }
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    await pollMppscan()
+
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].method, 'GET')
+    assert.equal(
+      calls[0].url,
+      'https://mppscan.com/api/trpc/servers.list?input=%7B%22json%22%3A%7B%7D%7D',
+    )
+    assert.equal(calls[0].headers?.Accept, 'application/json')
+    assert.ok(calls[0].signal instanceof AbortSignal)
+  })
+
+  it('parses { origins, total } single-page response and sweeps stale rows when complete', async () => {
+    seedRow({ url: 'https://stale-paginated.example.com/v1/old', source: 'mppscan' })
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        result: {
+          data: {
+            json: {
+              origins: [
+                {
+                  id: 'orig-1',
+                  name: 'Origin One',
+                  origin: 'https://orig1.mppscan.example.com',
+                  description: 'First paginated origin',
+                  category: 'ai',
+                  endpoints: [{ method: 'get', path: '/v1/run', description: 'Run', price: 0.02 }],
+                },
+                {
+                  id: 'orig-2',
+                  name: 'Origin Two',
+                  url: 'https://orig2.mppscan.example.com/',
+                  description: 'Second paginated origin',
+                  category: 'data',
+                  endpoints: [{ method: 'post', path: '/v1/query', description: 'Query', price: 0.03 }],
+                },
+              ],
+              total: 2,
+            },
+          },
+        },
+      }),
+    })
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const result = await pollMppscan()
+
+    assert.equal(result.new, 2)
+    assert.equal(result.errors, 0)
+    assert.equal(result.swept, 1)
+
+    const stale = db.prepare("SELECT provider_deleted FROM services WHERE url = 'https://stale-paginated.example.com/v1/old'").get()
+    assert.equal(stale.provider_deleted, 1)
+
+    const orig2 = db.prepare("SELECT url, http_method, probe_body FROM services WHERE url = 'https://orig2.mppscan.example.com/v1/query'").get()
+    assert.ok(orig2, 'trailing slash baseUrl + leading slash path must normalize cleanly')
+    assert.equal(orig2.http_method, 'POST')
+    assert.equal(orig2.probe_body, '{}')
+  })
+
+  it('paginates multi-page { origins, total } responses and sweeps once all origins are collected', async () => {
+    seedRow({ url: 'https://stale-multi.example.com/v1/old', source: 'mppscan' })
+    const fetchedUrls = []
+    let heartbeats = 0
+
+    globalThis.fetch = async (url) => {
+      fetchedUrls.push(url)
+      if (fetchedUrls.length === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            result: {
+              data: {
+                json: {
+                  origins: [
+                    {
+                      id: 'mp-1',
+                      name: 'Page1 Origin',
+                      url: 'https://p1.mppscan.example.com',
+                      endpoints: [{ method: 'GET', path: '/v1/a', price: 0.01 }],
+                    },
+                  ],
+                  total: 2,
+                },
+              },
+            },
+          }),
+        }
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          result: {
+            data: {
+              json: {
+                origins: [
+                  {
+                    id: 'mp-2',
+                    name: 'Page2 Origin',
+                    url: 'https://p2.mppscan.example.com',
+                    endpoints: [{ method: 'POST', path: '/v1/b', price: 0.02 }],
+                  },
+                ],
+                total: 2,
+              },
+            },
+          },
+        }),
+      }
+    }
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const result = await pollMppscan({ heartbeat: () => { heartbeats++ } })
+
+    assert.equal(fetchedUrls.length, 2)
+    assert.equal(fetchedUrls[0], 'https://mppscan.com/api/trpc/servers.list?input=%7B%22json%22%3A%7B%7D%7D')
+    assert.equal(
+      fetchedUrls[1],
+      `https://mppscan.com/api/trpc/servers.list?input=${encodeURIComponent(JSON.stringify({ json: { page: 2, limit: 1 } }))}`,
+    )
+    assert.ok(heartbeats >= 1, 'should call ctx.heartbeat between pages')
+    assert.equal(result.new, 2)
+    assert.equal(result.swept, 1)
+  })
+
+  it('supports cursor pagination when nextCursor is present', async () => {
+    const fetchedUrls = []
+    globalThis.fetch = async (url) => {
+      fetchedUrls.push(url)
+      if (fetchedUrls.length === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            result: {
+              data: {
+                json: {
+                  origins: [
+                    { id: 'cur-1', name: 'Cur1', url: 'https://cur1.mppscan.example.com', endpoints: [{ method: 'GET', path: '/a', price: 0.01 }] },
+                  ],
+                  total: 2,
+                  nextCursor: 'tok-2',
+                },
+              },
+            },
+          }),
+        }
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          result: {
+            data: {
+              json: {
+                origins: [
+                  { id: 'cur-2', name: 'Cur2', url: 'https://cur2.mppscan.example.com', endpoints: [{ method: 'GET', path: '/b', price: 0.01 }] },
+                ],
+                total: 2,
+                nextCursor: null,
+              },
+            },
+          },
+        }),
+      }
+    }
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const result = await pollMppscan()
+
+    assert.equal(fetchedUrls.length, 2)
+    assert.equal(
+      fetchedUrls[1],
+      `https://mppscan.com/api/trpc/servers.list?input=${encodeURIComponent(JSON.stringify({ json: { cursor: 'tok-2' } }))}`,
+    )
+    assert.equal(result.new, 2)
+  })
+
+  it('suppresses sweep when page 2 fails but still upserts page 1 origins', async () => {
+    seedRow({ url: 'https://must-survive-err.example.com/v1/keep', source: 'mppscan' })
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      if (calls === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            result: {
+              data: {
+                json: {
+                  origins: [
+                    { id: 'p1-ok', name: 'P1 OK', url: 'https://p1ok.mppscan.example.com', endpoints: [{ method: 'GET', path: '/a', price: 0.01 }] },
+                  ],
+                  total: 5,
+                },
+              },
+            },
+          }),
+        }
+      }
+      return { ok: false, status: 500 }
+    }
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const result = await pollMppscan()
+
+    assert.equal(result.new, 1)
+    assert.equal(result.swept, 0, 'must skip sweep when page 2 fails')
+    const keeper = db.prepare("SELECT provider_deleted FROM services WHERE url = 'https://must-survive-err.example.com/v1/keep'").get()
+    assert.equal(keeper.provider_deleted, 0)
+  })
+
+  it('stops immediately on duplicate page (0 unseen origins) and suppresses sweep', async () => {
+    seedRow({ url: 'https://must-survive-dup.example.com/v1/keep', source: 'mppscan' })
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return {
+        ok: true,
+        json: async () => ({
+          result: {
+            data: {
+              json: {
+                origins: [
+                  { id: 'dup-1', name: 'Dup Origin', url: 'https://dup.mppscan.example.com', endpoints: [{ method: 'GET', path: '/a', price: 0.01 }] },
+                ],
+                total: 20,
+              },
+            },
+          },
+        }),
+      }
+    }
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const result = await pollMppscan()
+
+    assert.equal(calls, 2, 'must stop immediately after detecting duplicate page 2')
+    assert.equal(result.new, 1)
+    assert.equal(result.swept, 0, 'must skip sweep after duplicate-page stop')
+    const keeper = db.prepare("SELECT provider_deleted FROM services WHERE url = 'https://must-survive-dup.example.com/v1/keep'").get()
+    assert.equal(keeper.provider_deleted, 0)
+  })
+
+  it('suppresses sweep when { origins } response omits total or has fewer origins than total', async () => {
+    seedRow({ url: 'https://must-survive-nototal.example.com/v1/keep', source: 'mppscan' })
+
+    // Missing total
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        result: {
+          data: {
+            json: {
+              origins: [
+                { id: 'nt-1', name: 'NoTotal', url: 'https://nototal.mppscan.example.com', endpoints: [{ method: 'GET', path: '/a', price: 0.01 }] },
+              ],
+            },
+          },
+        },
+      }),
+    })
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const res1 = await pollMppscan()
+    assert.equal(res1.new, 1)
+    assert.equal(res1.swept, 0, 'must skip sweep when total is missing')
+
+    // Page 2 returns empty array while seen < total
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return {
+        ok: true,
+        json: async () => ({
+          result: {
+            data: {
+              json: {
+                origins: calls === 1
+                  ? [{ id: 'sh-1', name: 'Short', url: 'https://short.mppscan.example.com', endpoints: [{ method: 'GET', path: '/a', price: 0.01 }] }]
+                  : [],
+                total: 10,
+              },
+            },
+          },
+        }),
+      }
+    }
+
+    const res2 = await pollMppscan()
+    assert.equal(res2.swept, 0, 'must skip sweep when origins.length < total')
+    const keeper = db.prepare("SELECT provider_deleted FROM services WHERE url = 'https://must-survive-nototal.example.com/v1/keep'").get()
+    assert.equal(keeper.provider_deleted, 0)
+  })
+
+  it('caps pagination at MAX_PAGES=50 and suppresses sweep on truncation', async () => {
+    seedRow({ url: 'https://must-survive-cap.example.com/v1/keep', source: 'mppscan' })
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return {
+        ok: true,
+        json: async () => ({
+          result: {
+            data: {
+              json: {
+                origins: [
+                  {
+                    id: `cap-${calls}`,
+                    name: `Cap Origin ${calls}`,
+                    url: `https://cap-${calls}.mppscan.example.com`,
+                    endpoints: [{ method: 'GET', path: '/v1/run', price: 0.01 }],
+                  },
+                ],
+                total: 60,
+              },
+            },
+          },
+        }),
+      }
+    }
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const res = await pollMppscan()
+
+    assert.equal(calls, 50, 'must cap pagination at MAX_PAGES=50')
+    assert.equal(res.new, 50)
+    assert.equal(res.swept, 0, 'must skip sweep when truncated at MAX_PAGES')
+    const keeper = db.prepare("SELECT provider_deleted FROM services WHERE url = 'https://must-survive-cap.example.com/v1/keep'").get()
+    assert.equal(keeper.provider_deleted, 0)
+  })
+
+  it('handles malformed origin/endpoint fields safely without throwing or corrupting SQLite binds', async () => {
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        result: {
+          data: {
+            json: {
+              origins: [
+                {
+                  // missing name & id, non-array endpoints, trailing-slash origin
+                  origin: 'https://nonarray.mppscan.example.com/',
+                  endpoints: 'not-an-array',
+                  category: 123,
+                },
+                {
+                  id: 'malformed-ep',
+                  // missing name
+                  url: 'https://malformed.mppscan.example.com/',
+                  endpoints: [
+                    { method: 'post', path: '/v1/weird', description: 'Weird price', price: { usd: 0.05 } },
+                    { method: 'GET', path: '/v1/neg', description: 'Neg price', price: -1 },
+                  ],
+                },
+              ],
+              total: 2,
+            },
+          },
+        },
+      }),
+    })
+
+    const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+    const result = await pollMppscan()
+
+    assert.equal(result.errors, 0)
+    assert.equal(result.new, 3)
+
+    const nonArrayRow = db.prepare("SELECT name, provider, http_method, probe_body, price_usd FROM services WHERE url = 'https://nonarray.mppscan.example.com/'").get()
+    assert.ok(nonArrayRow)
+    assert.equal(nonArrayRow.name, 'nonarray.mppscan.example.com')
+    assert.equal(nonArrayRow.provider, 'nonarray.mppscan.example.com')
+    assert.equal(nonArrayRow.http_method, 'GET')
+    assert.equal(nonArrayRow.probe_body, null)
+
+    const weirdRow = db.prepare("SELECT name, provider, http_method, probe_body, price_usd FROM services WHERE url = 'https://malformed.mppscan.example.com/v1/weird'").get()
+    assert.ok(weirdRow)
+    assert.equal(weirdRow.http_method, 'POST')
+    assert.equal(weirdRow.probe_body, '{}')
+    assert.equal(weirdRow.price_usd, null)
+    assert.ok(weirdRow.name.includes('malformed.mppscan.example.com'))
+
+    const negRow = db.prepare("SELECT price_usd FROM services WHERE url = 'https://malformed.mppscan.example.com/v1/neg'").get()
+    assert.ok(negRow)
+    assert.equal(negRow.price_usd, null)
+  })
+
+  it('MPPSCAN_ENABLED=false skips fetch and leaves aggregator_health untouched', async () => {
+    const prev = process.env.MPPSCAN_ENABLED
+    db.prepare("DELETE FROM aggregator_health WHERE source = 'mppscan'").run()
+    let fetchCalled = false
+    globalThis.fetch = async () => {
+      fetchCalled = true
+      throw new Error('fetch must not be called when MPPSCAN_ENABLED=false')
+    }
+
+    try {
+      process.env.MPPSCAN_ENABLED = 'false'
+      const { pollMppscan } = await import('../src/aggregators/mppscan.js')
+      const res = await pollMppscan()
+      assert.deepEqual(res, { new: 0, updated: 0, errors: 0, swept: 0, skipped: true })
+      assert.equal(fetchCalled, false)
+      const healthRow = db.prepare("SELECT * FROM aggregator_health WHERE source = 'mppscan'").get()
+      assert.equal(healthRow, undefined, 'disabled mppscan must not write to aggregator_health')
+    } finally {
+      if (prev === undefined) delete process.env.MPPSCAN_ENABLED
+      else process.env.MPPSCAN_ENABLED = prev
+    }
+  })
+
+  it('sweeps cleanly when pagination ends on an empty final page with >=80% (75/85) of reported total, drops temp table before vec delete, and cancels non-2xx bodies (#558)', async () => {
+    const staleId = seedRow({ url: 'https://stale-75of85.example.com/v1/old', source: 'mppscan' })
+    const { pollMppscan, MPPSCAN_MIN_SWEEP_SHARE } = await import('../src/aggregators/mppscan.js')
+    assert.equal(MPPSCAN_MIN_SWEEP_SHARE, 0.8)
+
+    // 75 origins across 3 pages of 25, then page 4 returns empty origins with nextCursor: null, total: 85 (88.2% >= 80%)
+    let pageCalls = 0
+    globalThis.fetch = async () => {
+      pageCalls++
+      if (pageCalls <= 3) {
+        const start = (pageCalls - 1) * 25
+        const origins = Array.from({ length: 25 }, (_, i) => ({
+          id: `o75-${start + i}`,
+          name: `Origin ${start + i}`,
+          url: `https://o75-${start + i}.mppscan.example.com`,
+          endpoints: [{ method: 'GET', path: '/v1/run', price: 0.01 }],
+        }))
+        return {
+          ok: true,
+          json: async () => ({ result: { data: { json: { origins, total: 85 } } } }),
+        }
+      }
+      return {
+        ok: true,
+        json: async () => ({ result: { data: { json: { origins: [], total: 85, nextCursor: null } } } }),
+      }
+    }
+
+    const res = await pollMppscan()
+    assert.equal(pageCalls, 4)
+    assert.equal(res.new, 75)
+    assert.equal(res.swept, 1, '75/85 (88.2% >= 80%) on empty final page must sweep stale rows')
+    const staleRow = db.prepare('SELECT provider_deleted FROM services WHERE id = ?').get(staleId)
+    assert.equal(staleRow.provider_deleted, 1)
+
+    // Temp table must be dropped
+    const tmpTable = db.prepare("SELECT name FROM sqlite_temp_master WHERE type = 'table' AND name = 'mppscan_seen_urls'").get()
+    assert.equal(tmpTable, undefined, 'mppscan_seen_urls temp table must be dropped')
+
+    // Non-2xx response cancels unread body
+    let bodyCancelled = false
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 503,
+      body: { cancel: async () => { bodyCancelled = true } },
+    })
+    await pollMppscan()
+    assert.equal(bodyCancelled, true, 'mppscan must cancel unread body on non-2xx response')
+  })
 })

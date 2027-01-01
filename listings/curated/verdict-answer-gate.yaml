@@ -1,0 +1,26 @@
+slug: verdict-answer-gate
+name: Verdict Answer Gate (L402)
+description: Model-cascade answer quality gate detecting refusals, evasion, off-topic replies, contradictions, and incompleteness over Bitcoin Lightning (L402).
+url: https://verdict.kechlab.com/v1/answer-gate
+protocol: L402
+http_method: POST
+provider: Verdict
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+payment_asset: BTC
+payment_network: Lightning
+category: ai-security
+capabilities:
+  - ai-security
+probe_body: "{\"question\":\"What is 2+2?\",\"answer\":\"4\"}"
+input_schema:
+  type: object
+  properties:
+    question:
+      type: string
+    answer:
+      type: string
+  required:
+    - question
+    - answer

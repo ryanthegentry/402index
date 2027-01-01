@@ -1,0 +1,45 @@
+slug: perplexity-chat
+name: Perplexity Sonar Grounded Answers (MPP)
+description: Real-time web-grounded Sonar answers with inline citations for search and fact verification over Locus MPP.
+url: https://perplexity.mpp.paywithlocus.com/perplexity/chat
+protocol: MPP
+http_method: POST
+provider: Perplexity
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: USDC
+payment_network: Tempo
+category: web-search
+capabilities:
+  - web-search
+  - fact-verification
+probe_body: "{\"model\":\"sonar\",\"messages\":[{\"role\":\"user\",\"content\":\"What is bitcoin?\"}],\"max_tokens\":32}"
+input_schema:
+  type: object
+  properties:
+    model:
+      type: string
+    messages:
+      type: array
+    max_tokens:
+      type: integer
+    temperature:
+      type: number
+  required:
+    - model
+    - messages
+    - max_tokens
+fallback_for:
+  - target: exa
+    capability: web-search
+    priority: 60
+  - target: parallel
+    capability: web-search
+    priority: 50
+  - target: brave-search
+    capability: web-search
+    priority: 50
+  - target: wolframalpha-short-answer
+    capability: fact-verification
+    priority: 10

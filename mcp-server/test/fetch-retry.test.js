@@ -143,4 +143,47 @@ describe('fetchJson retry behavior', () => {
     assert.equal(callCount, 4, 'fetch called 4 times with FETCH_RETRIES=4')
     assert.deepStrictEqual(result, { recovered: true })
   })
+
+  it('preserves empty-string cursor="" on the wire as ?cursor=', async () => {
+    let seenUrl = null
+    globalThis.fetch = async (url) => {
+      seenUrl = String(url)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ services: [], next_cursor: 'abc' }),
+        text: async () => JSON.stringify({ services: [], next_cursor: 'abc' }),
+      }
+    }
+    const result = await fetchJson('/api/v1/services', { cursor: '', limit: '5', q: '' })
+    assert.deepStrictEqual(result, { services: [], next_cursor: 'abc' })
+    const parsed = new URL(seenUrl)
+    assert.equal(parsed.searchParams.has('cursor'), true, 'cursor="" must be sent on wire')
+    assert.equal(parsed.searchParams.get('cursor'), '')
+    assert.equal(parsed.searchParams.has('q'), false, 'non-cursor empty params must still be omitted')
+  })
+
+  it('surfaces bounded backend 4xx JSON error messages with graceful fallback for non-JSON/empty bodies', async () => {
+    // 1. JSON error field
+    mockFetchSequence([{ status: 400, body: { error: 'Cannot combine cursor with offset > 0.' } }])
+    const r1 = await fetchJson('/api/v1/services', { cursor: '', offset: '10' })
+    assert.equal(r1.error, true)
+    assert.equal(r1.status, 400)
+    assert.equal(r1.message, 'API returned 400: Cannot combine cursor with offset > 0.')
+
+    // 2. JSON message field
+    mockFetchSequence([{ status: 404, body: { message: 'Service not found' } }])
+    const r2 = await fetchJson('/api/v1/services/00000000-0000-0000-0000-000000000000')
+    assert.equal(r2.message, 'API returned 404: Service not found')
+
+    // 3. Non-JSON / empty body fallback
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 400,
+      text: async () => '<html>Bad Request</html>',
+      json: async () => { throw new Error('not json') },
+    })
+    const r3 = await fetchJson('/api/v1/services')
+    assert.deepStrictEqual(r3, { error: true, status: 400, message: 'API returned 400' })
+  })
 })

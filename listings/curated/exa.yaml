@@ -1,0 +1,36 @@
+slug: exa
+name: "Exa Search"
+description: "Neural and keyword web search API for AI agents with structured results and content retrieval via MPP."
+url: "https://api.exa.ai/search"
+protocol: "MPP"
+http_method: "POST"
+provider: "Exa"
+supply_tier: "tier1_curated"
+resale_tier: "open_mpp"
+probe_status: "probeable"
+payment_asset: "USDC"
+payment_network: "Tempo"
+privacy_tier: "green"
+category: "web-search"
+capabilities:
+  - web-search
+probe_body: '{"query":"bitcoin"}'
+input_schema:
+  type: object
+  properties:
+    query:
+      type: string
+    numResults:
+      type: integer
+  required:
+    - query
+fallback_for:
+  - target: parallel
+    capability: web-search
+    priority: 10
+  - target: brave-search
+    capability: web-search
+    priority: 10
+  - target: serper-mpp-search
+    capability: web-search
+    priority: 40

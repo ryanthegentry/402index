@@ -1,0 +1,31 @@
+slug: brightdata-unlock
+name: Bright Data Web Unlocker (MPP)
+description: Fetch protected web pages past bot detection and anti-scraping challenges via Tempo MPP.
+url: https://brightdata.mpp.tempo.xyz/unlock
+protocol: MPP
+http_method: POST
+provider: Bright Data
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+price_usd: 0.003
+payment_asset: OUSD
+payment_network: Tempo
+category: web-scraping
+capabilities:
+  - web-scraping
+probe_body: "{\"url\":\"https://example.com\"}"
+input_schema:
+  type: object
+  properties:
+    url:
+      type: string
+  required:
+    - url
+fallback_for:
+  - target: firecrawl
+    capability: web-scraping
+    priority: 20
+  - target: apify
+    capability: web-scraping
+    priority: 20

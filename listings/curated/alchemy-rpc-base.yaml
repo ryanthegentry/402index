@@ -1,0 +1,47 @@
+slug: alchemy-rpc-base
+name: Alchemy Base Mainnet RPC
+description: Pay-per-request Base mainnet Ethereum JSON-RPC node access over Alchemy x402.
+url: https://x402.alchemy.com/base-mainnet/v2
+protocol: x402
+http_method: POST
+provider: Alchemy
+supply_tier: tier1_curated
+resale_tier: open_x402
+probe_status: probeable
+price_usd: 0.001
+payment_asset: USDC
+payment_network: Base
+category: onchain-data
+capabilities:
+  - onchain-data
+probe_body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}"
+input_schema:
+  type: object
+  properties:
+    jsonrpc:
+      type: string
+    id:
+      type: integer
+    method:
+      type: string
+    params:
+      type: array
+  required:
+    - jsonrpc
+    - method
+fallback_for:
+  - target: quicknode-rpc-base
+    capability: onchain-data
+    priority: 10
+  - target: dune
+    capability: onchain-data
+    priority: 30
+  - target: alchemy-mpp-rpc
+    capability: onchain-data
+    priority: 40
+  - target: quicknode-mpp
+    capability: onchain-data
+    priority: 40
+  - target: mycelia-gas-eth
+    capability: onchain-data
+    priority: 20

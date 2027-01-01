@@ -8,7 +8,20 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
 import db from '../src/db.js'
-import { checkService, persistHealthResult, resolveProbeBody, runHealthChecks, hostingErrorFor } from '../src/health/checker.js'
+import {
+  checkService,
+  persistHealthResult,
+  resolveProbeBody,
+  runHealthChecks,
+  hostingErrorFor,
+  SWEEP_SQL,
+  sweepCandidates,
+  resolveAndCheck,
+  waitForHost,
+  checkDiskSpace,
+  createHealthWriteBuffer,
+} from '../src/health/checker.js'
+import { probeEndpoint } from '../src/services/probe-endpoint.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -56,7 +69,7 @@ function buildSpecCompliantMacaroon() {
 }
 const specCompliantMacaroon = buildSpecCompliantMacaroon()
 
-function mockResponse(status, headers = {}) {
+function mockResponse(status, headers = {}, body = '') {
   return {
     status,
     ok: status >= 200 && status < 300,
@@ -64,7 +77,7 @@ function mockResponse(status, headers = {}) {
       get(name) { return headers[name.toLowerCase()] || null },
       entries() { return Object.entries(headers) },
     },
-    text: async () => '',
+    text: async () => body,
   }
 }
 
@@ -477,5 +490,455 @@ describe('Vercel DEPLOYMENT_DISABLED 402 handling (#425 / #428)', () => {
     })
     assert.equal(third.healthStatus, 'down')
     assert.equal(getService(svc3.id).x402_payment_valid, 0)
+  })
+})
+
+// ─── Issue #335: l402_compliant derivation & x402 repeat-check preservation ──
+
+describe('L402 l402_compliant derivation in health checker (#335)', () => {
+  const VALID_BOLT11 = 'lnbc20u1p3y0x3hpp5743k2g0fsqqxj7n8qzuhns5gmkk4djeejk3wkp64ppevgekvc0jsdqcve5kzar2v9nr5gpqd4hkuetesp5ez2g297jduwc20t6lmqlsg3man0vf2jfd8ar9fh8fhn2g8yttfkqxqy9gcqcqzys9qrsgqrzjqtx3k77yrrav9hye7zar2rtqlfkytl094dsp0ms5majzth6gt7ca6uhdkxl983uywgqqqqlgqqqvx5qqjqrzjqd98kxkpyw0l9tyy8r8q57k7zpy9zjmh6sez752wj6gcumqnj3yxzhdsmg6qq56utgqqqqqqqqqqqeqqjq7jd56882gtxhrjm03c93aacyfy306m4fq0tskf83c0nmet8zc2lxyyg3saz8x6vwcp26xnrlagf9semau3qm2glysp7sv95693fphvsp54l567'
+  const MATCHING_HASH = Buffer.from('f5636521e98000697a6700b979c288ddad56cb3995a2eb07550872c466ccc3e5', 'hex')
+  const MISMATCHED_HASH = Buffer.alloc(32, 0xFF)
+  const TOKEN_ID = Buffer.alloc(32, 0x42)
+  const SIG = Buffer.alloc(32, 0xAA)
+
+  function buildL402Id(paymentHash) {
+    const id = Buffer.alloc(66)
+    id.writeUInt16BE(0, 0)
+    paymentHash.copy(id, 2)
+    TOKEN_ID.copy(id, 34)
+    return id
+  }
+
+  function buildV2(paymentHash) {
+    const id = buildL402Id(paymentHash)
+    return Buffer.concat([
+      Buffer.from([0x02, 0x02, id.length]),
+      id,
+      Buffer.from([0x00, 0x06, SIG.length]),
+      SIG,
+      Buffer.from([0x00]),
+    ]).toString('base64')
+  }
+
+  function buildV1(paymentHash) {
+    const id = buildL402Id(paymentHash)
+    const version = Buffer.alloc(4)
+    version.writeUInt32BE(1, 0)
+    return Buffer.concat([version, Buffer.from([id.length]), id, SIG]).toString('base64')
+  }
+
+  function buildV0Text() {
+    const mk = (tag, val) => {
+      const content = `${tag} ${val}\n`
+      return `${(content.length + 4).toString(16).padStart(4, '0')}${content}`
+    }
+    return Buffer.from(
+      mk('location', 'test-loc') + mk('identifier', 'test-id') + mk('signature', 'A'.repeat(32))
+    ).toString('base64')
+  }
+
+  const V2_MAC = buildV2(MATCHING_HASH)
+  const V2_MISMATCH_MAC = buildV2(MISMATCHED_HASH)
+  const V1_MAC = buildV1(MATCHING_HASH)
+  const V0_MAC = buildV0Text()
+  const JSON_MAC = Buffer.from(JSON.stringify({ id: 'abc', caveats: [], sig: 'deadbeef' })).toString('base64')
+  const UNKNOWN_MAC = Buffer.from([0xFF, 0xFE, 0x00, ...Array(30).fill(0x42)]).toString('base64')
+
+  function freshCycle() {
+    return { hostLastProbe: new Map(), checkedThisCycle: new Set() }
+  }
+
+  for (const [format, macaroon, expectedCompliant, expectedLnget] of [
+    ['v2_tlv', V2_MAC, 1, 1],
+    ['v1_binary', V1_MAC, 1, 0],
+    ['v0_text', V0_MAC, 0, 0],
+    ['json', JSON_MAC, 0, 0],
+    ['unknown', UNKNOWN_MAC, 0, 0],
+  ]) {
+    it(`persists l402_compliant=${expectedCompliant} for ${format} without degrading health_status`, async () => {
+      const svc = insertTestService({ protocol: 'L402' })
+      globalThis.fetch = async () => mockResponse(402, {
+        'www-authenticate': `L402 macaroon="${macaroon}", invoice="${VALID_BOLT11}"`,
+      })
+
+      const res = await checkService({
+        ...svc,
+        latency_p50_ms: null,
+        consecutive_failures: 0,
+        x402_payment_valid: null,
+      }, { cycleState: freshCycle() })
+
+      assert.equal(res.healthStatus, 'healthy', `${format} must remain healthy (format-only metadata)`)
+      const updated = getService(svc.id)
+      assert.equal(updated.l402_format, format)
+      assert.equal(updated.l402_compliant, expectedCompliant)
+      assert.equal(updated.lnget_compatible, expectedLnget)
+      assert.equal(updated.l402_degrade_reason, null)
+    })
+  }
+
+  it('persists l402_compliant=null for non-402 L402 responses and for x402/MPP services', async () => {
+    const l402Down = insertTestService({ protocol: 'L402' })
+    globalThis.fetch = async () => mockResponse(500, {})
+    await checkService({ ...l402Down, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }, { cycleState: freshCycle() })
+    assert.equal(getService(l402Down.id).l402_compliant, null)
+    assert.equal(getService(l402Down.id).l402_format, null)
+
+    const x402Svc = insertTestService({ protocol: 'x402' })
+    globalThis.fetch = async () => mockResponse(402, { 'payment-required': makePaymentHeader() })
+    await checkService({ ...x402Svc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }, { cycleState: freshCycle() })
+    assert.equal(getService(x402Svc.id).l402_compliant, null)
+
+    const mppSvc = insertTestService({ protocol: 'MPP' })
+    const requestB64 = Buffer.from('{}').toString('base64url')
+    globalThis.fetch = async () => mockResponse(402, {
+      'www-authenticate': `Payment id="test-1" realm="mpp-test" method="tempo" intent="charge" request="${requestB64}"`,
+    })
+    await checkService({ ...mppSvc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }, { cycleState: freshCycle() })
+    assert.equal(getService(mppSvc.id).l402_compliant, null)
+  })
+
+  it('populates l402_compliant via POST fallback for L402 endpoints', async () => {
+    const svc = insertTestService({ protocol: 'L402' })
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'POST') {
+        return mockResponse(402, {
+          'www-authenticate': `L402 macaroon="${JSON_MAC}", invoice="${VALID_BOLT11}"`,
+        })
+      }
+      return mockResponse(405, {})
+    }
+
+    const res = await checkService({
+      ...svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+    }, { cycleState: freshCycle() })
+
+    assert.equal(res.healthStatus, 'healthy')
+    const updated = getService(svc.id)
+    assert.equal(updated.http_method, 'POST')
+    assert.equal(updated.l402_format, 'json')
+    assert.equal(updated.l402_compliant, 0)
+  })
+
+  it('payment-hash mismatch on v2_tlv persists l402_compliant=1, health_status=degraded, and l402_degrade_reason', async () => {
+    const svc = insertTestService({ protocol: 'L402' })
+    globalThis.fetch = async () => mockResponse(402, {
+      'www-authenticate': `L402 macaroon="${V2_MISMATCH_MAC}", invoice="${VALID_BOLT11}"`,
+    })
+
+    const res = await checkService({
+      ...svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+    }, { cycleState: freshCycle() })
+
+    assert.equal(res.healthStatus, 'degraded')
+    const updated = getService(svc.id)
+    assert.equal(updated.health_status, 'degraded')
+    assert.equal(updated.l402_format, 'v2_tlv')
+    assert.equal(updated.l402_compliant, 1)
+    assert.ok(updated.l402_degrade_reason && updated.l402_degrade_reason.includes('payment hash'))
+  })
+})
+
+describe('x402 repeat-check preservation of facilitator reachability and asset known (#335)', () => {
+  function freshCycle() {
+    return { hostLastProbe: new Map(), checkedThisCycle: new Set() }
+  }
+
+  function makePayloadWithFacilitator(facilitatorUrl) {
+    return {
+      x402Version: 1,
+      accepts: [{
+        payTo: '0x1234567890abcdef1234567890abcdef12345678',
+        asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+        network: 'eip155:8453',
+        maxAmountRequired: '1000000',
+        extra: { facilitatorUrl },
+      }],
+    }
+  }
+
+  it('SWEEP_SQL selects x402_facilitator_reachable and x402_asset_known', () => {
+    assert.ok(SWEEP_SQL.includes('x402_facilitator_reachable'), 'SWEEP_SQL must select x402_facilitator_reachable')
+    assert.ok(SWEEP_SQL.includes('x402_asset_known'), 'SWEEP_SQL must select x402_asset_known')
+  })
+
+  it('V1 JSON responseBody re-validates on repeat sweep and preserves x402_facilitator_reachable=1 and x402_asset_known=1', async () => {
+    const svc = insertTestService({ protocol: 'x402' })
+    const facUrl = `https://fac-v1-${svc.id}.example.com/verify`
+    const v1Body = JSON.stringify(makePayloadWithFacilitator(facUrl))
+
+    globalThis.fetch = async (url, opts) => {
+      if (url === facUrl) return mockResponse(200, {})
+      if (opts?.method === 'HEAD') return mockResponse(405, {})
+      return mockResponse(402, { 'content-type': 'application/json' }, v1Body)
+    }
+
+    // First sweep: populates all x402 columns
+    await checkService({
+      ...svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+    }, { cycleState: freshCycle() })
+
+    const afterFirst = getService(svc.id)
+    assert.equal(afterFirst.x402_payment_valid, 1)
+    assert.equal(afterFirst.x402_facilitator_reachable, 1)
+    assert.equal(afterFirst.x402_asset_known, 1)
+
+    // Repeat sweep loaded through sweepCandidates() (exact production SWEEP_SQL projection)
+    const candidate = sweepCandidates().find(r => r.id === svc.id)
+    assert.ok(candidate, 'service should appear in sweepCandidates()')
+    await checkService(candidate, { cycleState: freshCycle() })
+
+    const afterSecond = getService(svc.id)
+    assert.equal(afterSecond.x402_payment_valid, 1)
+    assert.equal(afterSecond.x402_facilitator_reachable, 1, 'repeat V1 check must NOT wipe x402_facilitator_reachable')
+    assert.equal(afterSecond.x402_asset_known, 1, 'repeat V1 check must NOT wipe x402_asset_known')
+
+    // Even if DB previously had wiped NULLs alongside x402_payment_valid=1, V1 body in memory re-validates
+    await checkService({
+      ...candidate,
+      x402_payment_valid: 1,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+    }, { cycleState: freshCycle() })
+
+    const afterRecovery = getService(svc.id)
+    assert.equal(afterRecovery.x402_facilitator_reachable, 1, 'V1 body in memory must re-validate instead of taking fast-path')
+    assert.equal(afterRecovery.x402_asset_known, 1, 'V1 body in memory must re-validate assetKnown')
+  })
+
+  it('HEAD-402 repeat probe takes fast-path and preserves x402_facilitator_reachable=1 and x402_asset_known=1', async () => {
+    const svc = insertTestService({ protocol: 'x402' })
+    const facUrl = `https://fac-head-${svc.id}.example.com/verify`
+    const encodedHeader = Buffer.from(JSON.stringify(makePayloadWithFacilitator(facUrl))).toString('base64')
+    let getCount = 0
+
+    globalThis.fetch = async (url, opts) => {
+      if (url === facUrl) return mockResponse(200, {})
+      if (opts?.method === 'HEAD') return mockResponse(402, {}) // HEAD 402 without PAYMENT-REQUIRED header
+      getCount++
+      return mockResponse(402, { 'payment-required': encodedHeader })
+    }
+
+    // First sweep: x402_payment_valid is null, so buildProtocolFields runs GET retry and measures facilitator + asset
+    await checkService({
+      ...svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+    }, { cycleState: freshCycle() })
+
+    const afterFirst = getService(svc.id)
+    assert.equal(afterFirst.x402_payment_valid, 1)
+    assert.equal(afterFirst.x402_facilitator_reachable, 1)
+    assert.equal(afterFirst.x402_asset_known, 1)
+    assert.equal(getCount, 1, 'first HEAD-402 check should do one GET retry to validate headers')
+
+    // Second sweep via sweepCandidates(): HEAD-402 takes cached fast-path (no GET) and preserves measured flags
+    const candidate = sweepCandidates().find(r => r.id === svc.id)
+    assert.ok(candidate, 'service should appear in sweepCandidates()')
+    await checkService(candidate, { cycleState: freshCycle() })
+
+    assert.equal(getCount, 1, 'repeat HEAD-402 check should stay on fast-path without extra GET')
+    const afterSecond = getService(svc.id)
+    assert.equal(afterSecond.x402_payment_valid, 1)
+    assert.equal(afterSecond.x402_facilitator_reachable, 1, 'HEAD-402 fast-path must preserve x402_facilitator_reachable')
+    assert.equal(afterSecond.x402_asset_known, 1, 'HEAD-402 fast-path must preserve x402_asset_known')
+  })
+})
+
+describe('Issue #558 health checker hardening: waitForHost, DNS timeout, timeoutMs, body cancel, batched writes, emergency prune', () => {
+  it('waitForHost reserves distinct >=1000ms slots atomically for concurrent callers on the same host', async () => {
+    const map = new Map()
+    const completions = []
+    const t0 = Date.now()
+    // Keep event loop alive during standalone unref'd waitForHost timer test
+    const keepAlive = setInterval(() => {}, 250)
+    try {
+      const run = async (label) => {
+        await waitForHost('concurrent.example.test', { hostLastProbeMap: map })
+        completions.push({ label, at: Date.now() - t0 })
+      }
+      await Promise.all([run('a'), run('b')])
+    } finally {
+      clearInterval(keepAlive)
+    }
+    assert.equal(completions.length, 2)
+    assert.ok(
+      completions[1].at - completions[0].at >= 950,
+      `expected >=950ms gap between concurrent same-host probes, got ${JSON.stringify(completions)}`
+    )
+  })
+
+  it('resolveAndCheck times out hung DNS lookup cleanly without unhandled rejections', async () => {
+    let rejectLate
+    dnsLookupMock.mock.restore()
+    dnsLookupMock = mock.method(dns.promises, 'lookup', () => new Promise((_res, rej) => { rejectLate = rej }))
+
+    let unhandled = false
+    const onUnhandled = () => { unhandled = true }
+    process.on('unhandledRejection', onUnhandled)
+    const keepAlive = setInterval(() => {}, 50)
+    try {
+      const start = Date.now()
+      const reason = await resolveAndCheck('https://hung-dns.example.test/api', { timeoutMs: 40 })
+      const elapsed = Date.now() - start
+      assert.ok(reason && reason.includes('ETIMEDOUT'), `expected ETIMEDOUT block reason, got: ${reason}`)
+      assert.ok(elapsed < 500, `expected bounded DNS timeout, took ${elapsed}ms`)
+
+      // Late rejection of underlying lookup promise must not trigger unhandledRejection
+      rejectLate?.(new Error('late ENOTFOUND'))
+      await new Promise(r => setTimeout(r, 20))
+      assert.equal(unhandled, false, 'late DNS rejection must not cause unhandledRejection')
+    } finally {
+      clearInterval(keepAlive)
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('probeEndpoint cancels unread bodies on discarded HEAD, redirect, hosting-error, and non-402 responses', async () => {
+    let cancels = 0
+    const mkBody = () => ({ cancel: async () => { cancels++ } })
+
+    // 1. Discarded HEAD (200) -> GET (200 non-402) => both bodies cancelled
+    globalThis.fetch = async (_url, opts) => ({
+      status: 200,
+      ok: true,
+      headers: { get: () => null },
+      body: mkBody(),
+      text: async () => 'unused',
+    })
+    await probeEndpoint('https://cancel-test.example.test/api', { timeoutMs: 5000 })
+    assert.equal(cancels, 2, 'discarded HEAD and non-402 GET bodies must both be cancelled')
+
+    // 2. Redirect + hosting-disabled 402 => both bodies cancelled
+    cancels = 0
+    let hop = 0
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') {
+        if (hop === 0) {
+          hop++
+          return {
+            status: 302,
+            ok: false,
+            headers: { get: (k) => (k.toLowerCase() === 'location' ? 'https://cancel-test.example.test/v2' : null) },
+            body: mkBody(),
+            text: async () => '',
+          }
+        }
+        return {
+          status: 402,
+          ok: false,
+          headers: { get: (k) => (k.toLowerCase() === 'x-vercel-error' ? 'DEPLOYMENT_DISABLED' : null) },
+          body: mkBody(),
+          text: async () => '',
+        }
+      }
+      return { status: 200, ok: true, headers: { get: () => null }, body: mkBody(), text: async () => '' }
+    }
+    const r = await probeEndpoint('https://cancel-test.example.test/v1', { timeoutMs: 5000 })
+    assert.ok(r.errorMessage?.includes('hosting disabled'))
+    assert.equal(cancels, 2, 'redirect and hosting-error response bodies must be cancelled')
+  })
+
+  it('HealthWriteBuffer batches writes, isolates a deleted FK service without rolling back siblings, and stops cleanly', () => {
+    const svcGood1 = insertTestService({ protocol: 'x402' })
+    const svcGood2 = insertTestService({ protocol: 'x402' })
+    const deletedId = `${TEST_PREFIX}-deleted-missing`
+
+    const buf = createHealthWriteBuffer({ maxSize: 10, flushIntervalMs: 60_000 })
+    try {
+      const baseFields = {
+        checkStatus: 'healthy',
+        healthStatus: 'healthy',
+        httpStatus: 402,
+        responseTimeMs: 45,
+        errorMessage: null,
+        consecutiveFailures: 0,
+        consecutiveLatencySpikes: 0,
+        historicalP50: null,
+        registeredAt: '2026-01-01 00:00:00',
+      }
+      buf.enqueue(svcGood1.id, baseFields)
+      buf.enqueue(deletedId, baseFields)
+      buf.enqueue(svcGood2.id, baseFields)
+
+      // Before flush: nothing committed yet
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svcGood1.id).c, 0)
+
+      const flushed = buf.flush()
+      assert.equal(flushed, 3)
+
+      // Both valid siblings persisted despite FK error on deletedId
+      assert.equal(getService(svcGood1.id).health_status, 'healthy')
+      assert.equal(getService(svcGood2.id).health_status, 'healthy')
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svcGood1.id).c, 1)
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svcGood2.id).c, 1)
+    } finally {
+      buf.stop()
+    }
+
+    // Late enqueue after stop() is ignored
+    buf.enqueue(svcGood1.id, {
+      checkStatus: 'down',
+      healthStatus: 'down',
+      httpStatus: 500,
+      responseTimeMs: 45,
+      errorMessage: null,
+      consecutiveFailures: 3,
+      consecutiveLatencySpikes: 0,
+      historicalP50: null,
+      registeredAt: '2026-01-01 00:00:00',
+    })
+    assert.equal(buf.flush(), 0)
+    assert.equal(getService(svcGood1.id).health_status, 'healthy')
+  })
+
+  it('checkDiskSpace >90% emergency prune uses chunked delete and bounded incremental_vacuum(1000) rather than unbounded incremental_vacuum', async () => {
+    const svc = insertTestService({ protocol: 'x402' })
+    db.prepare(`
+      INSERT INTO health_checks (service_id, checked_at, status, response_time_ms, http_status)
+      VALUES (?, datetime('now', '-5 days'), 'healthy', 100, 402)
+    `).run(svc.id)
+
+    const pragmas = []
+    const origPragma = db.pragma.bind(db)
+    const pragmaMock = mock.method(db, 'pragma', (sql, opts) => {
+      pragmas.push(String(sql))
+      return origPragma(sql, opts)
+    })
+    const warnMock = mock.method(console, 'warn', () => {})
+    try {
+      const verdict = await checkDiskSpace({
+        statfsFn: async () => ({ blocks: 1000, bfree: 50, bsize: 4096 }), // 95% full
+        database: db,
+      })
+      assert.equal(verdict, 'skip')
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(svc.id).c,
+        0,
+        'emergency prune must delete old health_checks'
+      )
+      assert.ok(
+        !pragmas.includes('incremental_vacuum'),
+        `must not invoke unbounded PRAGMA incremental_vacuum, saw: ${JSON.stringify(pragmas)}`
+      )
+    } finally {
+      pragmaMock.mock.restore()
+      warnMock.mock.restore()
+    }
   })
 })

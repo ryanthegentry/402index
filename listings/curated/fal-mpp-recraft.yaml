@@ -1,0 +1,27 @@
+slug: fal-mpp-recraft
+name: fal.ai Recraft V4 Text-to-Image (MPP)
+description: Design-grade Recraft V4 image generation on fal.ai paid per generation over Tempo MPP.
+url: https://fal.mpp.tempo.xyz/fal-ai/recraft/v4/text-to-image
+protocol: MPP
+http_method: POST
+provider: fal.ai
+supply_tier: tier1_curated
+resale_tier: open_mpp
+probe_status: probeable
+payment_asset: OUSD
+payment_network: Tempo
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"prompt\":\"a red circle\"}"
+input_schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+  required:
+    - prompt
+fallback_for:
+  - target: stablestudio-image
+    capability: media-gen
+    priority: 30

@@ -649,7 +649,7 @@ describe('detectProtocolChanges() unit tests (issue #98 follow-up)', () => {
     assert.deepEqual(protocols, ['MPP', 'x402'])
   })
 
-  it('contact_email populated from domain_claims', () => {
+  it('contact_email is NOT copied from domain_claims (PII scrubbing, #618)', () => {
     const url = 'https://test-pc-detect-email2.example.com/v1'
     const svc = insertService({ url, protocol: 'L402', hostname: 'test-pc-detect-email2.example.com' })
 
@@ -664,7 +664,7 @@ describe('detectProtocolChanges() unit tests (issue #98 follow-up)', () => {
     const row = db.prepare(
       "SELECT contact_email FROM protocol_changes WHERE url = ?"
     ).get(url)
-    assert.equal(row.contact_email, 'admin@test-pc-detect-email2.example.com')
+    assert.equal(row.contact_email, null)
   })
 })
 

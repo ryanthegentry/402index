@@ -9,7 +9,9 @@ const WELLKNOWN_TIMEOUT_MS = 5000
  * @param {string} url - The endpoint URL to look up
  * @returns {Promise<{ method: string, probeBody: string } | null>}
  */
-export async function discoverProbeConfig(url) {
+export async function discoverProbeConfig(url, { signal = null } = {}) {
+  if (signal?.aborted) return null
+
   let parsed
   try {
     parsed = new URL(url)
@@ -21,18 +23,24 @@ export async function discoverProbeConfig(url) {
 
   // SSRF protection
   if (isBlockedScheme(wellKnownUrl)) return null
-  const blockReason = await resolveAndCheck(wellKnownUrl)
-  if (blockReason) return null
+  const blockReason = await resolveAndCheck(wellKnownUrl, { timeoutMs: WELLKNOWN_TIMEOUT_MS, signal })
+  if (signal?.aborted || blockReason) return null
 
   let doc
   try {
+    const timeoutSignal = AbortSignal.timeout(WELLKNOWN_TIMEOUT_MS)
+    const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
     const res = await fetch(wellKnownUrl, {
-      signal: AbortSignal.timeout(WELLKNOWN_TIMEOUT_MS),
+      signal: fetchSignal,
       headers: { 'Accept': 'application/json' },
       redirect: 'manual',
     })
-    if (!res.ok) return null
+    if (signal?.aborted || !res.ok) {
+      res.body?.cancel?.().catch?.(() => {})
+      return null
+    }
     doc = await res.json()
+    if (signal?.aborted) return null
   } catch {
     return null
   }

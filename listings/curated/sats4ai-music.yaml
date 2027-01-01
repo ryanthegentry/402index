@@ -1,0 +1,34 @@
+slug: sats4ai-music
+name: Sats4AI Music Generation (L402)
+description: Generate full songs with optional lyrics and AI vocals from a style prompt for a flat 300 sats per track over Bitcoin Lightning (L402).
+url: https://sats4ai.com/api/l402/generate-music
+protocol: L402
+http_method: POST
+provider: Sats4AI
+supply_tier: tier1_curated
+resale_tier: open_l402
+probe_status: probeable
+price_sats: 300
+payment_asset: BTC
+payment_network: Lightning
+category: media-gen
+capabilities:
+  - media-gen
+probe_body: "{\"prompt\":\"upbeat electronic\"}"
+input_schema:
+  type: object
+  properties:
+    prompt:
+      type: string
+    lyrics:
+      type: string
+    duration:
+      type: integer
+    modelId:
+      type: string
+  required:
+    - prompt
+fallback_for:
+  - target: suno-generate-music
+    capability: media-gen
+    priority: 10
