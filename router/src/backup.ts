@@ -57,6 +57,9 @@ const SECRET_ENV_KEYS = [
   'STRIPE_SECRET_KEY',
   'STRIPE_WEBHOOK_SECRET',
   'X402_FACILITATOR_API_KEY',
+  'ZAPRITE_API_KEY',
+  'ZAPRITE_WEBHOOK_TOKEN',
+  'ZAPRITE_WEBHOOK_HMAC_SECRET',
   'GOLEM_HTTP_API_KEY',
   'REDIS_URL',
   'ROUTER_RECEIPT_SIGNING_KEY',
@@ -497,6 +500,10 @@ export function sanitizeBackupText(
     '$1[REDACTED]'
   );
 
+  // Redact Zaprite webhook path tokens and checkout #access= fragments
+  text = text.replace(/\/webhooks\/zaprite\/[^/\s?"'#]+/gi, '/webhooks/zaprite/[REDACTED]');
+  text = text.replace(/#access=[^&\s"'<>]+/gi, '#access=[REDACTED]');
+
   // Redact 402index bearer credentials and closed-beta invite codes (402a_* master tokens, 402r_* legacy tokens, beta_* invites, vk_* verification keys/macaroons)
   text = text.replace(/\b402a_[A-Za-z0-9_-]+/g, '[REDACTED]');
   text = text.replace(/\b402r_[A-Za-z0-9_-]+/g, '[REDACTED]');
@@ -537,6 +544,9 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     STRIPE_SECRET_KEY: config.stripeSecretKey,
     STRIPE_WEBHOOK_SECRET: config.stripeWebhookSecret,
     X402_FACILITATOR_API_KEY: config.x402FacilitatorApiKey,
+    ZAPRITE_API_KEY: config.zapriteApiKey ?? '',
+    ZAPRITE_WEBHOOK_TOKEN: config.zapriteWebhookToken ?? '',
+    ZAPRITE_WEBHOOK_HMAC_SECRET: config.zapriteWebhookHmacSecret ?? '',
     GOLEM_HTTP_API_KEY: config.golemHttpApiKey,
     REDIS_URL: config.redisUrl,
     ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey,

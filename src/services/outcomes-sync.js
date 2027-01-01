@@ -107,6 +107,9 @@ export function redactSecrets(input, secret = '') {
 
   // Redact URL userinfo (user:pass@ or user@ after ://)
   text = text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1[REDACTED]@')
+  // Redact Zaprite webhook path tokens and checkout #access= fragments
+  text = text.replace(/\/webhooks\/zaprite\/[^/\s?"'#]+/gi, '/webhooks/zaprite/[REDACTED]')
+  text = text.replace(/#access=[^&\s"'<>]+/gi, '#access=[REDACTED]')
   // Redact Authorization headers and Bearer tokens
   text = text.replace(/(authorization\s*[:=]\s*)([^\r\n;]+)/gi, '$1[REDACTED]')
   text = text.replace(/(bearer\s+)([^\s,;'"`]+)/gi, '$1[REDACTED]')

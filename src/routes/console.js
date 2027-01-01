@@ -90,6 +90,36 @@ const ALLOWED_CHECKOUT_ITEMS = {
   credit_pack: new Set(['pack_10', 'pack_25', 'pack_100']),
 }
 
+const ALLOWED_ZAPRITE_PACKS = new Set([
+  'pack_5',
+  'pack_10',
+  'pack_25',
+  'pack_50',
+  'pack_100',
+  'pack_250',
+  'pack_500',
+])
+const ZAPRITE_RESERVATION_ID_RE = /^zptres_[0-9a-f]{32}$/
+const ZAPRITE_INTERNAL_TIMEOUT_MS = 10_000
+
+function isValidZapriteCheckoutUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return false
+  try {
+    const parsed = new URL(raw)
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'pay.zaprite.com' &&
+      parsed.port === '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.pathname.startsWith('/order/') &&
+      parsed.pathname.length > '/order/'.length
+    )
+  } catch {
+    return false
+  }
+}
+
 function isValidStripeCheckoutUrl(raw) {
   if (typeof raw !== 'string' || raw.trim().length === 0) return false
   try {
@@ -405,7 +435,13 @@ async function readBoundedResponseText(res, maxBytes = MAX_PROXY_RESPONSE_BYTES)
   return Buffer.concat(chunks).toString('utf8')
 }
 
-async function callRouterInternal({ method = 'GET', path, body, env = process.env }) {
+async function callRouterInternal({
+  method = 'GET',
+  path,
+  body,
+  env = process.env,
+  timeoutMs = ROUTER_PROXY_TIMEOUT_MS,
+}) {
   const cfg = readConsoleConfig(env)
   if (!cfg.routerInternal.enabled) {
     return {
@@ -424,7 +460,7 @@ async function callRouterInternal({ method = 'GET', path, body, env = process.en
     method,
     headers,
     redirect: 'error',
-    signal: AbortSignal.timeout(ROUTER_PROXY_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
@@ -619,6 +655,47 @@ consoleRouter.get('/', async (req, res) => {
     return renderConsoleLoginPage(req, res, cfg, 200, { next: nextPath })
   }
 
+  let zapriteReturnNotice = null
+  let zapriteReturnError = null
+  if (req.query.notice === 'zaprite_return') {
+    const rawResId = typeof req.query.reservation_id === 'string' ? req.query.reservation_id.trim() : ''
+    if (ZAPRITE_RESERVATION_ID_RE.test(rawResId)) {
+      try {
+        const reconcile = await callRouterInternal({
+          method: 'GET',
+          path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/billing/zaprite/orders/${encodeURIComponent(rawResId)}`,
+          timeoutMs: ZAPRITE_INTERNAL_TIMEOUT_MS,
+        })
+        if (reconcile.ok && reconcile.data) {
+          const st = reconcile.data.status
+          if (st === 'credited') {
+            zapriteReturnNotice = 'Zaprite top-up confirmed! Your prepaid USD balance has been credited.'
+          } else if (st === 'processing') {
+            zapriteReturnNotice = 'Your Zaprite payment is confirming. Refresh shortly once settlement completes.'
+          } else if (st === 'underpaid') {
+            zapriteReturnError = 'Zaprite order is marked underpaid. Please complete payment on the checkout invoice or contact support.'
+          } else if (st === 'open') {
+            zapriteReturnNotice = 'Your Zaprite checkout invoice is still open awaiting payment.'
+          } else if (st === 'over_cap_review') {
+            zapriteReturnError = 'Payment received, but crediting was held for closed-loop $2,000 cap review.'
+          } else if (st === 'frozen_review') {
+            zapriteReturnError = 'Payment received while account is frozen and has been flagged for review.'
+          } else if (st === 'expired') {
+            zapriteReturnError = 'Your Zaprite top-up invoice expired before payment settled.'
+          } else {
+            zapriteReturnNotice = 'Returned from Zaprite checkout. Your balance will update once payment confirms.'
+          }
+        } else {
+          zapriteReturnNotice = 'Returned from Zaprite checkout. Your balance will update shortly once payment confirms.'
+        }
+      } catch {
+        zapriteReturnNotice = 'Returned from Zaprite checkout. Your balance will update shortly once payment confirms.'
+      }
+    } else {
+      zapriteReturnNotice = 'Returned from Zaprite checkout. Your balance will update shortly once payment confirms.'
+    }
+  }
+
   const dash = await loadDashboardData(auth.account.account_id)
   if (!dash.ok) {
     return res.status(502).type('html').send(
@@ -630,7 +707,8 @@ consoleRouter.get('/', async (req, res) => {
   }
 
   const notice =
-    req.query.notice === 'key_revoked'
+    zapriteReturnNotice ??
+    (req.query.notice === 'key_revoked'
       ? 'API key revoked.'
       : req.query.notice === 'trial_claimed'
         ? 'Free $1.00 trial credit claimed.'
@@ -638,9 +716,9 @@ consoleRouter.get('/', async (req, res) => {
           ? 'Payment completed! Your USD balance and subscription status will update shortly.'
           : req.query.notice === 'billing_canceled'
             ? 'Checkout canceled. No charge was made.'
-            : null
+            : null)
   return res.status(200).type('html').send(
-    consoleDashboardPage(buildDashboardProps(dash.data, cfg, auth, { notice }))
+    consoleDashboardPage(buildDashboardProps(dash.data, cfg, auth, { notice, error: zapriteReturnError }))
   )
 })
 
@@ -1768,6 +1846,97 @@ consoleRouter.post('/billing/checkout', async (req, res) => {
   }
 
   return res.redirect(303, redirectUrl)
+})
+
+// POST /console/billing/zaprite/checkout — starts a zero-PII Zaprite crypto/Lightning/stablecoin checkout
+// Independent of cfg.stripeLiveBillingEnabled
+consoleRouter.post('/billing/zaprite/checkout', async (req, res) => {
+  const cfg = req.consoleConfig
+  const auth = await resolveAuthenticatedSession(req, cfg)
+  if (!auth) return res.redirect(303, '/console')
+  if (!verifyCsrf(req, auth)) {
+    return res.status(403).type('html').send(
+      consoleUnavailablePage({ title: 'Forbidden', message: 'Invalid CSRF token.' })
+    )
+  }
+
+  const rl = billingActionLimiter.check(`${getClientIp(req)}:${auth.account.account_id}`)
+  if (!rl.allowed) {
+    res.set('Retry-After', String(rl.retryAfterSec))
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(429).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Too many top-up requests. Please wait a few minutes and try again.',
+          })
+        )
+      )
+    }
+    return res.status(429).type('html').send(
+      consoleUnavailablePage({ title: 'Too Many Requests', message: 'Please wait and try again.' })
+    )
+  }
+
+  const packId = typeof req.body?.pack_id === 'string' ? req.body.pack_id.trim() : ''
+  if (!ALLOWED_ZAPRITE_PACKS.has(packId)) {
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(400).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Invalid Zaprite top-up credit pack selected.',
+          })
+        )
+      )
+    }
+    return res.status(400).type('html').send(
+      consoleUnavailablePage({ title: 'Bad Request', message: 'Invalid top-up pack selected.' })
+    )
+  }
+
+  const orderRes = await callRouterInternal({
+    method: 'POST',
+    path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/billing/zaprite/order`,
+    body: { pack_id: packId },
+    timeoutMs: ZAPRITE_INTERNAL_TIMEOUT_MS,
+  })
+
+  if (!orderRes.ok) {
+    const status = [400, 403, 404, 409, 429].includes(orderRes.status) ? orderRes.status : 502
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(status).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: orderRes.error || 'Could not start Zaprite top-up checkout.',
+          })
+        )
+      )
+    }
+    return res.status(status).type('html').send(
+      consoleUnavailablePage({ title: 'Top-Up Error', message: orderRes.error || 'Could not start top-up.' })
+    )
+  }
+
+  const checkoutUrl = orderRes.data?.checkout_url
+  if (!isValidZapriteCheckoutUrl(checkoutUrl)) {
+    const dash = await loadDashboardData(auth.account.account_id)
+    if (dash.ok) {
+      return res.status(502).type('html').send(
+        consoleDashboardPage(
+          buildDashboardProps(dash.data, cfg, auth, {
+            error: 'Billing service returned an untrusted Zaprite checkout URL.',
+          })
+        )
+      )
+    }
+    return res.status(502).type('html').send(
+      consoleUnavailablePage({ title: 'Top-Up Error', message: 'Untrusted checkout redirect URL.' })
+    )
+  }
+
+  return res.redirect(303, checkoutUrl)
 })
 
 // POST /console/billing/portal — redirects to Stripe Customer Portal for managing subscriptions & payment methods

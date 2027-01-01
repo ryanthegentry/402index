@@ -510,7 +510,8 @@ function migrateBillingLedgerEntries(db: Database.Database): void {
   const needsRebuild =
     !existing.has('created_at_ms') ||
     !tableSql.includes("'beta_grant'") ||
-    !tableSql.includes("'beta_paid'");
+    !tableSql.includes("'beta_paid'") ||
+    !tableSql.includes("'zaprite_topup'");
 
   if (needsRebuild) {
     const createdAtMsExpr = existing.has('created_at_ms') ? 'created_at_ms' : 'NULL';
@@ -520,7 +521,7 @@ function migrateBillingLedgerEntries(db: Database.Database): void {
         CREATE TABLE billing_ledger_entries_v2 (
           entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
           account_id TEXT NOT NULL,
-          kind TEXT NOT NULL CHECK (kind IN ('trial_grant','beta_grant','plan_allowance','credit_pack','x402_topup','reserve','commit','release','overage_meter')),
+          kind TEXT NOT NULL CHECK (kind IN ('trial_grant','beta_grant','plan_allowance','credit_pack','x402_topup','zaprite_topup','reserve','commit','release','overage_meter')),
           bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial','beta_paid')),
           amount_micros INTEGER NOT NULL,
           ref_id TEXT NOT NULL CHECK (length(trim(ref_id)) > 0),
@@ -829,7 +830,7 @@ export function openRouterDb(dataDir: string): Database.Database {
     CREATE TABLE IF NOT EXISTS billing_ledger_entries (
       entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
       account_id TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('trial_grant','beta_grant','plan_allowance','credit_pack','x402_topup','reserve','commit','release','overage_meter')),
+      kind TEXT NOT NULL CHECK (kind IN ('trial_grant','beta_grant','plan_allowance','credit_pack','x402_topup','zaprite_topup','reserve','commit','release','overage_meter')),
       bucket TEXT NOT NULL CHECK (bucket IN ('paid','zero_cogs_trial','paid_trial','beta_paid')),
       amount_micros INTEGER NOT NULL,
       ref_id TEXT NOT NULL CHECK (length(trim(ref_id)) > 0),
@@ -960,6 +961,40 @@ export function openRouterDb(dataDir: string): Database.Database {
       WHERE status IN ('pending_settlement', 'settled', 'uncertain');
     CREATE INDEX IF NOT EXISTS idx_x402_topup_settlements_account_status
       ON x402_topup_settlements (account_id, status);
+    CREATE TABLE IF NOT EXISTS zaprite_topup_orders (
+      reservation_id TEXT PRIMARY KEY,
+      external_uniq_id TEXT NOT NULL UNIQUE,
+      zaprite_order_id TEXT UNIQUE,
+      zaprite_org_id TEXT,
+      account_id TEXT NOT NULL,
+      idempotency_key TEXT,
+      pack_id TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+      amount_micros INTEGER NOT NULL CHECK (amount_micros > 0 AND amount_micros = amount_cents * 10000),
+      currency TEXT NOT NULL CHECK (currency = 'USD'),
+      checkout_url TEXT,
+      status TEXT NOT NULL CHECK (status IN (
+        'pending_create', 'open', 'processing', 'underpaid',
+        'credited', 'expired', 'failed', 'over_cap_review', 'frozen_review'
+      )),
+      zaprite_status TEXT,
+      overpaid INTEGER NOT NULL DEFAULT 0 CHECK (overpaid IN (0, 1)),
+      payment_method TEXT,
+      payment_tx_ref TEXT,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      last_synced_at_ms INTEGER,
+      paid_at_ms INTEGER,
+      credited_at_ms INTEGER,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_zaprite_topup_orders_account_idem
+      ON zaprite_topup_orders (account_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL AND status != 'failed';
+    CREATE INDEX IF NOT EXISTS idx_zaprite_topup_orders_account_status
+      ON zaprite_topup_orders (account_id, status, expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_zaprite_topup_orders_account_created
+      ON zaprite_topup_orders (account_id, created_at_ms DESC);
     CREATE TABLE IF NOT EXISTS account_subscriptions (
       subscription_id TEXT PRIMARY KEY,
       account_id TEXT NOT NULL,

@@ -19,6 +19,14 @@ const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
 
 export type PlanId = 'starter' | 'builder' | 'scale';
 export type CreditPackId = 'pack_10' | 'pack_25' | 'pack_100';
+export type ZapriteCreditPackId =
+  | 'pack_5'
+  | 'pack_10'
+  | 'pack_25'
+  | 'pack_50'
+  | 'pack_100'
+  | 'pack_250'
+  | 'pack_500';
 export type CheckoutKind = 'credit_pack' | 'plan';
 
 export interface MonthlyPlanSpec {
@@ -31,6 +39,14 @@ export interface MonthlyPlanSpec {
 
 export interface CreditPackSpec {
   id: CreditPackId;
+  name: string;
+  priceUsd: number;
+  amountCents: number;
+  amountMicros: number;
+}
+
+export interface ZapriteCreditPackSpec {
+  id: ZapriteCreditPackId;
   name: string;
   priceUsd: number;
   amountCents: number;
@@ -84,6 +100,59 @@ export const STRIPE_CREDIT_PACKS: Readonly<Record<CreditPackId, Readonly<CreditP
     amountMicros: 100_000_000
   })
 });
+
+export const ZAPRITE_CREDIT_PACKS: Readonly<Record<ZapriteCreditPackId, Readonly<ZapriteCreditPackSpec>>> =
+  Object.freeze({
+    pack_5: Object.freeze({
+      id: 'pack_5',
+      name: '$5 Credit Pack',
+      priceUsd: 5,
+      amountCents: 500,
+      amountMicros: 5_000_000
+    }),
+    pack_10: Object.freeze({
+      id: 'pack_10',
+      name: '$10 Credit Pack',
+      priceUsd: 10,
+      amountCents: 1000,
+      amountMicros: 10_000_000
+    }),
+    pack_25: Object.freeze({
+      id: 'pack_25',
+      name: '$25 Credit Pack',
+      priceUsd: 25,
+      amountCents: 2500,
+      amountMicros: 25_000_000
+    }),
+    pack_50: Object.freeze({
+      id: 'pack_50',
+      name: '$50 Credit Pack',
+      priceUsd: 50,
+      amountCents: 5000,
+      amountMicros: 50_000_000
+    }),
+    pack_100: Object.freeze({
+      id: 'pack_100',
+      name: '$100 Credit Pack',
+      priceUsd: 100,
+      amountCents: 10000,
+      amountMicros: 100_000_000
+    }),
+    pack_250: Object.freeze({
+      id: 'pack_250',
+      name: '$250 Credit Pack',
+      priceUsd: 250,
+      amountCents: 25000,
+      amountMicros: 250_000_000
+    }),
+    pack_500: Object.freeze({
+      id: 'pack_500',
+      name: '$500 Credit Pack',
+      priceUsd: 500,
+      amountCents: 50000,
+      amountMicros: 500_000_000
+    })
+  });
 
 export type StripeBillingErrorCode =
   | 'BILLING_NOT_LIVE'
@@ -179,6 +248,10 @@ export function isKnownCreditPackId(raw: unknown): raw is CreditPackId {
   return typeof raw === 'string' && Object.prototype.hasOwnProperty.call(STRIPE_CREDIT_PACKS, raw);
 }
 
+export function isKnownZapriteCreditPackId(raw: unknown): raw is ZapriteCreditPackId {
+  return typeof raw === 'string' && Object.prototype.hasOwnProperty.call(ZAPRITE_CREDIT_PACKS, raw);
+}
+
 export interface StripeBillingLike {
   customers: {
     create(
@@ -259,9 +332,13 @@ export interface AccountBillingSummary {
   used_24h_micros: number;
   completed_loads_24h_micros: number;
   open_checkout_loads_micros: number;
+  open_zaprite_topup_loads_micros: number;
   has_stripe_customer: boolean;
   plans: readonly MonthlyPlanSpec[];
   credit_packs: readonly CreditPackSpec[];
+  zaprite_topup_enabled: boolean;
+  zaprite_max_pack_usd: number;
+  zaprite_credit_packs: readonly ZapriteCreditPackSpec[];
 }
 
 export interface StripePlansServiceOptions {
@@ -335,7 +412,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     `SELECT COALESCE(SUM(amount_micros), 0) AS total
      FROM billing_ledger_entries
      WHERE account_id = ?
-       AND kind IN ('credit_pack', 'plan_allowance', 'x402_topup')
+       AND kind IN ('credit_pack', 'plan_allowance', 'x402_topup', 'zaprite_topup')
        AND amount_micros > 0
        AND COALESCE(created_at_ms, CAST(strftime('%s', created_at) AS INTEGER) * 1000) > ?`
   );
@@ -393,6 +470,45 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
          WHERE r.reservation_id = s.reservation_id
            AND r.status = 'pending'
            AND r.expires_at_ms > ?
+       )`
+  );
+  const stmtFailStaleZapritePending = db.prepare(
+    `UPDATE zaprite_topup_orders
+     SET status = 'failed', checkout_url = NULL, updated_at_ms = ?
+     WHERE account_id = ? AND status = 'pending_create' AND expires_at_ms <= ?`
+  );
+  const stmtFailStaleZapritePendingExcluding = db.prepare(
+    `UPDATE zaprite_topup_orders
+     SET status = 'failed', checkout_url = NULL, updated_at_ms = ?
+     WHERE account_id = ? AND status = 'pending_create' AND expires_at_ms <= ? AND reservation_id != ?`
+  );
+  const stmtExpireStaleZapriteOpen = db.prepare(
+    `UPDATE zaprite_topup_orders
+     SET status = 'expired', checkout_url = NULL, updated_at_ms = ?
+     WHERE account_id = ? AND status = 'open' AND expires_at_ms <= ?`
+  );
+  const stmtExpireStaleZapriteOpenExcluding = db.prepare(
+    `UPDATE zaprite_topup_orders
+     SET status = 'expired', checkout_url = NULL, updated_at_ms = ?
+     WHERE account_id = ? AND status = 'open' AND expires_at_ms <= ? AND reservation_id != ?`
+  );
+  const stmtSumOpenZapriteTopups = db.prepare(
+    `SELECT COALESCE(SUM(amount_micros), 0) AS total
+     FROM zaprite_topup_orders
+     WHERE account_id = ?
+       AND (
+         (status IN ('pending_create', 'open') AND expires_at_ms > ?)
+         OR (status IN ('processing', 'underpaid') AND created_at_ms > ?)
+       )`
+  );
+  const stmtSumOpenZapriteTopupsExcluding = db.prepare(
+    `SELECT COALESCE(SUM(amount_micros), 0) AS total
+     FROM zaprite_topup_orders
+     WHERE account_id = ?
+       AND reservation_id != ?
+       AND (
+         (status IN ('pending_create', 'open') AND expires_at_ms > ?)
+         OR (status IN ('processing', 'underpaid') AND created_at_ms > ?)
        )`
   );
   const stmtGetPaidBalance = db.prepare(
@@ -470,18 +586,28 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     accountId: string,
     nowMs: number,
     excludeSessionId?: string | null,
-    excludeX402ReservationId?: string | null
+    excludeX402ReservationId?: string | null,
+    excludeZapriteReservationId?: string | null
   ): {
     completedLoads24hMicros: number;
     openCheckoutLoadsMicros: number;
     openX402TopupLoadsMicros: number;
+    openZapriteTopupLoadsMicros: number;
     openLoadsMicros: number;
     currentPaidMicros: number;
   } {
     stmtExpireStaleCheckouts.run(accountId, nowMs);
     stmtExpireStaleX402Reservations.run(accountId, nowMs);
+    if (excludeZapriteReservationId) {
+      stmtFailStaleZapritePendingExcluding.run(nowMs, accountId, nowMs, excludeZapriteReservationId);
+      stmtExpireStaleZapriteOpenExcluding.run(nowMs, accountId, nowMs, excludeZapriteReservationId);
+    } else {
+      stmtFailStaleZapritePending.run(nowMs, accountId, nowMs);
+      stmtExpireStaleZapriteOpen.run(nowMs, accountId, nowMs);
+    }
     billingLedger.reapAllForAccountInTx(accountId, nowMs);
     const cutoffMs = nowMs - ROLLING_WINDOW_MS;
+    const zapriteProcessingCutoffMs = nowMs - 7 * 86_400_000;
     const completedLoads24hMicros = (
       stmtSumCompletedLoads24h.get(accountId, cutoffMs) as { total: number }
     ).total;
@@ -511,7 +637,24 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
         ).total
       : (stmtSumActiveX402Settlements.get(accountId, nowMs) as { total: number }).total;
     const openX402TopupLoadsMicros = openX402ReservationsMicros + activeX402SettlementsMicros;
-    const openLoadsMicros = openCheckoutLoadsMicros + openX402TopupLoadsMicros;
+    const openZapriteTopupLoadsMicros = excludeZapriteReservationId
+      ? (
+          stmtSumOpenZapriteTopupsExcluding.get(
+            accountId,
+            excludeZapriteReservationId,
+            nowMs,
+            zapriteProcessingCutoffMs
+          ) as { total: number }
+        ).total
+      : (
+          stmtSumOpenZapriteTopups.get(
+            accountId,
+            nowMs,
+            zapriteProcessingCutoffMs
+          ) as { total: number }
+        ).total;
+    const openLoadsMicros =
+      openCheckoutLoadsMicros + openX402TopupLoadsMicros + openZapriteTopupLoadsMicros;
     const balRow = stmtGetPaidBalance.get(accountId) as { paid_micros: number } | undefined;
     const pendingPaidMicros = (
       stmtSumPendingPaidReservations.get(accountId, nowMs) as { total: number }
@@ -520,6 +663,7 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
       completedLoads24hMicros,
       openCheckoutLoadsMicros,
       openX402TopupLoadsMicros,
+      openZapriteTopupLoadsMicros,
       openLoadsMicros,
       currentPaidMicros: (balRow?.paid_micros ?? 0) + pendingPaidMicros
     };
@@ -879,6 +1023,10 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
     const usedTotal =
       usage.totalMicros + caps.completedLoads24hMicros + caps.openLoadsMicros;
     const remainingDailyCapMicros = Math.max(0, CLOSED_LOOP_DAILY_CAP_MICROS - usedTotal);
+    const zapriteMaxPackUsd =
+      typeof config.zapriteMaxPackUsd === 'number' && Number.isSafeInteger(config.zapriteMaxPackUsd)
+        ? config.zapriteMaxPackUsd
+        : 500;
     return {
       billing_enabled: isStripeBillingActive(config),
       subscription: sub,
@@ -887,9 +1035,15 @@ export function createStripePlansService(db: Database, opts: StripePlansServiceO
       used_24h_micros: usage.totalMicros,
       completed_loads_24h_micros: caps.completedLoads24hMicros,
       open_checkout_loads_micros: caps.openCheckoutLoadsMicros,
+      open_zaprite_topup_loads_micros: caps.openZapriteTopupLoadsMicros,
       has_stripe_customer: Boolean(account?.stripe_customer_id),
       plans: Object.values(STRIPE_MONTHLY_PLANS),
-      credit_packs: Object.values(STRIPE_CREDIT_PACKS)
+      credit_packs: Object.values(STRIPE_CREDIT_PACKS),
+      zaprite_topup_enabled: config.zapriteTopupEnabled === true,
+      zaprite_max_pack_usd: zapriteMaxPackUsd,
+      zaprite_credit_packs: Object.values(ZAPRITE_CREDIT_PACKS).filter(
+        (pack) => pack.priceUsd <= zapriteMaxPackUsd
+      )
     };
   }
 
