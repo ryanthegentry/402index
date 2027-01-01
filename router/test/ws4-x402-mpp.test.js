@@ -47,7 +47,8 @@ import {
   mergeRedeemHeaders
 } from '../dist/routes/index.js';
 import { createRouterApp } from '../dist/index.js';
-import { fakeBilling, callInvoke } from './helpers/invoke-harness.js';
+import { issueVerificationKey } from '../dist/auth.js';
+import { callInvoke } from './helpers/invoke-harness.js';
 
 const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
 const PRIVATE_DNS = async () => [{ address: '10.0.0.42', family: 4 }];
@@ -240,31 +241,46 @@ async function startWs4Router({
   maxSatsPerJob = 2000
 }) {
   const dataDir = mkdtempSync(join(tmpdir(), 'ws4-router-'));
+  const stateKeyHex = 'cd'.repeat(32);
   const config = loadConfig({
     ROUTER_DATA_DIR: dataDir,
-    ROUTER_STATE_KEY: 'cd'.repeat(32),
+    ROUTER_STATE_KEY: stateKeyHex,
     SETTLEMENT_ADAPTER: settlementAdapter,
     ROUTER_ROUTE_ORDER: routeOrder,
     ROUTER_MAX_SATS_PER_JOB: String(maxSatsPerJob),
     ROUTER_MAX_TOTAL_SATS: '20000',
     ROUTER_RECEIPTS_ENABLED: receiptsEnabled ? 'true' : 'false'
   });
-  const billing = fakeBilling();
-  const { app, shutdown, routerDb, receiptStore } = createRouterApp(config, {
-    billing,
+  const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(config, {
     fetchImpl,
     resolveDns: PUBLIC_DNS,
     btcUsd: async () => 50_000,
     signerProvider,
     tempoClient
   });
-  routerDb
-    .prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)')
-    .run('wire-test-agent', 'pm_card_visa');
+  billingLedger.creditAccount({
+    accountId: 'wire-test-agent',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'ws4-seed:wire-test-agent'
+  });
+  let token = null;
+  let accountId = 'wire-test-agent';
   if (mandateBudgetUsd !== null) {
+    accountId = 'acct_' + '44'.repeat(16);
+    const nowMs = Date.now();
     routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES (?, ?, 0, datetime('now', '+7 days'))")
-      .run('wire-test-agent', mandateBudgetUsd);
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(accountId, nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: Math.round(mandateBudgetUsd * 1_000_000),
+      refId: `ws4-seed:${accountId}`
+    });
+    token = issueVerificationKey(routerDb, accountId, { encryptionKeyHex: stateKeyHex }).token;
   }
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -272,7 +288,9 @@ async function startWs4Router({
   const { port } = server.address();
   return {
     baseUrl: `http://127.0.0.1:${port}`,
-    billing,
+    billingLedger,
+    accountId,
+    token,
     routerDb,
     receiptStore,
     close: async () => {
@@ -995,7 +1013,7 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
     const args = { capability: 'web-search', params: { objective: 'tempo' }, max_price_usd: 1.0 };
 
     // 1. Success with valid Payment-Receipt
-    const res1 = await callInvoke(r.baseUrl, args);
+    const res1 = await callInvoke(r.baseUrl, args, { token: r.token });
     assert.ok(!res1.result.isError, JSON.stringify(res1.result));
     const seq1 = res1.result._meta['io.402index/receipt'].receipt.receipt_seq;
     const proof1 = r.receiptStore.getProof(seq1);
@@ -1004,17 +1022,19 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
 
     // 2. Success body with status: 'failed' Payment-Receipt -> proof MUST be null (never raw credential or failed hash)
     mode = 'bad_receipt';
-    const res2 = await callInvoke(r.baseUrl, args);
+    const res2 = await callInvoke(r.baseUrl, args, { token: r.token });
     assert.ok(!res2.result.isError, JSON.stringify(res2.result));
     const seq2 = res2.result._meta['io.402index/receipt'].receipt.receipt_seq;
     const proof2 = r.receiptStore.getProof(seq2);
     assert.equal(proof2.payload.upstream_payment_proof, null, 'failed Payment-Receipt must not record tx hash');
 
-    // 3. Upstream 500 failure -> voided, 0 paid_credentials
+    // 3. Upstream 500 failure -> ledger reservation released, 0 paid_credentials
+    const balBeforeFail = r.billingLedger.getBalance(r.accountId).paidMicros;
     mode = 'fail_500';
-    const res3 = await callInvoke(r.baseUrl, args);
+    const res3 = await callInvoke(r.baseUrl, args, { token: r.token });
     assert.equal(res3.result.isError, true);
-    assert.equal(r.billing.calls.void.length, 1);
+    assert.equal(r.billingLedger.getBalance(r.accountId).paidMicros, balBeforeFail);
+    assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'pending'").get().n, 0);
 
     const paidCredCount = r.routerDb.prepare('SELECT COUNT(*) AS n FROM paid_credentials').get().n;
     assert.equal(paidCredCount, 0, 'MPP must write 0 rows to paid_credentials on both success and failure');
@@ -1087,7 +1107,7 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
         mandateBudgetUsd: 5.0
       });
       t.after(r.close);
-      const res = await callInvoke(r.baseUrl, args);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
       assert.ok(!res.result.isError, JSON.stringify(res.result));
       assert.equal(res.result._meta['io.402index/receipt'].rail, 'x402');
       assert.equal(srv.getCounts().probeCount, 1, 'must probe dual-protocol POST upstream exactly once');
@@ -1106,7 +1126,7 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
         mandateBudgetUsd: 5.0
       });
       t.after(r.close);
-      const res = await callInvoke(r.baseUrl, args);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
       assert.ok(!res.result.isError, JSON.stringify(res.result));
       assert.equal(res.result._meta['io.402index/receipt'].rail, 'mpp');
       assert.equal(srv.getCounts().probeCount, 1, 'fallback from unfunded x402 to MPP MUST NOT re-probe');
@@ -1125,7 +1145,7 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
         mandateBudgetUsd: 5.0
       });
       t.after(r.close);
-      const res = await callInvoke(r.baseUrl, args);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
       assert.ok(!res.result.isError, JSON.stringify(res.result));
       assert.equal(res.result._meta['io.402index/receipt'].rail, 'mpp');
       assert.equal(srv.getCounts().probeCount, 1, 'must probe dual-protocol POST upstream exactly once');
@@ -1142,7 +1162,7 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
         mandateBudgetUsd: 5.0
       });
       t.after(r.close);
-      const res = await callInvoke(r.baseUrl, args);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
       assert.ok(!res.result.isError, JSON.stringify(res.result));
       assert.equal(res.result._meta['io.402index/receipt'].rail, 'x402');
       assert.equal(srv.getCounts().probeCount, 1, 'fallback from unconfigured MPP to x402 MUST NOT re-probe');
@@ -1168,11 +1188,12 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
         mandateBudgetUsd: 5.0
       });
       t.after(r.close);
-      const res = await callInvoke(r.baseUrl, args);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
       assert.equal(res.result.isError, true);
       assert.equal(signCalls, 1, 'must NEVER re-sign on 402 during redeem');
       assert.equal(srv.getCounts().redeemCount, 1);
-      assert.equal(r.billing.calls.void.length, 1);
+      assert.equal(r.billingLedger.getBalance(r.accountId).paidMicros, 5_000_000);
+      assert.equal(r.routerDb.prepare("SELECT COUNT(*) AS n FROM billing_reservations WHERE status = 'pending'").get().n, 0);
     }
   });
 
@@ -1224,7 +1245,7 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
         capability: 'web-search',
         params: { objective: 'v1-check' },
         max_price_usd: 1.0
-      });
+      }, { token: r.token });
       assert.ok(!res.result.isError, JSON.stringify(res.result));
       assert.equal(received.length, 1, 'must send X-PAYMENT header for x402 v1');
       const seq = res.result._meta['io.402index/receipt'].receipt.receipt_seq;

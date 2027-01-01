@@ -87,14 +87,14 @@ async function startRouter(t, envOverrides = {}, overrides = {}) {
   return { ...appBundle, cfg, port, baseUrl: `http://127.0.0.1:${port}` };
 }
 
-function seedAccountAndKey(router, { accountId, email, paidMicros = 0, stripeCustomerId = null, frozenAtMs = null }) {
+function seedAccountAndKey(router, { accountId, paidMicros = 0, stripeCustomerId = null, frozenAtMs = null }) {
   const now = BASE_NOW_MS;
   router.routerDb
     .prepare(
-      `INSERT INTO accounts (account_id, email, stripe_customer_id, frozen_at_ms, created_at_ms, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, frozen_at_ms, created_at_ms, updated_at_ms)
+       VALUES (?, NULL, ?, ?, ?, ?)`
     )
-    .run(accountId, email, stripeCustomerId, frozenAtMs, now, now);
+    .run(accountId, stripeCustomerId, frozenAtMs, now, now);
   router.routerDb
     .prepare(
       `INSERT OR IGNORE INTO account_balances (account_id, paid_micros, trial_paid_micros, trial_zero_cogs_micros)

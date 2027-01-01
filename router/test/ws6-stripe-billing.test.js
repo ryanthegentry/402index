@@ -107,11 +107,11 @@ function assertLedgerReconciled(db, accountId) {
   );
 }
 
-async function createAccount(baseUrl, { github_id, github_login, email }) {
-  const res = await fetch(`${baseUrl}/internal/accounts/oauth/github`, {
+async function createAccount(baseUrl, _opts = {}) {
+  const res = await fetch(`${baseUrl}/internal/accounts/create`, {
     method: 'POST',
     headers: internalHeaders(),
-    body: JSON.stringify({ github_id, github_login, email })
+    body: JSON.stringify({})
   });
   const data = await res.json();
   assert.equal(res.status, 200, JSON.stringify(data));
@@ -567,9 +567,9 @@ describe('WS6-4.1 Fail-closed live-key boot guard, billing flags & /setup lockou
     assert.equal(portal.status, 403);
     assert.equal((await portal.json()).code, 'BILLING_NOT_LIVE');
 
-    // Legacy /setup is available in test mode, but MUST NOT be bound on live Stripe keys
+    // Legacy /setup routes are retired across all modes (test and live)
     const setupTest = await fetch(`${rTest.baseUrl}/setup`);
-    assert.equal(setupTest.status, 200);
+    assert.equal(setupTest.status, 404);
 
     const rLive = await startRouter({
       STRIPE_SECRET_KEY: SYNTHETIC_RK_LIVE,
@@ -657,8 +657,8 @@ describe('WS6-4.2 Pre-WS6-4 SQLite in-place migration idempotency', () => {
 
     // Partial unique index allows multiple NULL stripe_customer_id rows but rejects duplicates
     db1
-      .prepare('INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, 1000, 1000)')
-      .run('acct_22222222222222222222222222222222', 'pre2@example.com');
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, 1000, 1000)')
+      .run('acct_22222222222222222222222222222222');
     db1
       .prepare('UPDATE accounts SET stripe_customer_id = ? WHERE account_id = ?')
       .run('cus_unique_1', 'acct_11111111111111111111111111111111');
@@ -1398,9 +1398,6 @@ describe('WS6-4.6 Metered overages through /mcp invoke & idempotent retry flush'
       refId: 'seed:partial-paid',
       nowMs: BASE_NOW_MS
     });
-    r.routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES (?, 50, 0, datetime('now', '+7 days'))")
-      .run(acctId);
 
     // 1. Failed upstream delivery -> $0 charged, partial paid balance fully restored, ZERO meter events, ZERO overage ledger rows
     upstreamMode = 'fail';
@@ -1465,7 +1462,6 @@ describe('WS6-4.6 Metered overages through /mcp invoke & idempotent retry flush'
 
     // 3. Delivered call with $0 paid_micros (100% overage = 105_000 micros) across 2-RT consent round-trip
     // (exercising executeLegacyInvoke directly since MCP Path 3 now executes acct_* <vk>.<macaroon> cold calls 1-RT)
-    r.routerDb.prepare('DELETE FROM mandates WHERE principal = ?').run(acctId);
     const { authContext, resolveToken } = await import('../dist/auth.js');
     const { executeLegacyInvoke } = await import('../dist/tools/invoke.js');
     const { createGuards } = await import('../dist/guards.js');

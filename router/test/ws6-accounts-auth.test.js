@@ -61,7 +61,7 @@ function internalHeaders(extra = {}) {
 }
 
 describe('WS6-2 router schema & SQLite constraints', () => {
-  test('creates accounts, account_sessions, magic_link_tokens, cli_device_codes and history indexes', (t) => {
+  test('creates zero-PII 7-col accounts, account_sessions, cli_device_codes and history indexes (and drops magic_link_tokens)', (t) => {
     const dataDir = mkdtempSync(join(tmpdir(), 'ws6-schema-'));
     const db = openRouterDb(dataDir);
     t.after(() => db.close());
@@ -71,8 +71,21 @@ describe('WS6-2 router schema & SQLite constraints', () => {
     );
     assert.ok(tables.has('accounts'));
     assert.ok(tables.has('account_sessions'));
-    assert.ok(tables.has('magic_link_tokens'));
     assert.ok(tables.has('cli_device_codes'));
+    assert.equal(tables.has('magic_link_tokens'), false);
+    assert.equal(tables.has('cards'), false);
+    assert.equal(tables.has('mandates'), false);
+
+    const acctCols = db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name);
+    assert.deepEqual(acctCols, [
+      'account_id',
+      'account_token_hash',
+      'stripe_customer_id',
+      'frozen_at_ms',
+      'frozen_reason',
+      'created_at_ms',
+      'updated_at_ms'
+    ]);
 
     const indexes = new Set(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => r.name)
@@ -80,29 +93,23 @@ describe('WS6-2 router schema & SQLite constraints', () => {
     assert.ok(indexes.has('idx_spend_ledger_principal_id'));
     assert.ok(indexes.has('idx_merkle_receipts_buyer_vk_seq'));
 
-    // Email uniqueness enforced
+    // Multiple NULL account_token_hash allowed (legacy migrated rows)
     db.prepare(
-      'INSERT INTO accounts (account_id, email, github_id, github_login, created_at_ms, updated_at_ms) VALUES (?, ?, NULL, NULL, ?, ?)'
-    ).run('acct_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alice@example.com', 1000, 1000);
+      'INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)'
+    ).run('acct_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1000, 1000);
+    db.prepare(
+      'INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)'
+    ).run('acct_cccccccccccccccccccccccccccccccc', 1002, 1002);
+
+    // Duplicate non-null account_token_hash blocked
+    const dupHash = 'a'.repeat(64);
+    db.prepare(
+      'INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
+    ).run('acct_dddddddddddddddddddddddddddddddd', dupHash, 1003, 1003);
     assert.throws(() => {
       db.prepare(
-        'INSERT INTO accounts (account_id, email, github_id, github_login, created_at_ms, updated_at_ms) VALUES (?, ?, NULL, NULL, ?, ?)'
-      ).run('acct_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'alice@example.com', 1001, 1001);
-    }, /UNIQUE/i);
-
-    // Multiple NULL github_id allowed
-    db.prepare(
-      'INSERT INTO accounts (account_id, email, github_id, github_login, created_at_ms, updated_at_ms) VALUES (?, ?, NULL, NULL, ?, ?)'
-    ).run('acct_cccccccccccccccccccccccccccccccc', 'bob@example.com', 1002, 1002);
-
-    // Duplicate non-null github_id blocked
-    db.prepare(
-      'INSERT INTO accounts (account_id, email, github_id, github_login, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run('acct_dddddddddddddddddddddddddddddddd', 'carol@example.com', 'gh-12345', 'carol', 1003, 1003);
-    assert.throws(() => {
-      db.prepare(
-        'INSERT INTO accounts (account_id, email, github_id, github_login, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)'
-      ).run('acct_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'dave@example.com', 'gh-12345', 'dave', 1004, 1004);
+        'INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
+      ).run('acct_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', dupHash, 1004, 1004);
     }, /UNIQUE/i);
   });
 
@@ -184,26 +191,17 @@ describe('WS6-2 billing mode integration for newly created developer accounts', 
     );
     t.after(r.close);
 
-    // Create account via magic-link consume
-    const startRes = await fetch(`${r.baseUrl}/internal/auth/magic/start`, {
+    // Create anonymous zero-PII account via /internal/accounts/create
+    const createRes = await fetch(`${r.baseUrl}/internal/accounts/create`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({ email: '  Dev.User@Example.COM  ' })
+      body: JSON.stringify({})
     });
-    assert.equal(startRes.status, 200);
-    const startData = await startRes.json();
-    assert.equal(startData.email, 'dev.user@example.com');
-    assert.ok(startData.token);
-
-    const consumeRes = await fetch(`${r.baseUrl}/internal/auth/magic/consume`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({ token: startData.token })
-    });
-    assert.equal(consumeRes.status, 200);
-    const consumed = await consumeRes.json();
-    const accountId = consumed.account.account_id;
+    assert.equal(createRes.status, 200);
+    const created = await createRes.json();
+    const accountId = created.account.account_id;
     assert.match(accountId, /^acct_[0-9a-f]{32}$/);
+    assert.match(created.account_token, /^402a_[A-Za-z0-9_-]{32,128}$/);
 
     // account_balances must exist with (0,0,0)
     assert.equal(r.billingLedger.hasAccount(accountId), true);
@@ -282,52 +280,50 @@ describe('WS6-2 billing mode integration for newly created developer accounts', 
   });
 });
 
-describe('WS6-2 account linking, IDOR revocation, attenuation & per-account history', () => {
-  test('GitHub login links onto existing email account only when github_id IS NULL and returns 409 on conflict', async (t) => {
+describe('WS6-2 zero-PII token auth, key rotation, IDOR revocation, attenuation & per-account history', () => {
+  test('POST /internal/accounts/auth/token authenticates 402a_ token and retired oauth/magic endpoints return 404', async (t) => {
     const r = await startRouter();
     t.after(r.close);
 
-    // Seed email-only account via magic link
-    const m = await (await fetch(`${r.baseUrl}/internal/auth/magic/start`, {
+    const created = await (await fetch(`${r.baseUrl}/internal/accounts/create`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({ email: 'linkme@example.com' })
+      body: JSON.stringify({})
     })).json();
-    const first = await (await fetch(`${r.baseUrl}/internal/auth/magic/consume`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({ token: m.token })
-    })).json();
-    const originalId = first.account.account_id;
-    assert.equal(first.account.github_id, null);
+    const originalId = created.account.account_id;
 
-    // Link GitHub ID 777 -> same account_id
-    const linkRes = await fetch(`${r.baseUrl}/internal/accounts/oauth/github`, {
+    // Authenticate via 402a_ token -> same account_id + fresh 24h session
+    const authRes = await fetch(`${r.baseUrl}/internal/accounts/auth/token`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({
-        github_id: '777',
-        github_login: 'linkme-dev',
-        email: 'LINKME@example.com'
-      })
+      body: JSON.stringify({ account_token: created.account_token })
     });
-    assert.equal(linkRes.status, 200);
-    const linked = await linkRes.json();
-    assert.equal(linked.account.account_id, originalId);
-    assert.equal(linked.account.github_id, '777');
-    assert.equal(linked.account.github_login, 'linkme-dev');
+    assert.equal(authRes.status, 200);
+    const authed = await authRes.json();
+    assert.equal(authed.account.account_id, originalId);
+    assert.ok(authed.session.token);
 
-    // Different GitHub ID 888 claiming same email -> 409 conflict
-    const conflictRes = await fetch(`${r.baseUrl}/internal/accounts/oauth/github`, {
+    // Invalid token -> 401
+    const badRes = await fetch(`${r.baseUrl}/internal/accounts/auth/token`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({
-        github_id: '888',
-        github_login: 'attacker-gh',
-        email: 'linkme@example.com'
-      })
+      body: JSON.stringify({ account_token: '402a_' + 'A'.repeat(43) })
     });
-    assert.equal(conflictRes.status, 409);
+    assert.equal(badRes.status, 401);
+
+    // Retired legacy endpoints return 404
+    const oauthRes = await fetch(`${r.baseUrl}/internal/accounts/oauth/github`, {
+      method: 'POST',
+      headers: internalHeaders(),
+      body: JSON.stringify({})
+    });
+    assert.equal(oauthRes.status, 404);
+    const magicRes = await fetch(`${r.baseUrl}/internal/auth/magic/start`, {
+      method: 'POST',
+      headers: internalHeaders(),
+      body: JSON.stringify({})
+    });
+    assert.equal(magicRes.status, 404);
   });
 
   test('POST /internal/tokens/revoke with principal blocks cross-account revocation (404) while allowing owner revocation', async (t) => {
@@ -393,15 +389,15 @@ describe('WS6-2 account linking, IDOR revocation, attenuation & per-account hist
       });
       t.after(r.close);
 
-      const aRes = await (await fetch(`${r.baseUrl}/internal/accounts/oauth/github`, {
+      const aRes = await (await fetch(`${r.baseUrl}/internal/accounts/create`, {
         method: 'POST',
         headers: internalHeaders(),
-        body: JSON.stringify({ github_id: '101', github_login: 'alice', email: 'alice@example.com' })
+        body: JSON.stringify({})
       })).json();
-      const bRes = await (await fetch(`${r.baseUrl}/internal/accounts/oauth/github`, {
+      const bRes = await (await fetch(`${r.baseUrl}/internal/accounts/create`, {
         method: 'POST',
         headers: internalHeaders(),
-        body: JSON.stringify({ github_id: '202', github_login: 'bob', email: 'bob@example.com' })
+        body: JSON.stringify({})
       })).json();
 
       const acctA = aRes.account.account_id;
@@ -466,62 +462,38 @@ describe('WS6-2 account linking, IDOR revocation, attenuation & per-account hist
   });
 });
 
-describe('WS6-2 magic links, sessions, hashing, expiry & pruning', () => {
-  test('stores SHA-256 hashes only, enforces atomic single-use, deterministic expiry, per-email rate limit, session revocation & opportunistic pruning', async (t) => {
+describe('WS6-2 account tokens, 24h sessions, hashing, expiry & pruning', () => {
+  test('stores SHA-256 hashes only, enforces 24h session TTL, session revocation & opportunistic pruning', async (t) => {
     let clock = 1_700_000_000_000;
     const r = await startRouter({}, { nowMs: () => clock });
     t.after(r.close);
 
-    // 3 requests allowed in 15 min for same normalized email, 4th returns 429
-    const tokens = [];
-    for (let i = 0; i < 3; i++) {
-      const res = await fetch(`${r.baseUrl}/internal/auth/magic/start`, {
-        method: 'POST',
-        headers: internalHeaders(),
-        body: JSON.stringify({ email: i === 1 ? '  ALICE@Example.com ' : 'alice@example.com' })
-      });
-      assert.equal(res.status, 200);
-      const body = await res.json();
-      tokens.push(body.token);
-    }
-
-    const fourth = await fetch(`${r.baseUrl}/internal/auth/magic/start`, {
+    const createdRes = await fetch(`${r.baseUrl}/internal/accounts/create`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({ email: 'alice@example.com' })
+      body: JSON.stringify({})
     });
-    assert.equal(fourth.status, 429);
-    assert.ok(Number(fourth.headers.get('retry-after')) >= 1);
-
-    // Verify plaintext token is NOT in SQLite; only SHA-256 hash is stored
-    const expectedHash = createHash('sha256').update(tokens[0], 'utf8').digest('hex');
-    const storedRows = r.routerDb.prepare('SELECT token_hash FROM magic_link_tokens').all();
-    assert.ok(storedRows.some((row) => row.token_hash === expectedHash));
-    assert.ok(!storedRows.some((row) => row.token_hash === tokens[0]));
-
-    // Consume tokens[0] once -> 200; replay -> 401
-    const c1 = await fetch(`${r.baseUrl}/internal/auth/magic/consume`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({ token: tokens[0] })
-    });
-    assert.equal(c1.status, 200);
-    const c1Body = await c1.json();
-    const sessionToken = c1Body.session.token;
+    assert.equal(createdRes.status, 200);
+    const created = await createdRes.json();
+    const accountToken = created.account_token;
+    const sessionToken = created.session.token;
+    assert.ok(accountToken.startsWith('402a_'));
     assert.ok(sessionToken);
 
-    const c2 = await fetch(`${r.baseUrl}/internal/auth/magic/consume`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({ token: tokens[0] })
-    });
-    assert.equal(c2.status, 401);
+    // Account token stored only as SHA-256 hash
+    const expectedAcctHash = createHash('sha256').update(accountToken, 'utf8').digest('hex');
+    const acctRow = r.routerDb
+      .prepare('SELECT account_token_hash FROM accounts WHERE account_id = ?')
+      .get(created.account.account_id);
+    assert.equal(acctRow.account_token_hash, expectedAcctHash);
+    assert.notEqual(acctRow.account_token_hash, accountToken);
 
-    // Session stored only as SHA-256 hash
+    // Session stored only as SHA-256 hash with 24h TTL
     const sessionHash = createHash('sha256').update(sessionToken, 'utf8').digest('hex');
-    const sessRow = r.routerDb.prepare('SELECT session_hash FROM account_sessions').get();
+    const sessRow = r.routerDb.prepare('SELECT session_hash, expires_at_ms FROM account_sessions').get();
     assert.equal(sessRow.session_hash, sessionHash);
     assert.notEqual(sessRow.session_hash, sessionToken);
+    assert.equal(sessRow.expires_at_ms - clock, 24 * 60 * 60 * 1000);
 
     // Resolve session works, then revoke invalidates subsequent resolves
     const res1 = await fetch(`${r.baseUrl}/internal/sessions/resolve`, {
@@ -545,24 +517,22 @@ describe('WS6-2 magic links, sessions, hashing, expiry & pruning', () => {
     });
     assert.equal(res2.status, 401);
 
-    // Advance clock past 15-min magic-link expiry -> tokens[1] fails with 401
-    clock += 16 * 60 * 1000;
-    const expiredConsume = await fetch(`${r.baseUrl}/internal/auth/magic/consume`, {
+    // Create a second session via 402a_ auth, then advance past 24h TTL -> expires (401)
+    const loginRes = await fetch(`${r.baseUrl}/internal/accounts/auth/token`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({ token: tokens[1] })
+      body: JSON.stringify({ account_token: accountToken })
     });
-    assert.equal(expiredConsume.status, 401);
+    assert.equal(loginRes.status, 200);
+    const s2 = (await loginRes.json()).session.token;
 
-    // New magic-link start triggers opportunistic pruning of expired rows
-    const freshRes = await fetch(`${r.baseUrl}/internal/auth/magic/start`, {
+    clock += 24 * 60 * 60 * 1000 + 1000;
+    const expResolve = await fetch(`${r.baseUrl}/internal/sessions/resolve`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({ email: 'alice@example.com' })
+      body: JSON.stringify({ session_token: s2 })
     });
-    assert.equal(freshRes.status, 200);
-    const remainingCount = r.routerDb.prepare('SELECT COUNT(*) AS n FROM magic_link_tokens').get().n;
-    assert.equal(remainingCount, 1, 'expired magic_link_tokens should be opportunistically pruned');
+    assert.equal(expResolve.status, 401);
   });
 });
 
@@ -576,10 +546,10 @@ describe('WS6-2 RFC 8628 CLI device auth flow', () => {
     t.after(r.close);
 
     // Create an account to approve the device
-    const acctBody = await (await fetch(`${r.baseUrl}/internal/accounts/oauth/github`, {
+    const acctBody = await (await fetch(`${r.baseUrl}/internal/accounts/create`, {
       method: 'POST',
       headers: internalHeaders(),
-      body: JSON.stringify({ github_id: '555', github_login: 'cliuser', email: 'cli@example.com' })
+      body: JSON.stringify({})
     })).json();
     const accountId = acctBody.account.account_id;
 
@@ -740,7 +710,7 @@ describe('WS6-2 internal private-network Host header & legacy /setup/session rat
         req.end();
       });
 
-    const internalRes = await makeRawRequest('/internal/auth/magic/start', {
+    const internalRes = await makeRawRequest('/internal/accounts/create', {
       Host: 'router.railway.internal:8080',
       Authorization: `Bearer ${TEST_INTERNAL_SECRET}`,
       'Content-Type': 'application/json'
@@ -748,61 +718,51 @@ describe('WS6-2 internal private-network Host header & legacy /setup/session rat
     assert.equal(internalRes.status, 200);
   });
 
-  test('POST /setup/session enforces 5/hr/IP via extractProofClientIp (rightmost XFF hop) with per-app-instance isolation', async (t) => {
-    const fakeStripe = () => ({
-      customers: { async create() { return { id: 'cus_rate_test' }; } },
-      checkout: {
-        sessions: {
-          async create() { return { id: 'cs_rate_test', url: 'https://checkout.stripe.com/c/pay/cs_rate_test' }; },
-          async retrieve() { return { id: 'cs_rate_test', status: 'open', setup_intent: null }; }
-        }
-      },
-      setupIntents: { async retrieve() { return { payment_method: null }; } }
-    });
-
-    const r1 = await startRouter({}, { setupStripeImpl: fakeStripe() });
+  test('retired POST /setup/session returns 404 and POST /v1/accounts enforces 10/15m/IP with per-app-instance isolation', async (t) => {
+    const r1 = await startRouter();
     t.after(r1.close);
 
-    // 5 requests with different spoofed leftmost XFF but same rightmost hop (real proxy client IP)
-    for (let i = 0; i < 5; i++) {
-      const res = await fetch(`${r1.baseUrl}/setup/session`, {
+    const retiredSetup = await fetch(`${r1.baseUrl}/setup/session`, { method: 'POST' });
+    assert.equal(retiredSetup.status, 404);
+
+    // 10 requests with different spoofed leftmost XFF but same rightmost hop (real proxy client IP)
+    for (let i = 0; i < 10; i++) {
+      const res = await fetch(`${r1.baseUrl}/v1/accounts`, {
         method: 'POST',
         headers: {
-          'content-type': 'application/x-www-form-urlencoded',
+          'content-type': 'application/json',
           'x-forwarded-for': `198.51.100.${i + 1}, 203.0.113.50`
         },
-        body: 'budget_usd=20&budget_days=30',
-        redirect: 'manual'
+        body: '{}'
       });
-      assert.equal(res.status, 303, `request ${i + 1} should succeed`);
+      assert.equal(res.status, 201, `request ${i + 1} should succeed`);
+      assert.match(res.headers.get('cache-control') ?? '', /no-store/i);
     }
 
-    // 6th request from same rightmost IP -> 429 + Retry-After + Cache-Control: no-store
-    const blocked = await fetch(`${r1.baseUrl}/setup/session`, {
+    // 11th request from same rightmost IP -> 429 + Retry-After + Cache-Control: no-store
+    const blocked = await fetch(`${r1.baseUrl}/v1/accounts`, {
       method: 'POST',
       headers: {
-        'content-type': 'application/x-www-form-urlencoded',
+        'content-type': 'application/json',
         'x-forwarded-for': '198.51.100.99, 203.0.113.50'
       },
-      body: 'budget_usd=20&budget_days=30',
-      redirect: 'manual'
+      body: '{}'
     });
     assert.equal(blocked.status, 429);
     assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
     assert.match(blocked.headers.get('cache-control') ?? '', /no-store/i);
 
     // Separate router app instance has isolated buckets (same IP succeeds on r2)
-    const r2 = await startRouter({}, { setupStripeImpl: fakeStripe() });
+    const r2 = await startRouter();
     t.after(r2.close);
-    const isolated = await fetch(`${r2.baseUrl}/setup/session`, {
+    const isolated = await fetch(`${r2.baseUrl}/v1/accounts`, {
       method: 'POST',
       headers: {
-        'content-type': 'application/x-www-form-urlencoded',
+        'content-type': 'application/json',
         'x-forwarded-for': '203.0.113.50'
       },
-      body: 'budget_usd=20&budget_days=30',
-      redirect: 'manual'
+      body: '{}'
     });
-    assert.equal(isolated.status, 303);
+    assert.equal(isolated.status, 201);
   });
 });

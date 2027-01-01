@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import Stripe from 'stripe';
 import type { Database } from 'better-sqlite3';
 import type { PaymentRequest } from '../settlement/index.js';
@@ -234,44 +235,41 @@ export function parseGithubProfile(raw: unknown): ParsedGithubProfile | null {
   };
 }
 
-export interface AccountEligibilityRow {
-  account_id: string;
-  github_id: string | null;
-  github_created_at_ms: number | null;
-  github_public_repos: number | null;
-  github_public_gists: number | null;
-  github_has_public_events: number | null;
-  github_account_type: string | null;
-  trial_granted_at_ms: number | null;
-  trial_grant_method: string | null;
-  waitlist_status: string | null;
-  waitlisted_at_ms: number | null;
+export function computeTrialDedupHmac(
+  pepper: string,
+  method: 'github' | 'stripe_setup_intent' | 'beta_invite' | 'provider_domain',
+  subject: string
+): string {
+  const cleanPepper = typeof pepper === 'string' ? pepper.trim() : '';
+  if (cleanPepper.length === 0) {
+    throw new Error('TRIAL_DEDUP_PEPPER is not configured');
+  }
+  const cleanSubject = typeof subject === 'string' ? subject.trim() : '';
+  if (cleanSubject.length === 0) {
+    throw new Error('Trial dedup subject must be non-empty');
+  }
+  return createHmac('sha256', cleanPepper)
+    .update(`${method}:${cleanSubject}`, 'utf8')
+    .digest('hex');
 }
 
 export type GithubEligibilityResult =
   | { eligible: true }
   | { eligible: false; code: string; reason: string };
 
-export function evaluateGithubEligibility(
-  account: Pick<
-    AccountEligibilityRow,
-    | 'github_id'
-    | 'github_created_at_ms'
-    | 'github_public_repos'
-    | 'github_public_gists'
-    | 'github_has_public_events'
-    | 'github_account_type'
-  >,
+export function evaluateGithubProfileInRam(
+  githubId: string,
+  profile: ParsedGithubProfile | null,
   nowMs: number
 ): GithubEligibilityResult {
-  if (!account.github_id || account.github_id.trim().length === 0) {
+  if (!githubId || githubId.trim().length === 0) {
     return {
       eligible: false,
       code: 'GITHUB_NOT_LINKED',
       reason: 'Sign in with an eligible GitHub account (30+ days old with public activity) to claim the $1.00 free trial.'
     };
   }
-  if (account.github_account_type !== 'User') {
+  if (!profile || profile.accountType !== 'User') {
     return {
       eligible: false,
       code: 'GITHUB_ACCOUNT_TYPE_INELIGIBLE',
@@ -279,10 +277,10 @@ export function evaluateGithubEligibility(
     };
   }
   if (
-    typeof account.github_created_at_ms !== 'number' ||
-    !Number.isSafeInteger(account.github_created_at_ms) ||
-    account.github_created_at_ms <= 0 ||
-    account.github_created_at_ms > nowMs
+    typeof profile.createdAtMs !== 'number' ||
+    !Number.isSafeInteger(profile.createdAtMs) ||
+    profile.createdAtMs <= 0 ||
+    profile.createdAtMs > nowMs
   ) {
     return {
       eligible: false,
@@ -290,16 +288,16 @@ export function evaluateGithubEligibility(
       reason: 'GitHub account creation timestamp is missing or invalid.'
     };
   }
-  if (nowMs - account.github_created_at_ms < GITHUB_MIN_ACCOUNT_AGE_MS) {
+  if (nowMs - profile.createdAtMs < GITHUB_MIN_ACCOUNT_AGE_MS) {
     return {
       eligible: false,
       code: 'GITHUB_ACCOUNT_TOO_NEW',
       reason: 'GitHub account must be at least 30 days old to claim the automatic free trial.'
     };
   }
-  const hasRepos = typeof account.github_public_repos === 'number' && account.github_public_repos > 0;
-  const hasGists = typeof account.github_public_gists === 'number' && account.github_public_gists > 0;
-  const hasEvents = account.github_has_public_events === 1;
+  const hasRepos = typeof profile.publicRepos === 'number' && profile.publicRepos > 0;
+  const hasGists = typeof profile.publicGists === 'number' && profile.publicGists > 0;
+  const hasEvents = profile.hasPublicEvents === 1;
   if (!hasRepos && !hasGists && !hasEvents) {
     return {
       eligible: false,
@@ -342,11 +340,13 @@ export interface TrialSetupIntentStripeLike {
 export interface TrialGrantRecord {
   grant_id: number;
   account_id: string;
-  grant_method: 'github' | 'stripe_setup_intent';
-  github_id: string | null;
-  card_fingerprint: string | null;
+  grant_method: 'github' | 'stripe_setup_intent' | 'beta_invite' | 'provider_domain';
+  dedup_hmac: string | null;
   paid_trial_micros: number;
   zero_cogs_trial_micros: number;
+  beta_paid_micros: number;
+  max_price_micros: number | null;
+  excluded_host: string | null;
   ref_id: string;
   granted_at_ms: number;
 }
@@ -376,11 +376,6 @@ export interface AccountTrialStatus {
   granted: boolean;
   granted_at_ms: number | null;
   grant_method: string | null;
-  eligible_for_github_trial: boolean;
-  ineligible_code: string | null;
-  ineligible_reason: string | null;
-  waitlist_status: string | null;
-  waitlisted_at_ms: number | null;
   paid_trial_grant_micros: number;
   zero_cogs_trial_grant_micros: number;
   paid_trial_max_price_micros: number;
@@ -394,11 +389,19 @@ export interface TrialFaucetOptions {
   stripeSecretKey: string;
   stripeImpl?: TrialSetupIntentStripeLike;
   trialDailyCogsCapUsd: number;
+  trialDedupPepper: string;
   nowMs?: () => number;
+}
+
+interface AccountRowMinimal {
+  account_id: string;
+  frozen_at_ms: number | null;
+  frozen_reason: string | null;
 }
 
 export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
   const currentNowMs = () => (opts.nowMs ? opts.nowMs() : Date.now());
+  const dedupPepper = typeof opts.trialDedupPepper === 'string' ? opts.trialDedupPepper.trim() : '';
 
   let cachedStripe: TrialSetupIntentStripeLike | null = opts.stripeImpl ?? null;
   function getLiveStripeClient(): TrialSetupIntentStripeLike | null {
@@ -411,24 +414,15 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
   }
 
   const stmtGetAccount = db.prepare(
-    `SELECT account_id, github_id, github_created_at_ms, github_public_repos, github_public_gists,
-            github_has_public_events, github_account_type, trial_granted_at_ms, trial_grant_method,
-            waitlist_status, waitlisted_at_ms
-     FROM accounts
-     WHERE account_id = ?`
+    'SELECT account_id, frozen_at_ms, frozen_reason FROM accounts WHERE account_id = ?'
   );
   const stmtFindGrantByAccount = db.prepare('SELECT * FROM trial_grants WHERE account_id = ?');
-  const stmtFindGrantByGithub = db.prepare('SELECT * FROM trial_grants WHERE github_id = ?');
-  const stmtFindGrantByCard = db.prepare('SELECT * FROM trial_grants WHERE card_fingerprint = ?');
+  const stmtFindGrantByDedupHmac = db.prepare('SELECT * FROM trial_grants WHERE dedup_hmac = ?');
   const stmtInsertGrant = db.prepare(
     `INSERT INTO trial_grants
-      (account_id, grant_method, github_id, card_fingerprint, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-  const stmtMarkAccountTrial = db.prepare(
-    `UPDATE accounts
-     SET trial_granted_at_ms = ?, trial_grant_method = ?, updated_at_ms = ?
-     WHERE account_id = ?`
+      (account_id, grant_method, dedup_hmac, paid_trial_micros, zero_cogs_trial_micros,
+       beta_paid_micros, max_price_micros, excluded_host, ref_id, granted_at_ms)
+     VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`
   );
   const stmtEnsureBalance = db.prepare(
     `INSERT INTO account_balances (account_id, paid_micros, trial_paid_micros, trial_zero_cogs_micros)
@@ -472,16 +466,14 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
     };
   }
 
-  const grantSplitTrialTxn = db.transaction(
-    (
-      accountId: string,
-      method: 'github' | 'stripe_setup_intent',
-      cardFingerprint: string | null,
-      nowMs: number
-    ): TrialClaimResult => {
-      const account = stmtGetAccount.get(accountId) as AccountEligibilityRow | undefined;
+  const grantStripeSetupIntentTrialTxn = db.transaction(
+    (accountId: string, dedupHmac: string, nowMs: number): TrialClaimResult => {
+      const account = stmtGetAccount.get(accountId) as AccountRowMinimal | undefined;
       if (!account) {
         return { ok: false, status: 404, code: 'ACCOUNT_NOT_FOUND', error: 'Account not found' };
+      }
+      if (account.frozen_at_ms !== null) {
+        return { ok: false, status: 403, code: 'ACCOUNT_FROZEN', error: 'Account is frozen' };
       }
 
       const existingForAccount = stmtFindGrantByAccount.get(accountId) as TrialGrantRecord | undefined;
@@ -495,57 +487,26 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
         };
       }
 
-      let grantGithubId: string | null = null;
-      let grantCardFp: string | null = null;
-
-      if (method === 'github') {
-        const elig = evaluateGithubEligibility(account, nowMs);
-        if (!elig.eligible) {
-          return { ok: false, status: 403, code: elig.code, error: elig.reason };
-        }
-        grantGithubId = account.github_id!;
-        const existingGh = stmtFindGrantByGithub.get(grantGithubId) as TrialGrantRecord | undefined;
-        if (existingGh) {
-          return {
-            ok: false,
-            status: 409,
-            code: 'TRIAL_ALREADY_CLAIMED_GITHUB',
-            error: 'A free trial has already been claimed with this GitHub account'
-          };
-        }
-      } else {
-        if (!cardFingerprint || cardFingerprint.trim().length === 0) {
-          return {
-            ok: false,
-            status: 400,
-            code: 'CARD_FINGERPRINT_MISSING',
-            error: 'Card fingerprint unavailable on payment method'
-          };
-        }
-        grantCardFp = cardFingerprint.trim();
-        const existingCard = stmtFindGrantByCard.get(grantCardFp) as TrialGrantRecord | undefined;
-        if (existingCard) {
-          return {
-            ok: false,
-            status: 409,
-            code: 'TRIAL_ALREADY_CLAIMED_CARD',
-            error: 'A free trial has already been claimed with this payment card'
-          };
-        }
+      const existingCard = stmtFindGrantByDedupHmac.get(dedupHmac) as TrialGrantRecord | undefined;
+      if (existingCard) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'TRIAL_ALREADY_CLAIMED_CARD',
+          error: 'A free trial has already been claimed with this payment card'
+        };
       }
 
       const refId = `trial_grant:${accountId}`;
       stmtInsertGrant.run(
         accountId,
-        method,
-        grantGithubId,
-        grantCardFp,
+        'stripe_setup_intent',
+        dedupHmac,
         TRIAL_PAID_GRANT_MICROS,
         TRIAL_ZERO_COGS_GRANT_MICROS,
         refId,
         nowMs
       );
-      stmtMarkAccountTrial.run(nowMs, method, nowMs, accountId);
       stmtEnsureBalance.run(accountId);
       stmtInsertLedgerEntry.run(accountId, 'paid_trial', TRIAL_PAID_GRANT_MICROS, refId, nowMs);
       stmtInsertLedgerEntry.run(accountId, 'zero_cogs_trial', TRIAL_ZERO_COGS_GRANT_MICROS, refId, nowMs);
@@ -562,16 +523,19 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
     }
   );
 
-  function tryGrantGithubTrial(accountId: string, nowMs?: number): TrialClaimResult {
-    const resolvedNow = nowMs ?? currentNowMs();
-    return grantSplitTrialTxn.immediate(accountId, 'github', null, resolvedNow);
-  }
-
   async function claimStripeSetupIntentTrial(
     accountId: string,
     setupIntentId: unknown,
     nowMs?: number
   ): Promise<TrialClaimResult> {
+    if (dedupPepper.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'TRIAL_DEDUP_NOT_CONFIGURED',
+        error: 'Trial deduplication pepper is not configured'
+      };
+    }
     const stripe = getLiveStripeClient();
     if (!stripe) {
       return {
@@ -666,8 +630,9 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
       };
     }
 
+    const dedupHmac = computeTrialDedupHmac(dedupPepper, 'stripe_setup_intent', fingerprint);
     const resolvedNow = nowMs ?? currentNowMs();
-    return grantSplitTrialTxn.immediate(accountId, 'stripe_setup_intent', fingerprint, resolvedNow);
+    return grantStripeSetupIntentTrialTxn.immediate(accountId, dedupHmac, resolvedNow);
   }
 
   async function claimTrial(
@@ -675,39 +640,41 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
     input: { method?: unknown; setup_intent_id?: unknown } = {},
     nowMs?: number
   ): Promise<TrialClaimResult> {
-    const hasSetupIntent = input.setup_intent_id !== undefined && input.setup_intent_id !== null && String(input.setup_intent_id).trim().length > 0;
+    if (dedupPepper.length === 0) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'TRIAL_DEDUP_NOT_CONFIGURED',
+        error: 'Trial deduplication pepper is not configured'
+      };
+    }
+    const hasSetupIntent =
+      input.setup_intent_id !== undefined &&
+      input.setup_intent_id !== null &&
+      String(input.setup_intent_id).trim().length > 0;
     if (input.method === 'stripe_setup_intent' || hasSetupIntent) {
       return claimStripeSetupIntentTrial(accountId, input.setup_intent_id, nowMs);
     }
-    if (input.method !== undefined && input.method !== null && input.method !== 'github') {
-      return {
-        ok: false,
-        status: 400,
-        code: 'INVALID_TRIAL_METHOD',
-        error: 'Unsupported trial claim method'
-      };
-    }
-    return tryGrantGithubTrial(accountId, nowMs);
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_TRIAL_METHOD',
+      error: 'Unsupported trial claim method; use stripe_setup_intent or POST /internal/accounts/trial/github'
+    };
   }
 
   function getAccountTrialStatus(accountId: string, nowMs?: number): AccountTrialStatus | null {
     const resolvedNow = nowMs ?? currentNowMs();
-    const account = stmtGetAccount.get(accountId) as AccountEligibilityRow | undefined;
+    const account = stmtGetAccount.get(accountId) as AccountRowMinimal | undefined;
     if (!account) return null;
 
-    const granted = account.trial_granted_at_ms !== null;
-    const elig = granted ? null : evaluateGithubEligibility(account, resolvedNow);
+    const grant = stmtFindGrantByAccount.get(accountId) as TrialGrantRecord | undefined;
     const capStatus = opts.billingLedger.getDailyPaidTrialCogsStatus({ nowMs: resolvedNow });
 
     return {
-      granted,
-      granted_at_ms: account.trial_granted_at_ms,
-      grant_method: account.trial_grant_method,
-      eligible_for_github_trial: !granted && Boolean(elig?.eligible),
-      ineligible_code: !granted && elig && !elig.eligible ? elig.code : null,
-      ineligible_reason: !granted && elig && !elig.eligible ? elig.reason : null,
-      waitlist_status: account.waitlist_status,
-      waitlisted_at_ms: account.waitlisted_at_ms,
+      granted: Boolean(grant),
+      granted_at_ms: grant?.granted_at_ms ?? null,
+      grant_method: grant?.grant_method ?? null,
       paid_trial_grant_micros: TRIAL_PAID_GRANT_MICROS,
       zero_cogs_trial_grant_micros: TRIAL_ZERO_COGS_GRANT_MICROS,
       paid_trial_max_price_micros: TRIAL_PAID_MAX_PRICE_MICROS,
@@ -717,7 +684,6 @@ export function createTrialFaucet(db: Database, opts: TrialFaucetOptions) {
   }
 
   return {
-    tryGrantGithubTrial,
     claimStripeSetupIntentTrial,
     claimTrial,
     getAccountTrialStatus

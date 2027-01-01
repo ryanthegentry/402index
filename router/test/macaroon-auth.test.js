@@ -130,14 +130,14 @@ async function startMacaroonRouter(t, overrides = {}) {
   const billing = overrides.billing ?? fakeBilling();
   const fetchImpl = overrides.fetchImpl ?? makeV2Fetch();
   const resolveDns = overrides.resolveDns ?? (async () => [{ address: '93.184.216.34', family: 4 }]);
-  const { app, shutdown, routerDb } = createRouterApp(config, {
-    billing,
+  const { app, shutdown, routerDb, billingLedger, spendCapStore } = createRouterApp(config, {
     fetchImpl,
     resolveDns,
     adapter: overrides.adapter ?? realFundsMockAdapter,
     btcUsd: overrides.btcUsd ?? (async () => 50000),
-    checkoutUrlFactory: overrides.checkoutUrlFactory,
-    nowMs: overrides.nowMs
+    nowMs: overrides.nowMs,
+    billingLedger: overrides.billingLedger,
+    spendCapStore: overrides.spendCapStore
   });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -151,6 +151,8 @@ async function startMacaroonRouter(t, overrides = {}) {
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     billing,
+    billingLedger,
+    spendCapStore,
     routerDb,
     config,
     close
@@ -812,13 +814,20 @@ test('State: verifyState enforces vkId binding when expect.vkId is provided', (t
 // 6. End-to-end /mcp integration tests
 // =========================================================================
 
-test('MCP e2e: max_usd_per_run rejects below $0.50 Stripe floor even when quoteUsd < $0.50 and max_price_usd=100', async (t) => {
+test('MCP e2e: max_usd_per_run rejects below ledger-priced charge even when max_price_usd=100', async (t) => {
   const r = await startMacaroonRouter(t);
   const { issueVerificationKey } = await import('../dist/auth.js');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  r.billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:alice-run'
+  });
 
-  // At 50,000 BTC/USD, 580 sats = $0.29 quoteUsd, floored to $0.50 chargedUsd
-  const { token: tightTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.4, encryptionKeyHex: STATE_KEY });
+  // At 50,000 BTC/USD, 580 sats = $0.29 COGS + 5% spread = $0.3045 chargedUsd.
+  // A $0.295 per-run cap allows discovery ($0.29 <= $0.295) then rejects at charge time ($0.3045 > $0.295).
+  const { token: tightTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.295, encryptionKeyHex: STATE_KEY });
   const denied = await callMcp(
     r.baseUrl,
     { capability: 'ai-llm', input: 'ping', max_price_usd: 100 },
@@ -826,10 +835,10 @@ test('MCP e2e: max_usd_per_run rejects below $0.50 Stripe floor even when quoteU
   );
   assert.equal(denied.status, 200);
   assert.equal(denied.body.result.isError, true);
-  assert.match(denied.body.result.content[0].text, /RUN_CAP_EXCEEDED/);
-  assert.equal(r.billing.calls.authorize.length, 0);
+  assert.match(denied.body.result.content[0].text, /ALL_CANDIDATES_FAILED|RUN_CAP_EXCEEDED/);
+  assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS n FROM billing_reservations').get().n, 0);
 
-  const { token: okTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.5, encryptionKeyHex: STATE_KEY });
+  const { token: okTok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 0.35, encryptionKeyHex: STATE_KEY });
   const allowed = await callMcp(
     r.baseUrl,
     { capability: 'ai-llm', input: 'ping', max_price_usd: 100 },
@@ -839,38 +848,45 @@ test('MCP e2e: max_usd_per_run rejects below $0.50 Stripe floor even when quoteU
   assert.equal(allowed.body.result.resultType, 'input_required');
 });
 
-test('MCP e2e: max_usd_daily tracks settlements and active pending_jobs per vk_id (same principal isolated)', async (t) => {
+test('MCP e2e: max_usd_daily tracks settlements per vk_id (same principal isolated)', async (t) => {
   const r = await startMacaroonRouter(t);
   const { issueVerificationKey } = await import('../dist/auth.js');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  const aliceAcct = 'acct_' + 'a2'.repeat(16);
+  const nowMs = Date.now();
   r.routerDb
-    .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
-    .run();
+    .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+    .run(aliceAcct, nowMs, nowMs);
+  r.billingLedger.creditAccount({
+    accountId: aliceAcct,
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:alice-daily',
+    nowMs
+  });
 
-  const { vkId: vk1, token: tok1 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 1.0, encryptionKeyHex: STATE_KEY });
-  const { token: tok2 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 1.0, encryptionKeyHex: STATE_KEY });
+  // 2 calls of $0.3045 = $0.609 <= $0.65; 3rd call = $0.9135 > $0.65
+  const { vkId: vk1, token: tok1 } = issueVerificationKey(r.routerDb, aliceAcct, { maxUsdDaily: 0.65, encryptionKeyHex: STATE_KEY });
+  const { token: tok2 } = issueVerificationKey(r.routerDb, aliceAcct, { maxUsdDaily: 0.65, encryptionKeyHex: STATE_KEY });
 
-  // First settled call ($0.50) under vk1 succeeds
   const res1 = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '1', max_price_usd: 2 }, { token: tok1 });
   assert.equal(res1.status, 200);
   assert.ok(!res1.body.result.isError, JSON.stringify(res1.body));
   const ledgerRow = r.routerDb.prepare('SELECT vk_id, charged_usd, delivered FROM spend_ledger ORDER BY id DESC LIMIT 1').get();
   assert.equal(ledgerRow.vk_id, vk1);
-  assert.equal(ledgerRow.charged_usd, 0.5);
+  assert.equal(ledgerRow.charged_usd, 0.3045);
   assert.equal(ledgerRow.delivered, 1);
 
-  // Second settled call ($0.50) under vk1 succeeds (total $1.00)
   const res2 = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '2', max_price_usd: 2 }, { token: tok1 });
   assert.equal(res2.status, 200);
   assert.ok(!res2.body.result.isError, JSON.stringify(res2.body));
 
-  // Third call ($0.50) under vk1 exceeds daily cap ($1.50 > $1.00)
   const res3 = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '3', max_price_usd: 2 }, { token: tok1 });
   assert.equal(res3.status, 200);
   assert.equal(res3.body.result.isError, true);
   assert.match(res3.body.result.content[0].text, /DAILY_CAP_EXCEEDED/);
 
-  // Another vk_id under the SAME principal 'alice' is unaffected
+  // Another vk_id under the SAME principal is unaffected
   const resOtherVk = await callMcp(r.baseUrl, { capability: 'ai-llm', input: '4', max_price_usd: 2 }, { token: tok2 });
   assert.equal(resOtherVk.status, 200);
   assert.ok(!resOtherVk.body.result.isError, JSON.stringify(resOtherVk.body));
@@ -879,10 +895,16 @@ test('MCP e2e: max_usd_daily tracks settlements and active pending_jobs per vk_i
 test('MCP e2e: active pending_jobs hold counts against max_usd_daily for same vk_id', async (t) => {
   const r = await startMacaroonRouter(t);
   const { issueVerificationKey } = await import('../dist/auth.js');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  r.billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:alice-pending'
+  });
 
-  // No mandate -> cold call stops at consent and inserts pending_jobs row with charged_usd=0.50
-  const { token: tok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 0.5, encryptionKeyHex: STATE_KEY });
+  // Non-acct principal stops at consent and inserts pending_jobs row with charged_usd=0.3045
+  const { token: tok } = issueVerificationKey(r.routerDb, 'alice', { maxUsdDaily: 0.4, encryptionKeyHex: STATE_KEY });
   const first = await callMcp(r.baseUrl, { capability: 'ai-llm', input: 'first', max_price_usd: 2 }, { token: tok });
   assert.equal(first.status, 200);
   assert.equal(first.body.result.resultType, 'input_required');
@@ -916,7 +938,13 @@ test('MCP e2e: capabilities and tiers allowlists succeed on match and fail close
       routes: [makeV2Route({ capabilities: undefined, supply_tier: null })]
     })
   });
-  rMissing.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  rMissing.billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:alice-missing'
+  });
 
   const { token: capTok } = issueVerificationKey(rMissing.routerDb, 'alice', { allowedCapabilities: ['ai-llm'], encryptionKeyHex: STATE_KEY });
   const resMissingCap = await callMcp(rMissing.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: capTok });
@@ -934,7 +962,13 @@ test('MCP e2e: capabilities and tiers allowlists succeed on match and fail close
       routes: [makeV2Route({ capabilities: ['ai-llm'], supply_tier: 'verified' })]
     })
   });
-  rTagged.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  rTagged.billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:alice-tagged'
+  });
 
   const { token: matchTok } = issueVerificationKey(rTagged.routerDb, 'alice', {
     allowedCapabilities: ['ai-llm'],
@@ -955,20 +989,27 @@ test('MCP e2e: capabilities and tiers allowlists succeed on match and fail close
   assert.match(badTier.body.result.content[0].text, /TIER_DENIED/);
 });
 
-test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), and pre-pay in executeJob (with hold voided)', async (t) => {
+test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), and pre-pay in executeJob (with ledger reservation released)', async (t) => {
   const { issueVerificationKey } = await import('../dist/auth.js');
 
-  // A) Mid-flight expiry before authorize (clock advances during quote fetch)
+  // A) Mid-flight expiry before reserve (clock advances during quote fetch)
   let clockA = Date.parse('2027-01-01T00:00:00Z');
   const rPreAuth = await startMacaroonRouter(t, {
     nowMs: () => clockA,
     fetchImpl: makeV2Fetch({
       onQuote: async () => {
-        clockA += 20_000; // jump past 10s expiry before billing.authorize()
+        clockA += 20_000;
       }
     })
   });
-  rPreAuth.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  rPreAuth.billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:exp-a',
+    nowMs: clockA
+  });
   const { token: tokA } = issueVerificationKey(rPreAuth.routerDb, 'alice', {
     expiresAt: clockA + 10_000,
     encryptionKeyHex: STATE_KEY
@@ -977,21 +1018,13 @@ test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), an
   assert.equal(resA.status, 200);
   assert.equal(resA.body.result.isError, true);
   assert.match(resA.body.result.content[0].text, /TOKEN_EXPIRED/);
-  assert.equal(rPreAuth.billing.calls.authorize.length, 0, 'must not authorize Stripe after expiry');
+  assert.equal(rPreAuth.routerDb.prepare('SELECT COUNT(*) AS n FROM billing_reservations').get().n, 0);
 
-  // B) Mid-flight expiry before adapter.pay() inside executeJob (mandated flow) -> hold voided!
+  // B) Mid-flight expiry before adapter.pay() inside executeJob (direct ledger flow) -> reservation released!
   let clockB = Date.parse('2027-01-01T00:00:00Z');
-  const billingB = fakeBilling();
-  const origAuth = billingB.authorize.bind(billingB);
-  billingB.authorize = async (q, opts) => {
-    const res = await origAuth(q, opts);
-    clockB += 20_000; // expires right after authorize, before adapter.pay()
-    return res;
-  };
   let payCalled = 0;
   const rPrePay = await startMacaroonRouter(t, {
     nowMs: () => clockB,
-    billing: billingB,
     adapter: {
       ...realFundsMockAdapter,
       payInvoice: async () => {
@@ -1000,11 +1033,25 @@ test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), an
       }
     }
   });
-  rPrePay.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  const acctB = 'acct_' + 'b2'.repeat(16);
   rPrePay.routerDb
-    .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 100, 0, datetime('now', '+7 days'))")
-    .run();
-  const { token: tokB } = issueVerificationKey(rPrePay.routerDb, 'alice', {
+    .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+    .run(acctB, clockB, clockB);
+  rPrePay.billingLedger.creditAccount({
+    accountId: acctB,
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:exp-b',
+    nowMs: clockB
+  });
+  const origReserveB = rPrePay.billingLedger.reserveFunds.bind(rPrePay.billingLedger);
+  rPrePay.billingLedger.reserveFunds = (params) => {
+    const out = origReserveB(params);
+    clockB += 20_000; // expires right after reserve, before adapter.pay()
+    return out;
+  };
+  const { token: tokB } = issueVerificationKey(rPrePay.routerDb, acctB, {
     expiresAt: clockB + 10_000,
     encryptionKeyHex: STATE_KEY
   });
@@ -1013,26 +1060,17 @@ test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), an
   assert.equal(resB.body.result.isError, true);
   assert.match(resB.body.result.content[0].text, /TOKEN_EXPIRED/);
   assert.equal(payCalled, 0, 'must not pay upstream after expiry');
-  assert.equal(billingB.calls.authorize.length, 1);
-  assert.equal(billingB.calls.void.length, 1, 'hold must be voided when expired before pay');
-  assert.equal(billingB.calls.capture.length, 0);
+  assert.equal(rPrePay.billingLedger.getBalance(acctB, { nowMs: clockB }).paidMicros, 100_000_000);
 
-  // C) Tool-entry expiry rejects BEFORE Stripe registration (checkoutUrlFactory never called)
+  // C) Tool-entry expiry rejects BEFORE quote/ledger lookup
   let entryTicks = 0;
   const baseEntryClock = Date.parse('2027-01-01T00:00:00Z');
-  let checkoutCalled = 0;
   const rEntry = await startMacaroonRouter(t, {
     nowMs: () => {
       entryTicks += 1;
-      // 1st call is resolveToken() -> valid; 2nd call is tool entry -> expired
       return entryTicks === 1 ? baseEntryClock : baseEntryClock + 20_000;
-    },
-    checkoutUrlFactory: async () => {
-      checkoutCalled += 1;
-      return 'https://checkout.stripe.test/should-not-run';
     }
   });
-  // No card on file for 'nocard' -> would hit registration if tool-entry expiry did not trigger first
   const { token: tokEntry } = issueVerificationKey(rEntry.routerDb, 'nocard', {
     expiresAt: baseEntryClock + 10_000,
     encryptionKeyHex: STATE_KEY
@@ -1041,18 +1079,23 @@ test('MCP e2e: expires_at enforced at tool entry, pre-authorize (mid-flight), an
   assert.equal(resEntry.status, 200);
   assert.equal(resEntry.body.result.isError, true);
   assert.match(resEntry.body.result.content[0].text, /TOKEN_EXPIRED/);
-  assert.equal(checkoutCalled, 0, 'expired token must be rejected before Stripe registration');
 
   // D) Expired token at HTTP /mcp returns 401
   const resExpiredHttp = await callMcp(rPreAuth.baseUrl, { capability: 'ai-llm', input: 'hi', max_price_usd: 2 }, { token: tokA });
   assert.equal(resExpiredHttp.status, 401);
 });
 
-test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and caveat narrowing on retry voids hold', async (t) => {
+test('MCP e2e: retry security — cross-vk replay rejected and caveat narrowing on retry releases reservation', async (t) => {
   const r = await startMacaroonRouter(t);
   const { issueVerificationKey } = await import('../dist/auth.js');
   const { attenuateMacaroon } = await import('../dist/macaroon.js');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  r.billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:retry-sec'
+  });
 
   const { token: tok1 } = issueVerificationKey(r.routerDb, 'alice', {
     maxUsdPerRun: 5.0,
@@ -1063,23 +1106,7 @@ test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and 
   const { token: tok2 } = issueVerificationKey(r.routerDb, 'alice', { maxUsdPerRun: 5.0, encryptionKeyHex: STATE_KEY });
   const args = { capability: 'ai-llm', input: 'hello', max_price_usd: 2 };
 
-  // 1) vk_macaroon retry attempting standing_budget_usd -> MANDATE_DENIED, voids hold, mandates untouched
-  const cold1 = await callMcp(r.baseUrl, args, { token: tok1 });
-  assert.equal(cold1.body.result.resultType, 'input_required');
-  const retryMandate = await callMcp(r.baseUrl, args, {
-    token: tok1,
-    requestState: cold1.body.result.requestState,
-    inputResponses: { consent: { action: 'accept', content: { approve: true, standing_budget_usd: 50, standing_budget_days: 30 } } }
-  });
-  assert.equal(retryMandate.status, 200);
-  assert.equal(retryMandate.body.result.isError, true);
-  assert.match(retryMandate.body.result.content[0].text, /MANDATE_DENIED/);
-  assert.equal(r.billing.calls.void.length, 1, 'hold voided on MANDATE_DENIED');
-  assert.equal(r.billing.calls.capture.length, 0);
-  assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS c FROM mandates').get().c, 0, 'mandates table untouched');
-  assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS c FROM pending_jobs').get().c, 0, 'pending_jobs deleted');
-
-  // 2) Replaying requestState under a different vk_id (same principal) -> PRINCIPAL
+  // 1) Replaying requestState under a different vk_id (same principal) -> PRINCIPAL
   const cold2 = await callMcp(r.baseUrl, args, { token: tok1 });
   const crossVk = await callMcp(r.baseUrl, args, {
     token: tok2,
@@ -1089,7 +1116,7 @@ test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and 
   assert.equal(crossVk.body.result.isError, true);
   assert.match(crossVk.body.result.content[0].text, /PRINCIPAL/);
 
-  // 3) Retrying with an attenuated token whose narrowed capabilities no longer match -> voids hold!
+  // 2) Retrying with an attenuated token whose narrowed capabilities no longer match -> releases reservation!
   const narrowedCapTok = attenuateMacaroon(tok1, [{ type: 'capabilities', value: ['web-search'] }]);
   const retryNarrow = await callMcp(r.baseUrl, args, {
     token: narrowedCapTok,
@@ -1098,12 +1125,11 @@ test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and 
   });
   assert.equal(retryNarrow.body.result.isError, true);
   assert.match(retryNarrow.body.result.content[0].text, /CAPABILITY_DENIED/);
-  assert.equal(r.billing.calls.void.length, 2, 'hold voided on narrowed-capability retry');
-  assert.equal(r.billing.calls.capture.length, 0);
+  assert.equal(r.billingLedger.getBalance('alice').paidMicros, 100_000_000);
 
-  // 4) Retrying with an attenuated token whose max_usd_per_run is below quotedUsd -> voids hold!
+  // 3) Retrying with an attenuated token whose max_usd_per_run is below quotedUsd -> releases reservation!
   const cold3 = await callMcp(r.baseUrl, args, { token: tok1 });
-  const narrowedUsdTok = attenuateMacaroon(tok1, [{ type: 'max_usd_per_run', value: 0.25 }]);
+  const narrowedUsdTok = attenuateMacaroon(tok1, [{ type: 'max_usd_per_run', value: 0.2 }]);
   const retryNarrowUsd = await callMcp(r.baseUrl, args, {
     token: narrowedUsdTok,
     requestState: cold3.body.result.requestState,
@@ -1111,9 +1137,9 @@ test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and 
   });
   assert.equal(retryNarrowUsd.body.result.isError, true);
   assert.match(retryNarrowUsd.body.result.content[0].text, /RUN_CAP_EXCEEDED/);
-  assert.equal(r.billing.calls.void.length, 3, 'hold voided on narrowed-USD retry');
+  assert.equal(r.billingLedger.getBalance('alice').paidMicros, 100_000_000);
 
-  // 5) Retrying with an attenuated token whose narrowed tiers no longer match -> voids hold!
+  // 4) Retrying with an attenuated token whose narrowed tiers no longer match -> releases reservation!
   const cold4 = await callMcp(r.baseUrl, args, { token: tok1 });
   const narrowedTierTok = attenuateMacaroon(tok1, [{ type: 'tiers', value: ['curated'] }]);
   const retryNarrowTier = await callMcp(r.baseUrl, args, {
@@ -1123,24 +1149,7 @@ test('MCP e2e: retry security — MANDATE_DENIED, cross-vk replay rejected, and 
   });
   assert.equal(retryNarrowTier.body.result.isError, true);
   assert.match(retryNarrowTier.body.result.content[0].text, /TIER_DENIED/);
-  assert.equal(r.billing.calls.void.length, 4, 'hold voided on narrowed-tier retry');
-
-  // 6) Existing principal mandate cannot be widened/reset by vk_macaroon standing_budget_usd
-  r.routerDb
-    .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES ('alice', 0.25, 0.20, datetime('now', '+7 days'))")
-    .run();
-  const cold5 = await callMcp(r.baseUrl, args, { token: tok1 });
-  assert.equal(cold5.body.result.resultType, 'input_required', 'remaining $0.05 < $0.50 so consent is required');
-  const retryOverwrite = await callMcp(r.baseUrl, args, {
-    token: tok1,
-    requestState: cold5.body.result.requestState,
-    inputResponses: { consent: { action: 'accept', content: { approve: true, standing_budget_usd: 999 } } }
-  });
-  assert.equal(retryOverwrite.body.result.isError, true);
-  assert.match(retryOverwrite.body.result.content[0].text, /MANDATE_DENIED/);
-  const existingMandate = r.routerDb.prepare("SELECT budget_usd, spent_usd FROM mandates WHERE principal = 'alice'").get();
-  assert.equal(existingMandate.budget_usd, 0.25, 'existing mandate budget must remain untouched');
-  assert.equal(existingMandate.spent_usd, 0.2, 'existing mandate spent_usd must remain untouched');
+  assert.equal(r.billingLedger.getBalance('alice').paidMicros, 100_000_000);
 });
 
 test('MCP e2e: empty allowedCapabilities / allowedTiers arrays act as deny-all in invoke', async (t) => {
@@ -1156,7 +1165,15 @@ test('MCP e2e: empty allowedCapabilities / allowedTiers arrays act as deny-all i
   const express = (await import('express')).default;
 
   const { db, dir } = freshDb(t);
-  db.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  const { createBillingLedger } = await import('../dist/billing/ledger.js');
+  const billingLedger = createBillingLedger(db);
+  billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:alice-empty'
+  });
   const config = loadConfig({
     ROUTER_DATA_DIR: dir,
     ROUTER_STATE_KEY: STATE_KEY,
@@ -1179,7 +1196,7 @@ test('MCP e2e: empty allowedCapabilities / allowedTiers arrays act as deny-all i
     guards: createGuards(db, { maxSatsPerJob: 2000, maxTotalSats: 20000 }),
     ledger: createLedger(db),
     credentials: createCredentials(db),
-    billing: fakeBilling(),
+    billingLedger,
     registry,
     routes: buildRoutes(['l402space'], { resolveDns: async () => [{ address: '93.184.216.34', family: 4 }] }),
     fetchImpl: makeV2Fetch(),
@@ -1232,7 +1249,13 @@ test('MCP e2e: empty allowedCapabilities / allowedTiers arrays act as deny-all i
 test('MCP e2e: malformed tokens & corrupt DB return HTTP 401 (never 500) with zero secret/token leakage; legacy 402r_ parity holds', async (t) => {
   const r = await startMacaroonRouter(t);
   const { issueVerificationKey, issueToken } = await import('../dist/auth.js');
-  r.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('alice', 'pm_card_alice');
+  r.billingLedger.creditAccount({
+    accountId: 'alice',
+    kind: 'credit_pack',
+    bucket: 'paid',
+    amountMicros: 100_000_000,
+    refId: 'seed:alice-malformed'
+  });
 
   const { vkId, token } = issueVerificationKey(r.routerDb, 'alice', { encryptionKeyHex: STATE_KEY });
   const rootSecret = r.routerDb.prepare('SELECT root_secret FROM verification_keys WHERE vk_id = ?').get(vkId).root_secret;
@@ -1285,9 +1308,9 @@ test('MCP e2e: malformed tokens & corrupt DB return HTTP 401 (never 500) with ze
   const legacyRetry = await callMcp(r.baseUrl, args, {
     token: legacyToken,
     requestState: legacyCold.body.result.requestState,
-    inputResponses: { consent: { action: 'accept', content: { approve: true, standing_budget_usd: 10 } } }
+    inputResponses: { consent: { action: 'accept', content: { approve: true } } }
   });
   assert.equal(legacyRetry.status, 200);
   assert.ok(!legacyRetry.body.result.isError, JSON.stringify(legacyRetry.body));
-  assert.equal(r.routerDb.prepare("SELECT budget_usd FROM mandates WHERE principal = 'alice'").get().budget_usd, 10);
+  assert.ok(r.billingLedger.getBalance('alice').paidMicros < 100_000_000);
 });

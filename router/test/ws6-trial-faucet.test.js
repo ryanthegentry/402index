@@ -24,6 +24,7 @@ import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
 const TEST_STATE_KEY = '22'.repeat(32);
 const TEST_INTERNAL_SECRET = 'test-router-internal-secret-ws63';
 const TEST_ADMIN_SECRET = 'test-router-admin-secret-ws63';
+const TEST_TRIAL_PEPPER = 'test-trial-dedup-pepper-ws63';
 const SYNTHETIC_LIVE_KEY = 'sk_live_local-only';
 const SYNTHETIC_TEST_KEY = 'sk_test_local-only';
 
@@ -40,6 +41,7 @@ function makeConfig(overrides = {}) {
     ROUTER_STATE_KEY: TEST_STATE_KEY,
     ROUTER_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
     ROUTER_ADMIN_SECRET: TEST_ADMIN_SECRET,
+    TRIAL_DEDUP_PEPPER: TEST_TRIAL_PEPPER,
     SETTLEMENT_ADAPTER: 'mock',
     ROUTER_AUTH_MODE: 'required',
     ROUTER_LEGACY_MODE: 'stateless',
@@ -222,13 +224,27 @@ async function callInvokeMcp(baseUrl, token, args, extraParams = {}) {
   return json.result ?? json;
 }
 
-async function oauthLogin(baseUrl, payload) {
-  const res = await fetch(`${baseUrl}/internal/accounts/oauth/github`, {
+async function claimGithubTrial(baseUrl, payload) {
+  const res = await fetch(`${baseUrl}/internal/accounts/trial/github`, {
     method: 'POST',
     headers: internalHeaders(),
-    body: JSON.stringify(payload)
+    body: JSON.stringify({
+      github_id: payload.github_id,
+      github_profile: payload.github_profile
+    })
   });
   const data = await res.json();
+  return { status: res.status, data };
+}
+
+async function createAnonymousAccount(baseUrl) {
+  const res = await fetch(`${baseUrl}/internal/accounts/create`, {
+    method: 'POST',
+    headers: internalHeaders(),
+    body: JSON.stringify({})
+  });
+  const data = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(data));
   return { status: res.status, data };
 }
 
@@ -240,14 +256,6 @@ async function mintKey(baseUrl, accountId, bounds = {}) {
   });
   assert.equal(res.status, 200);
   return res.json();
-}
-
-function grantMandate(db, principal, budgetUsd = 10) {
-  db.prepare(
-    `INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at)
-     VALUES (?, ?, 0, datetime('now', '+30 days'))
-     ON CONFLICT(principal) DO UPDATE SET budget_usd = excluded.budget_usd, spent_usd = 0`
-  ).run(principal, budgetUsd);
 }
 
 describe('WS6-3.1 Config parsing & Pre-WS6-3 SQLite migration', () => {
@@ -355,21 +363,16 @@ describe('WS6-3.1 Config parsing & Pre-WS6-3 SQLite migration', () => {
     const db = openRouterDb(dir);
     t.after(() => db.close());
 
-    const acctCols = new Set(db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name));
-    for (const col of [
-      'trial_granted_at_ms',
-      'trial_grant_method',
-      'waitlist_status',
-      'waitlisted_at_ms',
-      'github_created_at_ms',
-      'github_public_repos',
-      'github_public_gists',
-      'github_has_public_events',
-      'github_account_type',
-      'github_eligibility_checked_at_ms'
-    ]) {
-      assert.ok(acctCols.has(col), `accounts missing migrated column ${col}`);
-    }
+    const acctCols = db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name);
+    assert.deepEqual(acctCols, [
+      'account_id',
+      'account_token_hash',
+      'stripe_customer_id',
+      'frozen_at_ms',
+      'frozen_reason',
+      'created_at_ms',
+      'updated_at_ms'
+    ]);
 
     const resCols = new Set(db.prepare('PRAGMA table_info(billing_reservations)').all().map((c) => c.name));
     assert.ok(resCols.has('allow_paid_trial'));
@@ -382,9 +385,16 @@ describe('WS6-3.1 Config parsing & Pre-WS6-3 SQLite migration', () => {
     assert.ok(tables.has('trial_grants'));
     assert.ok(tables.has('trial_paid_cogs_losses'));
 
+    const tgCols = new Set(db.prepare('PRAGMA table_info(trial_grants)').all().map((c) => c.name));
+    assert.ok(tgCols.has('dedup_hmac'));
+    assert.ok(tgCols.has('beta_paid_micros'));
+    assert.ok(tgCols.has('max_price_micros'));
+    assert.ok(tgCols.has('excluded_host'));
+    assert.equal(tgCols.has('github_id'), false);
+    assert.equal(tgCols.has('card_fingerprint'), false);
+
     const indexes = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => r.name));
-    assert.ok(indexes.has('idx_trial_grants_github_id'));
-    assert.ok(indexes.has('idx_trial_grants_card_fingerprint'));
+    assert.ok(indexes.has('idx_trial_grants_method'));
     assert.ok(indexes.has('idx_billing_reservations_trial_paid_time'));
     assert.ok(indexes.has('idx_trial_paid_cogs_losses_time'));
 
@@ -392,33 +402,31 @@ describe('WS6-3.1 Config parsing & Pre-WS6-3 SQLite migration', () => {
     const preRes = db.prepare("SELECT allow_paid_trial FROM billing_reservations WHERE ref_id = 'res-pre'").get();
     assert.equal(preRes.allow_paid_trial, 1);
 
-    // Partial unique indexes allow multiple NULL github_id / card_fingerprint while blocking duplicate non-nulls
+    // Unique dedup_hmac blocks duplicates while allowing NULL legacy migrated rows
     db.prepare(
-      `INSERT INTO trial_grants (account_id, grant_method, github_id, card_fingerprint, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
-       VALUES ('acct_a', 'github', 'gh-dup', NULL, 250000, 750000, 'trial_grant:acct_a', 1000)`
-    ).run();
+      `INSERT INTO trial_grants (account_id, grant_method, dedup_hmac, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
+       VALUES ('acct_a', 'github', ?, 250000, 750000, 'trial_grant:acct_a', 1000)`
+    ).run('1'.repeat(64));
     assert.throws(() => {
       db.prepare(
-        `INSERT INTO trial_grants (account_id, grant_method, github_id, card_fingerprint, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
-         VALUES ('acct_b', 'github', 'gh-dup', NULL, 250000, 750000, 'trial_grant:acct_b', 1001)`
-      ).run();
+        `INSERT INTO trial_grants (account_id, grant_method, dedup_hmac, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
+         VALUES ('acct_b', 'github', ?, 250000, 750000, 'trial_grant:acct_b', 1001)`
+      ).run('1'.repeat(64));
     }, /UNIQUE/i);
 
     db.prepare(
-      `INSERT INTO trial_grants (account_id, grant_method, github_id, card_fingerprint, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
-       VALUES ('acct_c', 'stripe_setup_intent', NULL, 'fp_card_1', 250000, 750000, 'trial_grant:acct_c', 1002)`
+      `INSERT INTO trial_grants (account_id, grant_method, dedup_hmac, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
+       VALUES ('acct_c', 'stripe_setup_intent', NULL, 250000, 750000, 'trial_grant:acct_c', 1002)`
     ).run();
-    assert.throws(() => {
-      db.prepare(
-        `INSERT INTO trial_grants (account_id, grant_method, github_id, card_fingerprint, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
-         VALUES ('acct_d', 'stripe_setup_intent', NULL, 'fp_card_1', 250000, 750000, 'trial_grant:acct_d', 1003)`
-      ).run();
-    }, /UNIQUE/i);
+    db.prepare(
+      `INSERT INTO trial_grants (account_id, grant_method, dedup_hmac, paid_trial_micros, zero_cogs_trial_micros, ref_id, granted_at_ms)
+       VALUES ('acct_d', 'stripe_setup_intent', NULL, 250000, 750000, 'trial_grant:acct_d', 1003)`
+    ).run();
   });
 });
 
-describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & concurrent claim race', () => {
-  test('rejects <30d, zero-activity, missing/future created_at, and non-User GitHub accounts; grants exact $0.25/$0.75 to eligible accounts', async (t) => {
+describe('WS6-3.2 Ephemeral GitHub anti-Sybil eligibility, atomic split-bucket grant & concurrent claim race', () => {
+  test('rejects <30d, zero-activity, missing/future created_at, and non-User GitHub accounts without writing DB rows; grants exact $0.25/$0.75 to eligible accounts', async (t) => {
     const r = await startRouter({}, { nowMs: () => BASE_NOW_MS });
     t.after(r.close);
 
@@ -427,11 +435,9 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
     assert.equal(TRIAL_PAID_MAX_PRICE_MICROS, 50_000);
     assert.equal(GITHUB_MIN_ACCOUNT_AGE_MS, 30 * 24 * 60 * 60 * 1000);
 
-    // 1. Account < 30 days old -> login succeeds, NO trial granted
-    const young = await oauthLogin(r.baseUrl, {
+    // 1. Account < 30 days old -> 403 GITHUB_ACCOUNT_TOO_NEW, zero DB rows
+    const young = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-young',
-      github_login: 'youngdev',
-      email: 'young@example.com',
       github_profile: {
         created_at: NEW_GH_CREATED_ISO,
         public_repos: 5,
@@ -440,26 +446,12 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
         type: 'User'
       }
     });
-    assert.equal(young.status, 200);
-    assert.equal(young.data.balance.total_micros, 0);
-    assert.equal(young.data.account.trial_granted_at_ms, null);
+    assert.equal(young.status, 403);
+    assert.equal(young.data.code, 'GITHUB_ACCOUNT_TOO_NEW');
 
-    // Explicit claim also fails closed
-    const youngClaim = await fetch(`${r.baseUrl}/internal/accounts/${young.data.account.account_id}/trial/claim`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({})
-    });
-    assert.equal(youngClaim.status, 403);
-    const youngClaimJson = await youngClaim.json();
-    assert.equal(youngClaimJson.ok, false);
-    assert.equal(youngClaimJson.code, 'GITHUB_ACCOUNT_TOO_NEW');
-
-    // 2. Zero activity (repos=0, gists=0, events=false) -> no trial
-    const empty = await oauthLogin(r.baseUrl, {
+    // 2. Zero activity (repos=0, gists=0, events=false) -> 403
+    const empty = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-empty',
-      github_login: 'emptydev',
-      email: 'empty@example.com',
       github_profile: {
         created_at: OLD_GH_CREATED_ISO,
         public_repos: 0,
@@ -468,14 +460,11 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
         type: 'User'
       }
     });
-    assert.equal(empty.status, 200);
-    assert.equal(empty.data.balance.total_micros, 0);
+    assert.equal(empty.status, 403);
 
-    // 3. Missing created_at -> no trial
-    const noDate = await oauthLogin(r.baseUrl, {
+    // 3. Missing created_at -> 403
+    const noDate = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-nodate',
-      github_login: 'nodatedev',
-      email: 'nodate@example.com',
       github_profile: {
         created_at: null,
         public_repos: 10,
@@ -484,13 +473,11 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
         type: 'User'
       }
     });
-    assert.equal(noDate.data.balance.total_micros, 0);
+    assert.equal(noDate.status, 403);
 
-    // 4. Future created_at -> no trial
-    const future = await oauthLogin(r.baseUrl, {
+    // 4. Future created_at -> 403
+    const future = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-future',
-      github_login: 'futuredev',
-      email: 'future@example.com',
       github_profile: {
         created_at: FUTURE_GH_CREATED_ISO,
         public_repos: 10,
@@ -499,13 +486,11 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
         type: 'User'
       }
     });
-    assert.equal(future.data.balance.total_micros, 0);
+    assert.equal(future.status, 403);
 
-    // 5. Non-User type (Organization) -> no trial
-    const org = await oauthLogin(r.baseUrl, {
+    // 5. Non-User type (Organization) -> 403
+    const org = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-org',
-      github_login: 'orgacct',
-      email: 'org@example.com',
       github_profile: {
         created_at: OLD_GH_CREATED_ISO,
         public_repos: 10,
@@ -514,13 +499,12 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
         type: 'Organization'
       }
     });
-    assert.equal(org.data.balance.total_micros, 0);
+    assert.equal(org.status, 403);
+    assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, 0, 'ineligible claims must write zero DB rows');
 
-    // 6. Eligible >=30d User with public_repos > 0 -> auto-granted $0.25 + $0.75 atomically
-    const eligRepos = await oauthLogin(r.baseUrl, {
+    // 6. Eligible >=30d User with public_repos > 0 -> atomically creates zero-PII account + $0.25/$0.75 + 402a_ + initial key
+    const eligRepos = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-elig-repos',
-      github_login: 'realdev',
-      email: 'realdev@example.com',
       github_profile: {
         created_at: OLD_GH_CREATED_ISO,
         public_repos: 2,
@@ -531,12 +515,11 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
     });
     assert.equal(eligRepos.status, 200);
     const acctId = eligRepos.data.account.account_id;
+    assert.match(eligRepos.data.account_token, /^402a_/);
     assert.equal(eligRepos.data.balance.paid_micros, 0);
     assert.equal(eligRepos.data.balance.trial_paid_micros, 250_000);
     assert.equal(eligRepos.data.balance.trial_zero_cogs_micros, 750_000);
     assert.equal(eligRepos.data.balance.total_micros, 1_000_000);
-    assert.equal(eligRepos.data.account.trial_granted_at_ms, BASE_NOW_MS);
-    assert.equal(eligRepos.data.account.trial_grant_method, 'github');
     assertLedgerReconciled(r.routerDb, acctId);
 
     const ledgerRows = r.routerDb
@@ -548,24 +531,9 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
       { kind: 'trial_grant', bucket: 'zero_cogs_trial', amount_micros: 750_000, ref_id: `trial_grant:${acctId}` }
     ]);
 
-    // Duplicate claim on same account is idempotent (still $1.00 total)
-    const dupClaim = await fetch(`${r.baseUrl}/internal/accounts/${acctId}/trial/claim`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({})
-    });
-    assert.equal(dupClaim.status, 200);
-    const dupJson = await dupClaim.json();
-    assert.equal(dupJson.ok, true);
-    assert.equal(dupJson.idempotent, true);
-    assert.equal(dupJson.balance.total_micros, 1_000_000);
-    assertLedgerReconciled(r.routerDb, acctId);
-
     // 7. Eligible >=30d User with repos=0, gists=0, has_public_events=true -> granted!
-    const eligEvents = await oauthLogin(r.baseUrl, {
+    const eligEvents = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-elig-events',
-      github_login: 'eventdev',
-      email: 'eventdev@example.com',
       github_profile: {
         created_at: OLD_GH_CREATED_ISO,
         public_repos: 0,
@@ -579,59 +547,48 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
     assert.equal(eligEvents.data.balance.trial_zero_cogs_micros, 750_000);
     assertLedgerReconciled(r.routerDb, eligEvents.data.account.account_id);
 
-    // 8. Duplicate github_id across accounts is rejected (even if account row was manually unlinked/re-created)
-    const secondAcctId = 'acct_aaaaaaaaaaaaaaaaaaaaaaaaaaaa0002';
-    r.routerDb
-      .prepare(
-        `INSERT INTO accounts (account_id, email, github_id, github_login, github_created_at_ms, github_public_repos, github_public_gists, github_has_public_events, github_account_type, github_eligibility_checked_at_ms, created_at_ms, updated_at_ms)
-         VALUES (?, ?, NULL, ?, ?, 5, 0, 1, 'User', ?, ?, ?)`
-      )
-      .run(secondAcctId, 'second@example.com', 'realdev', Date.parse(OLD_GH_CREATED_ISO), BASE_NOW_MS, BASE_NOW_MS, BASE_NOW_MS);
-    r.routerDb.prepare('INSERT INTO account_balances (account_id) VALUES (?)').run(secondAcctId);
-    // Simulate original account unlinked its github_id and second account took over the same github_id
-    r.routerDb.prepare('UPDATE accounts SET github_id = NULL WHERE account_id = ?').run(acctId);
-    r.routerDb.prepare("UPDATE accounts SET github_id = 'gh-elig-repos' WHERE account_id = ?").run(secondAcctId);
-
-    const dupGhClaim = await fetch(`${r.baseUrl}/internal/accounts/${secondAcctId}/trial/claim`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({})
+    // 8. Duplicate github_id is rejected via peppered dedup_hmac (409 TRIAL_ALREADY_CLAIMED_GITHUB) with zero new account rows
+    const acctsBeforeDup = r.routerDb.prepare('SELECT COUNT(*) AS n FROM accounts').get().n;
+    const dupGhClaim = await claimGithubTrial(r.baseUrl, {
+      github_id: 'gh-elig-repos',
+      github_profile: {
+        created_at: OLD_GH_CREATED_ISO,
+        public_repos: 5,
+        public_gists: 0,
+        has_public_events: true,
+        type: 'User'
+      }
     });
     assert.equal(dupGhClaim.status, 409);
-    const dupGhJson = await dupGhClaim.json();
-    assert.equal(dupGhJson.ok, false);
-    assert.equal(dupGhJson.code, 'TRIAL_ALREADY_CLAIMED_GITHUB');
-    assert.equal(r.billingLedger.getBalance(secondAcctId).totalMicros, 0);
+    assert.equal(dupGhClaim.data.ok, false);
+    assert.equal(dupGhClaim.data.code, 'TRIAL_ALREADY_CLAIMED_GITHUB');
+    assert.equal(r.routerDb.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, acctsBeforeDup);
   });
 
-  test('concurrent trial-claim race produces exactly one $1.00 grant with exact reconciliation', async (t) => {
+  test('concurrent ephemeral GitHub trial-claim race produces exactly one $1.00 grant with exact reconciliation', async (t) => {
     const r = await startRouter({}, { nowMs: () => BASE_NOW_MS });
     t.after(r.close);
 
-    // Seed an eligible account without trial granted yet (e.g. direct DB insert simulating pre-claim state)
-    const acctId = 'acct_bbbbbbbbbbbbbbbbbbbbbbbbbbbb0001';
-    r.routerDb
-      .prepare(
-        `INSERT INTO accounts (account_id, email, github_id, github_login, github_created_at_ms, github_public_repos, github_public_gists, github_has_public_events, github_account_type, github_eligibility_checked_at_ms, created_at_ms, updated_at_ms)
-         VALUES (?, ?, 'gh-race-1', 'racedev', ?, 3, 0, 1, 'User', ?, ?, ?)`
-      )
-      .run(acctId, 'race@example.com', Date.parse(OLD_GH_CREATED_ISO), BASE_NOW_MS, BASE_NOW_MS, BASE_NOW_MS);
-    r.routerDb.prepare('INSERT INTO account_balances (account_id) VALUES (?)').run(acctId);
-
     const results = await Promise.all(
       Array.from({ length: 8 }, () =>
-        fetch(`${r.baseUrl}/internal/accounts/${acctId}/trial/claim`, {
-          method: 'POST',
-          headers: internalHeaders(),
-          body: JSON.stringify({})
-        }).then((res) => res.json())
+        claimGithubTrial(r.baseUrl, {
+          github_id: 'gh-race-1',
+          github_profile: {
+            created_at: OLD_GH_CREATED_ISO,
+            public_repos: 3,
+            public_gists: 0,
+            has_public_events: true,
+            type: 'User'
+          }
+        })
       )
     );
-    const freshGrants = results.filter((x) => x.ok === true && x.granted === true);
-    const idempotentHits = results.filter((x) => x.ok === true && x.idempotent === true);
+    const freshGrants = results.filter((x) => x.status === 200 && x.data.ok === true);
+    const conflicts = results.filter((x) => x.status === 409 && x.data.code === 'TRIAL_ALREADY_CLAIMED_GITHUB');
     assert.equal(freshGrants.length, 1);
-    assert.equal(idempotentHits.length, 7);
+    assert.equal(conflicts.length, 7);
 
+    const acctId = freshGrants[0].data.account.account_id;
     const bal = r.billingLedger.getBalance(acctId, { nowMs: BASE_NOW_MS });
     assert.equal(bal.trialPaidMicros, 250_000);
     assert.equal(bal.trialZeroCogsMicros, 750_000);
@@ -640,8 +597,8 @@ describe('WS6-3.2 GitHub anti-Sybil eligibility, atomic split-bucket grant & con
   });
 });
 
-describe('WS6-3.3 $0 Stripe SetupIntent security & card_fingerprint dedup', () => {
-  test('fails closed when STRIPE_LIVE_BILLING_ENABLED=false or sk_test_*, and enforces livemode, status, account_id, and card_fingerprint when enabled', async (t) => {
+describe('WS6-3.3 $0 Stripe SetupIntent security & peppered card_fingerprint dedup', () => {
+  test('fails closed when STRIPE_LIVE_BILLING_ENABLED=false or sk_test_*, and enforces livemode, status, account_id, and peppered dedup_hmac when enabled', async (t) => {
     const setupIntents = new Map();
     const stripeStub = {
       setupIntents: {
@@ -669,12 +626,7 @@ describe('WS6-3.3 $0 Stripe SetupIntent security & card_fingerprint dedup', () =
     );
     t.after(rDisabled.close);
 
-    const a1 = await oauthLogin(rDisabled.baseUrl, {
-      github_id: 'gh-si-disabled',
-      github_login: 'sidisabled',
-      email: 'sidisabled@example.com',
-      github_profile: { created_at: NEW_GH_CREATED_ISO, public_repos: 0, public_gists: 0, has_public_events: false, type: 'User' }
-    });
+    const a1 = await createAnonymousAccount(rDisabled.baseUrl);
     const resDisabled = await fetch(`${rDisabled.baseUrl}/internal/accounts/${a1.data.account.account_id}/trial/claim`, {
       method: 'POST',
       headers: internalHeaders(),
@@ -690,12 +642,7 @@ describe('WS6-3.3 $0 Stripe SetupIntent security & card_fingerprint dedup', () =
     );
     t.after(rTestKey.close);
 
-    const a2 = await oauthLogin(rTestKey.baseUrl, {
-      github_id: 'gh-si-testkey',
-      github_login: 'sitestkey',
-      email: 'sitestkey@example.com',
-      github_profile: { created_at: NEW_GH_CREATED_ISO, public_repos: 0, public_gists: 0, has_public_events: false, type: 'User' }
-    });
+    const a2 = await createAnonymousAccount(rTestKey.baseUrl);
     const resTestKey = await fetch(`${rTestKey.baseUrl}/internal/accounts/${a2.data.account.account_id}/trial/claim`, {
       method: 'POST',
       headers: internalHeaders(),
@@ -715,22 +662,8 @@ describe('WS6-3.3 $0 Stripe SetupIntent security & card_fingerprint dedup', () =
     );
     t.after(rLive.close);
 
-    const acct1 = (
-      await oauthLogin(rLive.baseUrl, {
-        github_id: 'gh-si-live-1',
-        github_login: 'silive1',
-        email: 'silive1@example.com',
-        github_profile: { created_at: NEW_GH_CREATED_ISO, public_repos: 0, public_gists: 0, has_public_events: false, type: 'User' }
-      })
-    ).data.account.account_id;
-    const acct2 = (
-      await oauthLogin(rLive.baseUrl, {
-        github_id: 'gh-si-live-2',
-        github_login: 'silive2',
-        email: 'silive2@example.com',
-        github_profile: { created_at: NEW_GH_CREATED_ISO, public_repos: 0, public_gists: 0, has_public_events: false, type: 'User' }
-      })
-    ).data.account.account_id;
+    const acct1 = (await createAnonymousAccount(rLive.baseUrl)).data.account.account_id;
+    const acct2 = (await createAnonymousAccount(rLive.baseUrl)).data.account.account_id;
 
     // livemode: false rejected
     setupIntents.set('seti_testmode', {
@@ -1042,15 +975,12 @@ describe('WS6-3.4 Bucket routing, paid-trial allowlist, prepareJob filtering & p
     t.after(r.close);
 
     // Eligible GitHub account gets $0.25 paid_trial + $0.75 zero_cogs_trial
-    const login = await oauthLogin(r.baseUrl, {
+    const login = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-bucket-routing',
-      github_login: 'bucketdev',
-      email: 'bucket@example.com',
       github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 2, public_gists: 0, has_public_events: false, type: 'User' }
     });
     const acctId = login.data.account.account_id;
     const key = await mintKey(r.baseUrl, acctId);
-    grantMandate(r.routerDb, acctId, 5);
 
     // 1. Track 1 zero_cogs_public debits ONLY trial_zero_cogs_micros ($0.002)
     scenario = 'zero';
@@ -1076,7 +1006,7 @@ describe('WS6-3.4 Bucket routing, paid-trial allowlist, prepareJob filtering & p
     assert.equal(bal.trialZeroCogsMicros, 748_000);
     assert.equal(bal.trialPaidMicros, 239_500);
 
-    // 3. >$0.05 live firm quote -> TRIAL_ENDPOINT_NOT_ALLOWED (no waitlist capture!)
+    // 3. >$0.05 live firm quote -> TRIAL_ENDPOINT_NOT_ALLOWED
     scenario = 'over-cap';
     const resOver = await callInvokeMcp(r.baseUrl, key.token, {
       capability: 'web-search',
@@ -1086,12 +1016,8 @@ describe('WS6-3.4 Bucket routing, paid-trial allowlist, prepareJob filtering & p
     assert.equal(resOver.isError, true);
     assert.match(resOver.content[0].text, /TRIAL_ENDPOINT_NOT_ALLOWED/);
     assert.equal(resOver._meta?.['io.402index/error']?.code, 'TRIAL_ENDPOINT_NOT_ALLOWED');
-    assert.equal(
-      r.routerDb.prepare('SELECT waitlist_status FROM accounts WHERE account_id = ?').get(acctId).waitlist_status,
-      null
-    );
 
-    // 4. Excluded LLM endpoint (perplexity-chat) -> TRIAL_ENDPOINT_NOT_ALLOWED (no waitlist capture!)
+    // 4. Excluded LLM endpoint (perplexity-chat) -> TRIAL_ENDPOINT_NOT_ALLOWED
     scenario = 'llm-only';
     const resLlm = await callInvokeMcp(r.baseUrl, key.token, {
       capability: 'web-search',
@@ -1100,10 +1026,6 @@ describe('WS6-3.4 Bucket routing, paid-trial allowlist, prepareJob filtering & p
     });
     assert.equal(resLlm.isError, true);
     assert.match(resLlm.content[0].text, /TRIAL_ENDPOINT_NOT_ALLOWED/);
-    assert.equal(
-      r.routerDb.prepare('SELECT waitlist_status FROM accounts WHERE account_id = ?').get(acctId).waitlist_status,
-      null
-    );
 
     // 5. prepareJob skips disallowed candidate #1 (perplexity-chat) and succeeds on candidate #2 (curated <=$0.05)
     scenario = 'skip-to-eligible';
@@ -1261,16 +1183,13 @@ describe('WS6-3.5 Failover guard for paid-trial calls (1-RT mandated & 2-RT cons
     );
     t.after(r.close);
 
-    // 1-RT mandated flow
-    const login1 = await oauthLogin(r.baseUrl, {
+    // 1-RT direct-ledger flow
+    const login1 = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-fo-1',
-      github_login: 'fo1',
-      email: 'fo1@example.com',
       github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 1, public_gists: 0, has_public_events: false, type: 'User' }
     });
     const acct1 = login1.data.account.account_id;
     const key1 = await mintKey(r.baseUrl, acct1);
-    grantMandate(r.routerDb, acct1, 5);
 
     const out1 = await callInvokeMcp(r.baseUrl, key1.token, {
       capability: 'web-search',
@@ -1290,12 +1209,10 @@ describe('WS6-3.5 Failover guard for paid-trial calls (1-RT mandated & 2-RT cons
     // Clear degraded state on primary so 2-RT test exercises the exact same failover chain
     r.routerDb.prepare('DELETE FROM degraded_candidates').run();
 
-    // 2-RT consent-retried flow (NO mandate) exercised via executeLegacyInvoke
-    // (MCP Path 3 now executes acct_* <vk>.<macaroon> cold calls 1-RT per Track 2C)
-    const login2 = await oauthLogin(r.baseUrl, {
+    // 2-RT consent-retried flow exercised via executeLegacyInvoke
+    // (MCP Path 3 executes acct_* <vk>.<macaroon> cold calls 1-RT per Track 2C)
+    const login2 = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-fo-2',
-      github_login: 'fo2',
-      email: 'fo2@example.com',
       github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 1, public_gists: 0, has_public_events: false, type: 'User' }
     });
     const acct2 = login2.data.account.account_id;
@@ -1511,19 +1428,16 @@ describe('WS6-3.6 Global daily paid-COGS circuit breaker (TRIAL_DAILY_COGS_CAP_U
     // Create 3 eligible GitHub trial accounts
     const accounts = [];
     for (let i = 0; i < 3; i++) {
-      const login = await oauthLogin(r.baseUrl, {
+      const login = await claimGithubTrial(r.baseUrl, {
         github_id: `gh-cap-${i}`,
-        github_login: `capdev${i}`,
-        email: `capdev${i}@example.com`,
         github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 2, public_gists: 0, has_public_events: false, type: 'User' }
       });
       const acctId = login.data.account.account_id;
       const key = await mintKey(r.baseUrl, acctId);
-      grantMandate(r.routerDb, acctId, 5);
       accounts.push({ acctId, token: key.token });
     }
 
-    // 1. Concurrent paid-trial invokes hitting $0.05 cap -> exactly 1 succeeds, 2 halt with TRIAL_DAILY_COGS_CAP_REACHED (no waitlist)
+    // 1. Concurrent paid-trial invokes hitting $0.05 cap -> exactly 1 succeeds, 2 halt with TRIAL_DAILY_COGS_CAP_REACHED
     mode = 'normal';
     const concurrentResults = await Promise.all(
       accounts.map((a, idx) =>
@@ -1540,13 +1454,6 @@ describe('WS6-3.6 Global daily paid-COGS circuit breaker (TRIAL_DAILY_COGS_CAP_U
     );
     assert.equal(successes.length, 1);
     assert.equal(capErrors.length, 2);
-    for (const a of accounts) {
-      assert.equal(
-        r.routerDb.prepare('SELECT waitlist_status FROM accounts WHERE account_id = ?').get(a.acctId).waitlist_status,
-        null,
-        'TRIAL_DAILY_COGS_CAP_REACHED must not capture waitlist'
-      );
-    }
 
     // 2. Track 1 zero-COGS call still succeeds while daily paid-COGS cap is tripped!
     mode = 'zero';
@@ -1598,14 +1505,11 @@ describe('WS6-3.6 Global daily paid-COGS circuit breaker (TRIAL_DAILY_COGS_CAP_U
       }
     );
     t.after(rZeroCap.close);
-    const zLogin = await oauthLogin(rZeroCap.baseUrl, {
+    const zLogin = await claimGithubTrial(rZeroCap.baseUrl, {
       github_id: 'gh-kill-switch',
-      github_login: 'killdev',
-      email: 'kill@example.com',
       github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 2, public_gists: 0, has_public_events: false, type: 'User' }
     });
     const zKey = await mintKey(rZeroCap.baseUrl, zLogin.data.account.account_id);
-    grantMandate(rZeroCap.routerDb, zLogin.data.account.account_id, 5);
     mode = 'normal';
     const zRes = await callInvokeMcp(rZeroCap.baseUrl, zKey.token, {
       capability: 'web-search',
@@ -1617,8 +1521,8 @@ describe('WS6-3.6 Global daily paid-COGS circuit breaker (TRIAL_DAILY_COGS_CAP_U
   });
 });
 
-describe('WS6-3.7 Waitlist capture & scoping', () => {
-  test('captures waitlist on trial exhaustion only for granted trial accounts when STRIPE_LIVE_BILLING_ENABLED=false, and exposes POST /internal/accounts/:id/waitlist', async (t) => {
+describe('WS6-3.7 Strict trial bucket exhaustion & waitlist retirement', () => {
+  test('returns INSUFFICIENT_BALANCE on trial exhaustion, preserves bucket disjointness, and retires /waitlist (404)', async (t) => {
     const vendorRegistry = makeZeroCogsRegistry();
     const fetchImpl = async (url, init = {}) => {
       const u = String(url);
@@ -1667,16 +1571,13 @@ describe('WS6-3.7 Waitlist capture & scoping', () => {
     );
     t.after(r.close);
 
-    // 1. Granted trial account exhausts paid_trial bucket -> TRIAL_EXHAUSTED_WAITLIST + waitlist_status = 'waitlisted'
-    const trialLogin = await oauthLogin(r.baseUrl, {
+    // 1. Granted trial account exhausts paid_trial bucket -> INSUFFICIENT_BALANCE (waitlist retired)
+    const trialLogin = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-wl-trial',
-      github_login: 'wltrial',
-      email: 'wltrial@example.com',
       github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 2, public_gists: 0, has_public_events: false, type: 'User' }
     });
     const trialAcct = trialLogin.data.account.account_id;
     const trialKey = await mintKey(r.baseUrl, trialAcct);
-    grantMandate(r.routerDb, trialAcct, 5);
 
     // Drain paid_trial down to 10_000 micros (< 42_000 needed) via reserve+commit
     r.billingLedger.reserveFunds({
@@ -1696,24 +1597,11 @@ describe('WS6-3.7 Waitlist capture & scoping', () => {
       params: { q: 'exhaust' }
     });
     assert.equal(exhaustRes.isError, true);
-    assert.match(exhaustRes.content[0].text, /TRIAL_EXHAUSTED_WAITLIST/);
-    assert.deepEqual(exhaustRes._meta?.['io.402index/error'], {
-      code: 'TRIAL_EXHAUSTED_WAITLIST',
-      waitlist_status: 'waitlisted',
-      exhausted_bucket: 'paid_trial',
-      console_url: 'https://402index.io/console'
-    });
-    const acctRow = r.routerDb
-      .prepare('SELECT waitlist_status, waitlisted_at_ms FROM accounts WHERE account_id = ?')
-      .get(trialAcct);
-    assert.equal(acctRow.waitlist_status, 'waitlisted');
-    assert.equal(acctRow.waitlisted_at_ms, BASE_NOW_MS);
+    assert.match(exhaustRes.content[0].text, /INSUFFICIENT_BALANCE/);
 
-    // Also verify strict disjointness: exhausting zero_cogs_trial (even with paid_trial intact) triggers zero_cogs_trial waitlist
-    const zeroOnlyLogin = await oauthLogin(r.baseUrl, {
+    // 2. Strict disjointness: exhausting zero_cogs_trial must NOT debit paid_trial
+    const zeroOnlyLogin = await claimGithubTrial(r.baseUrl, {
       github_id: 'gh-wl-zero',
-      github_login: 'wlzero',
-      email: 'wlzero@example.com',
       github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 2, public_gists: 0, has_public_events: false, type: 'User' }
     });
     const zeroOnlyAcct = zeroOnlyLogin.data.account.account_id;
@@ -1727,7 +1615,6 @@ describe('WS6-3.7 Waitlist capture & scoping', () => {
       nowMs: BASE_NOW_MS
     });
     r.billingLedger.commitReservation({ refId: 'drain-zero-cogs', actualMicros: 750_000, nowMs: BASE_NOW_MS + 1 });
-    // Still has $0.25 in paid_trial, $0.00 in zero_cogs_trial -> zero_cogs_public must NOT debit paid_trial
     assert.throws(
       () =>
         r.billingLedger.reserveFunds({
@@ -1743,100 +1630,24 @@ describe('WS6-3.7 Waitlist capture & scoping', () => {
     );
     assert.equal(r.billingLedger.getBalance(zeroOnlyAcct, { nowMs: BASE_NOW_MS + 2 }).trialPaidMicros, 250_000);
 
-    // 2. Non-trial account (trial_granted_at_ms IS NULL) -> INSUFFICIENT_BALANCE (no waitlist)
-    const noTrialLogin = await oauthLogin(r.baseUrl, {
-      github_id: 'gh-wl-notrial',
-      github_login: 'wlnotrial',
-      email: 'wlnotrial@example.com',
-      github_profile: { created_at: NEW_GH_CREATED_ISO, public_repos: 0, public_gists: 0, has_public_events: false, type: 'User' }
-    });
-    const noTrialAcct = noTrialLogin.data.account.account_id;
-    const noTrialKey = await mintKey(r.baseUrl, noTrialAcct);
-    grantMandate(r.routerDb, noTrialAcct, 5);
-
-    const noTrialRes = await callInvokeMcp(r.baseUrl, noTrialKey.token, {
-      capability: 'web-search',
-      max_price_usd: 0.05,
-      params: { q: 'notrial' }
-    });
-    assert.equal(noTrialRes.isError, true);
-    assert.match(noTrialRes.content[0].text, /INSUFFICIENT_BALANCE/);
-    assert.equal(
-      r.routerDb.prepare('SELECT waitlist_status FROM accounts WHERE account_id = ?').get(noTrialAcct).waitlist_status,
-      null
-    );
-
-    // Explicit POST /internal/accounts/:id/waitlist captures waitlist idempotently
-    const wlJoin1 = await fetch(`${r.baseUrl}/internal/accounts/${noTrialAcct}/waitlist`, {
+    // 3. Retired POST /internal/accounts/:id/waitlist returns 404
+    const wlRetired = await fetch(`${r.baseUrl}/internal/accounts/${trialAcct}/waitlist`, {
       method: 'POST',
       headers: internalHeaders(),
       body: JSON.stringify({})
     });
-    assert.equal(wlJoin1.status, 200);
-    const wlJoin1Json = await wlJoin1.json();
-    assert.equal(wlJoin1Json.ok, true);
-    assert.equal(wlJoin1Json.waitlist_status, 'waitlisted');
-    assert.equal(wlJoin1Json.waitlisted_at_ms, BASE_NOW_MS);
+    assert.equal(wlRetired.status, 404);
 
-    // Dashboard includes stripe_live_billing_enabled = false and trial summary
-    const dashRes = await fetch(`${r.baseUrl}/internal/accounts/${noTrialAcct}`, {
+    // 4. Dashboard includes stripe_live_billing_enabled = false and trial summary with zero PII fields
+    const dashRes = await fetch(`${r.baseUrl}/internal/accounts/${trialAcct}`, {
       headers: internalHeaders()
     });
     assert.equal(dashRes.status, 200);
     const dashJson = await dashRes.json();
     assert.equal(dashJson.stripe_live_billing_enabled, false);
-    assert.equal(dashJson.account.waitlist_status, 'waitlisted');
-    assert.ok(dashJson.trial);
-
-    // 3. When STRIPE_LIVE_BILLING_ENABLED=true: exhaustion returns INSUFFICIENT_BALANCE & /waitlist returns 409 LIVE_BILLING_ENABLED
-    const rLive = await startRouter(
-      { ROUTER_ROUTE_ORDER: 'direct-x402', ROUTER_SPREAD_BPS: '500', STRIPE_LIVE_BILLING_ENABLED: 'true' },
-      {
-        vendorRegistry,
-        fetchImpl,
-        registry: makeTestRegistry(),
-        resolveDns: async () => [{ address: '93.184.216.34', family: 4 }],
-        nowMs: () => BASE_NOW_MS
-      }
-    );
-    t.after(rLive.close);
-
-    const liveLogin = await oauthLogin(rLive.baseUrl, {
-      github_id: 'gh-wl-live',
-      github_login: 'wllive',
-      email: 'wllive@example.com',
-      github_profile: { created_at: OLD_GH_CREATED_ISO, public_repos: 2, public_gists: 0, has_public_events: false, type: 'User' }
-    });
-    const liveAcct = liveLogin.data.account.account_id;
-    const liveKey = await mintKey(rLive.baseUrl, liveAcct);
-    grantMandate(rLive.routerDb, liveAcct, 5);
-    rLive.billingLedger.reserveFunds({
-      accountId: liveAcct,
-      amountMicros: 240_000,
-      refId: 'drain-live-trial',
-      allowZeroCogsTrial: false,
-      allowPaidTrial: true,
-      ttlMs: 60_000,
-      nowMs: BASE_NOW_MS
-    });
-    rLive.billingLedger.commitReservation({ refId: 'drain-live-trial', actualMicros: 240_000, nowMs: BASE_NOW_MS + 1 });
-
-    const liveExhaust = await callInvokeMcp(rLive.baseUrl, liveKey.token, {
-      capability: 'web-search',
-      max_price_usd: 0.05,
-      params: { q: 'exhaust-live' }
-    });
-    assert.equal(liveExhaust.isError, true);
-    assert.match(liveExhaust.content[0].text, /INSUFFICIENT_BALANCE/);
-
-    const wlBlocked = await fetch(`${rLive.baseUrl}/internal/accounts/${liveAcct}/waitlist`, {
-      method: 'POST',
-      headers: internalHeaders(),
-      body: JSON.stringify({})
-    });
-    assert.equal(wlBlocked.status, 409);
-    const wlBlockedJson = await wlBlocked.json();
-    assert.equal(wlBlockedJson.ok, false);
-    assert.equal(wlBlockedJson.code, 'LIVE_BILLING_ENABLED');
+    assert.equal(dashJson.account.email, undefined);
+    assert.equal(dashJson.account.github_id, undefined);
+    assert.equal(dashJson.trial.granted, true);
+    assert.equal(dashJson.trial.grant_method, 'github');
   });
 });

@@ -893,14 +893,19 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
       ROUTER_RECEIPT_SIGNING_KEY: signingKey
     });
 
-    const { app, shutdown, routerDb, receiptStore } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:reseller-1'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -980,7 +985,7 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
       supplyTier: 'tier1_curated',
       inputSchema: spec.inputSchema
     }));
-    assert.equal(billing.calls.capture.length, 1);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000 - 20_000);
   });
 
   test('voids billing hold on upstream failure without writing paid_credentials', async (t) => {
@@ -1029,14 +1034,19 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
     });
-    const { app, shutdown, routerDb } = createRouterApp(cfg, {
-      billing,
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(cfg, {
       fetchImpl,
       btcUsd: async () => 80000,
       vendorRegistry,
       resolveDns: PUBLIC_DNS
     });
-    routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('wire-test-agent', 'pm_card_visa');
+    billingLedger.creditAccount({
+      accountId: 'wire-test-agent',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:reseller-fail'
+    });
 
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -1057,8 +1067,7 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
     assert.equal(failed.result.isError, true);
     assert.match(failed.result.content[0].text, /charged \$0/i);
     assert.equal(failed.result.content[0].text.includes('upstream secret crash details'), false);
-    assert.equal(billing.calls.void.length, 1);
-    assert.equal(billing.calls.capture.length, 0);
+    assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000);
     assert.equal(routerDb.prepare('SELECT COUNT(*) AS c FROM paid_credentials').get().c, 0);
 
     const ledgerRow = routerDb.prepare('SELECT delivered, loss_sats FROM spend_ledger ORDER BY id DESC LIMIT 1').get();

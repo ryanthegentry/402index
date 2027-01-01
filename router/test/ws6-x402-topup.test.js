@@ -88,11 +88,11 @@ function internalHeaders(extra = {}) {
   };
 }
 
-async function createAccount(baseUrl, { github_id, github_login, email }) {
-  const res = await fetch(`${baseUrl}/internal/accounts/oauth/github`, {
+async function createAccount(baseUrl, _opts = {}) {
+  const res = await fetch(`${baseUrl}/internal/accounts/create`, {
     method: 'POST',
     headers: internalHeaders(),
-    body: JSON.stringify({ github_id, github_login, email })
+    body: JSON.stringify({})
   });
   const data = await res.json();
   assert.equal(res.status, 200, JSON.stringify(data));
@@ -1011,9 +1011,16 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         });
         assert.equal(ok25.status, 200);
 
-        // 2. Advance clock by 25 hours -> rolling-24h usage & open checkout expire,
-        //    paid balance is $1,525. Add $425 more -> $1,950 paid balance.
+        // 2. Advance clock by 25 hours -> rolling-24h usage, open checkout & 24h session expire,
+        //    paid balance is $1,525. Re-authenticate via 402a_ token and add $425 more -> $1,950 paid balance.
         nowMs += 25 * 60 * 60 * 1000;
+        const day2LoginRes = await fetch(`${router.baseUrl}/internal/accounts/auth/token`, {
+          method: 'POST',
+          headers: internalHeaders(),
+          body: JSON.stringify({ account_token: acct.account_token })
+        });
+        assert.equal(day2LoginRes.status, 200);
+        const day2Token = (await day2LoginRes.json()).session.token;
         router.billingLedger.creditAccount({
           accountId,
           kind: 'credit_pack',
@@ -1027,7 +1034,7 @@ describe('WS6-5: Feature-flagged POST /v1/billing/topup/x402', () => {
         // Rolling 24h is only $425, so daily cap has $1,575 room — but stored-value balance cap ($2,000) only has $50 room!
         const overBal = await fetch(`${router.baseUrl}/v1/billing/topup/x402`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${day2Token}` },
           body: JSON.stringify({ pack_id: 'pack_100' })
         });
         assert.equal(overBal.status, 409);

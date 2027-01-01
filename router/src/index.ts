@@ -14,7 +14,6 @@ import { createGuards } from './guards.js';
 import { createLedger } from './ledger.js';
 import { createReceiptStore, type ReceiptStore } from './receipts.js';
 import { createCredentials } from './credentials.js';
-import { createBilling } from './billing/stripe.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import {
   createTrialFaucet,
@@ -23,7 +22,6 @@ import {
 import {
   assertStripeBootSafety,
   createStripePlansService,
-  isLiveStripeKey,
   isStripeBillingActive,
   StripeBillingError,
   type StripeBillingLike,
@@ -59,7 +57,6 @@ import {
 } from './vendors/zero-cogs/index.js';
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { btcUsdRate } from './btcprice.js';
-import { createRegistration, type Registration } from './registration.js';
 import { attributionContext, type InvokeDeps } from './tools/invoke.js';
 import { registerMetaRouterTools } from './mcp-meta.js';
 import {
@@ -79,7 +76,6 @@ import {
   type SpendCapStore
 } from './spend-caps.js';
 import { startRecoverySchedule } from './recovery.js';
-import { createSetup, type SetupSurface } from './setup.js';
 import {
   EMPTY_PUBLIC_BACKUP_STATUS,
   constantTimeSecretEqual,
@@ -90,7 +86,6 @@ import {
 } from './backup.js';
 
 export interface RouterOverrides {
-  billing?: InvokeDeps['billing'];
   billingLedger?: BillingLedger;
   // single-adapter override, wrapped in a registry; test doubles may be partial
   adapter?: Partial<SettlementAdapter> & { name: string; minSats: number };
@@ -99,10 +94,6 @@ export interface RouterOverrides {
   btcUsd?: () => Promise<number>;
   redeemTimeoutMs?: number;
   failoverBudgetMs?: number;
-  registration?: Registration;
-  registrationStripeImpl?: Parameters<typeof createRegistration>[1]['stripeImpl'];
-  checkoutUrlFactory?: (principal: string) => Promise<string>; // legacy test seam
-  setupStripeImpl?: Parameters<typeof createSetup>[1]['stripeImpl'];
   trialStripeImpl?: TrialSetupIntentStripeLike;
   stripeBillingImpl?: StripeBillingLike;
   x402Facilitator?: X402FacilitatorClient;
@@ -111,11 +102,11 @@ export interface RouterOverrides {
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
   catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
-  setupSessionRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   x402TopupRateLimit?: X402TopupRateLimitConfig;
   restV1RateLimit?: RestV1RateLimitConfig;
+  accountCreateRateLimit?: RestV1RateLimitConfig;
   idempotencyInFlightLeaseMs?: number;
   mcpRateLimit?: RestV1RateLimitConfig;
   mcpDiscoverTimeoutMs?: number;
@@ -214,7 +205,6 @@ export function createRouterApp(
 } {
   assertStripeBootSafety(config);
   assertX402TopupBootSafety(config);
-  const liveStripeKey = isLiveStripeKey(config.stripeSecretKey);
   const routerDb = openRouterDb(config.dataDir);
   const currentNowMs = () => (overrides.nowMs ? overrides.nowMs() : Date.now());
   const billingLedger =
@@ -273,17 +263,6 @@ export function createRouterApp(
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
     ledger: createLedger(routerDb, { receiptStore }),
     credentials: createCredentials(routerDb),
-    billing:
-      overrides.billing ??
-      (config.stripeSecretKey
-        ? createBilling(config.stripeSecretKey)
-        : {
-            authorize: async () => {
-              throw new Error('STRIPE_SECRET_KEY is not set — billing unavailable');
-            },
-            capture: async () => ({ status: 'unavailable' }),
-            void: async () => ({ status: 'unavailable' })
-          }),
     registry: registryFor(config, overrides),
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry,
@@ -298,21 +277,7 @@ export function createRouterApp(
     redeemTimeoutMs: overrides.redeemTimeoutMs,
     failoverBudgetMs: overrides.failoverBudgetMs,
     nowMs: overrides.nowMs,
-    resolveDns: overrides.resolveDns,
-    registration: liveStripeKey
-      ? undefined
-      : (overrides.registration ??
-          (overrides.checkoutUrlFactory
-            ? {
-                checkoutUrlFor: overrides.checkoutUrlFactory,
-                completeIfRegistered: async () => false,
-                abandon: async () => {}
-              }
-            : overrides.registrationStripeImpl
-              ? createRegistration(routerDb, { stripeImpl: overrides.registrationStripeImpl })
-              : config.stripeSecretKey
-                ? createRegistration(routerDb, { stripeSecretKey: config.stripeSecretKey })
-                : undefined))
+    resolveDns: overrides.resolveDns
   };
   const saasResellerRoute =
     deps.routes.find((r) => r.name === 'saas-reseller') ??
@@ -725,6 +690,7 @@ export function createRouterApp(
     stripeSecretKey: config.stripeSecretKey,
     stripeImpl: overrides.trialStripeImpl,
     trialDailyCogsCapUsd: config.trialDailyCogsCapUsd,
+    trialDedupPepper: config.trialDedupPepper,
     nowMs: overrides.nowMs
   });
 
@@ -733,6 +699,7 @@ export function createRouterApp(
     consolePublicUrl: config.consolePublicUrl,
     billingLedger,
     trialFaucet,
+    trialDedupPepper: config.trialDedupPepper,
     stripeLiveBillingEnabled: config.stripeLiveBillingEnabled,
     nowMs: overrides.nowMs
   });
@@ -752,20 +719,47 @@ export function createRouterApp(
     });
   };
 
-  app.post('/internal/accounts/oauth/github', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+  app.post('/internal/accounts/create', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (_req: Request, res: Response) => {
+    try {
+      const result = accountsService.createAnonymousAccount({ createSession: true });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/auth/token', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
     try {
       const body = req.body as Record<string, unknown> | null;
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
         return;
       }
-      const result = accountsService.oauthGithubLogin({
-        github_id: body.github_id,
-        github_login: body.github_login,
-        email: body.email,
-        github_profile: body.github_profile
-      });
+      const rawToken = body.account_token ?? body.token;
+      const result = accountsService.loginWithAccountToken(rawToken);
       res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
+  app.post('/internal/accounts/trial/github', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+        return;
+      }
+      const result = accountsService.claimEphemeralGithubTrial(body);
+      if (!result.ok) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code,
+          error: result.error
+        });
+        return;
+      }
+      res.json(result);
     } catch (err) {
       handleAccountsError(res, err);
     }
@@ -799,16 +793,6 @@ export function createRouterApp(
         balance: result.balance,
         ...(account ? { account } : {})
       });
-    } catch (err) {
-      handleAccountsError(res, err);
-    }
-  });
-
-  app.post('/internal/accounts/:accountId/waitlist', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
-    try {
-      const accountId = assertValidAccountId(String(req.params.accountId));
-      const result = accountsService.joinWaitlist(accountId);
-      res.json({ ok: true, ...result });
     } catch (err) {
       handleAccountsError(res, err);
     }
@@ -935,6 +919,15 @@ export function createRouterApp(
     }
   });
 
+  app.post('/internal/accounts/:accountId/keys/:vkId/rotate', requireInternalControlAuth, (req: Request, res: Response) => {
+    try {
+      const result = accountsService.rotateKey(String(req.params.accountId), String(req.params.vkId));
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleAccountsError(res, err);
+    }
+  });
+
   app.post('/internal/accounts/:accountId/keys/:vkId/revoke', requireInternalControlAuth, (req: Request, res: Response) => {
     try {
       const result = accountsService.revokeKey(String(req.params.accountId), String(req.params.vkId));
@@ -1003,34 +996,6 @@ export function createRouterApp(
       }
       const revoked = accountsService.revokeSession(body.session_token);
       res.json({ ok: true, revoked });
-    } catch (err) {
-      handleAccountsError(res, err);
-    }
-  });
-
-  app.post('/internal/auth/magic/start', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
-    try {
-      const body = req.body as Record<string, unknown> | null;
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
-        return;
-      }
-      const result = accountsService.createMagicLink(body.email);
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      handleAccountsError(res, err);
-    }
-  });
-
-  app.post('/internal/auth/magic/consume', requireInternalControlAuth, internalJsonParser, internalJsonErrorHandler, (req: Request, res: Response) => {
-    try {
-      const body = req.body as Record<string, unknown> | null;
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
-        return;
-      }
-      const result = accountsService.consumeMagicLink(body.token);
-      res.json({ ok: true, ...result });
     } catch (err) {
       handleAccountsError(res, err);
     }
@@ -1336,6 +1301,20 @@ export function createRouterApp(
       return;
     }
 
+    const rawBearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    const rawBearerToken = rawBearerMatch ? rawBearerMatch[1].trim() : '';
+    if (rawBearerToken.startsWith('402a_')) {
+      const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthRl.allowed) {
+        res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return;
+      }
+      res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
+      res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      return;
+    }
+
     let auth = null;
     try {
       auth = resolveToken(routerDb, authHeader, {
@@ -1618,11 +1597,6 @@ export function createRouterApp(
     windowMs: overrides.devicePollRateLimit?.windowMs ?? 15 * 60_000,
     maxBuckets: overrides.devicePollRateLimit?.maxBuckets ?? 10_000
   });
-  const checkSetupSessionRateLimit = createFixedWindowRateLimiter({
-    maxRequests: overrides.setupSessionRateLimit?.maxRequests ?? 5,
-    windowMs: overrides.setupSessionRateLimit?.windowMs ?? 60 * 60_000,
-    maxBuckets: overrides.setupSessionRateLimit?.maxBuckets ?? 10_000
-  });
 
   mcpApp.post('/v1/auth/device/start', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -1683,48 +1657,15 @@ export function createRouterApp(
       spendCapStore,
       receiptStore,
       vendorRegistry,
+      accountsService,
+      stripePlans,
       saasResellerRoute,
       rateLimit: overrides.restV1RateLimit,
+      accountCreateRateLimit: overrides.accountCreateRateLimit,
       idempotencyInFlightLeaseMs: overrides.idempotencyInFlightLeaseMs,
       nowMs: overrides.nowMs
     })
   );
-
-  // The legacy unauthenticated /setup surface MUST NOT be bound when a live
-  // Stripe key is configured.
-  if (!liveStripeKey) {
-    const setup: SetupSurface | null = overrides.setupStripeImpl
-      ? createSetup(routerDb, { stripeImpl: overrides.setupStripeImpl, publicUrl: config.publicUrl })
-      : config.stripeSecretKey
-        ? createSetup(routerDb, { stripeSecretKey: config.stripeSecretKey, publicUrl: config.publicUrl })
-        : null;
-    const reqBase = (req: Request) => `${req.protocol}://${req.get('host')}`;
-    const UNAVAILABLE = 'setup unavailable: STRIPE_SECRET_KEY is not configured';
-    mcpApp.get('/setup', (req, res) => {
-      if (!setup) return void res.status(503).send(UNAVAILABLE);
-      res.type('html').send(setup.page(reqBase(req)));
-    });
-    mcpApp.post('/setup/session', express.urlencoded({ extended: false }), async (req, res) => {
-      if (!checkSetupSessionRateLimit(req, res)) return;
-      if (!setup) return void res.status(503).send(UNAVAILABLE);
-      try {
-        const { url } = await setup.createSession((req.body ?? {}) as Record<string, unknown>, reqBase(req));
-        res.redirect(303, url);
-      } catch (err) {
-        res.status(502).send(`setup failed: ${(err as Error).message}`);
-      }
-    });
-    mcpApp.get('/setup/complete', async (req, res) => {
-      if (!setup) return void res.status(503).send(UNAVAILABLE);
-      const sessionId = String(req.query.session_id ?? '');
-      if (!sessionId) return res.status(400).send('missing session_id');
-      try {
-        res.type('html').send(await setup.complete(sessionId, reqBase(req)));
-      } catch (err) {
-        res.status(502).send(`setup failed: ${(err as Error).message}`);
-      }
-    });
-  }
 
   // 4-argument JSON error handler on mcpApp: converts body-parse errors to 400/413 JSON
   mcpApp.use((err: unknown, req: Request, res: Response, next: NextFunction): void => {

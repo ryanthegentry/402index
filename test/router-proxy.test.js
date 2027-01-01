@@ -400,8 +400,8 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
       const accountId = 'acct_' + '11'.repeat(16)
       const now = Date.now()
       router.routerDb.prepare(
-        'INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
-      ).run(accountId, 'mesh@example.com', now, now)
+        'INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)'
+      ).run(accountId, now, now)
       const { token } = issueVerificationKey(router.routerDb, accountId, { encryptionKeyHex: cfg.stateKeyHex })
 
       // 1. Direct unauthenticated Host: router.railway.internal on /mcp -> still 403
@@ -514,8 +514,8 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
       const accountId = 'acct_' + '22'.repeat(16)
       const now = Date.now()
       router.routerDb.prepare(
-        'INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)'
-      ).run(accountId, 'mcp2026@example.com', now, now)
+        'INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)'
+      ).run(accountId, now, now)
       const { token } = issueVerificationKey(router.routerDb, accountId, { encryptionKeyHex: cfg.stateKeyHex })
 
       process.env.ROUTER_INTERNAL_URL = `http://127.0.0.1:${routerPort}`

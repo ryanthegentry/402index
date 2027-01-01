@@ -142,19 +142,16 @@ async function startRouter(t, envOverrides = {}, overrides = {}) {
 
 function seedAccountAndKey(router, opts = {}) {
   const accountId = opts.accountId ?? 'acct_' + '11'.repeat(16);
-  const email = opts.email ?? `${accountId}@example.com`;
   const nowMs = opts.nowMs ?? BASE_NOW_MS;
   router.routerDb
     .prepare(
-      `INSERT INTO accounts (account_id, email, created_at_ms, updated_at_ms, trial_granted_at_ms, frozen_at_ms, frozen_reason)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms, frozen_at_ms, frozen_reason)
+       VALUES (?, NULL, ?, ?, ?, ?)`
     )
     .run(
       accountId,
-      email,
       nowMs,
       nowMs,
-      opts.trialGrantedAtMs ?? null,
       opts.frozenAtMs ?? null,
       opts.frozenReason ?? null
     );
@@ -522,7 +519,11 @@ describe('Track 2C.2: MCP invoke Path 3 direct-ledger, describe_and_quote parity
 
     const router = await startRouter(
       t,
-      { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space', STRIPE_LIVE_BILLING_ENABLED: 'false' },
+      {
+        ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space',
+        STRIPE_LIVE_BILLING_ENABLED: 'false',
+        TRIAL_DAILY_COGS_CAP_USD: '0.25'
+      },
       { fetchImpl, registry: makeTestX402Registry() }
     );
     const activeUser = seedAccountAndKey(router, { accountId: 'acct_' + 'b1'.repeat(16), paidMicros: 500_000 });
@@ -568,23 +569,22 @@ describe('Track 2C.2: MCP invoke Path 3 direct-ledger, describe_and_quote parity
     );
     assert.match(JSON.stringify(frozenRes.body), /ACCOUNT_FROZEN/);
 
-    // 4. Structured _meta['io.402index/error'] propagated on Path 3 (trial exhausted waitlist)
+    // 4. Structured _meta['io.402index/error'] propagated on Path 3 (trial daily COGS cap)
     const trialUser = seedAccountAndKey(router, {
       accountId: 'acct_' + 'b3'.repeat(16),
       paidMicros: 0,
-      trialPaidMicros: 20_000,
-      trialGrantedAtMs: BASE_NOW_MS - 10_000
+      trialPaidMicros: 500_000
     });
     router.billingLedger.reserveFunds({
       accountId: trialUser.accountId,
-      amountMicros: 15_000,
+      amountMicros: 250_000,
       refId: 'drain-p3',
       allowZeroCogsTrial: false,
       allowPaidTrial: true,
       ttlMs: 60_000,
       nowMs: BASE_NOW_MS - 100
     });
-    router.billingLedger.commitReservation({ refId: 'drain-p3', actualMicros: 15_000, nowMs: BASE_NOW_MS - 50 });
+    router.billingLedger.commitReservation({ refId: 'drain-p3', actualMicros: 250_000, nowMs: BASE_NOW_MS - 50 });
 
     const wlRes = await callMcpTool(
       router.baseUrl,
@@ -593,8 +593,8 @@ describe('Track 2C.2: MCP invoke Path 3 direct-ledger, describe_and_quote parity
       { token: trialUser.token }
     );
     assert.equal(wlRes.body.result?.isError, true);
-    assert.match(wlRes.body.result.content[0].text, /TRIAL_EXHAUSTED_WAITLIST/);
-    assert.equal(wlRes.body.result._meta?.['io.402index/error']?.code, 'TRIAL_EXHAUSTED_WAITLIST');
+    assert.match(wlRes.body.result.content[0].text, /TRIAL_DAILY_COGS_CAP_REACHED/);
+    assert.equal(wlRes.body.result._meta?.['io.402index/error']?.code, 'TRIAL_DAILY_COGS_CAP_REACHED');
 
     // 5. describe_and_quote Mode B quotes $0.01 (not $0.002) for pubmed-summary without params
     const dqRes = await callMcpTool(
@@ -1184,39 +1184,45 @@ describe('Track 2C.7: Runtime & Ledger bugs (real SQLite + runtime modules)', ()
       { ROUTER_AUTH_MODE: 'off', ROUTER_ROUTE_ORDER: 'direct-l402', ROUTER_LEGACY_MODE: 'stateless' },
       { fetchImpl, registry: makeTestX402Registry() }
     );
-    router.routerDb.prepare('INSERT INTO cards (principal, payment_method) VALUES (?, ?)').run('mandate-agent', 'pm_1');
-    // Budget = $0.50 -> only 1 call ($0.50 legacy floor) may run mandated; concurrent 2nd must ask consent (not overspend!)
-    router.routerDb
-      .prepare("INSERT INTO mandates (principal, budget_usd, spent_usd, expires_at) VALUES (?, 0.50, 0, datetime('now', '+7 days'))")
-      .run('mandate-agent');
+    // Balance = $0.70 -> only 1 call ($0.609 at 580 sats @ $100k + 5% spread) may succeed; concurrent 2nd fails INSUFFICIENT_BALANCE
+    const user = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'c7'.repeat(16),
+      paidMicros: 700_000
+    });
 
     const [r1, r2] = await Promise.all([
-      callMcpTool(router.baseUrl, 'invoke', { capability: 'web-search', params: {}, max_price_usd: 1.0 }, { clientName: 'mandate-agent' }),
-      callMcpTool(router.baseUrl, 'invoke', { capability: 'web-search', params: {}, max_price_usd: 1.0 }, { clientName: 'mandate-agent' })
+      callMcpTool(router.baseUrl, 'invoke', { capability: 'web-search', params: {}, max_price_usd: 1.0 }, { token: user.token }),
+      callMcpTool(router.baseUrl, 'invoke', { capability: 'web-search', params: {}, max_price_usd: 1.0 }, { token: user.token })
     ]);
-    const mandatedWins = [r1, r2].filter((r) => r.body.result?.structuredContent?.mandated === true);
-    const consentPrompts = [r1, r2].filter((r) => typeof r.body.result?.requestState === 'string');
-    assert.equal(mandatedWins.length, 1, `expected exactly 1 mandated win, got ${mandatedWins.length}`);
-    assert.equal(consentPrompts.length, 1, `expected 2nd concurrent call to require consent, got ${consentPrompts.length}`);
+    const wins = [r1, r2].filter((r) => !r.body.result?.isError);
+    const errors = [r1, r2].filter((r) => r.body.result?.isError === true);
+    assert.equal(wins.length, 1, `expected exactly 1 win, got ${wins.length}`);
+    assert.equal(errors.length, 1, `expected 2nd concurrent call to fail INSUFFICIENT_BALANCE, got ${errors.length}`);
+    assert.match(errors[0].body.result.content[0].text, /INSUFFICIENT_BALANCE/);
 
-    // Win must NOT double-increment spent_usd (must equal 0.50, not 1.00!)
-    const afterWin = router.routerDb.prepare('SELECT spent_usd FROM mandates WHERE principal = ?').get('mandate-agent');
-    assert.equal(afterWin.spent_usd, 0.5);
+    // Win must NOT double-debit balance (700_000 - 525_000 = 175_000)
+    const afterWin = router.billingLedger.getBalance(user.accountId).paidMicros;
+    assert.equal(afterWin, 175_000);
 
-    // Failed mandated call restores spent_usd back to 0.50
-    router.routerDb
-      .prepare("UPDATE mandates SET budget_usd = 1.00 WHERE principal = ?")
-      .run('mandate-agent');
+    // Failed call restores reserved balance completely
+    router.billingLedger.creditAccount({
+      accountId: user.accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 1_000_000,
+      refId: 'topup-7a',
+      nowMs: BASE_NOW_MS
+    });
+    const beforeFail = router.billingLedger.getBalance(user.accountId).paidMicros;
     redeemStatus = 502;
     const failRes = await callMcpTool(
       router.baseUrl,
       'invoke',
       { capability: 'web-search', params: {}, max_price_usd: 1.0 },
-      { clientName: 'mandate-agent' }
+      { token: user.token }
     );
     assert.equal(failRes.body.result?.isError, true);
-    const afterFail = router.routerDb.prepare('SELECT spent_usd FROM mandates WHERE principal = ?').get('mandate-agent');
-    assert.equal(afterFail.spent_usd, 0.5, 'failed mandated call must release reserved mandate spend');
+    assert.equal(router.billingLedger.getBalance(user.accountId).paidMicros, beforeFail, 'failed call must release reserved ledger balance');
   });
 
   test('7b. BillingLedger.reserveFundsUpTo atomic partial reserve (paid + capped paid_trial + zero-balance fallback) & active subscriber overage', async (t) => {
@@ -1447,12 +1453,11 @@ describe('Track 2C.7: Runtime & Ledger bugs (real SQLite + runtime modules)', ()
       { fetchImpl, registry: makeTestX402Registry() }
     );
 
-    // Case 1: paidMicros > 0 ($0.01) + exhausted trial -> INSUFFICIENT_BALANCE, NOT waitlisted
+    // Case 1: paidMicros > 0 ($0.01) + exhausted trial -> INSUFFICIENT_BALANCE
     const paidUser = seedAccountAndKey(router, {
       accountId: 'acct_' + 'd7'.repeat(16),
       paidMicros: 10_000,
-      trialPaidMicros: 0,
-      trialGrantedAtMs: BASE_NOW_MS - 10_000
+      trialPaidMicros: 0
     });
     const r1 = await fetch(`${router.baseUrl}/v1/invoke`, {
       method: 'POST',
@@ -1461,17 +1466,12 @@ describe('Track 2C.7: Runtime & Ledger bugs (real SQLite + runtime modules)', ()
     });
     assert.equal(r1.status, 402);
     assert.equal((await r1.json()).error, 'INSUFFICIENT_BALANCE');
-    assert.equal(
-      router.routerDb.prepare('SELECT waitlist_status FROM accounts WHERE account_id = ?').get(paidUser.accountId).waitlist_status,
-      null
-    );
 
-    // Case 2: unspent paid_trial ($0.03, 0 prior commits) calling $0.042 endpoint -> INSUFFICIENT_BALANCE, NOT waitlisted
+    // Case 2: unspent paid_trial ($0.03, 0 prior commits) calling $0.042 endpoint -> INSUFFICIENT_BALANCE
     const unspentUser = seedAccountAndKey(router, {
       accountId: 'acct_' + 'd8'.repeat(16),
       paidMicros: 0,
-      trialPaidMicros: 30_000,
-      trialGrantedAtMs: BASE_NOW_MS - 10_000
+      trialPaidMicros: 30_000
     });
     const r2 = await fetch(`${router.baseUrl}/v1/invoke`, {
       method: 'POST',
@@ -1480,17 +1480,12 @@ describe('Track 2C.7: Runtime & Ledger bugs (real SQLite + runtime modules)', ()
     });
     assert.equal(r2.status, 402);
     assert.equal((await r2.json()).error, 'INSUFFICIENT_BALANCE');
-    assert.equal(
-      router.routerDb.prepare('SELECT waitlist_status FROM accounts WHERE account_id = ?').get(unspentUser.accountId).waitlist_status,
-      null
-    );
 
-    // Case 3: pending trial reservation locking all trial credits -> INSUFFICIENT_BALANCE, NOT waitlisted
+    // Case 3: pending trial reservation locking all trial credits -> INSUFFICIENT_BALANCE
     const pendingUser = seedAccountAndKey(router, {
       accountId: 'acct_' + 'd9'.repeat(16),
       paidMicros: 0,
-      trialPaidMicros: 250_000,
-      trialGrantedAtMs: BASE_NOW_MS - 10_000
+      trialPaidMicros: 250_000
     });
     router.billingLedger.reserveFunds({
       accountId: pendingUser.accountId,
@@ -1508,10 +1503,6 @@ describe('Track 2C.7: Runtime & Ledger bugs (real SQLite + runtime modules)', ()
     });
     assert.equal(r3.status, 402);
     assert.equal((await r3.json()).error, 'INSUFFICIENT_BALANCE');
-    assert.equal(
-      router.routerDb.prepare('SELECT waitlist_status FROM accounts WHERE account_id = ?').get(pendingUser.accountId).waitlist_status,
-      null
-    );
   });
 
   test('7e. Rate limiter: pre-aborted signal throws VendorError (never ReferenceError) and queued aborts roll back nextAvailableMs', async () => {

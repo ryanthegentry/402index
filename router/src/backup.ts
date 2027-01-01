@@ -62,7 +62,8 @@ const SECRET_ENV_KEYS = [
   'ROUTER_RECEIPT_SIGNING_KEY',
   'PRIVY_APP_SECRET',
   'PRIVY_AUTHORIZATION_KEY',
-  'OPEN_METEO_COMMERCIAL_API_KEY'
+  'OPEN_METEO_COMMERCIAL_API_KEY',
+  'TRIAL_DEDUP_PEPPER'
 ] as const;
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -436,6 +437,11 @@ export function sanitizeBackupText(
     '$1[REDACTED]'
   );
 
+  // Redact 402index bearer credentials (402a_* master tokens, 402r_* legacy tokens, vk_* verification keys/macaroons)
+  text = text.replace(/\b402a_[A-Za-z0-9_-]+/g, '[REDACTED]');
+  text = text.replace(/\b402r_[A-Za-z0-9_-]+/g, '[REDACTED]');
+  text = text.replace(/\bvk_[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_=-]+)*/g, '[REDACTED]');
+
   // Collapse control whitespace for clean single-line logs/details and truncate
   text = text.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (text.length > maxLen) {
@@ -477,6 +483,7 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     PRIVY_APP_SECRET: config.privy.appSecret,
     PRIVY_AUTHORIZATION_KEY: config.privy.authorizationKey,
     OPEN_METEO_COMMERCIAL_API_KEY: config.openMeteoCommercialApiKey,
+    TRIAL_DEDUP_PEPPER: config.trialDedupPepper,
     ...vendorKeyEntries
   };
 }

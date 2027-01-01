@@ -4,6 +4,8 @@ import type { Database } from 'better-sqlite3';
 import type { RouterConfig } from '../config.js';
 import type { SpendCapStore } from '../spend-caps.js';
 import type { BillingLedger } from '../billing/ledger.js';
+import { StripeBillingError, type StripePlansService } from '../billing/stripe-plans.js';
+import { AccountsError, type AccountsService } from '../accounts.js';
 import type { ReceiptStore } from '../receipts.js';
 import { canonicalJson } from '../receipts.js';
 import { resolveToken, type AuthPrincipal } from '../auth.js';
@@ -47,8 +49,11 @@ export interface RestV1RouterDeps {
   spendCapStore: SpendCapStore;
   receiptStore: ReceiptStore | null;
   vendorRegistry: VendorRegistry;
+  accountsService: AccountsService;
+  stripePlans: StripePlansService;
   saasResellerRoute?: Route;
   rateLimit?: RestV1RateLimitConfig;
+  accountCreateRateLimit?: RestV1RateLimitConfig;
   idempotencyInFlightLeaseMs?: number;
   nowMs?: () => number;
 }
@@ -412,6 +417,20 @@ interface AuthedRestContext {
   nowMs: number;
 }
 
+interface AuthedReadContext {
+  auth: AuthPrincipal | null;
+  authKind: 'vk_macaroon' | 'account_token';
+  accountId: string;
+  vkId: string | null;
+  attribution: AttributionInfo;
+  nowMs: number;
+}
+
+interface AuthedAccountTokenContext {
+  accountId: string;
+  nowMs: number;
+}
+
 export function createRestV1Router(deps: RestV1RouterDeps): Router {
   const {
     db,
@@ -420,7 +439,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     billingLedger,
     spendCapStore,
     receiptStore,
-    vendorRegistry
+    vendorRegistry,
+    accountsService,
+    stripePlans
   } = deps;
 
   const currentNowMs = () => (deps.nowMs ? deps.nowMs() : Date.now());
@@ -464,6 +485,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
   const authIpLimiter = createBoundedLimiter(authIpRateCfg);
   const vkLimiter = createBoundedLimiter(rateCfg);
   const accountLimiter = createBoundedLimiter(rateCfg);
+  const accountCreateIpLimiter = createBoundedLimiter({
+    maxRequests: deps.accountCreateRateLimit?.maxRequests ?? 10,
+    windowMs: deps.accountCreateRateLimit?.windowMs ?? 15 * 60_000,
+    maxBuckets: deps.accountCreateRateLimit?.maxBuckets ?? 10_000
+  });
 
   const stmtGetAccount = db.prepare(
     'SELECT account_id, frozen_at_ms, frozen_reason FROM accounts WHERE account_id = ?'
@@ -608,12 +634,12 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       return null;
     }
 
-    // 3. Strict Bearer <vk>.<macaroon> auth regardless of ROUTER_AUTH_MODE (rejects cookies and 402r_*)
+    // 3. Strict Bearer <vk>.<macaroon> auth regardless of ROUTER_AUTH_MODE (rejects cookies, 402a_*, and 402r_*)
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
     const rawToken = match ? match[1].trim() : '';
 
     let resolved: AuthPrincipal | null = null;
-    if (rawToken && !rawToken.startsWith('402r_') && rawToken.includes('.')) {
+    if (rawToken && !rawToken.startsWith('402r_') && !rawToken.startsWith('402a_') && rawToken.includes('.')) {
       try {
         resolved = resolveToken(db, `Bearer ${rawToken}`, {
           nowMs,
@@ -697,6 +723,150 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       attribution,
       nowMs
     };
+  }
+
+  async function authenticateAccountTokenRequest(
+    req: Request,
+    res: Response
+  ): Promise<AuthedAccountTokenContext | null> {
+    res.setHeader('Cache-Control', 'no-store');
+    const nowMs = currentNowMs();
+    const clientIp = extractClientIp(req);
+
+    const authHeader = req.headers.authorization;
+    const hasBearerShape = typeof authHeader === 'string' && /^Bearer\s+\S+/i.test(authHeader.trim());
+    if (!hasBearerShape) {
+      const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthCheck.allowed) {
+        res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return null;
+      }
+      return sendUnauthorized(res);
+    }
+
+    const authPeek = authIpLimiter.peek(clientIp, nowMs);
+    if (!authPeek.allowed) {
+      res.setHeader('Retry-After', String(authPeek.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return null;
+    }
+
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    const rawToken = match ? match[1].trim() : '';
+    if (!rawToken.startsWith('402a_')) {
+      const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthCheck.allowed) {
+        res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return null;
+      }
+      return sendUnauthorized(res);
+    }
+
+    let accountId: string;
+    try {
+      const acct = accountsService.authenticateAccountToken(rawToken);
+      accountId = acct.account_id;
+    } catch (err) {
+      if (err instanceof AccountsError && err.code === 'ACCOUNT_FROZEN') {
+        const authIpCheck = authIpLimiter.check(clientIp, nowMs);
+        if (!authIpCheck.allowed) {
+          res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
+          res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+          return null;
+        }
+        res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
+        return null;
+      }
+      const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
+      if (!unauthCheck.allowed) {
+        res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
+        res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+        return null;
+      }
+      return sendUnauthorized(res);
+    }
+
+    const authIpCheck = authIpLimiter.check(clientIp, nowMs);
+    if (!authIpCheck.allowed) {
+      res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return null;
+    }
+
+    const acctCheck = accountLimiter.check(accountId, nowMs);
+    if (!acctCheck.allowed) {
+      res.setHeader('Retry-After', String(acctCheck.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return null;
+    }
+
+    try {
+      const ks = await spendCapStore.isKilled({ principal: accountId, vkId: null });
+      if (ks.killed) {
+        res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
+        return null;
+      }
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+      });
+      return null;
+    }
+
+    return { accountId, nowMs };
+  }
+
+  async function authenticateReadRequest(req: Request, res: Response): Promise<AuthedReadContext | null> {
+    const authHeader = req.headers.authorization;
+    const match = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const rawToken = match ? match[1].trim() : '';
+
+    if (rawToken.startsWith('402a_')) {
+      const masterCtx = await authenticateAccountTokenRequest(req, res);
+      if (!masterCtx) return null;
+      return {
+        auth: null,
+        authKind: 'account_token',
+        accountId: masterCtx.accountId,
+        vkId: null,
+        attribution: extractAttributionHeaders(req.headers),
+        nowMs: masterCtx.nowMs
+      };
+    }
+
+    const vkCtx = await authenticateRequest(req, res);
+    if (!vkCtx) return null;
+    return {
+      auth: vkCtx.auth,
+      authKind: 'vk_macaroon',
+      accountId: vkCtx.accountId,
+      vkId: vkCtx.vkId,
+      attribution: vkCtx.attribution,
+      nowMs: vkCtx.nowMs
+    };
+  }
+
+  function handleRestAccountError(res: Response, err: unknown): void {
+    if (res.headersSent || res.writableEnded) return;
+    if (err instanceof StripeBillingError) {
+      res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      return;
+    }
+    if (err instanceof AccountsError) {
+      if (err.retryAfterSec !== undefined) {
+        res.setHeader('Retry-After', String(err.retryAfterSec));
+      }
+      res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+      return;
+    }
+    res.status(500).json({
+      ok: false,
+      error: 'INTERNAL_ERROR',
+      detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+    });
   }
 
   function parseOptionalIdempotencyKey(
@@ -1571,10 +1741,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
   });
 
   // =========================================================================
-  // 5. GET /v1/account/balance
+  // 5. GET /v1/account/balance (accepts both <vk>.<macaroon> and Bearer 402a_*)
   // =========================================================================
   router.get('/v1/account/balance', async (req: Request, res: Response) => {
-    const ctx = await authenticateRequest(req, res);
+    const ctx = await authenticateReadRequest(req, res);
     if (!ctx) return;
 
     const bal = billingLedger.getBalance(ctx.accountId, { nowMs: ctx.nowMs }) ?? {
@@ -1609,22 +1779,25 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         trial_zero_cogs_micros: bal.trialZeroCogsMicros,
         total_micros: bal.totalMicros
       },
-      key: {
-        vk_id: ctx.vkId,
-        max_usd_per_run: ctx.auth.maxUsdPerRun,
-        max_usd_daily: ctx.auth.maxUsdDaily,
-        expires_at: ctx.auth.expiresAt,
-        allowed_capabilities: ctx.auth.allowedCapabilities,
-        allowed_tiers: ctx.auth.allowedTiers
-      }
+      key:
+        ctx.authKind === 'vk_macaroon' && ctx.auth && ctx.vkId
+          ? {
+              vk_id: ctx.vkId,
+              max_usd_per_run: ctx.auth.maxUsdPerRun,
+              max_usd_daily: ctx.auth.maxUsdDaily,
+              expires_at: ctx.auth.expiresAt,
+              allowed_capabilities: ctx.auth.allowedCapabilities,
+              allowed_tiers: ctx.auth.allowedTiers
+            }
+          : null
     });
   });
 
   // =========================================================================
-  // 6. GET /v1/receipts/:seq/proof (strict tenant ownership via verification_keys)
+  // 6. GET /v1/receipts/:seq/proof (accepts both <vk>.<macaroon> and Bearer 402a_*)
   // =========================================================================
   router.get('/v1/receipts/:seq/proof', async (req: Request, res: Response) => {
-    const ctx = await authenticateRequest(req, res);
+    const ctx = await authenticateReadRequest(req, res);
     if (!ctx) return;
 
     if (!receiptStore) {
@@ -1679,6 +1852,156 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         ok: false,
         error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
       });
+    }
+  });
+
+  // =========================================================================
+  // 7. Public Mullvad Account Creation & 402a_ Account Management Endpoints
+  // =========================================================================
+  router.post('/v1/accounts', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const nowMs = currentNowMs();
+    const clientIp = extractClientIp(req);
+    const ipLimit = accountCreateIpLimiter.check(clientIp, nowMs);
+    if (!ipLimit.allowed) {
+      res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
+      res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+      return;
+    }
+    try {
+      const created = accountsService.createAnonymousAccount({ createSession: false });
+      res.status(201).json({
+        ok: true,
+        account_id: created.account.account_id,
+        account_token: created.account_token,
+        account: created.account,
+        balance: created.balance
+      });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.get('/v1/account', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+
+    let historyLimit = 50;
+    if (req.query.history_limit !== undefined) {
+      const raw = req.query.history_limit;
+      if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+        res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+        return;
+      }
+      historyLimit = Math.min(200, Math.max(1, Number(raw)));
+    }
+
+    try {
+      const dashboard = accountsService.getAccountDashboard(ctx.accountId, historyLimit);
+      const billing = await stripePlans.getAccountBillingSummary(ctx.accountId, ctx.nowMs);
+      res.status(200).json({ ok: true, ...dashboard, billing });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.get('/v1/account/keys', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+    try {
+      const keys = accountsService.listKeys(ctx.accountId);
+      res.status(200).json({ ok: true, keys });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.post('/v1/account/keys', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+    try {
+      const body = isPlainObject(req.body) ? req.body : {};
+      const issued = accountsService.mintKey(ctx.accountId, {
+        max_usd_per_run: body.max_usd_per_run,
+        max_usd_daily: body.max_usd_daily,
+        expires_at: body.expires_at,
+        allowed_capabilities: body.allowed_capabilities,
+        allowed_tiers: body.allowed_tiers
+      });
+      res.status(201).json({ ok: true, ...issued });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.post('/v1/account/keys/attenuate', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
+      return;
+    }
+    try {
+      const result = accountsService.attenuateKey(ctx.accountId, {
+        token: req.body.token,
+        max_usd_per_run: req.body.max_usd_per_run,
+        max_usd_daily: req.body.max_usd_daily,
+        expires_at: req.body.expires_at,
+        allowed_capabilities: req.body.allowed_capabilities,
+        allowed_tiers: req.body.allowed_tiers
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.post('/v1/account/keys/:vkId/rotate', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+    try {
+      const result = accountsService.rotateKey(ctx.accountId, String(req.params.vkId));
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.post('/v1/account/keys/:vkId/revoke', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+    try {
+      const result = accountsService.revokeKey(ctx.accountId, String(req.params.vkId));
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.post('/v1/account/billing/checkout', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+    const body = isPlainObject(req.body) ? req.body : {};
+    try {
+      const result = await stripePlans.createCheckoutSession({
+        accountId: ctx.accountId,
+        kind: body.kind,
+        itemId: body.item_id
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      handleRestAccountError(res, err);
+    }
+  });
+
+  router.post('/v1/account/billing/portal', async (req: Request, res: Response) => {
+    const ctx = await authenticateAccountTokenRequest(req, res);
+    if (!ctx) return;
+    try {
+      const result = await stripePlans.createPortalSession({ accountId: ctx.accountId });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      handleRestAccountError(res, err);
     }
   });
 

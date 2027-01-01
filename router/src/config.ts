@@ -154,6 +154,8 @@ export interface RouterConfig {
   trialDailyCogsCapUsd: number;
   // Integer micro-USD equivalent of trialDailyCogsCapUsd
   trialDailyCogsCapMicros: number;
+  // Server-side HMAC-SHA256 pepper for trial_grants.dedup_hmac (optional at boot; fails closed 503 on trial claims when unset)
+  trialDedupPepper: string;
   // Feature-flagged closed-loop Base USDC x402 top-up endpoint (default false)
   x402TopupEnabled: boolean;
   // Destination EVM address receiving Base USDC top-up payments (checksummed when enabled)
@@ -492,6 +494,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   );
   const trialDailyCogsCapUsd = parseTrialDailyCogsCapUsd(env.TRIAL_DAILY_COGS_CAP_USD);
   const trialDailyCogsCapMicros = usdToMicros(trialDailyCogsCapUsd, { allowZero: true });
+  const trialDedupPepper = (env.TRIAL_DEDUP_PEPPER ?? '').trim();
   const x402TopupEnabled = parseStrictBooleanFlag(
     env.X402_TOPUP_ENABLED,
     'X402_TOPUP_ENABLED',
@@ -587,6 +590,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     stripeOverageRetryIntervalMs,
     trialDailyCogsCapUsd,
     trialDailyCogsCapMicros,
+    trialDedupPepper,
     x402TopupEnabled,
     x402TopupPayTo: x402TopupPayToRaw,
     x402FacilitatorUrl,
