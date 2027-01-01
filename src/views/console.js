@@ -48,8 +48,8 @@ const CONSOLE_EXTRA_CSS = `
   .console-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
   .console-field { display: flex; flex-direction: column; gap: 4px; }
   .console-field label { font-size: 12px; color: var(--text-muted); }
-  .console-field input, .console-field textarea { background: var(--bg); border: 1px solid var(--border); color: var(--text-bright); padding: 8px 10px; border-radius: 4px; font-size: 13px; font-family: var(--mono); width: 100%; }
-  .console-field input:focus, .console-field textarea:focus { outline: none; border-color: var(--accent); }
+  .console-field input, .console-field textarea, .console-field select { background: var(--bg); border: 1px solid var(--border); color: var(--text-bright); padding: 8px 10px; border-radius: 4px; font-size: 13px; font-family: var(--mono); width: 100%; }
+  .console-field input:focus, .console-field textarea:focus, .console-field select:focus { outline: none; border-color: var(--accent); }
   .console-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; background: var(--accent); color: #ffffff; border: none; border-radius: 5px; padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
   .console-btn:hover { opacity: 0.92; text-decoration: none; }
   .console-btn-secondary { background: var(--bg); color: var(--text-bright); border: 1px solid var(--border); }
@@ -402,7 +402,7 @@ export function consoleDashboardPage({
   const tokenRevealBlock = revealBlocks.join('\n')
 
   const keysRows = keys.length === 0
-    ? `<tr><td colspan="6" style="color:var(--text-muted);">No API keys yet. Mint one below to authenticate your MCP client or agent.</td></tr>`
+    ? `<tr><td colspan="7" style="color:var(--text-muted);">No API keys yet. Mint one below to authenticate your MCP client or agent.</td></tr>`
     : keys.map((k) => {
         const statusHtml = k.revoked_at
           ? `<span class="console-pill console-pill-revoked">Revoked</span>`
@@ -418,6 +418,7 @@ export function consoleDashboardPage({
         if (Array.isArray(k.allowed_tiers) && k.allowed_tiers.length > 0) {
           scopeParts.push(`tiers:${k.allowed_tiers.join(',')}`)
         }
+        const privacyLabel = k.privacy_tier || 'Unrestricted'
         const actionCell = k.revoked_at
           ? `<span style="color:var(--text-muted);">—</span>`
           : `<form method="POST" action="/console/keys/rotate" style="display:inline;margin-right:6px;">
@@ -433,6 +434,7 @@ export function consoleDashboardPage({
         return `<tr>
           <td>${escConsoleHtml(k.vk_id)}</td>
           <td>${statusHtml}</td>
+          <td>${escConsoleHtml(privacyLabel)}</td>
           <td>${escConsoleHtml(limitsParts.length > 0 ? limitsParts.join(' · ') : 'Unbounded')}</td>
           <td>${escConsoleHtml(scopeParts.length > 0 ? scopeParts.join(' · ') : 'All')}</td>
           <td>${escConsoleHtml(k.created_at || '')}</td>
@@ -535,6 +537,7 @@ export function consoleDashboardPage({
             <tr>
               <th>Key ID</th>
               <th>Status</th>
+              <th>Privacy</th>
               <th>Limits</th>
               <th>Scope</th>
               <th>Created</th>
@@ -575,6 +578,14 @@ export function consoleDashboardPage({
             <label for="mint-tiers">Allowed Tiers (comma-separated, blank = all)</label>
             <input id="mint-tiers" type="text" name="allowed_tiers" placeholder="tier1_curated">
           </div>
+          <div class="console-field">
+            <label for="mint-privacy-tier">Privacy Tier Ceiling</label>
+            <select id="mint-privacy-tier" name="privacy_tier">
+              <option value="green" selected>green (Zero-PII only)</option>
+              <option value="yellow">yellow (green + yellow)</option>
+              <option value="">Unrestricted</option>
+            </select>
+          </div>
           <div>
             <button type="submit" class="console-btn">Mint Delegated Key</button>
           </div>
@@ -606,6 +617,14 @@ export function consoleDashboardPage({
           <div class="console-field">
             <label for="atten-caps">Subset Capabilities (comma-separated)</label>
             <input id="atten-caps" type="text" name="allowed_capabilities" placeholder="weather-forecast">
+          </div>
+          <div class="console-field">
+            <label for="atten-privacy-tier">Narrower Privacy Tier</label>
+            <select id="atten-privacy-tier" name="privacy_tier">
+              <option value="" selected>Unchanged</option>
+              <option value="green">green (Zero-PII only)</option>
+              <option value="yellow">yellow (green + yellow)</option>
+            </select>
           </div>
           <div>
             <button type="submit" class="console-btn console-btn-secondary">Attenuate Key</button>
@@ -674,6 +693,14 @@ export function consoleDevicePage({
         <div class="console-field">
           <label for="dev-caps">Allowed Capabilities (optional, blank = all)</label>
           <input id="dev-caps" type="text" name="allowed_capabilities" placeholder="">
+        </div>
+        <div class="console-field">
+          <label for="dev-privacy-tier">Privacy Tier Ceiling</label>
+          <select id="dev-privacy-tier" name="privacy_tier">
+            <option value="green" selected>green (Zero-PII only)</option>
+            <option value="yellow">yellow (green + yellow)</option>
+            <option value="">Unrestricted</option>
+          </select>
         </div>
         <div class="console-actions-row">
           <button type="submit" class="console-btn">Approve Device</button>

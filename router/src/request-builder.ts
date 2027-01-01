@@ -7,6 +7,7 @@ import {
   type DnsLookupEntry,
   type ResolveDnsFn
 } from './vendors/safe-fetch.js';
+import { isForbiddenPrivacyHeaderName } from './privacy/headers.js';
 import type { UpstreamRequest } from './routes/index.js';
 
 export const MAX_SCHEMA_DEPTH = 16;
@@ -274,8 +275,9 @@ function validateJsonSchema(
 
 function isForbiddenHeaderName(name: string): boolean {
   const lower = name.toLowerCase();
-  if (FORBIDDEN_HEADERS.has(lower)) return true;
-  if (lower.startsWith('x-forwarded-') || lower.startsWith('proxy-')) return true;
+  if (FORBIDDEN_HEADERS.has(lower) || lower === 'user-agent') return true;
+  if (isForbiddenPrivacyHeaderName(lower)) return true;
+  if (lower.startsWith('x-forwarded-') || lower.startsWith('proxy-') || lower.startsWith('x-402-')) return true;
   return false;
 }
 

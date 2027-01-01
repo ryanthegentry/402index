@@ -1,5 +1,7 @@
+import { createHmac } from 'node:crypto';
 import { getAddress as checksumAddress } from 'viem';
 import { join } from 'node:path';
+import type { PrivacyTier } from './macaroon.js';
 import {
   DEFAULT_BACKUP_INTERVAL_MS,
   DEFAULT_CHECK_INTERVAL_MS,
@@ -150,6 +152,10 @@ export interface RouterConfig {
   vendorKeys: Record<string, string>;
   // Optional server-side HMAC-SHA256 salt for opaque vendor tenant identifiers (e.g. Exa userIdentifier)
   privacyTenantSalt: string;
+  // Optional rotation epoch for opaque vendor tenant identifiers (default '0')
+  privacyTenantEpoch: string;
+  // Optional default privacy_tier applied to newly minted keys when omitted ('' -> null / unrestricted)
+  defaultPrivacyTier: PrivacyTier | null;
   // Optional self-hosted Docling internal base URL (e.g. http://docling.railway.internal:5001)
   doclingBaseUrl: string;
   // Reseller spread in basis points (default 500 = 5%, range 0..10000)
@@ -380,6 +386,40 @@ function parseConsolePublicUrl(raw: string | undefined): string {
   return parseHttpUrl(raw, 'CONSOLE_PUBLIC_URL', DEFAULT_CONSOLE_PUBLIC_URL);
 }
 
+function parseDefaultPrivacyTier(raw: string | undefined): PrivacyTier | null {
+  const trimmed = (raw ?? '').trim().toLowerCase();
+  if (trimmed === '') return null;
+  if (trimmed === 'green' || trimmed === 'yellow' || trimmed === 'red') {
+    return trimmed;
+  }
+  throw new Error('ROUTER_DEFAULT_PRIVACY_TIER must be "", "green", "yellow", or "red"');
+}
+
+function parsePrivacyTenantEpoch(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed === '') return '0';
+  if (trimmed.length > 64 || /[\r\n\u0000-\u001F\u007F]/.test(trimmed)) {
+    throw new Error('PRIVACY_TENANT_EPOCH must be <= 64 printable characters');
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves the effective privacy tenant HMAC salt for redaction and domain-separated tenant IDs.
+ * Uses PRIVACY_TENANT_SALT when explicitly configured, falling back to an HKDF-style HMAC
+ * derived from ROUTER_STATE_KEY. Note: config.privacyTenantSalt remains strictly bound to
+ * PRIVACY_TENANT_SALT so Exa registration continues to fail closed when PRIVACY_TENANT_SALT is unset.
+ */
+export function resolveEffectivePrivacyTenantSalt(
+  config: Pick<RouterConfig, 'privacyTenantSalt' | 'stateKeyHex'>
+): string {
+  const explicit = typeof config.privacyTenantSalt === 'string' ? config.privacyTenantSalt.trim() : '';
+  if (explicit.length > 0) return explicit;
+  return createHmac('sha256', Buffer.from(config.stateKeyHex, 'hex'))
+    .update('402index-router:privacy-tenant-salt:v1', 'utf8')
+    .digest('hex');
+}
+
 export function loadPrivyConfig(env: NodeJS.ProcessEnv = process.env): PrivyConfig {
   return {
     appId: (env.PRIVY_APP_ID ?? '').trim(),
@@ -477,6 +517,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     }
   }
   const privacyTenantSalt = (env.PRIVACY_TENANT_SALT ?? '').trim();
+  const privacyTenantEpoch = parsePrivacyTenantEpoch(env.PRIVACY_TENANT_EPOCH);
+  const defaultPrivacyTier = parseDefaultPrivacyTier(env.ROUTER_DEFAULT_PRIVACY_TIER);
   const doclingBaseUrlRaw = (env.DOCLING_BASE_URL ?? '').trim().replace(/\/+$/, '');
   const doclingBaseUrl = doclingBaseUrlRaw.length > 0 ? validateInternalBaseUrl(doclingBaseUrlRaw).toString().replace(/\/+$/, '') : '';
 
@@ -618,6 +660,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     tempoRpcUrl: parseTempoRpcUrl(env.TEMPO_RPC_URL),
     vendorKeys,
     privacyTenantSalt,
+    privacyTenantEpoch,
+    defaultPrivacyTier,
     doclingBaseUrl,
     spreadBps: parseStrictIntRange(
       env.ROUTER_SPREAD_BPS,

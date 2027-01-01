@@ -2,6 +2,12 @@ import type { Database } from 'better-sqlite3';
 import { assertSafeUpstreamUrl } from './request-builder.js';
 import { cancelBodyQuietly, fetchWithSafeRedirects } from './routes/safe-direct-fetch.js';
 import { normalizePrivacyTier, type PrivacyTier } from './vendors/registry.js';
+import { PRIVACY_TIER_RANK } from './macaroon.js';
+import {
+  buildAnonymizedUpstreamHeaders,
+  sanitizePrivacyErrorText,
+  UNIFORM_ROUTER_USER_AGENT
+} from './privacy/headers.js';
 import type { ResolveDnsFn } from './vendors/safe-fetch.js';
 import { formatSqliteUtc } from './db.js';
 
@@ -134,6 +140,19 @@ export interface FetchCandidatesOptions {
   v2TimeoutMs?: number;
   // Optional clock override (epoch ms) for deterministic degraded_candidates TTL checks.
   nowMs?: number;
+  // Optional privacy_tier ceiling forwarded to 402index and enforced fail-closed locally.
+  privacyTier?: PrivacyTier | null;
+  // Optional bounded result limit (e.g. limit=1 for unfiltered existence checks).
+  limit?: number;
+}
+
+function isCandidatePrivacyTierAllowed(
+  required: PrivacyTier | null | undefined,
+  candidateTier: PrivacyTier | null | undefined
+): boolean {
+  if (!required) return true;
+  if (!candidateTier) return false;
+  return PRIVACY_TIER_RANK[candidateTier] <= PRIVACY_TIER_RANK[required];
 }
 
 // Matches src/graph/rank.js:normalizeCapabilitySlug (returns '' instead of null).
@@ -432,6 +451,9 @@ function buildV2Candidate(
   }
   if (row.health_status !== 'healthy') return null;
 
+  const privacyTier = normalizePrivacyTier(row.privacy_tier);
+  if (!isCandidatePrivacyTierAllowed(opts.privacyTier, privacyTier)) return null;
+
   const resaleTier = normalizeSupplyTier(row.resale_tier);
   const isResellerTier = resaleTier === 'zero_cogs_public' || resaleTier === 'commercial_wholesale';
   const hasResellerRoute = Boolean(opts.routeNames?.includes('saas-reseller'));
@@ -537,7 +559,7 @@ function buildV2Candidate(
     deliveryVerified,
     capabilities: normalizeCandidateCapabilities(row.capabilities),
     supplyTier: normalizeSupplyTier(row.supply_tier),
-    privacyTier: normalizePrivacyTier(row.privacy_tier),
+    privacyTier,
     inputSchema: parseCandidateInputSchema(row.input_schema),
     ...(resaleTier ? { resaleTier } : {}),
     ...(wrapperSlug ? { wrapperSlug } : {})
@@ -688,7 +710,13 @@ async function fetchV2Json(
     // keep raw label if unparseable
   }
   try {
-    const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetchImpl(url, {
+      headers: buildAnonymizedUpstreamHeaders({
+        headers: { Accept: 'application/json' },
+        userAgent: UNIFORM_ROUTER_USER_AGENT
+      }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
     if (!res.ok) {
       console.warn(`[quote] v2 discovery ${pathLabel} returned HTTP ${res.status}; falling back`);
       return { ok: false };
@@ -700,7 +728,7 @@ async function fetchV2Json(
     }
     return { ok: true, body: body as Record<string, unknown> };
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = sanitizePrivacyErrorText(err instanceof Error ? err.message : String(err));
     console.warn(`[quote] v2 discovery ${pathLabel} failed (${reason}); falling back`);
     return { ok: false };
   }
@@ -712,15 +740,25 @@ async function fetchCandidatesLegacy(
   fetchImpl: typeof fetch,
   opts: FetchCandidatesOptions
 ): Promise<Candidate[]> {
+  const pageSize =
+    typeof opts.limit === 'number' && Number.isInteger(opts.limit) && opts.limit > 0
+      ? Math.min(opts.limit, PAGE_SIZE)
+      : PAGE_SIZE;
+  const privacyQuery = opts.privacyTier ? `&privacy_tier=${encodeURIComponent(opts.privacyTier)}` : '';
   const rows: LiveServiceRow[] = [];
-  for (let offset = 0; ; offset += PAGE_SIZE) {
-    const url = `${v1Base}/services?protocol=L402&health=healthy&exclude_templates=true&limit=${PAGE_SIZE}&offset=${offset}`;
-    const res = await fetchImpl(url);
+  for (let offset = 0; ; offset += pageSize) {
+    const url = `${v1Base}/services?protocol=L402&health=healthy&exclude_templates=true${privacyQuery}&limit=${pageSize}&offset=${offset}`;
+    const res = await fetchImpl(url, {
+      headers: buildAnonymizedUpstreamHeaders({
+        headers: { Accept: 'application/json' },
+        userAgent: UNIFORM_ROUTER_USER_AGENT
+      })
+    });
     if (!res.ok) throw new QuoteError('NO_CANDIDATES', `live index API returned ${res.status}`);
     const page = (await res.json()) as { services?: LiveServiceRow[] };
     const pageRows = page.services ?? [];
     rows.push(...pageRows);
-    if (pageRows.length < PAGE_SIZE) break;
+    if (pageRows.length < pageSize || (opts.limit !== undefined && rows.length >= opts.limit)) break;
   }
 
   const terms = opts.capability.toLowerCase().split(/[-_\s]+/).filter(Boolean);
@@ -729,6 +767,8 @@ async function fetchCandidatesLegacy(
   for (const row of rows) {
     const priceSats = row.price_sats ?? 0;
     if (!row.url) continue;
+    const privacyTier = normalizePrivacyTier(row.privacy_tier);
+    if (!isCandidatePrivacyTierAllowed(opts.privacyTier, privacyTier)) continue;
     const isFallback = fallbacks.has(row.url);
     if (row.lnget_compatible !== 1 && !isFallback) continue;
     if ((priceSats / 1e8) * opts.btcUsd > opts.maxPriceUsd) continue;
@@ -787,11 +827,17 @@ export async function fetchCandidates(
       : DEFAULT_V2_TIMEOUT_MS;
   const degradedBy = loadDegradedByService(routerDb, opts.nowMs);
 
+  const effectiveLimit =
+    typeof opts.limit === 'number' && Number.isInteger(opts.limit) && opts.limit > 0
+      ? Math.min(opts.limit, V2_LIMIT)
+      : V2_LIMIT;
+  const privacyQuery = opts.privacyTier ? `&privacy_tier=${encodeURIComponent(opts.privacyTier)}` : '';
+
   const slug = toCapabilitySlug(opts.capability);
   let shouldTryDiscover = slug === '';
 
   if (slug !== '') {
-    const routesUrl = `${v1Base}/capabilities/${encodeURIComponent(slug)}/routes?limit=${V2_LIMIT}`;
+    const routesUrl = `${v1Base}/capabilities/${encodeURIComponent(slug)}/routes?limit=${effectiveLimit}${privacyQuery}`;
     const routesRes = await fetchV2Json(fetchImpl, routesUrl, v2TimeoutMs);
     if (routesRes.ok && Array.isArray(routesRes.body.routes)) {
       const flattened = flattenCapabilityRoutes(routesRes.body.routes as V2CandidateRow[]);
@@ -804,7 +850,7 @@ export async function fetchCandidates(
   }
 
   if (shouldTryDiscover) {
-    const discoverUrl = `${v2Base}/discover?q=${encodeURIComponent(opts.capability.trim())}&limit=${V2_LIMIT}`;
+    const discoverUrl = `${v2Base}/discover?q=${encodeURIComponent(opts.capability.trim())}&limit=${effectiveLimit}${privacyQuery}`;
     const discoverRes = await fetchV2Json(fetchImpl, discoverUrl, v2TimeoutMs);
     if (discoverRes.ok && Array.isArray(discoverRes.body.candidates)) {
       const items = (discoverRes.body.candidates as V2CandidateRow[]).map((row) => ({

@@ -53,6 +53,7 @@ export const SUPPORTED_SERVICE_QUERY_PARAMS = new Set([
   'order',
   'payment_asset',
   'payment_valid',
+  'privacy_tier',
   'probe_status',
   'protocol',
   'q',

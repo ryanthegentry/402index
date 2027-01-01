@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import type { PrivacyTier } from './macaroon.js';
 
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -20,6 +21,7 @@ export interface StatePayload {
   vkId?: string | null;
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
+  candidatePrivacyTier?: PrivacyTier | null;
   toolSchemaHash?: string | null;
   billingMode?: 'ledger';
   reservedMicros?: number;
@@ -95,6 +97,15 @@ function isStatePayload(value: unknown): value is StatePayload {
     p.candidateSupplyTier !== undefined &&
     p.candidateSupplyTier !== null &&
     typeof p.candidateSupplyTier !== 'string'
+  ) {
+    return false;
+  }
+  if (
+    p.candidatePrivacyTier !== undefined &&
+    p.candidatePrivacyTier !== null &&
+    p.candidatePrivacyTier !== 'green' &&
+    p.candidatePrivacyTier !== 'yellow' &&
+    p.candidatePrivacyTier !== 'red'
   ) {
     return false;
   }

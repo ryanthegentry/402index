@@ -1353,16 +1353,22 @@ consoleRouter.post('/keys/mint', async (req, res) => {
     )
   }
 
+  const mintBody = {
+    max_usd_per_run: req.body?.max_usd_per_run,
+    max_usd_daily: req.body?.max_usd_daily,
+    expires_at: req.body?.expires_at,
+    allowed_capabilities: req.body?.allowed_capabilities,
+    allowed_tiers: req.body?.allowed_tiers,
+  }
+  if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'privacy_tier')) {
+    const rawPt = typeof req.body.privacy_tier === 'string' ? req.body.privacy_tier.trim() : req.body.privacy_tier
+    mintBody.privacy_tier = rawPt === '' ? null : rawPt
+  }
+
   const mintRes = await callRouterInternal({
     method: 'POST',
     path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/keys`,
-    body: {
-      max_usd_per_run: req.body?.max_usd_per_run,
-      max_usd_daily: req.body?.max_usd_daily,
-      expires_at: req.body?.expires_at,
-      allowed_capabilities: req.body?.allowed_capabilities,
-      allowed_tiers: req.body?.allowed_tiers,
-    },
+    body: mintBody,
   })
 
   const dash = await loadDashboardData(auth.account.account_id)
@@ -1421,17 +1427,22 @@ consoleRouter.post('/keys/attenuate', async (req, res) => {
     )
   }
 
+  const attenBody = {
+    token: req.body?.token,
+    max_usd_per_run: req.body?.max_usd_per_run,
+    max_usd_daily: req.body?.max_usd_daily,
+    expires_at: req.body?.expires_at,
+    allowed_capabilities: req.body?.allowed_capabilities,
+    allowed_tiers: req.body?.allowed_tiers,
+  }
+  if (typeof req.body?.privacy_tier === 'string' && req.body.privacy_tier.trim().length > 0) {
+    attenBody.privacy_tier = req.body.privacy_tier.trim()
+  }
+
   const attenRes = await callRouterInternal({
     method: 'POST',
     path: `/internal/accounts/${encodeURIComponent(auth.account.account_id)}/keys/attenuate`,
-    body: {
-      token: req.body?.token,
-      max_usd_per_run: req.body?.max_usd_per_run,
-      max_usd_daily: req.body?.max_usd_daily,
-      expires_at: req.body?.expires_at,
-      allowed_capabilities: req.body?.allowed_capabilities,
-      allowed_tiers: req.body?.allowed_tiers,
-    },
+    body: attenBody,
   })
 
   const dash = await loadDashboardData(auth.account.account_id)
@@ -1928,18 +1939,23 @@ consoleRouter.post('/device/approve', async (req, res) => {
   }
 
   const userCode = typeof req.body?.user_code === 'string' ? req.body.user_code.trim() : ''
+  const approveBody = {
+    user_code: userCode,
+    account_id: auth.account.account_id,
+    max_usd_per_run: req.body?.max_usd_per_run,
+    max_usd_daily: req.body?.max_usd_daily,
+    expires_at: req.body?.expires_at,
+    allowed_capabilities: req.body?.allowed_capabilities,
+    allowed_tiers: req.body?.allowed_tiers,
+  }
+  if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'privacy_tier')) {
+    const rawPt = typeof req.body.privacy_tier === 'string' ? req.body.privacy_tier.trim() : req.body.privacy_tier
+    approveBody.privacy_tier = rawPt === '' ? null : rawPt
+  }
   const approveRes = await callRouterInternal({
     method: 'POST',
     path: '/internal/auth/device/approve',
-    body: {
-      user_code: userCode,
-      account_id: auth.account.account_id,
-      max_usd_per_run: req.body?.max_usd_per_run,
-      max_usd_daily: req.body?.max_usd_daily,
-      expires_at: req.body?.expires_at,
-      allowed_capabilities: req.body?.allowed_capabilities,
-      allowed_tiers: req.body?.allowed_tiers,
-    },
+    body: approveBody,
   })
 
   if (!approveRes.ok) {

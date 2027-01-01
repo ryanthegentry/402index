@@ -283,6 +283,7 @@ export function createRouterApp(
       vendorRegistry,
       vendorKeys: config.vendorKeys,
       privacyTenantSalt: config.privacyTenantSalt,
+      privacyTenantEpoch: config.privacyTenantEpoch,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: overrides.fetchImpl,
@@ -302,6 +303,7 @@ export function createRouterApp(
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
       privacyTenantSalt: config.privacyTenantSalt,
+      privacyTenantEpoch: config.privacyTenantEpoch,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: overrides.fetchImpl,
@@ -720,6 +722,7 @@ export function createRouterApp(
     trialFaucet,
     trialDedupPepper: config.trialDedupPepper,
     stripeLiveBillingEnabled: config.stripeLiveBillingEnabled,
+    defaultPrivacyTier: config.defaultPrivacyTier,
     nowMs: overrides.nowMs
   });
 
@@ -985,7 +988,8 @@ export function createRouterApp(
         max_usd_daily: body.max_usd_daily,
         expires_at: body.expires_at,
         allowed_capabilities: body.allowed_capabilities,
-        allowed_tiers: body.allowed_tiers
+        allowed_tiers: body.allowed_tiers,
+        privacy_tier: body.privacy_tier
       });
       res.json({ ok: true, ...issued });
     } catch (err) {
@@ -1006,7 +1010,8 @@ export function createRouterApp(
         max_usd_daily: body.max_usd_daily,
         expires_at: body.expires_at,
         allowed_capabilities: body.allowed_capabilities,
-        allowed_tiers: body.allowed_tiers
+        allowed_tiers: body.allowed_tiers,
+        privacy_tier: body.privacy_tier
       });
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -1136,7 +1141,8 @@ export function createRouterApp(
         max_usd_daily: body.max_usd_daily,
         expires_at: body.expires_at,
         allowed_capabilities: body.allowed_capabilities,
-        allowed_tiers: body.allowed_tiers
+        allowed_tiers: body.allowed_tiers,
+        privacy_tier: body.privacy_tier
       });
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -1463,7 +1469,10 @@ export function createRouterApp(
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
     }
-    const attribution = extractAttributionHeaders(req.headers);
+    const attribution =
+      auth.privacyTier === 'green'
+        ? { appReferer: null, appTitle: null }
+        : extractAttributionHeaders(req.headers);
     attributionContext.run(attribution, () =>
       authContext.run(auth!, () => nodeHandler(req, res, req.body))
     );

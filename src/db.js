@@ -1555,6 +1555,7 @@ export function ensureCuratedColumnsSchema(database = db) {
     database.exec('ALTER TABLE services ADD COLUMN privacy_tier TEXT')
     console.log('[db] Added column: privacy_tier')
   }
+  database.exec('CREATE INDEX IF NOT EXISTS idx_services_privacy_tier ON services (privacy_tier) WHERE privacy_tier IS NOT NULL')
   if (cols.has('source_id')) {
     database.exec("CREATE INDEX IF NOT EXISTS idx_services_curated_source_id ON services(source_id) WHERE source_id GLOB 'curated/*'")
   }

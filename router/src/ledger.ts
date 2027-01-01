@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { sanitizePrivacyErrorText, stripUrlQueryAndFragment } from './privacy/headers.js';
 import type { AppendedReceiptSummary, ReceiptStore } from './receipts.js';
 
 // The loss ledger: one row per underwritten job, written twice. The first
@@ -132,7 +133,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
         typeof outcome.chargedUsd === 'number' && Number.isFinite(outcome.chargedUsd)
           ? outcome.chargedUsd
           : null,
-      failureReason: outcome.failureReason ?? null,
+      failureReason: outcome.failureReason ? sanitizePrivacyErrorText(outcome.failureReason) : null,
       latencyMs: outcome.latencyMs ?? null,
       stageTimings: outcome.stageTimings ? JSON.stringify(outcome.stageTimings) : null,
       upstreamPaymentProof: outcome.upstreamPaymentProof ?? null,
@@ -185,6 +186,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
           : 0;
       const result = insert.run({
         ...rec,
+        upstream: stripUrlQueryAndFragment(rec.upstream),
         vkId: rec.vkId ?? null,
         cogsUsd: normalizedCogsUsd,
         upstreamPaymentProof: rec.upstreamPaymentProof ?? null,

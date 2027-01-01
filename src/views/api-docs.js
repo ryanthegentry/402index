@@ -46,6 +46,7 @@ export function apiDocsPage() {
               <tr><td>search</td><td>string</td><td>Alias for <code>q</code> (<code>q</code> takes precedence when both are provided)</td></tr>
               <tr><td>max_price_usd</td><td>number</td><td>Maximum price in USD</td></tr>
               <tr><td>payment_asset</td><td>string</td><td>Filter by payment asset (e.g. <code>BTC</code>, <code>USDC</code>)</td></tr>
+              <tr><td>privacy_tier</td><td>string</td><td>Monotonic privacy tier ceiling filter: <code>green</code> (green only), <code>yellow</code> (green + yellow), or <code>red</code> (green + yellow + red). Always excludes unclassified <code>null</code> rows.</td></tr>
               <tr><td>payment_valid</td><td>boolean</td><td>Filter by verified paywall validity (<code>true</code>/<code>false</code>): x402 with valid payment requirements, or healthy L402/MPP paywalls</td></tr>
               <tr><td>verified</td><td>boolean</td><td>Only services whose 402 header parsed (not proof a payment settles). x402: valid payment headers. L402/MPP: healthy endpoint. Domain-verified services ranked first. Recommended for agents. Example: <code>?verified=true</code></td></tr>
               <tr><td>l402_compliant</td><td>boolean</td><td>Filter L402 endpoints by spec-compliant macaroon format: <code>true</code> (<code>v2_tlv</code>/<code>v1_binary</code>) or <code>false</code> (<code>v0_text</code>/<code>json</code>/<code>unknown</code>)</td></tr>
@@ -299,6 +300,7 @@ export function apiDocsPage() {
               category: 'real-time-data/weather',
               capabilities: ['real-time-data'],
               supply_tier: 'tier1_curated',
+              privacy_tier: 'green',
               provider: 'Example Corp',
               source: 'exclusive',
               featured: 1,

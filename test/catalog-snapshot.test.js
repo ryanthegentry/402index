@@ -163,7 +163,7 @@ describe('GET /api/v1/catalog.jsonl.gz and buildCatalogSnapshotAsync (#557)', ()
       assert.equal(ids.has('cs-pending'), false, 'pending row must be excluded')
       assert.equal(ids.has('cs-retired'), false, 'retired row must be excluded')
 
-      const expectedCols = [...API_COLUMNS.split(',').map(c => c.trim()), 'capabilities', 'related_protocols', 'supply_tier'].sort()
+      const expectedCols = [...API_COLUMNS.split(',').map(c => c.trim()), 'capabilities', 'privacy_tier', 'related_protocols', 'supply_tier'].sort()
       for (const row of rows) {
         assert.deepEqual(Object.keys(row).sort(), expectedCols)
         assert.equal('contact_email' in row, false, 'contact_email must never be exported')

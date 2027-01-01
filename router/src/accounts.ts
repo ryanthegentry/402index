@@ -11,7 +11,9 @@ import {
   normalizeCapabilitiesList,
   normalizeTiersList,
   parseStrictExpiresAt,
-  type MacaroonCaveat
+  parseStrictPrivacyTier,
+  type MacaroonCaveat,
+  type PrivacyTier
 } from './macaroon.js';
 import type { BillingLedger, AccountBalance } from './billing/ledger.js';
 import {
@@ -117,6 +119,7 @@ export interface AccountKeySummary {
   expires_at: string | null;
   allowed_capabilities: string[] | null;
   allowed_tiers: string[] | null;
+  privacy_tier: PrivacyTier | null;
   reputation_weight: number;
   revoked_at: string | null;
   created_at: string;
@@ -149,6 +152,7 @@ export interface KeyBoundsInput {
   expires_at?: unknown;
   allowed_capabilities?: unknown;
   allowed_tiers?: unknown;
+  privacy_tier?: unknown;
 }
 
 export interface ParsedKeyBounds {
@@ -157,6 +161,7 @@ export interface ParsedKeyBounds {
   expiresAt: string | null;
   allowedCapabilities: string[] | null;
   allowedTiers: string[] | null;
+  privacyTier: PrivacyTier | null;
 }
 
 export interface AccountsServiceOptions {
@@ -165,6 +170,7 @@ export interface AccountsServiceOptions {
   billingLedger: BillingLedger;
   trialFaucet?: TrialFaucet;
   trialDedupPepper?: string;
+  defaultPrivacyTier?: PrivacyTier | null;
   stripeLiveBillingEnabled?: boolean;
   nowMs?: () => number;
   sessionTtlMs?: number;
@@ -322,22 +328,45 @@ export function parseKeyBounds(input: KeyBoundsInput = {}): ParsedKeyBounds {
     }
   }
 
+  let privacyTier: PrivacyTier | null = null;
+  if (input.privacy_tier !== undefined && input.privacy_tier !== null) {
+    if (typeof input.privacy_tier === 'string' && input.privacy_tier.trim().length === 0) {
+      privacyTier = null;
+    } else {
+      try {
+        privacyTier = parseStrictPrivacyTier(input.privacy_tier);
+      } catch (err) {
+        throw new AccountsError(
+          'INVALID_INPUT',
+          400,
+          err instanceof Error ? err.message : 'Invalid privacy_tier'
+        );
+      }
+    }
+  }
+
   return {
     maxUsdPerRun,
     maxUsdDaily,
     expiresAt,
     allowedCapabilities,
-    allowedTiers
+    allowedTiers,
+    privacyTier
   };
 }
 
-const STORED_CAVEAT_KEYS = [
+const STORED_CAVEAT_REQUIRED_KEYS = [
   'maxUsdPerRun',
   'maxUsdDaily',
   'expiresAt',
   'allowedCapabilities',
   'allowedTiers'
 ] as const;
+
+const STORED_CAVEAT_ALLOWED_KEYS = new Set<string>([
+  ...STORED_CAVEAT_REQUIRED_KEYS,
+  'privacyTier'
+]);
 
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -360,15 +389,15 @@ export function parseStoredDeviceCaveats(rawJson: string): ParsedKeyBounds {
     throw new Error('Stored device caveats must be a plain object');
   }
   const ownKeys = Object.getOwnPropertyNames(parsed);
-  if (ownKeys.length !== STORED_CAVEAT_KEYS.length) {
+  if (ownKeys.length < STORED_CAVEAT_REQUIRED_KEYS.length || ownKeys.length > STORED_CAVEAT_ALLOWED_KEYS.size) {
     throw new Error('Stored device caveats has unexpected key count');
   }
   for (const key of ownKeys) {
-    if (FORBIDDEN_JSON_KEYS.has(key)) {
-      throw new Error('Forbidden property in stored device caveats');
+    if (FORBIDDEN_JSON_KEYS.has(key) || !STORED_CAVEAT_ALLOWED_KEYS.has(key)) {
+      throw new Error('Unexpected property in stored device caveats');
     }
   }
-  for (const key of STORED_CAVEAT_KEYS) {
+  for (const key of STORED_CAVEAT_REQUIRED_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(parsed, key)) {
       throw new Error(`Stored device caveats missing required key ${key}`);
     }
@@ -425,12 +454,21 @@ export function parseStoredDeviceCaveats(rawJson: string): ParsedKeyBounds {
     allowedTiers = normalizeTiersList(obj.allowedTiers);
   }
 
+  let privacyTier: PrivacyTier | null = null;
+  if (Object.prototype.hasOwnProperty.call(obj, 'privacyTier') && obj.privacyTier !== null) {
+    if (typeof obj.privacyTier !== 'string' || obj.privacyTier.trim() !== obj.privacyTier) {
+      throw new Error('Stored privacyTier must be a valid privacy tier string or null');
+    }
+    privacyTier = parseStrictPrivacyTier(obj.privacyTier);
+  }
+
   return {
     maxUsdPerRun,
     maxUsdDaily,
     expiresAt,
     allowedCapabilities,
-    allowedTiers
+    allowedTiers,
+    privacyTier
   };
 }
 
@@ -477,6 +515,7 @@ interface VerificationKeyListRow {
   expires_at: string | null;
   allowed_capabilities: string | null;
   allowed_tiers: string | null;
+  privacy_tier: string | null;
   reputation_weight: number;
   revoked_at: string | null;
   created_at: string;
@@ -497,6 +536,7 @@ export type EphemeralGithubTrialResult =
         expires_at: string | null;
         allowed_capabilities: string[] | null;
         allowed_tiers: string[] | null;
+        privacy_tier: PrivacyTier | null;
       };
       session: {
         token: string;
@@ -634,14 +674,14 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
   // Keys & history
   const stmtListKeys = db.prepare(
     `SELECT vk_id, principal, max_usd_per_run, max_usd_daily, expires_at,
-            allowed_capabilities, allowed_tiers, reputation_weight, revoked_at, created_at
+            allowed_capabilities, allowed_tiers, privacy_tier, reputation_weight, revoked_at, created_at
      FROM verification_keys
      WHERE principal = ?
      ORDER BY created_at DESC, rowid DESC`
   );
   const stmtGetActiveKeyForPrincipal = db.prepare(
     `SELECT vk_id, principal, max_usd_per_run, max_usd_daily, expires_at,
-            allowed_capabilities, allowed_tiers, reputation_weight, revoked_at, created_at
+            allowed_capabilities, allowed_tiers, privacy_tier, reputation_weight, revoked_at, created_at
      FROM verification_keys
      WHERE vk_id = ? AND principal = ? AND revoked_at IS NULL`
   );
@@ -746,6 +786,19 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       throw new AccountsError('NOT_FOUND', 404, 'Verification key not found or already revoked');
     }
 
+    let privacyTier: PrivacyTier | null = null;
+    if (existing.privacy_tier !== null && existing.privacy_tier !== undefined) {
+      try {
+        privacyTier = parseStrictPrivacyTier(existing.privacy_tier);
+      } catch (err) {
+        throw new AccountsError(
+          'INVALID_INPUT',
+          400,
+          err instanceof Error ? err.message : 'Stored key has invalid privacy_tier'
+        );
+      }
+    }
+
     const revoked = revokeVerificationKeyForPrincipal(db, vkId, accountId);
     if (!revoked) {
       throw new AccountsError('NOT_FOUND', 404, 'Verification key not found or already revoked');
@@ -764,6 +817,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       expiresAt: existing.expires_at,
       allowedCapabilities,
       allowedTiers,
+      privacyTier,
       encryptionKeyHex: opts.encryptionKeyHex
     });
 
@@ -776,7 +830,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       max_usd_daily: existing.max_usd_daily,
       expires_at: existing.expires_at,
       allowed_capabilities: allowedCapabilities,
-      allowed_tiers: allowedTiers
+      allowed_tiers: allowedTiers,
+      privacy_tier: privacyTier
     };
   });
 
@@ -811,7 +866,9 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       stmtInsertLedgerTrialEntry.run(accountId, 'zero_cogs_trial', TRIAL_ZERO_COGS_GRANT_MICROS, refId, nowMs);
       stmtCreditTrialBuckets.run(TRIAL_PAID_GRANT_MICROS, TRIAL_ZERO_COGS_GRANT_MICROS, accountId);
 
+      const defaultPrivacyTier = opts.defaultPrivacyTier ?? null;
       const issuedKey = issueVerificationKey(db, accountId, {
+        privacyTier: defaultPrivacyTier,
         encryptionKeyHex: opts.encryptionKeyHex
       });
       const session = createSessionInTx(accountId, nowMs);
@@ -832,7 +889,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
           max_usd_daily: null,
           expires_at: null,
           allowed_capabilities: null,
-          allowed_tiers: null
+          allowed_tiers: null,
+          privacy_tier: defaultPrivacyTier
         },
         session,
         grant,
@@ -956,7 +1014,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
         maxUsdDaily: null,
         expiresAt: null,
         allowedCapabilities: null,
-        allowedTiers: null
+        allowedTiers: null,
+        privacyTier: opts.defaultPrivacyTier ?? null
       };
       if (row.caveats_json !== null) {
         try {
@@ -984,6 +1043,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
         expiresAt: bounds.expiresAt,
         allowedCapabilities: bounds.allowedCapabilities,
         allowedTiers: bounds.allowedTiers,
+        privacyTier: bounds.privacyTier,
         encryptionKeyHex: opts.encryptionKeyHex
       });
       return {
@@ -1017,6 +1077,10 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       expires_at: row.expires_at,
       allowed_capabilities: row.allowed_capabilities ? (JSON.parse(row.allowed_capabilities) as string[]) : null,
       allowed_tiers: row.allowed_tiers ? (JSON.parse(row.allowed_tiers) as string[]) : null,
+      privacy_tier:
+        row.privacy_tier === 'green' || row.privacy_tier === 'yellow' || row.privacy_tier === 'red'
+          ? row.privacy_tier
+          : null,
       reputation_weight: row.reputation_weight,
       revoked_at: row.revoked_at,
       created_at: row.created_at
@@ -1171,6 +1235,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       }
       assertAccountNotFrozen(account);
       const bounds = parseKeyBounds(boundsInput);
+      const effectivePrivacyTier =
+        boundsInput.privacy_tier === undefined ? (opts.defaultPrivacyTier ?? null) : bounds.privacyTier;
       try {
         const issued = issueVerificationKey(db, validId, {
           maxUsdPerRun: bounds.maxUsdPerRun,
@@ -1178,6 +1244,7 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
           expiresAt: bounds.expiresAt,
           allowedCapabilities: bounds.allowedCapabilities,
           allowedTiers: bounds.allowedTiers,
+          privacyTier: effectivePrivacyTier,
           encryptionKeyHex: opts.encryptionKeyHex
         });
         return {
@@ -1188,7 +1255,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
           max_usd_daily: bounds.maxUsdDaily,
           expires_at: bounds.expiresAt,
           allowed_capabilities: bounds.allowedCapabilities,
-          allowed_tiers: bounds.allowedTiers
+          allowed_tiers: bounds.allowedTiers,
+          privacy_tier: effectivePrivacyTier
         };
       } catch (err) {
         throw new AccountsError(
@@ -1248,6 +1316,9 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       if (bounds.allowedTiers !== null) {
         caveats.push({ type: 'tiers', value: bounds.allowedTiers });
       }
+      if (bounds.privacyTier !== null) {
+        caveats.push({ type: 'privacy_tier', value: bounds.privacyTier });
+      }
       if (caveats.length === 0) {
         throw new AccountsError(
           'INVALID_INPUT',
@@ -1287,7 +1358,8 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
           max_usd_daily: verified.maxUsdDaily,
           expires_at: verified.expiresAt,
           allowed_capabilities: verified.allowedCapabilities,
-          allowed_tiers: verified.allowedTiers
+          allowed_tiers: verified.allowedTiers,
+          privacy_tier: verified.privacyTier
         }
       };
     },

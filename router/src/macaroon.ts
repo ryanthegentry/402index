@@ -32,19 +32,40 @@ export class MacaroonError extends Error {
   }
 }
 
+export type PrivacyTier = 'green' | 'yellow' | 'red';
+
+export const PRIVACY_TIER_RANK: Record<PrivacyTier, number> = Object.freeze({
+  green: 0,
+  yellow: 1,
+  red: 2
+});
+
+export function parseStrictPrivacyTier(value: unknown): PrivacyTier {
+  if (typeof value !== 'string') {
+    throw new MacaroonError('CAVEAT', 'privacy_tier must be "green", "yellow", or "red"');
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized !== 'green' && normalized !== 'yellow' && normalized !== 'red') {
+    throw new MacaroonError('CAVEAT', 'privacy_tier must be "green", "yellow", or "red"');
+  }
+  return normalized;
+}
+
 export type MacaroonCaveat =
   | { type: 'max_usd_per_run'; value: number }
   | { type: 'max_usd_daily'; value: number }
   | { type: 'expires_at'; value: number | string }
   | { type: 'capabilities'; value: string[] }
-  | { type: 'tiers'; value: string[] };
+  | { type: 'tiers'; value: string[] }
+  | { type: 'privacy_tier'; value: PrivacyTier };
 
 export type CanonicalCaveat =
   | { type: 'max_usd_per_run'; value: number }
   | { type: 'max_usd_daily'; value: number }
   | { type: 'expires_at'; value: number }
   | { type: 'capabilities'; value: string[] }
-  | { type: 'tiers'; value: string[] };
+  | { type: 'tiers'; value: string[] }
+  | { type: 'privacy_tier'; value: PrivacyTier };
 
 export interface ParsedMacaroonWire {
   vkId: string;
@@ -69,6 +90,7 @@ export interface RootKeyBounds {
   expiresAt: string | number | null;
   allowedCapabilities: string[] | null;
   allowedTiers: string[] | null;
+  privacyTier?: PrivacyTier | null;
 }
 
 export interface VerifiedMacaroon {
@@ -80,6 +102,7 @@ export interface VerifiedMacaroon {
   expiresAtMs: number | null;
   allowedCapabilities: string[] | null;
   allowedTiers: string[] | null;
+  privacyTier: PrivacyTier | null;
 }
 
 interface EffectiveState {
@@ -88,6 +111,7 @@ interface EffectiveState {
   expiresAtMs: number | null;
   allowedCapabilities: Set<string> | null;
   allowedTiers: Set<string> | null;
+  privacyTier: PrivacyTier | null;
 }
 
 function assertExactOwnKeys(obj: unknown, expected: readonly string[], label: string): Record<string, unknown> {
@@ -273,6 +297,9 @@ function canonicalizeCaveat(raw: unknown): CanonicalCaveat {
     case 'tiers': {
       return { type: 'tiers', value: normalizeTiersList(value) };
     }
+    case 'privacy_tier': {
+      return { type: 'privacy_tier', value: parseStrictPrivacyTier(value) };
+    }
     default:
       throw new MacaroonError('CAVEAT', 'unknown caveat type');
   }
@@ -291,6 +318,8 @@ export function encodeCaveatBytes(caveat: MacaroonCaveat): string {
       return `capabilities:${c.value.join(',')}`;
     case 'tiers':
       return `tiers:${c.value.join(',')}`;
+    case 'privacy_tier':
+      return `privacy_tier:${c.value}`;
   }
 }
 
@@ -326,6 +355,7 @@ function applyMonotonicCaveats(initial: EffectiveState, caveats: readonly Canoni
   let expiresAtMs = initial.expiresAtMs;
   let allowedCapabilities = initial.allowedCapabilities ? new Set(initial.allowedCapabilities) : null;
   let allowedTiers = initial.allowedTiers ? new Set(initial.allowedTiers) : null;
+  let privacyTier = initial.privacyTier;
 
   for (const caveat of caveats) {
     switch (caveat.type) {
@@ -386,10 +416,17 @@ function applyMonotonicCaveats(initial: EffectiveState, caveats: readonly Canoni
         allowedTiers = next;
         break;
       }
+      case 'privacy_tier': {
+        if (privacyTier !== null && PRIVACY_TIER_RANK[caveat.value] > PRIVACY_TIER_RANK[privacyTier]) {
+          throw new MacaroonError('MONOTONICITY', 'privacy_tier caveat cannot widen existing bound');
+        }
+        privacyTier = caveat.value;
+        break;
+      }
     }
   }
 
-  return { maxUsdPerRun, maxUsdDaily, expiresAtMs, allowedCapabilities, allowedTiers };
+  return { maxUsdPerRun, maxUsdDaily, expiresAtMs, allowedCapabilities, allowedTiers, privacyTier };
 }
 
 export function parseMacaroonWire(token: string): ParsedMacaroonWire {
@@ -460,7 +497,14 @@ export function mintMacaroon(opts: MintMacaroonOptions): string {
   }
   const caveats = rawCaveats.map((c) => canonicalizeCaveat(c));
   applyMonotonicCaveats(
-    { maxUsdPerRun: null, maxUsdDaily: null, expiresAtMs: null, allowedCapabilities: null, allowedTiers: null },
+    {
+      maxUsdPerRun: null,
+      maxUsdDaily: null,
+      expiresAtMs: null,
+      allowedCapabilities: null,
+      allowedTiers: null,
+      privacyTier: null
+    },
     caveats
   );
   const sig = chainCaveats(initialSignature(rootSecretBuf, vkId, opts.id), caveats);
@@ -478,7 +522,14 @@ export function attenuateMacaroon(token: string, newCaveats: MacaroonCaveat[]): 
   const canonicalNew = newCaveats.map((c) => canonicalizeCaveat(c));
   const combined = [...parent.caveats, ...canonicalNew];
   applyMonotonicCaveats(
-    { maxUsdPerRun: null, maxUsdDaily: null, expiresAtMs: null, allowedCapabilities: null, allowedTiers: null },
+    {
+      maxUsdPerRun: null,
+      maxUsdDaily: null,
+      expiresAtMs: null,
+      allowedCapabilities: null,
+      allowedTiers: null,
+      privacyTier: null
+    },
     combined
   );
   const nextSig = chainCaveats(parent.sigBuf, canonicalNew);
@@ -523,6 +574,10 @@ export function verifyMacaroon(
     rootKeyBounds.allowedTiers === null || rootKeyBounds.allowedTiers === undefined
       ? null
       : new Set(normalizeTiersList(rootKeyBounds.allowedTiers));
+  const initialPrivacyTier =
+    rootKeyBounds.privacyTier === null || rootKeyBounds.privacyTier === undefined
+      ? null
+      : parseStrictPrivacyTier(rootKeyBounds.privacyTier);
 
   const expectedSig = chainCaveats(initialSignature(rootSecretBuf, parsed.vkId, parsed.id), parsed.caveats);
   if (expectedSig.length !== SIG_BYTES || parsed.sigBuf.length !== SIG_BYTES || !timingSafeEqual(expectedSig, parsed.sigBuf)) {
@@ -535,7 +590,8 @@ export function verifyMacaroon(
       maxUsdDaily: initialMaxUsdDaily,
       expiresAtMs: initialExpiresAtMs,
       allowedCapabilities: initialCapabilities,
-      allowedTiers: initialTiers
+      allowedTiers: initialTiers,
+      privacyTier: initialPrivacyTier
     },
     parsed.caveats
   );
@@ -556,6 +612,7 @@ export function verifyMacaroon(
     expiresAt: effective.expiresAtMs !== null ? new Date(effective.expiresAtMs).toISOString() : null,
     expiresAtMs: effective.expiresAtMs,
     allowedCapabilities: effective.allowedCapabilities !== null ? [...effective.allowedCapabilities].sort() : null,
-    allowedTiers: effective.allowedTiers !== null ? [...effective.allowedTiers].sort() : null
+    allowedTiers: effective.allowedTiers !== null ? [...effective.allowedTiers].sort() : null,
+    privacyTier: effective.privacyTier
   };
 }

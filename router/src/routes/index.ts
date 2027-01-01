@@ -65,6 +65,7 @@ export interface BuildRoutesOptions {
   vendorRegistry?: VendorRegistry;
   vendorKeys?: Record<string, string>;
   privacyTenantSalt?: string;
+  privacyTenantEpoch?: string;
   openMeteoCommercialApiKey?: string;
   zeroCogsKeys?: ZeroCogsApiKeys;
   fetchImpl?: typeof fetch;
@@ -103,6 +104,7 @@ const FACTORIES: Record<string, (opts?: BuildRoutesOptions) => Route> = {
       registry: opts?.vendorRegistry ?? createVendorRegistry(),
       vendorKeys: opts?.vendorKeys,
       privacyTenantSalt: opts?.privacyTenantSalt,
+      privacyTenantEpoch: opts?.privacyTenantEpoch,
       openMeteoCommercialApiKey: opts?.openMeteoCommercialApiKey,
       zeroCogsKeys: opts?.zeroCogsKeys,
       fetchImpl: opts?.fetchImpl,

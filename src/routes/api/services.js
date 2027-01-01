@@ -29,7 +29,14 @@ import {
   buildServicesSearchCacheKey,
   getOrComputeServicesSearchCache,
 } from '../../queries/services-search-cache.js'
-import { getServiceFallbacks, scalarParam, fetchSqliteCapabilities, hasTable } from '../../queries/graph-search.js'
+import {
+  getServiceFallbacks,
+  scalarParam,
+  fetchSqliteCapabilities,
+  hasTable,
+  getServiceColumnSet,
+  parsePrivacyTierFilter,
+} from '../../queries/graph-search.js'
 import { getCachedBtcUsdRate } from '../../services/btc-price.js'
 import { getProvider } from '../../services/l402-provider.js'
 import { sendGatewayUnavailable } from '../../services/l402-degraded.js'
@@ -77,6 +84,15 @@ function validateServicesRequestQuery(query, env = process.env) {
   }
 
   const normalized = normalizeServiceQueryOpts(query)
+  const parsedPrivacyTier = parsePrivacyTierFilter(query?.privacy_tier)
+  if (!parsedPrivacyTier.ok) {
+    return {
+      status: 400,
+      body: {
+        error: 'Invalid privacy_tier parameter. Must be one of: green, yellow, red.',
+      },
+    }
+  }
   const rawOffset = scalarParam(query?.offset)
   const parsedOffsetRaw = parseInt(rawOffset, 10)
   const parsedOffset = Number.isNaN(parsedOffsetRaw) ? 0 : Math.max(0, parsedOffsetRaw)
@@ -317,9 +333,14 @@ router.get('/services/:id', (req, res) => {
 // GET /api/v1/services/:id/fallbacks
 router.get('/services/:id/fallbacks', async (req, res) => {
   try {
+    const parsedPrivacyTier = parsePrivacyTierFilter(req.query.privacy_tier)
+    if (!parsedPrivacyTier.ok) {
+      return res.status(400).json({ error: 'Invalid privacy_tier parameter. Must be one of: green, yellow, red.' })
+    }
     const result = await getServiceFallbacks({
       db,
       serviceId: req.params.id,
+      privacyTier: parsedPrivacyTier.value,
       limit: scalarParam(req.query.limit),
     })
     if (!result) {
@@ -393,6 +414,7 @@ router.get('/export.csv', async (req, res) => {
   const { where, params, orderBy } = buildServiceQuery({
     ...normalizedFilters,
     _resolvedSources: resolvedSources,
+    _hasPrivacyTierCol: getServiceColumnSet(db).has('privacy_tier'),
     rawLimit: 10000,
     rawOffset: 0,
   })

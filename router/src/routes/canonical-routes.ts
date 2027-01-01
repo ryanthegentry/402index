@@ -2,16 +2,22 @@ import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
 import { computeSpreadPriceMicros, satsToMicrosCeil } from '../billing/pricing.js';
 import { formatSqliteUtc } from '../db.js';
-import { fetchCandidates, isLocusProxyHost, type Candidate } from '../quote.js';
+import { fetchCandidates, isLocusProxyHost, QuoteError, type Candidate } from '../quote.js';
 import { filterSettleableRouteNames } from '../settlement/index.js';
 import { usdToMicros } from '../spend-caps.js';
+import type { AuthPrincipal } from '../auth.js';
+import type { PrivacyTier } from '../macaroon.js';
 import type { VendorRegistry, VendorWrapperSpec } from '../vendors/registry.js';
 import {
   computeWholesaleBuyerPriceMicros,
   isWholesaleSpecConfigured
 } from '../vendors/paid-green/index.js';
 import type { UpstreamRequest } from './index.js';
-import type { CandidateRequestResolver, InvokeDeps } from '../tools/invoke.js';
+import {
+  checkCandidateCaveats,
+  type CandidateRequestResolver,
+  type InvokeDeps
+} from '../tools/invoke.js';
 
 export const CANONICAL_ROUTE_SLUGS = [
   'web-search',
@@ -37,6 +43,7 @@ export interface CanonicalRouteCatalogEntry {
   description: string;
   capabilities: string[];
   supply_tier: 'tier1_curated';
+  privacy_tier: PrivacyTier;
   protocols: string[];
   min_price_usd: number;
   input_schema: Record<string, unknown>;
@@ -50,6 +57,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Normalized web search across Exa, Parallel, Brave Search, and compatible web-search fallbacks with automatic failover.',
     capabilities: ['web-search'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['x402', 'MPP', 'L402'],
     min_price_usd: 0.005,
     input_schema: {
@@ -71,6 +79,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Normalized webpage scraping to markdown/text/html across Firecrawl, Apify, and compatible web-scraping fallbacks.',
     capabilities: ['web-scraping'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['x402', 'MPP', 'L402'],
     min_price_usd: 0.01,
     input_schema: {
@@ -91,6 +100,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Company filings and legal entity records across SEC EDGAR, GLEIF LEI, and France Annuaire des Entreprises.',
     capabilities: ['financial-filings', 'compliance-kyb'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['reseller'],
     min_price_usd: 0.005,
     input_schema: {
@@ -117,6 +127,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Sanctions screening, EU/XI VIES VAT validation, and CISA KEV vulnerability checks via OFAC SDN, EU VIES, and CISA KEV.',
     capabilities: ['compliance-sanctions', 'compliance-payments', 'ai-security'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['reseller'],
     min_price_usd: 0.01,
     input_schema: {
@@ -143,6 +154,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Crypto spot/perp prices, funding, candles, Bitcoin fees, and BTC/EVM address balances via Hyperliquid, Mempool.space, and Blockscout.',
     capabilities: ['finance-pricing', 'onchain-data'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['reseller'],
     min_price_usd: 0.005,
     input_schema: {
@@ -172,6 +184,7 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
     description: 'Normalized PDF/image OCR and document parsing to markdown, pages, and tables across Mistral OCR, Reducto, Mathpix, and Docling with automatic failover.',
     capabilities: ['doc-parse'],
     supply_tier: 'tier1_curated',
+    privacy_tier: 'green',
     protocols: ['reseller'],
     min_price_usd: 0.005,
     input_schema: {
@@ -989,6 +1002,7 @@ export async function planCanonicalRoute(
     vendorRegistry: VendorRegistry;
     routeNames: string[];
     nowMs: number;
+    auth?: AuthPrincipal;
   }
 ): Promise<CanonicalRoutePlanResult> {
   if (!isPlainObject(rawBody)) {
@@ -1005,12 +1019,25 @@ export async function planCanonicalRoute(
   ): CanonicalRoutePlanResult => {
     const candidates: Candidate[] = [];
     let maxChainMicros = 0;
+    let privacyBlockedCount = 0;
     for (const wSlug of orderedSlugs) {
       const spec = ctx.vendorRegistry.get(wSlug);
       if (!spec) continue;
       if (!isWholesaleSpecConfigured(spec, ctx.deps.config.vendorKeys)) continue;
       const mapped = paramsForSlug(wSlug);
       if (!mapped) continue;
+      if (ctx.auth?.privacyTier) {
+        const ptCheck = checkCandidateCaveats(
+          ctx.auth,
+          [spec.capability],
+          'tier1_curated',
+          spec.privacyTier ?? null
+        );
+        if (!ptCheck.ok && ptCheck.code === 'PRIVACY_TIER_FORBIDDEN') {
+          privacyBlockedCount += 1;
+          continue;
+        }
+      }
       const degraded = loadDegradedRoutesForService(ctx.deps.routerDb, spec.slug, ctx.nowMs);
       if (degraded.includes('*') || degraded.includes('saas-reseller')) continue;
       candidates.push(buildZeroCogsCandidate(spec, degraded));
@@ -1021,6 +1048,14 @@ export async function planCanonicalRoute(
       if (specMicros > maxChainMicros) maxChainMicros = specMicros;
     }
     if (candidates.length === 0) {
+      if (privacyBlockedCount > 0) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'PRIVACY_TIER_FORBIDDEN',
+          error: 'candidate does not satisfy key privacy_tier policy'
+        };
+      }
       return {
         ok: false,
         status: 503,
@@ -1071,18 +1106,72 @@ export async function planCanonicalRoute(
       .all()
       .filter((a) => a.movesRealFunds && a.rails.includes('l402'))
       .map((a) => a.minSats);
-    const fetched = await fetchCandidates(ctx.deps.routerDb, {
-      capability: 'web-search',
-      maxPriceUsd,
-      minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
-      btcUsd,
-      fetchImpl: ctx.deps.fetchImpl,
-      apiBase: ctx.deps.config.indexApiBase,
-      provenFallbacks: ctx.deps.config.provenFallbacks,
-      routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
-      nowMs: ctx.nowMs
-    });
-    const ranked = attachFallbackChain(rankNonLocusFirst(fetched));
+    let fetched: Candidate[];
+    try {
+      fetched = await fetchCandidates(ctx.deps.routerDb, {
+        capability: 'web-search',
+        maxPriceUsd,
+        minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+        btcUsd,
+        fetchImpl: ctx.deps.fetchImpl,
+        apiBase: ctx.deps.config.indexApiBase,
+        provenFallbacks: ctx.deps.config.provenFallbacks,
+        routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+        nowMs: ctx.nowMs,
+        privacyTier: ctx.auth?.privacyTier ?? null
+      });
+    } catch (err) {
+      if (err instanceof QuoteError) {
+        fetched = [];
+      } else {
+        throw err;
+      }
+    }
+    const privacyAllowed = ctx.auth?.privacyTier
+      ? fetched
+          .filter((c) => checkCandidateCaveats(ctx.auth, c.capabilities, c.supplyTier, c.privacyTier).ok)
+          .map((c) => ({
+            ...c,
+            fallbacks: c.fallbacks?.filter(
+              (fb) => checkCandidateCaveats(ctx.auth, fb.capabilities, fb.supplyTier, fb.privacyTier).ok
+            )
+          }))
+      : fetched;
+    if (privacyAllowed.length === 0 && ctx.auth?.privacyTier) {
+      let unfiltered: Candidate[] = [];
+      try {
+        unfiltered = await fetchCandidates(ctx.deps.routerDb, {
+          capability: 'web-search',
+          maxPriceUsd,
+          minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+          btcUsd,
+          fetchImpl: ctx.deps.fetchImpl,
+          apiBase: ctx.deps.config.indexApiBase,
+          provenFallbacks: ctx.deps.config.provenFallbacks,
+          routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+          nowMs: ctx.nowMs,
+          privacyTier: null,
+          limit: 1
+        });
+      } catch (err) {
+        if (!(err instanceof QuoteError)) throw err;
+      }
+      if (unfiltered.length > 0) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'PRIVACY_TIER_FORBIDDEN',
+          error: 'candidate does not satisfy key privacy_tier policy'
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: 'NO_CANDIDATES',
+        error: `No healthy providers available for canonical route "${slug}"`
+      };
+    }
+    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
       if (matchesProvider(candidate, 'exa')) {
         return {
@@ -1169,18 +1258,72 @@ export async function planCanonicalRoute(
       .all()
       .filter((a) => a.movesRealFunds && a.rails.includes('l402'))
       .map((a) => a.minSats);
-    const fetched = await fetchCandidates(ctx.deps.routerDb, {
-      capability: 'web-scraping',
-      maxPriceUsd,
-      minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
-      btcUsd,
-      fetchImpl: ctx.deps.fetchImpl,
-      apiBase: ctx.deps.config.indexApiBase,
-      provenFallbacks: ctx.deps.config.provenFallbacks,
-      routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
-      nowMs: ctx.nowMs
-    });
-    const ranked = attachFallbackChain(rankNonLocusFirst(fetched));
+    let fetched: Candidate[];
+    try {
+      fetched = await fetchCandidates(ctx.deps.routerDb, {
+        capability: 'web-scraping',
+        maxPriceUsd,
+        minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+        btcUsd,
+        fetchImpl: ctx.deps.fetchImpl,
+        apiBase: ctx.deps.config.indexApiBase,
+        provenFallbacks: ctx.deps.config.provenFallbacks,
+        routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+        nowMs: ctx.nowMs,
+        privacyTier: ctx.auth?.privacyTier ?? null
+      });
+    } catch (err) {
+      if (err instanceof QuoteError) {
+        fetched = [];
+      } else {
+        throw err;
+      }
+    }
+    const privacyAllowed = ctx.auth?.privacyTier
+      ? fetched
+          .filter((c) => checkCandidateCaveats(ctx.auth, c.capabilities, c.supplyTier, c.privacyTier).ok)
+          .map((c) => ({
+            ...c,
+            fallbacks: c.fallbacks?.filter(
+              (fb) => checkCandidateCaveats(ctx.auth, fb.capabilities, fb.supplyTier, fb.privacyTier).ok
+            )
+          }))
+      : fetched;
+    if (privacyAllowed.length === 0 && ctx.auth?.privacyTier) {
+      let unfiltered: Candidate[] = [];
+      try {
+        unfiltered = await fetchCandidates(ctx.deps.routerDb, {
+          capability: 'web-scraping',
+          maxPriceUsd,
+          minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+          btcUsd,
+          fetchImpl: ctx.deps.fetchImpl,
+          apiBase: ctx.deps.config.indexApiBase,
+          provenFallbacks: ctx.deps.config.provenFallbacks,
+          routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
+          nowMs: ctx.nowMs,
+          privacyTier: null,
+          limit: 1
+        });
+      } catch (err) {
+        if (!(err instanceof QuoteError)) throw err;
+      }
+      if (unfiltered.length > 0) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'PRIVACY_TIER_FORBIDDEN',
+          error: 'candidate does not satisfy key privacy_tier policy'
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: 'NO_CANDIDATES',
+        error: `No healthy providers available for canonical route "${slug}"`
+      };
+    }
+    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
       if (matchesProvider(candidate, 'firecrawl')) {
         return {

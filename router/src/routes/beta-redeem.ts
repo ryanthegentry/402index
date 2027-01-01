@@ -5,6 +5,7 @@ import type { RouterConfig } from '../config.js';
 import type { BillingLedger } from '../billing/ledger.js';
 import { computeTrialDedupHmac } from '../billing/trial-faucet.js';
 import { issueVerificationKey } from '../auth.js';
+import type { PrivacyTier } from '../macaroon.js';
 import { DEFAULT_SESSION_TTL_MS } from '../accounts.js';
 import { normalizeHost } from './safe-direct-fetch.js';
 
@@ -77,6 +78,7 @@ export type BetaRedeemResult =
         expires_at: null;
         allowed_capabilities: null;
         allowed_tiers: null;
+        privacy_tier: PrivacyTier | null;
       };
       balance: {
         account_id: string;
@@ -266,7 +268,9 @@ export function createBetaRedeemService(deps: BetaRedeemServiceDeps) {
       refId,
       nowMs: params.nowMs
     });
+    const defaultPrivacyTier = config.defaultPrivacyTier ?? null;
     const issuedKey = issueVerificationKey(db, accountId, {
+      privacyTier: defaultPrivacyTier,
       encryptionKeyHex: config.stateKeyHex
     });
     const session = params.createSession ? createSessionInTx(accountId, params.nowMs) : undefined;
@@ -294,7 +298,8 @@ export function createBetaRedeemService(deps: BetaRedeemServiceDeps) {
         max_usd_daily: null,
         expires_at: null,
         allowed_capabilities: null,
-        allowed_tiers: null
+        allowed_tiers: null,
+        privacy_tier: defaultPrivacyTier
       },
       balance: {
         account_id: accountId,

@@ -427,14 +427,14 @@ describe('OpenAPI runtime schema parity', () => {
     )
   })
 
-  it('GET /api/v1/services runtime payload has exact 32-key parity with OpenAPI Service schema and SQLite 0/1/null flag encoding (#335)', async () => {
+  it('GET /api/v1/services runtime payload has exact 33-key parity with OpenAPI Service schema and SQLite 0/1/null flag encoding (#335/#613)', async () => {
     const res = await fetch(`${API}/api/v1/services?limit=50`)
     assert.equal(res.status, 200)
     const body = await res.json()
 
     const serviceSchema = spec.components.schemas.Service
     const declaredKeys = sortedKeys(serviceSchema.properties)
-    assert.equal(declaredKeys.length, 32, `Expected 32 declared Service properties, got ${declaredKeys.length}`)
+    assert.equal(declaredKeys.length, 33, `Expected 33 declared Service properties, got ${declaredKeys.length}`)
     assert.ok(body.services.length >= 10, `Expected seeded services, got ${body.services.length}`)
 
     const FLAG_COLUMNS = [

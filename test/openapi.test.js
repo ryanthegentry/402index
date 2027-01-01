@@ -424,18 +424,22 @@ describe('OpenAPI & api-docs hygiene, 39-key detail schema, sort defaults, and 5
     const extraKeys = Object.keys(schema200.allOf[1].properties)
     const combined = new Set([...baseKeys, ...extraKeys])
     assert.equal(combined.size, 41, `Expected 41 detail keys, got ${combined.size}`)
-    for (const k of ['input_schema', 'output_schema', 'agent_spec_url', 'verified', 'resale_tier', 'mpp_intent', 'privacy_tier', 'health_checks', 'related_services']) {
+    for (const k of ['input_schema', 'output_schema', 'agent_spec_url', 'verified', 'resale_tier', 'mpp_intent', 'health_checks', 'related_services']) {
       assert.ok(extraKeys.includes(k), `Detail schema missing ${k}`)
     }
-    assert.deepEqual(schema200.allOf[1].properties.privacy_tier, {
+    assert.deepEqual(openapiSpec.components.schemas.Service.properties.privacy_tier, {
       type: ['string', 'null'],
       enum: ['green', 'yellow', 'red', null],
     })
   })
 
-  it('DiscoveryCandidate, FallbackCandidate, and CapabilityRoute declare privacy_tier enum (#606)', () => {
+  it('Service, DiscoveryCandidate, FallbackCandidate, and CapabilityRoute declare privacy_tier enum (#613)', () => {
     const { DiscoveryCandidate, FallbackCandidate, CapabilityRoute, Service } = openapiSpec.components.schemas
-    assert.equal(Object.prototype.hasOwnProperty.call(Service.properties, 'privacy_tier'), false, 'Service schema must remain 32 keys without privacy_tier')
+    assert.deepEqual(
+      Service.properties.privacy_tier,
+      { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
+      'Service schema must declare privacy_tier enum (33 keys)'
+    )
     for (const [name, schema] of [
       ['DiscoveryCandidate', DiscoveryCandidate],
       ['FallbackCandidate', FallbackCandidate],
@@ -528,9 +532,9 @@ describe('OpenAPI & api-docs parity for Service schema and flag/null semantics (
     'lnget_compatible',
   ]
 
-  it('Service schema declares 32 properties including l402_compliant, probe_status, and l402_degrade_reason', () => {
+  it('Service schema declares 33 properties including privacy_tier, l402_compliant, probe_status, and l402_degrade_reason', () => {
     const props = openapiSpec.components.schemas.Service.properties
-    assert.equal(Object.keys(props).length, 32, `Expected 32 Service properties, got ${Object.keys(props).length}`)
+    assert.equal(Object.keys(props).length, 33, `Expected 33 Service properties, got ${Object.keys(props).length}`)
 
     assert.ok(props.l402_compliant, 'Service schema missing l402_compliant')
     assert.ok(props.probe_status, 'Service schema missing probe_status')

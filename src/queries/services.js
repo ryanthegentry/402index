@@ -8,6 +8,8 @@ import {
   scalarParam,
   hasTable,
   getServiceColumnSet,
+  parsePrivacyTierFilter,
+  privacyTierAllowedValues,
 } from './graph-search.js'
 import {
   VALID_SOURCE,
@@ -47,7 +49,7 @@ export {
 
 const VALID_HEALTH = new Set(['healthy', 'degraded', 'down', 'unknown'])
 const VALID_PROBE_STATUS = new Set(['probeable', 'unprobeable'])
-const OPTIONAL_ENRICH_COLS = ['supply_tier', 'is_template', 'is_demo', 'verified', 'status']
+const OPTIONAL_ENRICH_COLS = ['supply_tier', 'privacy_tier', 'is_template', 'is_demo', 'verified', 'status']
 const SQLITE_IN_CHUNK_SIZE = 900
 const CURSOR_BASE64URL_RE = /^[A-Za-z0-9_-]+$/
 const RESOLVE_MATCHING_SOURCES_SQL =
@@ -156,6 +158,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     max_price_usd,
     payment_asset,
     payment_valid,
+    privacy_tier,
     verified,
     l402_compliant,
     l402_format,
@@ -168,6 +171,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     rawOffset,
     quarantined,
     _hasGraphScores,
+    _hasPrivacyTierCol,
     _useGraphDemotion,
     _useGraphJoin,
     _resolvedSources,
@@ -202,6 +206,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
     max_price_usd,
     payment_asset,
     payment_valid,
+    privacy_tier,
     verified,
     l402_compliant,
     l402_format,
@@ -222,6 +227,7 @@ export function normalizeServiceQueryOpts(opts = {}) {
   if (resolvedQ !== undefined) out.q = resolvedQ
   if (resolvedHealth !== undefined) out.health = resolvedHealth
   if (_hasGraphScores !== undefined) out._hasGraphScores = _hasGraphScores
+  if (_hasPrivacyTierCol !== undefined) out._hasPrivacyTierCol = _hasPrivacyTierCol
   if (_useGraphDemotion !== undefined) out._useGraphDemotion = _useGraphDemotion
   if (_useGraphJoin !== undefined) out._useGraphJoin = _useGraphJoin
   if (_resolvedSources !== undefined) out._resolvedSources = _resolvedSources
@@ -249,6 +255,7 @@ export function buildServiceQuery(opts = {}) {
     max_price_usd,
     payment_asset,
     payment_valid,
+    privacy_tier,
     verified,
     l402_compliant,
     l402_format,
@@ -261,6 +268,7 @@ export function buildServiceQuery(opts = {}) {
     rawOffset,
     quarantined,
     _hasGraphScores,
+    _hasPrivacyTierCol,
     _useGraphDemotion,
     _useGraphJoin,
     _resolvedSources,
@@ -340,6 +348,24 @@ export function buildServiceQuery(opts = {}) {
   if (payment_asset) {
     conditions.push('payment_asset = @payment_asset')
     params.payment_asset = payment_asset
+  }
+  if (privacy_tier !== undefined && privacy_tier !== '') {
+    if (_hasPrivacyTierCol === false) {
+      conditions.push('1 = 0')
+    } else {
+      const parsedPt = parsePrivacyTierFilter(privacy_tier)
+      if (!parsedPt.ok) {
+        conditions.push('1 = 0')
+      } else if (parsedPt.value) {
+        const allowed = privacyTierAllowedValues(parsedPt.value)
+        const placeholders = allowed.map((tier, i) => {
+          const key = `__pt${i}`
+          params[key] = tier
+          return `@${key}`
+        })
+        conditions.push(`services.privacy_tier IN (${placeholders.join(', ')})`)
+      }
+    }
   }
   if (q && q !== '*') {
     if (_qFastPath === 'uuid_id') {
@@ -548,6 +574,7 @@ export function enrichApiServiceRows(db, rows, columns, hasGraphScores) {
     }
 
     s.supply_tier = computeSupplyTier({ ...s, ...meta }, isTemplateCluster, false)
+    s.privacy_tier = meta.privacy_tier ?? null
     s.capabilities = capsMap.get(s.id) || []
   }
   return rows
@@ -564,6 +591,7 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
     : normalized
   const cursorMode = baseNormalized.cursor !== undefined
   const hasGraphScores = hasTable(db, 'graph_endpoint_scores')
+  const hasPrivacyTierCol = getServiceColumnSet(db).has('privacy_tier')
   const useGraphDemotion = !cursorMode && isGraphSearchEnabled() && hasGraphScores
   const wantsExcludeTemplates = wantsExcludeTemplatesFlag(baseNormalized?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
@@ -578,6 +606,7 @@ export function queryServices(db, opts = {}, columns = API_COLUMNS) {
       _qFastPath: fastPath,
       _resolvedSources: resolvedSources,
       _hasGraphScores: hasGraphScores,
+      _hasPrivacyTierCol: hasPrivacyTierCol,
       _useGraphDemotion: useGraphDemotion,
       _useGraphJoin: useGraphJoin,
     })
@@ -748,6 +777,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vec
 
   // ─── Run LIKE query (always authoritative) ───────────────────────────────
   const hasGraphScores = hasTable(db, 'graph_endpoint_scores')
+  const hasPrivacyTierCol = getServiceColumnSet(db).has('privacy_tier')
   const useGraphDemotion = isGraphSearchEnabled() && hasGraphScores
   const wantsExcludeTemplates = wantsExcludeTemplatesFlag(normalizedOpts?.exclude_templates)
   const useGraphJoin = hasGraphScores && (useGraphDemotion || wantsExcludeTemplates)
@@ -758,6 +788,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vec
     ...normalizedOpts,
     _resolvedSources: resolvedSources,
     _hasGraphScores: hasGraphScores,
+    _hasPrivacyTierCol: hasPrivacyTierCol,
     _useGraphDemotion: useGraphDemotion,
     _useGraphJoin: useGraphJoin,
   })
@@ -954,6 +985,7 @@ export async function queryServicesHybrid(db, opts, columns = API_COLUMNS, { vec
       rawOffset: undefined,
       _resolvedSources: resolvedSources,
       _hasGraphScores: hasGraphScores,
+      _hasPrivacyTierCol: hasPrivacyTierCol,
       _useGraphJoin: semUseGraphJoin,
     }
     const { join: filterJoin, where: filterWhere, params: filterParams } = buildServiceQuery(noQOpts)
