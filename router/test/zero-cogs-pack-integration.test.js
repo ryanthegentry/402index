@@ -72,8 +72,8 @@ function rawHttpGet(port, path, headers = {}) {
 // 1. Unified Zero-COGS Pack Integrity & Zero-Network Boot
 // =========================================================================
 
-describe('1. Unified zero-cogs pack integrity (76 default / 79 with Open-Meteo commercial key across Waves 1A-1D + 3B)', () => {
-  test('createDefaultZeroCogsRegistry registers 76 default wrappers (44 Wave 1 + 32 Wave 3B) and 79 with Open-Meteo key with zero network calls', (t) => {
+describe('1. Unified zero-cogs pack integrity (77 default / 80 with Open-Meteo commercial key across Waves 1A-1D + 3B)', () => {
+  test('createDefaultZeroCogsRegistry registers 77 default wrappers (45 Wave 1 + 32 Wave 3B) and 80 with Open-Meteo key with zero network calls', (t) => {
     const origFetch = globalThis.fetch;
     globalThis.fetch = async () => {
       throw new Error('Zero network I/O permitted during createDefaultZeroCogsRegistry or serialization');
@@ -89,9 +89,9 @@ describe('1. Unified zero-cogs pack integrity (76 default / 79 with Open-Meteo c
 
     const registry = createDefaultZeroCogsRegistry();
     const list = registry.list();
-    assert.equal(list.length, 76);
+    assert.equal(list.length, 77);
 
-    // Verify per-wave counts add up cleanly (11 + 15 + 8 + 10 = 44 default; +3 Open-Meteo = 47 with commercial key)
+    // Verify per-wave counts add up cleanly (11 + 16 + 8 + 10 = 45 default; +3 Open-Meteo = 48 with commercial key)
     const w1a = createVendorRegistry();
     registerComplianceFinanceWrappers(w1a);
     const w1b = createVendorRegistry();
@@ -103,7 +103,7 @@ describe('1. Unified zero-cogs pack integrity (76 default / 79 with Open-Meteo c
     const w1d = createVendorRegistry();
     registerAcademicHealthWrappers(w1d);
     assert.equal(w1a.list().length, 11);
-    assert.equal(w1b.list().length, 15);
+    assert.equal(w1b.list().length, 16);
     assert.equal(w1c.list().length, 8);
     assert.equal(w1cCommercial.list().length, 11);
     assert.equal(w1d.list().length, 10);
@@ -124,8 +124,8 @@ describe('1. Unified zero-cogs pack integrity (76 default / 79 with Open-Meteo c
 
     const catalog = serializeZeroCogsCatalog(registry);
     assert.equal(catalog.ok, true);
-    assert.equal(catalog.count, 76);
-    assert.equal(catalog.wrappers.length, 76);
+    assert.equal(catalog.count, 77);
+    assert.equal(catalog.wrappers.length, 77);
     assert.deepEqual(catalog.capabilities, [...catalog.capabilities].sort());
   });
 
@@ -221,8 +221,8 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     assert.equal(rAll.headers['x-content-type-options'], 'nosniff');
     assert.equal(rAll.headers['cache-control'], 'no-store');
     assert.equal(rAll.json.ok, true);
-    assert.equal(rAll.json.count, 76);
-    assert.equal(rAll.json.wrappers.length, 76);
+    assert.equal(rAll.json.count, 77);
+    assert.equal(rAll.json.wrappers.length, 77);
     assert.deepEqual(rAll.json.capabilities, [...rAll.json.capabilities].sort());
     for (const w of rAll.json.wrappers) {
       assert.deepEqual(Object.keys(w).sort(), ALLOWED_CATALOG_KEYS);
@@ -306,7 +306,7 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     });
     assert.equal(allowed.status, 200);
     assert.equal(allowed.headers['cache-control'], 'no-store');
-    assert.equal(allowed.json.count, 76);
+    assert.equal(allowed.json.count, 77);
   });
 
   test('createRouterApp() with ROUTER_ROUTE_ORDER=saas-reseller auto-wires default 47-wrapper registry end-to-end', async (t) => {

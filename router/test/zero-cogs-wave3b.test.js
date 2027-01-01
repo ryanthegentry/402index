@@ -471,8 +471,8 @@ describe('3. Wave 3B env plumbing, secret redaction, Basic-Auth scrubbing & non-
 // 4. Registry Counts, Zero-Network Boot, privacy_tier & Forbidden API Audit
 // =========================================================================
 
-describe('4. Wave 3B registry counts (76/79/92), module splits, privacy_tier propagation & ToS audit', () => {
-  test('zero-env boot registers 76 green wrappers, Open-Meteo only registers 79, all keys register 92, and module splits match 1/7, 9/15, 12/12, 10/11', (t) => {
+describe('4. Wave 3B registry counts (77/80/93), module splits, privacy_tier propagation & ToS audit', () => {
+  test('zero-env boot registers 77 green wrappers, Open-Meteo only registers 80, all keys register 93, and module splits match 1/7, 9/15, 12/12, 10/11', (t) => {
     const origFetch = globalThis.fetch;
     globalThis.fetch = async () => {
       throw new Error('No network I/O allowed during registry creation');
@@ -482,15 +482,15 @@ describe('4. Wave 3B registry counts (76/79/92), module splits, privacy_tier pro
     });
 
     const regDefault = createDefaultZeroCogsRegistry();
-    assert.equal(regDefault.list().length, 76);
+    assert.equal(regDefault.list().length, 77);
 
     const regOpenMeteo = createDefaultZeroCogsRegistry({
       openMeteoCommercialApiKey: ALL_WAVE3B_KEYS.openMeteoCommercialApiKey
     });
-    assert.equal(regOpenMeteo.list().length, 79);
+    assert.equal(regOpenMeteo.list().length, 80);
 
     const regAll = createDefaultZeroCogsRegistry(ALL_WAVE3B_KEYS);
-    assert.equal(regAll.list().length, 92);
+    assert.equal(regAll.list().length, 93);
 
     const checkMod = (fn, expectedKeyless, expectedFull) => {
       const r0 = createVendorRegistry();
@@ -517,7 +517,7 @@ describe('4. Wave 3B registry counts (76/79/92), module splits, privacy_tier pro
     }
 
     const catalog = serializeZeroCogsCatalog(regDefault);
-    assert.equal(catalog.count, 76);
+    assert.equal(catalog.count, 77);
     assert.ok(catalog.wrappers.every((w) => w.privacy_tier === 'green'));
   });
 
@@ -599,7 +599,7 @@ describe('4. Wave 3B registry counts (76/79/92), module splits, privacy_tier pro
     });
     assert.equal(catRes.status, 200);
     const catJson = await catRes.json();
-    assert.equal(catJson.count, 76);
+    assert.equal(catJson.count, 77);
     assert.equal(catJson.wrappers[0].privacy_tier, 'green');
 
     // 2. /v1/discover

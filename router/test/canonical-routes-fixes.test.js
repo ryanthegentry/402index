@@ -979,3 +979,308 @@ describe('Issue #641: web-search Exa startPublishedDate, contents.highlights, sc
     assert.equal(balBefore - balAfter, 17_850);
   });
 });
+
+describe('Issue #644: /v1/route/crypto-market evm-rpc-address primary, Blockscout failover, and BTC isolation', () => {
+  const EVM_ADDR = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+  const BTC_ADDR = '1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa';
+
+  test('routes EVM address (metric="address" and omitted metric) to evm-rpc-address first with 0 Blockscout calls and valid CryptoMarketData', async (t) => {
+    let evmRpcCalls = 0;
+    let blockscoutCalls = 0;
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === 'https://ethereum-rpc.publicnode.com/' || u === 'https://ethereum-rpc.publicnode.com') {
+        evmRpcCalls += 1;
+        assert.equal(init.method, 'POST');
+        return new Response(
+          JSON.stringify([
+            { jsonrpc: '2.0', id: 1, result: '0xde0b6b3a7640000' },
+            { jsonrpc: '2.0', id: 2, result: '0x' }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://mainnet.base.org/' || u === 'https://mainnet.base.org') {
+        evmRpcCalls += 1;
+        return new Response(
+          JSON.stringify([
+            { jsonrpc: '2.0', id: 2, result: '0x60806040' },
+            { jsonrpc: '2.0', id: 1, result: '0x2a' }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('blockscout.com')) {
+        blockscoutCalls += 1;
+        return new Response('cf challenge', { status: 403 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '61'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. Explicit metric: 'address' (defaults chain to ethereum)
+    const res1 = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: EVM_ADDR, metric: 'address' })
+    });
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.ok, true);
+    assert.equal(body1.provider.service_id, 'evm-rpc-address');
+    assert.equal(body1.data.symbol, EVM_ADDR);
+    assert.equal(body1.data.metric, 'address');
+    assert.equal(body1.data.provider_slug, 'evm-rpc-address');
+    assert.equal(body1.data.price_usd, null);
+    assert.equal(body1.data.funding_rate, null);
+    assert.equal(body1.data.open_interest, null);
+    assert.equal(body1.data.fee_rates_sat_vb, null);
+    assert.equal(body1.data.candles, null);
+    assert.deepEqual(body1.data.balance, {
+      confirmed: '1000000000000000000',
+      unit: 'wei',
+      chain: 'ethereum'
+    });
+    assert.equal(body1.data.raw.isContract, false);
+
+    // 2. Omitted metric with 0x symbol auto-detects address and respects chain: 'base'
+    const res2 = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: EVM_ADDR, chain: 'base' })
+    });
+    assert.equal(res2.status, 200);
+    const body2 = await res2.json();
+    assert.equal(body2.ok, true);
+    assert.equal(body2.data.metric, 'address');
+    assert.equal(body2.data.provider_slug, 'evm-rpc-address');
+    assert.equal(body2.data.price_usd, null);
+    assert.deepEqual(body2.data.balance, {
+      confirmed: '42',
+      unit: 'wei',
+      chain: 'base'
+    });
+    assert.equal(body2.data.raw.isContract, true);
+
+    assert.equal(evmRpcCalls, 2);
+    assert.equal(blockscoutCalls, 0, 'Blockscout must not be called when evm-rpc-address succeeds');
+  });
+
+  test('fails over from evm-rpc-address to blockscout-address on HTTP 503, HTTP 200 batch error, and top-level -32005 rate-limit with $0 failed-hop billing and no degradation on -32005', async (t) => {
+    let rpcMode = '503';
+    let rpcCalls = 0;
+    let blockscoutCalls = 0;
+
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://ethereum-rpc.publicnode.com')) {
+        rpcCalls += 1;
+        if (rpcMode === '503') {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        if (rpcMode === 'batch-error') {
+          return new Response(
+            JSON.stringify([
+              { jsonrpc: '2.0', id: 1, result: '0x0' },
+              { jsonrpc: '2.0', id: 2, error: { code: -32000, message: 'execution error' } }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (rpcMode === 'rate-limit') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32005, message: 'limit exceeded' }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+      }
+      if (u === `https://eth.blockscout.com/api/v2/addresses/${EVM_ADDR}`) {
+        blockscoutCalls += 1;
+        return new Response(
+          JSON.stringify({
+            hash: EVM_ADDR,
+            coin_balance: '987654321000000000',
+            exchange_rate: '3100.25',
+            is_contract: false,
+            is_verified: false,
+            has_tokens: true,
+            has_token_transfers: true
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '62'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    const assertBlockscoutFailover = async (mode, expectedDegraded) => {
+      rpcMode = mode;
+      router.routerDb.prepare('DELETE FROM degraded_candidates').run();
+      const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
+
+      const res = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ symbol: EVM_ADDR, metric: 'address' })
+      });
+      assert.equal(res.status, 200, `Expected 200 failover for mode=${mode}`);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.provider.service_id, 'blockscout-address');
+      assert.equal(body.data.provider_slug, 'blockscout-address');
+      assert.equal(body.data.price_usd, 3100.25);
+      assert.deepEqual(body.data.balance, {
+        confirmed: '987654321000000000',
+        unit: 'wei',
+        chain: 'ethereum'
+      });
+
+      // Only the winning Blockscout hop ($0.01 = 10_000 micros) is billed; failed primary hop is $0
+      const balAfter = router.billingLedger.getBalance(acct.accountId).paidMicros;
+      assert.equal(body.billing.charged_micros, 10_000);
+      assert.equal(balBefore - balAfter, 10_000);
+
+      const degraded = router.routerDb
+        .prepare('SELECT service_id FROM degraded_candidates WHERE service_id = ?')
+        .all('evm-rpc-address');
+      if (expectedDegraded) {
+        assert.equal(degraded.length, 1, `Expected evm-rpc-address degraded for mode=${mode}`);
+      } else {
+        assert.equal(degraded.length, 0, `Expected evm-rpc-address NOT degraded for mode=${mode}`);
+      }
+    };
+
+    await assertBlockscoutFailover('503', true);
+    await assertBlockscoutFailover('batch-error', true);
+    await assertBlockscoutFailover('rate-limit', false);
+
+    assert.equal(rpcCalls, 3);
+    assert.equal(blockscoutCalls, 1, 'Blockscout response is cached for 15s across immediate failovers');
+  });
+
+  test('keeps Bitcoin addresses strictly isolated to mempool-address (never calls evm-rpc-address or blockscout-address)', async (t) => {
+    let evmRpcCalls = 0;
+    let blockscoutCalls = 0;
+    let mempoolCalls = 0;
+    let mempoolFail = false;
+
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('publicnode.com') || u.includes('mainnet.base.org') || u.includes('arbitrum.io') || u.includes('optimism.io')) {
+        evmRpcCalls += 1;
+        return new Response('[]', { status: 200 });
+      }
+      if (u.includes('blockscout.com')) {
+        blockscoutCalls += 1;
+        return new Response('{}', { status: 200 });
+      }
+      if (u.startsWith('https://mempool.space/api/address/')) {
+        mempoolCalls += 1;
+        if (mempoolFail) return new Response('unavailable', { status: 503 });
+        return new Response(
+          JSON.stringify({
+            address: BTC_ADDR,
+            chain_stats: { funded_txo_sum: 500000, spent_txo_sum: 100000, funded_txo_count: 1, spent_txo_count: 1, tx_count: 2 },
+            mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0, funded_txo_count: 0, spent_txo_count: 0, tx_count: 0 }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '63'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    const resOk = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: BTC_ADDR })
+    });
+    assert.equal(resOk.status, 200);
+    const bodyOk = await resOk.json();
+    assert.equal(bodyOk.data.provider_slug, 'mempool-address');
+    assert.deepEqual(bodyOk.data.balance, {
+      confirmed: '400000',
+      unit: 'sats',
+      chain: 'bitcoin'
+    });
+
+    // Even when mempool-address fails, must NOT fall over to evm-rpc-address or blockscout-address
+    mempoolFail = true;
+    const otherBtc = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+    const resFail = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: otherBtc, metric: 'address' })
+    });
+    assert.equal(resFail.status, 502);
+    assert.equal(mempoolCalls, 2);
+    assert.equal(evmRpcCalls, 0);
+    assert.equal(blockscoutCalls, 0);
+  });
+
+  test('MCP describe_and_quote for route="crypto-market" lists evm-rpc-address immediately ahead of blockscout-address', async (t) => {
+    const router = await startTestRouter(t, {
+      overrides: {
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ routes: [], candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          }),
+        nowMs: () => FIXED_NOW_MS
+      }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '64'.repeat(16) });
+    const mcpRes = await fetch(`${router.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${acct.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'describe_and_quote'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'describe_and_quote',
+          arguments: { route: 'crypto-market' },
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': { elicitation: {} }
+          }
+        }
+      })
+    });
+    assert.equal(mcpRes.status, 200);
+    const raw = await mcpRes.text();
+    const dataLine = raw.split('\n').find((l) => l.startsWith('data:'));
+    const payload = JSON.parse(dataLine ? dataLine.slice(5) : raw);
+    const fallbackIds = (payload.result?.structuredContent?.fallback_chain ?? []).map((f) => f.id);
+    const evmIdx = fallbackIds.indexOf('evm-rpc-address');
+    const bsIdx = fallbackIds.indexOf('blockscout-address');
+    assert.ok(evmIdx >= 0, `Expected evm-rpc-address in fallbacks: ${JSON.stringify(fallbackIds)}`);
+    assert.equal(bsIdx, evmIdx + 1, `Expected blockscout-address immediately after evm-rpc-address: ${JSON.stringify(fallbackIds)}`);
+  });
+});

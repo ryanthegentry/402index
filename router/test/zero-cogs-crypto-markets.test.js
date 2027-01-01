@@ -32,6 +32,7 @@ const EXPECTED_WRAPPERS = [
   { slug: 'mempool-fees', capability: 'onchain-data', priceUsd: 0.005, cacheTtlMs: 15_000 },
   { slug: 'mempool-tx', capability: 'onchain-data', priceUsd: 0.005, cacheTtlMs: 30_000 },
   { slug: 'mempool-address', capability: 'onchain-data', priceUsd: 0.005, cacheTtlMs: 15_000 },
+  { slug: 'evm-rpc-address', capability: 'onchain-data', priceUsd: 0.01, cacheTtlMs: 15_000 },
   { slug: 'blockscout-address', capability: 'onchain-data', priceUsd: 0.01, cacheTtlMs: 15_000 },
   { slug: 'blockscout-tx', capability: 'onchain-data', priceUsd: 0.01, cacheTtlMs: 30_000 },
   { slug: 'honeypot-token-check', capability: 'token-security', priceUsd: 0.02, cacheTtlMs: 60_000 },
@@ -93,12 +94,12 @@ async function quoteAndRedeem(route, registry, slug, rawParams, fetchImpl, opts 
 // =========================================================================
 
 describe('1. Wave 1B registration, metadata, multi-origin validation & buildCacheKey', () => {
-  test('registerCryptoMarketWrappers registers all 15 slugs with canonical metadata and shared host rate limits', () => {
+  test('registerCryptoMarketWrappers registers all 16 slugs with canonical metadata and shared host rate limits', () => {
     const registry = createVendorRegistry();
     registerCryptoMarketWrappers(registry);
 
     const listed = registry.list();
-    assert.equal(listed.length, 15);
+    assert.equal(listed.length, 16);
 
     for (const expected of EXPECTED_WRAPPERS) {
       const spec = registry.get(expected.slug);
@@ -119,6 +120,22 @@ describe('1. Wave 1B registration, metadata, multi-origin validation & buildCach
     assert.deepEqual(registry.get('blockscout-address').rateLimit, registry.get('blockscout-tx').rateLimit);
     assert.equal(registry.get('blockscout-address').rateLimit.bucketKey, undefined);
     assert.equal(registry.get('blockscout-tx').rateLimit.bucketKey, undefined);
+
+    const evmRpc = registry.get('evm-rpc-address');
+    assert.equal(evmRpc.name, 'Public EVM RPC Address Lookup');
+    assert.equal(evmRpc.provider, 'Public EVM RPC');
+    assert.equal(evmRpc.privacyTier, 'green');
+    assert.equal(evmRpc.httpMethod, 'POST');
+    assert.equal(evmRpc.maxRedirects, 0);
+    assert.equal(evmRpc.allowCrossOriginRedirects, false);
+    assert.equal(evmRpc.upstreamBaseUrl, 'https://ethereum-rpc.publicnode.com');
+    assert.deepEqual(evmRpc.allowedBaseUrls, [
+      'https://mainnet.base.org',
+      'https://mainnet.optimism.io',
+      'https://arb1.arbitrum.io',
+      'https://polygon-bor-rpc.publicnode.com'
+    ]);
+    assert.equal(evmRpc.rateLimit.bucketKey, undefined);
   });
 
   test('validateUpstreamUrl supports multi-origin allowlist and registry rejects unsafe allowedBaseUrls', async () => {
@@ -1242,5 +1259,382 @@ describe('7. Real-SQLite invoke integration (wrapper_params_json & non-degradati
     assert.deepEqual(routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all(), [
       { service_id: 'mempool-tx', route: 'saas-reseller' }
     ]);
+  });
+});
+
+// =========================================================================
+// 8. Public EVM RPC Address Lookup (evm-rpc-address)
+// =========================================================================
+
+describe('8. Public EVM RPC Address Lookup (evm-rpc-address)', () => {
+  const VALID_ADDR = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+  const EXPECTED_KEYS = [
+    'blockNumberBalanceUpdatedAt',
+    'chain',
+    'coinBalanceWei',
+    'ensDomainName',
+    'exchangeRateUsd',
+    'hasTokenTransfers',
+    'hasTokens',
+    'hash',
+    'isContract',
+    'isVerified',
+    'name'
+  ];
+
+  test('sends single batched POST JSON-RPC across all 5 chains, converts uint256 hex wei, detects contracts without leaking bytecode, and returns exact 11-field shape', async () => {
+    const registry = createVendorRegistry();
+    registerCryptoMarketWrappers(registry);
+    const seenBuckets = [];
+    const route = createSaasResellerRoute({
+      registry,
+      resolveDns: PUBLIC_DNS,
+      rateLimiter: {
+        async acquire(bucketKey) {
+          seenBuckets.push(bucketKey);
+        }
+      }
+    });
+
+    const maxUint256Hex = '0x' + 'f'.repeat(64);
+    const maxUint256Dec =
+      '115792089237316195423570985008687907853269984665640564039457584007913129639935';
+    const fullBytecode = '0x608060405234801561001057600080fd5b50';
+
+    const chainCases = [
+      {
+        chain: 'ethereum',
+        expectedUrl: 'https://ethereum-rpc.publicnode.com/',
+        expectedHost: 'ethereum-rpc.publicnode.com',
+        balanceHex: '0x0',
+        expectedWei: '0',
+        codeHex: '0x',
+        expectedIsContract: false
+      },
+      {
+        chain: 'base',
+        expectedUrl: 'https://mainnet.base.org/',
+        expectedHost: 'mainnet.base.org',
+        balanceHex: '0xde0b6b3a7640000',
+        expectedWei: '1000000000000000000',
+        codeHex: '0x0',
+        expectedIsContract: false
+      },
+      {
+        chain: 'optimism',
+        expectedUrl: 'https://mainnet.optimism.io/',
+        expectedHost: 'mainnet.optimism.io',
+        balanceHex: maxUint256Hex,
+        expectedWei: maxUint256Dec,
+        codeHex: '0x00',
+        expectedIsContract: true
+      },
+      {
+        chain: 'arbitrum',
+        expectedUrl: 'https://arb1.arbitrum.io/rpc',
+        expectedHost: 'arb1.arbitrum.io',
+        balanceHex: '0x152d02c7e14af6800000',
+        expectedWei: '100000000000000000000000',
+        codeHex: fullBytecode,
+        expectedIsContract: true
+      },
+      {
+        chain: 'polygon',
+        expectedUrl: 'https://polygon-bor-rpc.publicnode.com/',
+        expectedHost: 'polygon-bor-rpc.publicnode.com',
+        balanceHex: '0x1',
+        expectedWei: '1',
+        codeHex: '0x',
+        expectedIsContract: false
+      }
+    ];
+
+    for (const tc of chainCases) {
+      const seenRequests = [];
+      const fetchImpl = async (url, init) => {
+        seenRequests.push({ url: String(url), method: init.method, headers: init.headers, body: init.body });
+        return new Response(
+          JSON.stringify([
+            { jsonrpc: '2.0', id: 1, result: tc.balanceHex },
+            { jsonrpc: '2.0', id: 2, result: tc.codeHex }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      };
+
+      const out = await quoteAndRedeem(
+        route,
+        registry,
+        'evm-rpc-address',
+        { chain: tc.chain, address: VALID_ADDR },
+        fetchImpl
+      );
+      assert.equal(out.res.status, 200);
+      assert.equal(seenRequests.length, 1, `Expected single batched POST for ${tc.chain}`);
+      assert.equal(seenRequests[0].url, tc.expectedUrl);
+      assert.equal(seenRequests[0].method, 'POST');
+      assert.equal(seenRequests[0].headers['Content-Type'], 'application/json');
+      assert.deepEqual(JSON.parse(seenRequests[0].body), [
+        { jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [VALID_ADDR, 'latest'] },
+        { jsonrpc: '2.0', id: 2, method: 'eth_getCode', params: [VALID_ADDR, 'latest'] }
+      ]);
+
+      assert.deepEqual(Object.keys(out.data).sort(), EXPECTED_KEYS);
+      assert.deepEqual(out.data, {
+        chain: tc.chain,
+        hash: VALID_ADDR,
+        name: null,
+        coinBalanceWei: tc.expectedWei,
+        exchangeRateUsd: null,
+        isContract: tc.expectedIsContract,
+        isVerified: null,
+        hasTokens: null,
+        hasTokenTransfers: null,
+        ensDomainName: null,
+        blockNumberBalanceUpdatedAt: null
+      });
+      assert.equal(JSON.stringify(out.data).includes(fullBytecode), false);
+    }
+
+    assert.deepEqual(seenBuckets, chainCases.map((c) => c.expectedHost));
+  });
+
+  test('matches batch items strictly by id (handles out-of-order [id: 2, id: 1] without swapping)', async () => {
+    const registry = createVendorRegistry();
+    registerCryptoMarketWrappers(registry);
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS, rateLimiter: NOOP_RATE_LIMITER });
+
+    const fetchImpl = async () =>
+      new Response(
+        JSON.stringify([
+          { jsonrpc: '2.0', id: 2, result: '0x60806040' },
+          { jsonrpc: '2.0', id: 1, result: '0x2a' }
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+
+    const out = await quoteAndRedeem(
+      route,
+      registry,
+      'evm-rpc-address',
+      { chain: 'ethereum', address: VALID_ADDR },
+      fetchImpl
+    );
+    assert.equal(out.data.coinBalanceWei, '42');
+    assert.equal(out.data.isContract, true);
+  });
+
+  test('classifies top-level and item-level JSON-RPC errors without leaking upstream text and rejects malformed payloads with PARSE_ERROR', async () => {
+    const registry = createVendorRegistry();
+    registerCryptoMarketWrappers(registry);
+    const route = createSaasResellerRoute({
+      registry,
+      resolveDns: PUBLIC_DNS,
+      cache: createVendorCache(),
+      rateLimiter: NOOP_RATE_LIMITER
+    });
+
+    const leakSecret = 'SENSITIVE_RPC_NODE_INTERNAL_DETAIL_999';
+    const callWithBody = (bodyObj) =>
+      quoteAndRedeem(
+        route,
+        registry,
+        'evm-rpc-address',
+        { chain: 'ethereum', address: VALID_ADDR },
+        async () =>
+          new Response(typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          })
+      );
+
+    // 1. Top-level JSON-RPC rate-limit object (-32005) -> RATE_LIMITED
+    await assert.rejects(
+      () =>
+        callWithBody({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32005, message: `limit exceeded ${leakSecret}` }
+        }),
+      (err) =>
+        err instanceof VendorError &&
+        err.code === 'RATE_LIMITED' &&
+        !err.message.includes(leakSecret)
+    );
+
+    // 2. Top-level non-rate-limit JSON-RPC error object -> UPSTREAM_HTTP_ERROR 502 (never 400)
+    await assert.rejects(
+      () =>
+        callWithBody({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: `Invalid Request ${leakSecret}` }
+        }),
+      (err) =>
+        err instanceof VendorError &&
+        err.code === 'UPSTREAM_HTTP_ERROR' &&
+        err.status === 502 &&
+        !err.message.includes(leakSecret)
+    );
+
+    // 3. Batch item rate-limit (-32029) and message-based ("Too many requests"), prioritized over other item error -> RATE_LIMITED
+    await assert.rejects(
+      () =>
+        callWithBody([
+          { jsonrpc: '2.0', id: 1, error: { code: -32000, message: `generic err ${leakSecret}` } },
+          { jsonrpc: '2.0', id: 2, error: { code: -32029, message: `throttled ${leakSecret}` } }
+        ]),
+      (err) =>
+        err instanceof VendorError &&
+        err.code === 'RATE_LIMITED' &&
+        !err.message.includes(leakSecret)
+    );
+    await assert.rejects(
+      () =>
+        callWithBody([
+          { jsonrpc: '2.0', id: 1, result: '0x0' },
+          { jsonrpc: '2.0', id: 2, error: { code: -32000, message: `Too many requests: ${leakSecret}` } }
+        ]),
+      (err) =>
+        err instanceof VendorError &&
+        err.code === 'RATE_LIMITED' &&
+        !err.message.includes(leakSecret)
+    );
+
+    // 4. Partial batch item non-rate-limit error -> UPSTREAM_HTTP_ERROR 502 without leaking upstream text
+    await assert.rejects(
+      () =>
+        callWithBody([
+          { jsonrpc: '2.0', id: 1, result: '0x10' },
+          { jsonrpc: '2.0', id: 2, error: { code: -32000, message: `execution error ${leakSecret}` } }
+        ]),
+      (err) =>
+        err instanceof VendorError &&
+        err.code === 'UPSTREAM_HTTP_ERROR' &&
+        err.status === 502 &&
+        !err.message.includes(leakSecret)
+    );
+
+    // 5. Duplicate/missing IDs, non-array, wrong-length, malformed/oversized hex balance, malformed bytecode -> PARSE_ERROR
+    const badPayloads = [
+      { jsonrpc: '2.0', result: '0x0' },
+      [{ jsonrpc: '2.0', id: 1, result: '0x0' }],
+      [
+        { jsonrpc: '2.0', id: 1, result: '0x0' },
+        { jsonrpc: '2.0', id: 2, result: '0x' },
+        { jsonrpc: '2.0', id: 3, result: '0x' }
+      ],
+      [null, { jsonrpc: '2.0', id: 2, result: '0x' }],
+      [
+        { jsonrpc: '2.0', id: 1, result: '0x0' },
+        { jsonrpc: '2.0', id: 1, result: '0x0' }
+      ],
+      [
+        { jsonrpc: '2.0', id: 2, result: '0x' },
+        { jsonrpc: '2.0', id: 2, result: '0x' }
+      ],
+      [
+        { jsonrpc: '2.0', id: 1, result: '0x0' },
+        { jsonrpc: '2.0', id: 3, result: '0x' }
+      ],
+      [
+        { jsonrpc: '2.0', id: '1', result: '0x0' },
+        { jsonrpc: '2.0', id: '2', result: '0x' }
+      ],
+      [
+        { jsonrpc: '2.0', id: 1, result: '0x' },
+        { jsonrpc: '2.0', id: 2, result: '0x' }
+      ],
+      [
+        { jsonrpc: '2.0', id: 1, result: '100' },
+        { jsonrpc: '2.0', id: 2, result: '0x' }
+      ],
+      [
+        { jsonrpc: '2.0', id: 1, result: '0x' + 'f'.repeat(65) },
+        { jsonrpc: '2.0', id: 2, result: '0x' }
+      ],
+      [
+        { jsonrpc: '2.0', id: 1, result: '0x0' },
+        { jsonrpc: '2.0', id: 2, result: '0x123' }
+      ],
+      [
+        { jsonrpc: '2.0', id: 1, result: '0x0' },
+        { jsonrpc: '2.0', id: 2, result: null }
+      ]
+    ];
+
+    for (const bad of badPayloads) {
+      await assert.rejects(
+        () => callWithBody(bad),
+        (err) => err instanceof VendorError && err.code === 'PARSE_ERROR',
+        `Expected PARSE_ERROR for payload ${JSON.stringify(bad)}`
+      );
+    }
+  });
+
+  test('isolates rate-limit buckets per RPC host, blocks 302/307 redirects with SSRF_BLOCKED, and rejects invalid/prototype chains with 0 fetches', async () => {
+    const registry = createVendorRegistry();
+    registerCryptoMarketWrappers(registry);
+
+    const baseSpec = registry.get('evm-rpc-address');
+    const tightRegistry = createVendorRegistry();
+    tightRegistry.register({
+      ...baseSpec,
+      rateLimit: { requestsPerSecond: 1, burst: 1, minIntervalMs: 1000, maxWaitMs: 20, maxQueueDepth: 1 },
+      cacheTtlMs: 0
+    });
+    const route = createSaasResellerRoute({
+      registry: tightRegistry,
+      resolveDns: PUBLIC_DNS,
+      rateLimiter: createUpstreamRateLimiter()
+    });
+
+    const okFetch = async () =>
+      new Response(
+        JSON.stringify([
+          { jsonrpc: '2.0', id: 1, result: '0x5' },
+          { jsonrpc: '2.0', id: 2, result: '0x' }
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+
+    // Exhaust ethereum-rpc.publicnode.com bucket
+    await quoteAndRedeem(route, tightRegistry, 'evm-rpc-address', { chain: 'ethereum', address: VALID_ADDR }, okFetch);
+    await assert.rejects(
+      () => quoteAndRedeem(route, tightRegistry, 'evm-rpc-address', { chain: 'ethereum', address: VALID_ADDR }, okFetch),
+      (err) => err instanceof VendorError && err.code === 'RATE_LIMITED'
+    );
+    // Immediate base call on mainnet.base.org succeeds in its own host bucket
+    const baseOut = await quoteAndRedeem(route, tightRegistry, 'evm-rpc-address', { chain: 'base', address: VALID_ADDR }, okFetch);
+    assert.equal(baseOut.res.status, 200);
+    assert.equal(baseOut.data.coinBalanceWei, '5');
+
+    // 302 and 307 redirects MUST be rejected with SSRF_BLOCKED (maxRedirects: 0)
+    for (const status of [302, 307]) {
+      const chain = status === 302 ? 'optimism' : 'arbitrum';
+      const redirectFetch = async () =>
+        new Response('', {
+          status,
+          headers: { location: 'https://ethereum-rpc.publicnode.com/' }
+        });
+      await assert.rejects(
+        () => quoteAndRedeem(route, tightRegistry, 'evm-rpc-address', { chain, address: VALID_ADDR }, redirectFetch),
+        (err) => err instanceof VendorError && err.code === 'SSRF_BLOCKED'
+      );
+    }
+
+    // Invalid / prototype chains fail validation BEFORE fetchImpl
+    let fetchCalls = 0;
+    const neverFetch = async () => {
+      fetchCalls += 1;
+      return new Response('[]', { status: 200 });
+    };
+    for (const badChain of ['__proto__', 'constructor', 'toString', 'solana', '']) {
+      await assert.rejects(
+        () => quoteAndRedeem(route, tightRegistry, 'evm-rpc-address', { chain: badChain, address: VALID_ADDR }, neverFetch),
+        (err) => err instanceof VendorError && err.code === 'VALIDATION_ERROR'
+      );
+    }
+    assert.equal(fetchCalls, 0);
   });
 });
