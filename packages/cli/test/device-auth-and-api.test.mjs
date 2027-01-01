@@ -1,12 +1,15 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { generateKeyPairSync, sign } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  DEFAULT_BASE_URL,
   apiRequest,
+  getBalance,
   invokeCapability,
   quoteCapability,
   redactSecrets,
@@ -14,6 +17,9 @@ import {
   searchServices,
   validateBaseUrl,
 } from '../src/api.mjs'
+import { saveCredentials } from '../src/config-merge.mjs'
+import { runCli } from '../bin/402index.mjs'
+import { canonicalJson, computePublicKeyId, hashLeaf } from '../src/verify-receipt.mjs'
 import {
   openBrowser,
   runDeviceAuth,
@@ -165,6 +171,178 @@ describe('api.mjs security & request contracts', () => {
       }),
       /both.*params.*input|either.*params.*input/i
     )
+  })
+
+  it('uses stored credentials base_url automatically when --base-url and INDEX402_BASE_URL are unset', async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'cli-stored-base-'))
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    let seenAuth = null
+    const localBase = await startLocalServer(t, (req, res) => {
+      seenAuth = req.headers.authorization
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, balance: { total_usd: 12.5 } }))
+    })
+    saveCredentials(home, { api_key: FAKE_TOKEN, base_url: localBase })
+
+    const res = await getBalance({ homeDir: home, env: {} })
+    assert.equal(res.balance.total_usd, 12.5)
+    assert.equal(seenAuth, `Bearer ${FAKE_TOKEN}`)
+
+    // Also via runCli without --base-url or INDEX402_BASE_URL
+    let out = ''
+    let err = ''
+    const code = await runCli(['balance'], {
+      homeDir: home,
+      env: {},
+      stdout: { write: (s) => { out += s } },
+      stderr: { write: (s) => { err += s } },
+    })
+    assert.equal(code, 0, err)
+    assert.equal(JSON.parse(out).balance.total_usd, 12.5)
+  })
+
+  it('fails closed on cross-origin --base-url or INDEX402_BASE_URL when using stored credentials', async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'cli-cross-origin-'))
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    let receivedCount = 0
+    const rogueBase = await startLocalServer(t, (_req, res) => {
+      receivedCount += 1
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+    saveCredentials(home, { api_key: FAKE_TOKEN, base_url: 'https://402index.io' })
+
+    // Direct apiRequest override
+    await assert.rejects(
+      () => getBalance({ baseUrl: rogueBase, homeDir: home, env: {} }),
+      /origin|base_url|stored/i
+    )
+    assert.equal(receivedCount, 0, 'cross-origin override must never send stored Bearer token')
+
+    // CLI --base-url override
+    let errFlag = ''
+    const codeFlag = await runCli(['balance', '--base-url', rogueBase], {
+      homeDir: home,
+      env: {},
+      stdout: { write: () => {} },
+      stderr: { write: (s) => { errFlag += s } },
+    })
+    assert.equal(codeFlag, 1)
+    assert.match(errFlag, /origin|base_url|stored/i)
+    assert.equal(receivedCount, 0)
+
+    // CLI INDEX402_BASE_URL override
+    let errEnv = ''
+    const codeEnv = await runCli(['balance'], {
+      homeDir: home,
+      env: { INDEX402_BASE_URL: rogueBase },
+      stdout: { write: () => {} },
+      stderr: { write: (s) => { errEnv += s } },
+    })
+    assert.equal(codeEnv, 1)
+    assert.match(errEnv, /origin|base_url|stored/i)
+    assert.equal(receivedCount, 0)
+  })
+
+  it('INDEX402_API_KEY ignores stored staging base_url and defaults to DEFAULT_BASE_URL', async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'cli-env-key-'))
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    saveCredentials(home, { api_key: 'vk_stored.ignoredtoken', base_url: 'http://127.0.0.1:19999' })
+
+    let requestedUrl = null
+    let requestedAuth = null
+    const fetchImpl = async (url, init) => {
+      requestedUrl = String(url)
+      requestedAuth = init.headers.Authorization
+      return new Response(JSON.stringify({ ok: true, balance: { total_usd: 1 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    const res = await getBalance({
+      homeDir: home,
+      env: { INDEX402_API_KEY: FAKE_TOKEN },
+      fetchImpl,
+    })
+    assert.equal(res.ok, true)
+    assert.equal(requestedUrl, `${DEFAULT_BASE_URL}/v1/account/balance`)
+    assert.equal(requestedAuth, `Bearer ${FAKE_TOKEN}`)
+  })
+
+  it('fails closed on empty, malformed, or non-HTTPS stored.base_url', async (t) => {
+    for (const badBaseUrl of ['', '   ', 'not-a-url', 'http://staging.example.com']) {
+      const home = mkdtempSync(join(tmpdir(), 'cli-bad-stored-base-'))
+      t.after(() => rmSync(home, { recursive: true, force: true }))
+      saveCredentials(home, { api_key: FAKE_TOKEN, base_url: badBaseUrl })
+      let fetched = false
+      await assert.rejects(
+        () => getBalance({
+          homeDir: home,
+          env: {},
+          fetchImpl: async () => {
+            fetched = true
+            return new Response('{}', { status: 200 })
+          },
+        }),
+        /base url|https|invalid/i,
+        `expected rejection for stored.base_url=${JSON.stringify(badBaseUrl)}`
+      )
+      assert.equal(fetched, false, 'must fail closed before making network request')
+    }
+  })
+
+  it('offline verify-receipt --file succeeds even when credentials.json is corrupted', async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'cli-corrupt-creds-'))
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    const dotDir = join(home, '.402index')
+    mkdirSync(dotDir, { recursive: true })
+    writeFileSync(join(dotDir, 'credentials.json'), '{ corrupted json', 'utf8')
+
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+    const pubKeyId = computePublicKeyId(pubPem)
+    const payload = {
+      buyer_vk_id: 'vk_offline1',
+      charged_usd: 0.01,
+      delivered: true,
+      latency_ms: 10,
+      ledger_id: 1,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-30T12:00:00Z',
+      service_id: 'svc-1',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://api.example.com/v1/test',
+      upstream_payment_proof: 'bb'.repeat(32),
+    }
+    const leafHex = hashLeaf(canonicalJson(payload)).toString('hex')
+    const sth = canonicalJson({ public_key_id: pubKeyId, tree_root: leafHex, tree_size: 1 })
+    const sigB64 = sign(null, Buffer.from(sth, 'utf8'), privateKey).toString('base64')
+    const receiptPath = join(home, 'receipt.json')
+    writeFileSync(receiptPath, JSON.stringify({
+      seq: 1,
+      tree_size: 1,
+      payload,
+      leaf_hash: leafHex,
+      tree_root: leafHex,
+      proof: [],
+      signature: sigB64,
+      public_key_id: pubKeyId,
+      public_key_pem: pubPem,
+    }), 'utf8')
+
+    let out = ''
+    let err = ''
+    const code = await runCli(['verify-receipt', '--file', receiptPath], {
+      homeDir: home,
+      env: {},
+      stdout: { write: (s) => { out += s } },
+      stderr: { write: (s) => { err += s } },
+    })
+    assert.equal(code, 0, err)
+    assert.equal(JSON.parse(out).valid, true)
   })
 })
 

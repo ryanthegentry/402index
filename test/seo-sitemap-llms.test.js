@@ -278,6 +278,22 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     assert.ok(text.includes('/api/v1/services/:id/fallbacks'))
     assert.ok(!text.includes('Register an L402 endpoint'), 'register description must not be L402-only')
     assert.match(text, /POST \/api\/v1\/register.*L402.*x402.*MPP/)
+
+    // Track 2D v1 docs refresh checks on /llms.txt
+    for (const token of [
+      'discover_services',
+      '?cursor=',
+      '10000',
+      '/api/v1/catalog.jsonl.gz',
+      'l402_gateway_unavailable',
+      '503',
+      '<l402:endpoint>',
+      '<l402:protocol>',
+      '<l402:price>',
+    ]) {
+      assert.ok(text.includes(token), `/llms.txt missing ${token}`)
+    }
+    assert.equal(text.includes('l402:service'), false, '/llms.txt must not reference nonexistent l402:service namespace')
   })
 
   it('GET /llms-full.txt serves static text/markdown with exact runtime parameters and examples', async () => {
@@ -289,6 +305,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
 
     for (const token of [
       '/api/v2/discover',
+      'discover_services',
       'max_price_usd',
       'min_reliability',
       'include_templates',
@@ -299,9 +316,43 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
       'L402',
       'x402',
       'MPP',
+      '?cursor=',
+      '10000',
+      '/api/v1/catalog.jsonl.gz',
+      'l402_gateway_unavailable',
+      '503',
+      '<l402:endpoint>',
+      '<l402:protocol>',
+      '<l402:price>',
     ]) {
       assert.ok(text.includes(token), `/llms-full.txt missing ${token}`)
     }
+    assert.equal(text.includes('l402:service'), false, '/llms-full.txt must not reference nonexistent l402:service namespace')
+  })
+
+  it('GET /SKILL.md serves refreshed v1 discovery + direct-pay docs without v2 gateway leakage', async () => {
+    const res = await fetch(`${BASE}/SKILL.md`)
+    assert.equal(res.status, 200)
+    const text = await res.text()
+
+    for (const token of [
+      '/api/v2/discover',
+      'discover_services',
+      '?cursor=',
+      '10000',
+      '/api/v1/catalog.jsonl.gz',
+      'l402_gateway_unavailable',
+      '503',
+      '<l402:endpoint>',
+      '<l402:protocol>',
+      '<l402:price>',
+    ]) {
+      assert.ok(text.includes(token), `root SKILL.md missing ${token}`)
+    }
+    assert.equal(text.includes('l402:service'), false, 'root SKILL.md must not reference l402:service')
+    assert.equal(text.includes('npx 402index init'), false, 'root SKILL.md must remain strictly v1 (no npx 402index init)')
+    assert.equal(text.includes('/console'), false, 'root SKILL.md must remain strictly v1 (no /console)')
+    assert.equal(text.includes('https://402index.io/mcp'), false, 'root SKILL.md must remain strictly v1 (no remote /mcp)')
   })
 })
 

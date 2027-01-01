@@ -425,12 +425,18 @@ Example response (\`201 Created\`):
 
 ## Additional v1 Endpoints
 
-- \`GET /api/v1/services\` — Paginated search & filter (\`protocol\`, \`category\`, \`health\`, \`source\`, \`q\`/\`search\`, \`verified\`, \`max_price_usd\`, \`sort\`, \`order\`, \`limit\`, \`offset\`, \`l402_format\`, \`lnget_compatible\`)
+- \`GET /api/v1/services\` — Paginated search & filter (\`protocol\`, \`category\`, \`health\`, \`source\`, \`q\`/\`search\`, \`verified\`, \`max_price_usd\`, \`payment_asset\`, \`exclude_templates\`, \`sort\`, \`order\`, \`limit\`, \`offset\`, \`cursor\`, \`l402_format\`, \`lnget_compatible\`). \`offset\` is capped at \`10000\` (\`1000\` for hybrid \`?q=\`/\`?search=\` without explicit \`?sort=\`). For deep catalog traversal, use keyset pagination with \`?cursor=\` (following \`next_cursor\`; incompatible with \`offset > 0\`, \`q\`, \`sort\`, or \`order\`) or bulk download \`/api/v1/catalog.jsonl.gz\`.
 - \`GET /api/v1/services/:id\` — Full service details, health check history, and \`related_services\`
 - \`GET /api/v1/categories\` — Category tree with per-protocol counts (\`L402\`, \`x402\`, \`MPP\`)
 - \`GET /api/v1/health\` — System health, sync status, and provider counts
 - \`GET /api/v1/opportunities\` — Ecosystem gap analysis. Query param: \`protocol\` (\`L402\`, \`x402\`, or \`MPP\`)
-- \`GET /api/v1/export.csv\` — Full directory CSV export (L402 payment required)
+- \`GET /api/v1/catalog.jsonl.gz\` — Free pre-built gzipped NDJSON bulk catalog snapshot (preferred for full-catalog ingestion)
+- \`GET /api/v1/export.csv\` — Full directory CSV export (L402 payment required; returns \`503\` with \`reason: "l402_gateway_unavailable"\` and \`catalog_url: "/api/v1/catalog.jsonl.gz"\` when the L402 gateway is unavailable)
+- \`GET /feed.xml\` — RSS 2.0 feed with \`xmlns:l402="https://402index.io/ns/l402"\` namespace tags (\`<l402:endpoint>\`, \`<l402:protocol>\`, \`<l402:price>\`). Params: \`protocol\`, \`health\`, \`type=new\`
+
+## MCP Server (\`@402index/mcp-server\`)
+
+Tools: \`discover_services\`, \`search_services\`, \`get_service_detail\`, \`list_categories\`, \`get_directory_stats\`.
 `
 
 // llms.txt — machine-readable project summary for AI agents
@@ -463,19 +469,20 @@ API_DOCS_MD: https://402index.io/api/v1/docs.md
 - GET /api/v1/services/:id/fallbacks — Ranked cross-host and cross-rail fallback candidates for a service. Params: limit
 
 ### Directory, Health & Registration
-- GET /api/v1/services — Search and filter endpoints. Params: protocol, category, health, source, q, sort, limit, offset, l402_format, lnget_compatible
+- GET /api/v1/services — Search and filter endpoints. Params: protocol, category, health, source, q, payment_asset, exclude_templates, sort, order, limit, offset (<= 10000; <= 1000 for hybrid ?q= without explicit ?sort=), cursor (?cursor= keyset pagination following next_cursor; incompatible with offset > 0, q, sort, order), l402_format, lnget_compatible
 - GET /api/v1/services/:id — Full service details with health check history
 - GET /api/v1/categories — Category tree with counts
 - GET /api/v1/health — System health, sync status, provider counts
 - GET /api/v1/opportunities — Ecosystem gap analysis (coverage, protocol, provider gaps). Params: protocol (L402, x402, MPP)
 - POST /api/v1/register — Register a paid API endpoint supporting L402, x402, or MPP (verified via live 402 probe). Required: url, name, protocol (L402, x402, MPP); optional metadata: http_method, probe_body, description, price_sats, price_usd, payment_asset, payment_network, category, provider, contact_email
-- GET /api/v1/export.csv — Full directory CSV export (L402 payment required)
+- GET /api/v1/catalog.jsonl.gz — Free pre-built gzipped NDJSON bulk catalog snapshot
+- GET /api/v1/export.csv — Full directory CSV export (L402 payment required; currently returns 503 with reason "l402_gateway_unavailable" and catalog_url "/api/v1/catalog.jsonl.gz" when the L402 gateway is unavailable)
 
 ## Distribution
 
 - GET /llms-full.txt — Full machine-readable API reference with request/response examples
 - GET /SKILL.md — Agent skill instructions for discovering and paying for APIs
-- GET /feed.xml — RSS 2.0 feed with l402:service XML namespace. Params: protocol, health, type
+- GET /feed.xml — RSS 2.0 feed with xmlns:l402="https://402index.io/ns/l402" tags (<l402:endpoint>, <l402:protocol>, <l402:price>). Params: protocol, health, type
 - POST /api/v1/webhooks — Register for real-time notifications (HMAC-SHA256 signed)
 - GET /api/v1/webhooks/:id — Check webhook status (X-Webhook-Secret header)
 - DELETE /api/v1/webhooks/:id — Remove webhook (X-Webhook-Secret header)
@@ -483,7 +490,7 @@ API_DOCS_MD: https://402index.io/api/v1/docs.md
 ## MCP Server
 
 An MCP server is available for direct AI assistant integration.
-Tools: search_services, get_service_detail, list_categories, get_directory_stats
+Tools: discover_services, search_services, get_service_detail, list_categories, get_directory_stats
 Setup: See mcp-server/ directory or npm install @402index/mcp-server
 
 ## Protocols

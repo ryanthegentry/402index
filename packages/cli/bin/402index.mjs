@@ -178,7 +178,12 @@ export async function runCli(argv, io = {}) {
     return 0
   }
 
-  const defaultBaseUrl = env.INDEX402_BASE_URL || DEFAULT_BASE_URL
+  const envBaseUrl = typeof env.INDEX402_BASE_URL === 'string' && env.INDEX402_BASE_URL.length > 0
+    ? env.INDEX402_BASE_URL
+    : undefined
+  const resolveExplicitBaseUrl = (flags) => (
+    flags['--base-url'] !== undefined ? flags['--base-url'] : envBaseUrl
+  )
 
   try {
     if (cmd === 'init') {
@@ -196,7 +201,7 @@ export async function runCli(argv, io = {}) {
         yes: Boolean(flags['--yes']),
         apiKey: flags['--api-key'],
         noBrowser: Boolean(flags['--no-browser']),
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags) ?? DEFAULT_BASE_URL,
         homeDir,
         env,
         stdin,
@@ -229,7 +234,7 @@ export async function runCli(argv, io = {}) {
       const query = positionals.length > 0 ? positionals.join(' ') : undefined
 
       const data = await searchServices({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         query,
         capability: flags['--capability'],
         protocol,
@@ -267,7 +272,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await quoteCapability({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         capability,
         params,
         input: flags['--input'],
@@ -299,7 +304,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await routeCanonical({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         slug,
         params,
         maxUsd,
@@ -336,7 +341,7 @@ export async function runCli(argv, io = {}) {
         : undefined
 
       const data = await invokeCapability({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         capability,
         params,
         input: flags['--input'],
@@ -360,7 +365,7 @@ export async function runCli(argv, io = {}) {
         return 0
       }
       const data = await getBalance({
-        baseUrl: flags['--base-url'] || defaultBaseUrl,
+        baseUrl: resolveExplicitBaseUrl(flags),
         env,
         homeDir,
         fetchImpl,
@@ -396,7 +401,7 @@ export async function runCli(argv, io = {}) {
       } else {
         const seq = parsePositiveIntFlag(seqArg, 'seq')
         proofObj = await getReceiptProof({
-          baseUrl: flags['--base-url'] || defaultBaseUrl,
+          baseUrl: resolveExplicitBaseUrl(flags),
           seq,
           env,
           homeDir,

@@ -68,9 +68,15 @@ export function atomicWriteFile(filePath, content, { mode = 0o600, rejectSymlink
 export function writeBackupAndAtomic(filePath, newContent, { mode = 0o600 } = {}) {
   const existingStat = assertNotSymlink(filePath)
   const backupPath = `${filePath}.402index.bak`
-  assertNotSymlink(backupPath)
+  const backupStat = assertNotSymlink(backupPath)
+  if (backupStat !== null && !backupStat.isFile()) {
+    throw new Error(`Refusing to overwrite non-regular backup file: ${backupPath}`)
+  }
 
   if (existingStat !== null) {
+    if (!existingStat.isFile()) {
+      throw new Error(`Refusing to read or write non-regular file: ${filePath}`)
+    }
     const existingContent = readFileSync(filePath, 'utf8')
     atomicWriteFile(backupPath, existingContent, { mode: 0o600, rejectSymlink: true })
   }
@@ -97,6 +103,9 @@ export function readCredentials(homeDir) {
   const filePath = credentialsPath(homeDir)
   const st = assertNotSymlink(filePath)
   if (!st) return null
+  if (!st.isFile()) {
+    throw new Error(`Refusing to read non-regular credentials file: ${filePath}`)
+  }
   const raw = readFileSync(filePath, 'utf8')
   const parsed = JSON.parse(raw)
   if (!isPlainObject(parsed)) {
@@ -531,11 +540,37 @@ function stripTomlCommentAndCheckQuotes(line, state) {
   return line
 }
 
+function findTomlEquals(line) {
+  let inQuote = null
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (inQuote) {
+      if (inQuote === '"' && ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === inQuote) {
+        inQuote = null
+      }
+      continue
+    }
+    if (ch === '#') return -1
+    if (ch === '"' || ch === "'") {
+      inQuote = ch
+      continue
+    }
+    if (ch === '=') return i
+  }
+  return -1
+}
+
 function validateAndParseTomlSections(existingText) {
   const lines = existingText.split(/\r?\n/)
   const state = { multilineQuote: null, bracketDepth: 0 }
   const sections = [] // { path: string[], startLine: number, endLine: number }
+  const statements = [] // { fullPath: string[], sectionPath: string[], startLine: number, endLine: number }
   let currentSection = { path: [], startLine: 0 }
+  let activeStatement = null
 
   for (let idx = 0; idx < lines.length; idx++) {
     const rawLine = lines[idx]
@@ -591,8 +626,8 @@ function validateAndParseTomlSections(existingText) {
         continue
       }
 
-      // Must be key = value
-      const eqIdx = rawLine.indexOf('=')
+      // Must be key = value (split at first '=' outside quotes)
+      const eqIdx = findTomlEquals(rawLine)
       if (eqIdx === -1) {
         throw new Error(`Malformed TOML: expected key = value on line ${idx + 1}`)
       }
@@ -600,23 +635,40 @@ function validateAndParseTomlSections(existingText) {
       if (!keyPart) {
         throw new Error(`Malformed TOML: empty key on line ${idx + 1}`)
       }
-      // Validate dotted key
-      parseTomlHeaderPath(keyPart)
+      const parsedKeyPath = parseTomlHeaderPath(keyPart)
+      const fullPath = [...currentSection.path, ...parsedKeyPath]
       const valPart = rawLine.slice(eqIdx + 1)
       const strippedVal = stripTomlCommentAndCheckQuotes(valPart, state).trim()
       if (!strippedVal && !state.multilineQuote && state.bracketDepth === 0) {
         throw new Error(`Malformed TOML: missing value for "${keyPart}" on line ${idx + 1}`)
       }
 
-      // Fail closed if root defines mcp_servers as an inline table
-      if (currentSection.path.length === 0 && keyPart === 'mcp_servers') {
+      // Fail closed if root defines mcp_servers as an inline table (bare or quoted)
+      if (fullPath.length === 1 && fullPath[0] === 'mcp_servers') {
         throw new Error('Unsupported inline mcp_servers table in TOML; refusing to overwrite')
+      }
+
+      const stmt = {
+        fullPath,
+        sectionPath: currentSection.path,
+        startLine: idx,
+        endLine: idx + 1,
+      }
+      statements.push(stmt)
+      if (state.multilineQuote || state.bracketDepth > 0) {
+        activeStatement = stmt
       }
       continue
     }
 
     // Continuation of multiline string / array / inline table
     stripTomlCommentAndCheckQuotes(rawLine, state)
+    if (activeStatement) {
+      activeStatement.endLine = idx + 1
+      if (!state.multilineQuote && state.bracketDepth === 0) {
+        activeStatement = null
+      }
+    }
   }
 
   if (state.multilineQuote) {
@@ -628,7 +680,7 @@ function validateAndParseTomlSections(existingText) {
 
   currentSection.endLine = lines.length
   sections.push(currentSection)
-  return { lines, sections }
+  return { lines, sections, statements }
 }
 
 export function mergeTomlMcpServer(existingText, serverName, { url, headers }) {
@@ -645,21 +697,50 @@ export function mergeTomlMcpServer(existingText, serverName, { url, headers }) {
     return `${blockLines.join('\n')}\n`
   }
 
-  const { lines, sections } = validateAndParseTomlSections(existingText)
+  const { lines, sections, statements } = validateAndParseTomlSections(existingText)
 
   // Drop trailing empty element caused by final newline so line slicing is clean
   const hasTrailingEmpty = lines.length > 0 && lines[lines.length - 1] === ''
   const cleanLines = hasTrailingEmpty ? lines.slice(0, -1) : lines.slice()
   const lastLineCount = cleanLines.length
 
-  const isTargetSection = (path) =>
+  const isTargetPath = (path) =>
     path.length >= 2 && path[0] === 'mcp_servers' && path[1] === serverName
 
-  const matching = sections.filter((s) => isTargetSection(s.path))
+  const matchingSections = sections.filter((s) => isTargetPath(s.path))
+  const matchingStatements = statements.filter(
+    (st) => isTargetPath(st.fullPath) && !isTargetPath(st.sectionPath)
+  )
 
-  if (matching.length === 0) {
-    // Append cleanly
-    const out = cleanLines.slice()
+  const removeRanges = []
+
+  // Trim trailing blank and comment-only lines from removed section ranges so comments
+  // preceding neighboring sections and trailing EOF comments are preserved.
+  for (const s of matchingSections) {
+    let end = Math.min(s.endLine, lastLineCount)
+    while (end > s.startLine + 1) {
+      const prev = cleanLines[end - 1].trim()
+      if (prev === '' || prev.startsWith('#')) {
+        end -= 1
+      } else {
+        break
+      }
+    }
+    removeRanges.push({ start: s.startLine, end })
+  }
+
+  for (const st of matchingStatements) {
+    removeRanges.push({ start: st.startLine, end: Math.min(st.endLine, lastLineCount) })
+  }
+
+  if (matchingSections.length === 0) {
+    // Filter out any dotted/inline target statements, then append [mcp_servers.<name>] at EOF
+    // so sibling keys inside [mcp_servers] are never moved into [mcp_servers.<name>].
+    const out = []
+    for (let i = 0; i < cleanLines.length; i++) {
+      const inRange = removeRanges.some((r) => i >= r.start && i < r.end)
+      if (!inRange) out.push(cleanLines[i])
+    }
     while (out.length > 0 && out[out.length - 1].trim() === '') {
       out.pop()
     }
@@ -668,14 +749,8 @@ export function mergeTomlMcpServer(existingText, serverName, { url, headers }) {
     return `${out.join('\n')}\n`
   }
 
-  // Replace the first matching section in place and remove any nested/duplicate [mcp_servers.<name>.*]
-  const removeRanges = matching.map((s) => ({
-    start: s.startLine,
-    end: Math.min(s.endLine, lastLineCount),
-  }))
-
-  // Preserve trailing blank lines / comments that belong to the NEXT section when replacing
-  const firstStart = removeRanges[0].start
+  // Replace the first matching section in place and remove any nested/duplicate sections or dotted/inline statements
+  const firstStart = matchingSections[0].startLine
   const out = []
   let inserted = false
 
@@ -684,12 +759,11 @@ export function mergeTomlMcpServer(existingText, serverName, { url, headers }) {
     if (inRange) {
       if (!inserted && i === firstStart) {
         out.push(...blockLines)
-        // If there's another section after the removed ranges, keep one blank line separator
         inserted = true
       }
       continue
     }
-    // Ensure a blank line between our inserted block and the next section header
+    // Ensure a blank line between our inserted block and the next non-blank line
     if (
       inserted &&
       out.length > 0 &&
@@ -734,49 +808,41 @@ function unquoteYamlKey(rawKey) {
   return k
 }
 
-function checkYamlValueQuotes(val) {
-  let inSingle = false
-  let inDouble = false
-  let braceDepth = 0
-  let bracketDepth = 0
+const YAML_BLOCK_SCALAR_RE = /^[|>](?:[1-9][+-]?|[+-]?[1-9]?)$/
+
+function advanceYamlInlineState(val, state) {
   for (let i = 0; i < val.length; i++) {
     const ch = val[i]
-    if (inDouble) {
+    if (state.quote === '"') {
       if (ch === '\\') {
         i += 1
         continue
       }
-      if (ch === '"') inDouble = false
+      if (ch === '"') state.quote = null
       continue
     }
-    if (inSingle) {
+    if (state.quote === "'") {
       if (ch === "'" && val[i + 1] === "'") {
         i += 1
         continue
       }
-      if (ch === "'") inSingle = false
+      if (ch === "'") state.quote = null
       continue
     }
     if (ch === '#' && (i === 0 || /\s/.test(val[i - 1]))) {
       break
     }
-    if (ch === '"') inDouble = true
-    else if (ch === "'") inSingle = true
-    else if (ch === '{') braceDepth += 1
+    if (ch === '"') state.quote = '"'
+    else if (ch === "'") state.quote = "'"
+    else if (ch === '{') state.braceDepth += 1
     else if (ch === '}') {
-      braceDepth -= 1
-      if (braceDepth < 0) throw new Error('Malformed YAML: unmatched "}"')
-    } else if (ch === '[') bracketDepth += 1
+      state.braceDepth -= 1
+      if (state.braceDepth < 0) throw new Error('Malformed YAML: unmatched "}"')
+    } else if (ch === '[') state.bracketDepth += 1
     else if (ch === ']') {
-      bracketDepth -= 1
-      if (bracketDepth < 0) throw new Error('Malformed YAML: unmatched "]"')
+      state.bracketDepth -= 1
+      if (state.bracketDepth < 0) throw new Error('Malformed YAML: unmatched "]"')
     }
-  }
-  if (inDouble || inSingle) {
-    throw new Error('Malformed YAML: unterminated quoted string')
-  }
-  if (braceDepth !== 0 || bracketDepth !== 0) {
-    throw new Error('Malformed YAML: unclosed flow collection')
   }
 }
 
@@ -841,58 +907,184 @@ function parseYamlKeyLine(trimmed) {
   return { key: m[1].trim(), rest: (m[2] || '').trim() }
 }
 
-function validateYamlDocument(lines) {
+function isPlainYamlScalarStart(strippedVal) {
+  if (!strippedVal) return false
+  const first = strippedVal[0]
+  return first !== '"' && first !== "'" && first !== '{' && first !== '[' && first !== '|' && first !== '>'
+}
+
+// Shared fail-closed YAML line-state scanner used by both validateYamlDocument and mergeYamlMcpServer.
+function scanYamlDocument(lines) {
+  const records = new Array(lines.length)
+  const inlineState = { quote: null, braceDepth: 0, bracketDepth: 0 }
   let blockScalarIndent = null
+  let plainScalarIndent = null
   let sawTopLevelKey = false
+  let allowIndent0Seq = false
+  let inIndent0Seq = false
+
+  function consumeValue(rawVal, ownerIndent) {
+    const stripped = stripYamlInlineComment(rawVal)
+    if (YAML_BLOCK_SCALAR_RE.test(stripped)) {
+      blockScalarIndent = ownerIndent
+      return stripped
+    }
+    advanceYamlInlineState(rawVal, inlineState)
+    if (
+      inlineState.quote === null &&
+      inlineState.braceDepth === 0 &&
+      inlineState.bracketDepth === 0 &&
+      isPlainYamlScalarStart(stripped)
+    ) {
+      plainScalarIndent = ownerIndent
+    }
+    return stripped
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     if (/^\s*\t/.test(line)) {
       throw new Error(`Malformed YAML: tab indentation on line ${i + 1}`)
     }
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    if (trimmed === '---' || trimmed === '...') continue
-
     const indent = countLeadingSpaces(line)
+    const trimmed = line.trim()
+
+    // Active multiline quoted string or multiline flow collection
+    if (inlineState.quote !== null || inlineState.braceDepth > 0 || inlineState.bracketDepth > 0) {
+      advanceYamlInlineState(line, inlineState)
+      records[i] = { lineIdx: i, indent, kind: 'continuation' }
+      continue
+    }
+
+    // Active block scalar (blank lines stay inside; non-blank lines with indent <= blockScalarIndent end it)
     if (blockScalarIndent !== null) {
-      if (indent > blockScalarIndent) continue
+      if (!trimmed || indent > blockScalarIndent) {
+        records[i] = { lineIdx: i, indent, kind: 'continuation' }
+        continue
+      }
       blockScalarIndent = null
+    }
+
+    // Blank or comment-only line (outside block scalar / multiline quotes / flow collections)
+    if (!trimmed || trimmed.startsWith('#')) {
+      records[i] = { lineIdx: i, indent, kind: 'blank', isComment: trimmed.startsWith('#') }
+      continue
+    }
+
+    // Active multiline plain scalar continuation (indented strictly deeper than owner)
+    if (plainScalarIndent !== null) {
+      if (indent > plainScalarIndent) {
+        advanceYamlInlineState(trimmed, inlineState)
+        records[i] = { lineIdx: i, indent, kind: 'continuation' }
+        continue
+      }
+      plainScalarIndent = null
+    }
+
+    if (indent === 0 && (trimmed === '---' || trimmed === '...')) {
+      allowIndent0Seq = false
+      inIndent0Seq = false
+      records[i] = { lineIdx: i, indent: 0, kind: 'doc_marker' }
+      continue
     }
 
     if (indent === 0) {
       if (trimmed.startsWith('- ') || trimmed === '-') {
-        throw new Error('YAML config root must be a mapping, not a sequence')
+        if (!sawTopLevelKey) {
+          throw new Error('YAML config root must be a mapping, not a sequence')
+        }
+        if (!allowIndent0Seq) {
+          throw new Error(`Malformed YAML: unexpected top-level sequence item on line ${i + 1}`)
+        }
+        inIndent0Seq = true
+        let restCol = indent + 1
+        while (restCol < line.length && line[restCol] === ' ') restCol += 1
+        let itemRest = line.slice(restCol).trim()
+        while (itemRest === '-' || itemRest.startsWith('- ')) {
+          restCol += 1
+          while (restCol < line.length && line[restCol] === ' ') restCol += 1
+          itemRest = line.slice(restCol).trim()
+        }
+        const nestedMap = itemRest ? parseYamlKeyLine(itemRest) : null
+        if (nestedMap) {
+          consumeValue(nestedMap.rest, restCol)
+        } else if (itemRest) {
+          consumeValue(itemRest, indent)
+        }
+        records[i] = { lineIdx: i, indent: 0, kind: 'sequence' }
+        continue
       }
+
       const parsed = parseYamlKeyLine(trimmed)
       if (!parsed) {
         throw new Error(`Malformed YAML: expected top-level key: value on line ${i + 1}`)
       }
       sawTopLevelKey = true
-      if (/^[|>][+-]?\d*$/.test(stripYamlInlineComment(parsed.rest))) {
-        blockScalarIndent = indent
-      } else {
-        checkYamlValueQuotes(parsed.rest)
+      inIndent0Seq = false
+      const strippedRest = consumeValue(parsed.rest, indent)
+      allowIndent0Seq = strippedRest === ''
+      records[i] = {
+        lineIdx: i,
+        indent: 0,
+        kind: 'mapping',
+        key: parsed.key,
+        rest: strippedRest,
       }
-    } else {
-      if (!sawTopLevelKey) {
-        throw new Error(`Malformed YAML: unexpected indentation on line ${i + 1}`)
+      continue
+    }
+
+    // Indented line (indent > 0)
+    if (!sawTopLevelKey) {
+      throw new Error(`Malformed YAML: unexpected indentation on line ${i + 1}`)
+    }
+    if (trimmed.startsWith('- ') || trimmed === '-') {
+      let restCol = indent + 1
+      while (restCol < line.length && line[restCol] === ' ') restCol += 1
+      let itemRest = line.slice(restCol).trim()
+      while (itemRest === '-' || itemRest.startsWith('- ')) {
+        restCol += 1
+        while (restCol < line.length && line[restCol] === ' ') restCol += 1
+        itemRest = line.slice(restCol).trim()
       }
-      if (trimmed.startsWith('- ') || trimmed === '-') {
-        checkYamlValueQuotes(trimmed.slice(1).trim())
-      } else {
-        const parsed = parseYamlKeyLine(trimmed)
-        if (!parsed) {
-          throw new Error(`Malformed YAML: invalid mapping line ${i + 1}`)
-        }
-        if (/^[|>][+-]?\d*$/.test(stripYamlInlineComment(parsed.rest))) {
-          blockScalarIndent = indent
-        } else {
-          checkYamlValueQuotes(parsed.rest)
-        }
+      const nestedMap = itemRest ? parseYamlKeyLine(itemRest) : null
+      if (nestedMap) {
+        consumeValue(nestedMap.rest, restCol)
+      } else if (itemRest) {
+        consumeValue(itemRest, indent)
       }
+      records[i] = { lineIdx: i, indent, kind: 'sequence' }
+      continue
+    }
+
+    const parsed = parseYamlKeyLine(trimmed)
+    if (!parsed) {
+      throw new Error(`Malformed YAML: invalid mapping line ${i + 1}`)
+    }
+    if (!inIndent0Seq) {
+      allowIndent0Seq = false
+    }
+    const strippedRest = consumeValue(parsed.rest, indent)
+    records[i] = {
+      lineIdx: i,
+      indent,
+      kind: 'mapping',
+      key: parsed.key,
+      rest: strippedRest,
     }
   }
+
+  if (inlineState.quote !== null) {
+    throw new Error('Malformed YAML: unterminated quoted string')
+  }
+  if (inlineState.braceDepth !== 0 || inlineState.bracketDepth !== 0) {
+    throw new Error('Malformed YAML: unclosed flow collection')
+  }
+
+  return records
+}
+
+function validateYamlDocument(lines) {
+  return scanYamlDocument(lines)
 }
 
 function formatYamlServerBlock(serverName, { url, headers }, baseIndent) {
@@ -921,32 +1113,12 @@ export function mergeYamlMcpServer(existingText, topKey, serverName, { url, head
   const hasTrailingEmpty = rawLines.length > 0 && rawLines[rawLines.length - 1] === ''
   const lines = hasTrailingEmpty ? rawLines.slice(0, -1) : rawLines.slice()
 
-  validateYamlDocument(lines)
+  const records = validateYamlDocument(lines)
 
-  // Find all top-level occurrences of topKey
-  const topMatches = []
-  let blockScalarIndent = null
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') continue
-    const indent = countLeadingSpaces(line)
-    if (blockScalarIndent !== null) {
-      if (indent > blockScalarIndent) continue
-      blockScalarIndent = null
-    }
-    if (indent === 0) {
-      const parsed = parseYamlKeyLine(trimmed)
-      if (parsed) {
-        if (/^[|>][+-]?\d*$/.test(stripYamlInlineComment(parsed.rest))) {
-          blockScalarIndent = 0
-        }
-        if (parsed.key === topKey) {
-          topMatches.push({ lineIdx: i, rest: stripYamlInlineComment(parsed.rest) })
-        }
-      }
-    }
-  }
+  // Find all top-level occurrences of topKey using shared scanner state
+  const topMatches = records.filter(
+    (rec) => rec.kind === 'mapping' && rec.indent === 0 && rec.key === topKey
+  )
 
   if (topMatches.length > 1) {
     throw new Error(`Malformed YAML: duplicate top-level key "${topKey}"`)
@@ -968,12 +1140,12 @@ export function mergeYamlMcpServer(existingText, topKey, serverName, { url, head
     throw new Error(`YAML "${topKey}" must be a block mapping (got inline value "${match.rest}")`)
   }
 
-  // Find extent of the topKey block (up to next top-level key or EOF)
+  // Find extent of the topKey block (up to next top-level mapping key, doc marker, or EOF)
   let blockEnd = lines.length
   for (let i = match.lineIdx + 1; i < lines.length; i++) {
-    const trimmed = lines[i].trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    if (countLeadingSpaces(lines[i]) === 0) {
+    const rec = records[i]
+    if (rec.kind === 'blank' || rec.kind === 'continuation') continue
+    if (rec.indent === 0 && (rec.kind === 'mapping' || rec.kind === 'doc_marker')) {
       blockEnd = i
       break
     }
@@ -982,8 +1154,8 @@ export function mergeYamlMcpServer(existingText, topKey, serverName, { url, head
   // Back up over trailing blank/comment lines that visually precede the next top-level section
   let contentEnd = blockEnd
   while (contentEnd > match.lineIdx + 1) {
-    const prev = lines[contentEnd - 1].trim()
-    if (prev === '' || (prev.startsWith('#') && countLeadingSpaces(lines[contentEnd - 1]) === 0)) {
+    const rec = records[contentEnd - 1]
+    if (rec.kind === 'blank' && (!rec.isComment || rec.indent === 0)) {
       contentEnd -= 1
     } else {
       break
@@ -996,45 +1168,44 @@ export function mergeYamlMcpServer(existingText, topKey, serverName, { url, head
     updatedLines[match.lineIdx] = `${topKey}:`
   }
 
-  // Detect child indent and locate existing serverName child block
+  // Detect child indent, reject sequence-typed topKey, and locate existing serverName child block
   let childIndent = null
   let existingChildStart = -1
   let existingChildEnd = -1
 
   for (let i = match.lineIdx + 1; i < contentEnd; i++) {
-    const trimmed = updatedLines[i].trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const indent = countLeadingSpaces(updatedLines[i])
-    if (childIndent === null) {
-      childIndent = indent
+    const rec = records[i]
+    if (rec.kind === 'blank' || rec.kind === 'continuation') continue
+    if (rec.kind === 'sequence' && (rec.indent === 0 || childIndent === null || rec.indent === childIndent)) {
+      throw new Error(`YAML "${topKey}" must be a mapping, not a sequence`)
     }
-    if (indent === childIndent) {
-      const parsed = parseYamlKeyLine(trimmed)
-      if (parsed && parsed.key === serverName) {
-        if (existingChildStart !== -1) {
-          throw new Error(`Malformed YAML: duplicate "${serverName}" under "${topKey}"`)
-        }
-        existingChildStart = i
-        // Find end of this child block
-        let j = i + 1
-        while (j < contentEnd) {
-          const t2 = updatedLines[j].trim()
-          if (t2 && !t2.startsWith('#') && countLeadingSpaces(updatedLines[j]) <= childIndent) {
-            break
-          }
-          j += 1
-        }
-        // Trim trailing blank lines or comments at childIndent (belonging to next sibling)
-        while (j > i + 1) {
-          const prev = updatedLines[j - 1].trim()
-          if (prev === '' || (prev.startsWith('#') && countLeadingSpaces(updatedLines[j - 1]) <= childIndent)) {
-            j -= 1
-          } else {
-            break
-          }
-        }
-        existingChildEnd = j
+    if (childIndent === null) {
+      childIndent = rec.indent
+    }
+    if (rec.indent === childIndent && rec.kind === 'mapping' && rec.key === serverName) {
+      if (existingChildStart !== -1) {
+        throw new Error(`Malformed YAML: duplicate "${serverName}" under "${topKey}"`)
       }
+      existingChildStart = i
+      // Find end of this child block using shared scanner records
+      let j = i + 1
+      while (j < contentEnd) {
+        const r2 = records[j]
+        if (r2.kind !== 'blank' && r2.kind !== 'continuation' && r2.indent <= childIndent) {
+          break
+        }
+        j += 1
+      }
+      // Trim trailing blank lines or comments at <= childIndent (belonging to next sibling)
+      while (j > i + 1) {
+        const prevRec = records[j - 1]
+        if (prevRec.kind === 'blank' && (!prevRec.isComment || prevRec.indent <= childIndent)) {
+          j -= 1
+        } else {
+          break
+        }
+      }
+      existingChildEnd = j
     }
   }
 
