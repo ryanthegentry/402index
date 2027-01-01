@@ -20,12 +20,12 @@ export class LedgerError extends Error {
   }
 }
 
-export type CreditKind = 'trial_grant' | 'beta_grant' | 'plan_allowance' | 'credit_pack' | 'x402_topup';
+export type CreditKind = 'trial_grant' | 'beta_grant' | 'plan_allowance' | 'credit_pack' | 'x402_topup' | 'zaprite_topup';
 export type LedgerEntryKind = CreditKind | 'reserve' | 'commit' | 'release' | 'overage_meter';
 export type LedgerBucket = 'paid' | 'zero_cogs_trial' | 'paid_trial' | 'beta_paid';
 export type ReservationStatus = 'pending' | 'committed' | 'released' | 'expired';
 
-const VALID_CREDIT_KINDS = new Set<string>(['trial_grant', 'beta_grant', 'plan_allowance', 'credit_pack', 'x402_topup']);
+const VALID_CREDIT_KINDS = new Set<string>(['trial_grant', 'beta_grant', 'plan_allowance', 'credit_pack', 'x402_topup', 'zaprite_topup']);
 const VALID_BUCKETS = new Set<string>(['paid', 'zero_cogs_trial', 'paid_trial', 'beta_paid']);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const DEFAULT_REAP_BATCH_SIZE = 100;

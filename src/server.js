@@ -182,6 +182,7 @@ app.use('/console', express.urlencoded({ extended: false, limit: '16kb' }), expr
 app.use('/v1/auth/device', express.json({ limit: '16kb' }), deviceAuthRouter)
 app.use('/v1/beta/claim-provider-credit', betaProviderClaimRouter)
 const routerProxy = createRouterProxy()
+app.use('/webhooks/zaprite', routerProxy)
 app.use('/v1', routerProxy)
 app.use('/mcp', routerProxy)
 app.use('/', pageRoutes)

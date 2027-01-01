@@ -747,4 +747,119 @@ describe('402index streaming reverse proxy for /v1/* and /mcp', () => {
       await new Promise(r => slowServer.close(r))
     }
   })
+
+  it('proxies POST /webhooks/zaprite/:token raw body with x-zaprite-signature, rejects non-POST (405) & >64kb (413), never promotes to authLimiter, and redacts tokens across logs/diag/error-handler (#614)', async () => {
+    const { createRouterProxy } = await import('../src/routes/router-proxy.js')
+    const { httpLabel } = await import('../src/util/diag.js')
+    const { errorHandler } = await import('../src/middleware/error-handler.js')
+    const { redactSecrets } = await import('../src/services/outcomes-sync.js')
+
+    const secretTok = 'zaprite_webhook_secret_token_9876543210'
+
+    // 1. POST /webhooks/zaprite/:token streams raw body + x-zaprite-signature + x-signature untouched
+    const rawPayload = '{"eventType":"order.change","orderId":"ord_1","orgId":"org_1"}'
+    const res = await fetch(`${API}/webhooks/zaprite/${secretTok}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-zaprite-signature': 'sha256=' + 'ab'.repeat(32),
+        'x-signature': 'cd'.repeat(32),
+      },
+      body: rawPayload,
+    })
+    assert.equal(res.status, 200)
+    assert.equal(upstreamSeen.length, 1)
+    assert.equal(upstreamSeen[0].url, `/webhooks/zaprite/${secretTok}`)
+    assert.equal(upstreamSeen[0].body, rawPayload)
+    assert.equal(upstreamSeen[0].headers['x-zaprite-signature'], 'sha256=' + 'ab'.repeat(32))
+    assert.equal(upstreamSeen[0].headers['x-signature'], 'cd'.repeat(32))
+
+    // 2. Non-POST on /webhooks/zaprite/:token returns 405 JSON with Allow: POST
+    const getRes = await fetch(`${API}/webhooks/zaprite/${secretTok}`, { method: 'GET' })
+    assert.equal(getRes.status, 405)
+    assert.equal(getRes.headers.get('allow'), 'POST')
+    assert.equal(getRes.headers.get('cache-control'), 'no-store')
+
+    // 3. >64kb body rejected with 413
+    const oversized = 'x'.repeat(65 * 1024)
+    const bigRes = await fetch(`${API}/webhooks/zaprite/${secretTok}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: oversized,
+    })
+    assert.equal(bigRes.status, 413)
+
+    // 4. Authorization: Bearer never promotes /webhooks/zaprite/* to authLimiter
+    const isoEnv = {
+      ROUTER_INTERNAL_URL: upstreamUrl,
+      ROUTER_INTERNAL_SECRET: 'test-internal-mesh-secret-value',
+      ROUTER_PROXY_AUTH_RATE_LIMIT_MAX: '50',
+    }
+    const isoProxy = createRouterProxy({
+      env: isoEnv,
+      rateLimit: { maxRequests: 2, windowMs: 60_000 },
+    })
+    const isoApp = express()
+    isoApp.use('/webhooks/zaprite', isoProxy)
+    const isoSrv = await new Promise(resolve => {
+      const s = isoApp.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const isoBase = `http://127.0.0.1:${isoSrv.address().port}`
+    try {
+      for (let i = 0; i < 2; i++) {
+        const ok = await fetch(`${isoBase}/webhooks/zaprite/${secretTok}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: 'Bearer forged-token' },
+          body: '{}',
+        })
+        assert.equal(ok.status, 200)
+      }
+      const blocked = await fetch(`${isoBase}/webhooks/zaprite/${secretTok}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer forged-token' },
+        body: '{}',
+      })
+      assert.equal(blocked.status, 429, 'Authorization: Bearer must NOT promote /webhooks/zaprite/* to authLimiter')
+    } finally {
+      await new Promise(r => isoSrv.close(r))
+    }
+
+    // 5. Redaction in outcomes-sync.js, diag.js (httpLabel), and error-handler.js (5xx log + JSON response)
+    const redactedText = redactSecrets(`POST /webhooks/zaprite/${secretTok} https://pay.zaprite.com/order/1#access=myAccessSecret99`)
+    assert.ok(!redactedText.includes(secretTok), 'redactSecrets must redact webhook token')
+    assert.ok(!redactedText.includes('myAccessSecret99'), 'redactSecrets must redact #access=')
+    assert.match(redactedText, /\/webhooks\/zaprite\/\[REDACTED\]/)
+    assert.match(redactedText, /#access=\[REDACTED\]/)
+
+    const label = httpLabel({ method: 'POST', originalUrl: `/webhooks/zaprite/${secretTok}?foo=1` })
+    assert.ok(!label.includes(secretTok), `httpLabel leaked webhook token: ${label}`)
+    assert.match(label, /\/webhooks\/zaprite\/\[REDACTED\]/)
+
+    const capturedErrors = []
+    const origErr = console.error
+    console.error = (...args) => capturedErrors.push(args.join(' '))
+    try {
+      let sentStatus = null
+      let sentJson = null
+      const headersOut = {}
+      const fakeRes = {
+        set(k, v) { headersOut[k.toLowerCase()] = v },
+        status(code) { sentStatus = code; return this },
+        json(obj) { sentJson = obj; return this },
+        send() { throw new Error('must return JSON, not HTML, for /webhooks/zaprite/*') },
+      }
+      errorHandler(
+        new Error(`boom on /webhooks/zaprite/${secretTok}`),
+        { method: 'POST', originalUrl: `/webhooks/zaprite/${secretTok}` },
+        fakeRes,
+        () => {}
+      )
+      assert.equal(sentStatus, 500)
+      assert.equal(headersOut['cache-control'], 'no-store')
+      assert.ok(sentJson && typeof sentJson === 'object')
+      assert.ok(!capturedErrors.join('\n').includes(secretTok), 'errorHandler 5xx log must redact webhook token')
+    } finally {
+      console.error = origErr
+    }
+  })
 })

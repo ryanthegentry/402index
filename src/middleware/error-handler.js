@@ -34,7 +34,8 @@ export function errorHandler(err, req, res, _next) {
   const internalSecret = process.env.ROUTER_INTERNAL_SECRET || ''
 
   if (status >= 500) {
-    console.error(`[error] ${req.method} ${req.originalUrl}:`, redactSecrets(err.stack || err.message, internalSecret))
+    const safeUrl = redactSecrets(req.originalUrl || '', internalSecret)
+    console.error(`[error] ${req.method} ${safeUrl}:`, redactSecrets(err.stack || err.message, internalSecret))
   }
 
   const pathOnly = (req.originalUrl || '').split('?')[0]
@@ -43,9 +44,12 @@ export function errorHandler(err, req, res, _next) {
     pathOnly.startsWith('/v1/') ||
     pathOnly === '/mcp' ||
     pathOnly.startsWith('/mcp/')
+  const isZapriteWebhook =
+    pathOnly === '/webhooks/zaprite' ||
+    pathOnly.startsWith('/webhooks/zaprite/')
 
-  // JSON for API, /v1/*, and /mcp routes
-  if (pathOnly.startsWith('/api/') || isV1OrMcp) {
+  // JSON for API, /v1/*, /mcp, and /webhooks/zaprite/* routes
+  if (pathOnly.startsWith('/api/') || isV1OrMcp || isZapriteWebhook) {
     return res.status(status).json({
       error: message,
       ...(isProduction ? {} : { detail: redactSecrets(err.message, internalSecret) }),

@@ -25,10 +25,18 @@ import {
   isLiveStripeKey
 } from './billing/stripe-plans.js';
 import { assertX402TopupBootSafety } from './routes/x402-topup.js';
+import {
+  assertZapriteBootSafety,
+  DEFAULT_ZAPRITE_API_BASE,
+  DEFAULT_ZAPRITE_MAX_PACK_USD,
+  DEFAULT_ZAPRITE_WEBHOOK_SIGNATURE_HEADER,
+  MAX_ZAPRITE_PACK_USD,
+  MIN_ZAPRITE_PACK_USD
+} from './billing/zaprite.js';
 import { usdToMicros } from './spend-caps.js';
 import { validateInternalBaseUrl } from './vendors/safe-fetch.js';
 
-export { assertStripeBootSafety, assertX402TopupBootSafety, isLiveStripeKey };
+export { assertStripeBootSafety, assertX402TopupBootSafety, assertZapriteBootSafety, isLiveStripeKey };
 
 export interface BackupConfig {
   enabled: boolean;
@@ -195,6 +203,24 @@ export interface RouterConfig {
   x402FacilitatorUrl: string;
   // Optional Bearer API key for authenticating to the x402 facilitator
   x402FacilitatorApiKey: string;
+  // Opt-in zero-PII Zaprite Bitcoin/Lightning/Stablecoin top-ups (default false)
+  zapriteTopupEnabled: boolean;
+  // Zaprite API Bearer key (always loaded for secret redaction)
+  zapriteApiKey: string;
+  // Zaprite API base URL (default https://api.zaprite.com, trailing slashes stripped)
+  zapriteApiBase: string;
+  // Path secret token for POST /webhooks/zaprite/:token (always loaded for secret redaction)
+  zapriteWebhookToken: string;
+  // Optional HMAC-SHA256 signing secret for Zaprite webhooks (always loaded for secret redaction)
+  zapriteWebhookHmacSecret: string;
+  // Header name carrying HMAC signature (default x-zaprite-signature, lowercased)
+  zapriteWebhookSignatureHeader: string;
+  // Optional Zaprite custom checkout ID
+  zapriteCustomCheckoutId: string;
+  // Optional Zaprite organization ID pinned on orders & webhooks
+  zapriteOrgId: string;
+  // Maximum single Zaprite top-up pack / custom amount in whole USD (5..2000, default 500)
+  zapriteMaxPackUsd: number;
 }
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -598,6 +624,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
   const x402FacilitatorUrl = (env.X402_FACILITATOR_URL ?? '').trim().replace(/\/+$/, '');
   const x402FacilitatorApiKey = (env.X402_FACILITATOR_API_KEY ?? '').trim();
 
+  const zapriteTopupEnabled = parseStrictBooleanFlag(
+    env.ZAPRITE_TOPUP_ENABLED,
+    'ZAPRITE_TOPUP_ENABLED',
+    false
+  );
+  const zapriteApiKey = (env.ZAPRITE_API_KEY ?? '').trim();
+  const zapriteApiBaseRaw = (env.ZAPRITE_API_BASE ?? '').trim().replace(/\/+$/, '');
+  const zapriteApiBase = zapriteApiBaseRaw.length > 0 ? zapriteApiBaseRaw : DEFAULT_ZAPRITE_API_BASE;
+  const zapriteWebhookToken = (env.ZAPRITE_WEBHOOK_TOKEN ?? '').trim();
+  const zapriteWebhookHmacSecret = (env.ZAPRITE_WEBHOOK_HMAC_SECRET ?? '').trim();
+  const zapriteWebhookSigRaw = (env.ZAPRITE_WEBHOOK_SIGNATURE_HEADER ?? '').trim().toLowerCase();
+  const zapriteWebhookSignatureHeader =
+    zapriteWebhookSigRaw.length > 0 ? zapriteWebhookSigRaw : DEFAULT_ZAPRITE_WEBHOOK_SIGNATURE_HEADER;
+  const zapriteCustomCheckoutId = (env.ZAPRITE_CUSTOM_CHECKOUT_ID ?? '').trim();
+  const zapriteOrgId = (env.ZAPRITE_ORG_ID ?? '').trim();
+  const zapriteMaxPackUsd = parseStrictIntRange(
+    env.ZAPRITE_MAX_PACK_USD,
+    'ZAPRITE_MAX_PACK_USD',
+    DEFAULT_ZAPRITE_MAX_PACK_USD,
+    MIN_ZAPRITE_PACK_USD,
+    MAX_ZAPRITE_PACK_USD
+  );
+
   const cfg: RouterConfig = {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
     dataDir: env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data'),
@@ -694,10 +743,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     x402TopupEnabled,
     x402TopupPayTo: x402TopupPayToRaw,
     x402FacilitatorUrl,
-    x402FacilitatorApiKey
+    x402FacilitatorApiKey,
+    zapriteTopupEnabled,
+    zapriteApiKey,
+    zapriteApiBase,
+    zapriteWebhookToken,
+    zapriteWebhookHmacSecret,
+    zapriteWebhookSignatureHeader,
+    zapriteCustomCheckoutId,
+    zapriteOrgId,
+    zapriteMaxPackUsd
   };
   assertStripeBootSafety(cfg, env);
   assertX402TopupBootSafety(cfg, env);
+  assertZapriteBootSafety(cfg, env);
   if (cfg.x402TopupEnabled) {
     cfg.x402TopupPayTo = checksumAddress(cfg.x402TopupPayTo);
   }

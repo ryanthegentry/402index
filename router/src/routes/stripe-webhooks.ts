@@ -148,6 +148,12 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
   const stmtExpireAccountOpenX402Reservations = db.prepare(
     "UPDATE x402_topup_reservations SET status = 'expired' WHERE account_id = ? AND status = 'pending'"
   );
+  const stmtFailAccountPendingZapriteOrders = db.prepare(
+    "UPDATE zaprite_topup_orders SET status = 'failed', checkout_url = NULL, updated_at_ms = ? WHERE account_id = ? AND status = 'pending_create'"
+  );
+  const stmtExpireAccountOpenZapriteOrders = db.prepare(
+    "UPDATE zaprite_topup_orders SET status = 'expired', checkout_url = NULL, updated_at_ms = ? WHERE account_id = ? AND status = 'open'"
+  );
 
   function lookupAccountByCustomer(customerId: string | null): string | null {
     if (!customerId) return null;
@@ -552,6 +558,8 @@ export function createStripeWebhooksRouter(deps: StripeWebhooksDeps): Router {
       stmtExpireAccountDevices.run(params.accountId);
       stmtExpireAccountOpenCheckouts.run(params.accountId);
       stmtExpireAccountOpenX402Reservations.run(params.accountId);
+      stmtFailAccountPendingZapriteOrders.run(params.nowMs, params.accountId);
+      stmtExpireAccountOpenZapriteOrders.run(params.nowMs, params.accountId);
       return { duplicate: false };
     }
   );

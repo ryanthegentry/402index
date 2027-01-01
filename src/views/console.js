@@ -245,13 +245,42 @@ function renderTrialAndBillingBlock({ trial, billing, liveBillingEnabled, csrfTo
     )
   }
 
-  if (!liveBillingEnabled) {
+  const zapriteEnabled = billing?.zaprite_topup_enabled === true
+  const zapritePacks = Array.isArray(billing?.zaprite_credit_packs) ? billing.zaprite_credit_packs : []
+
+  if (zapriteEnabled) {
+    const remainingDailyMicros = billing?.remaining_daily_cap_micros ?? 2_000_000_000
+    const packForms = zapritePacks.map((pack) => {
+      const label = pack?.priceUsd != null ? `Top Up $${pack.priceUsd}` : escConsoleHtml(pack?.name || pack?.id || 'Top Up')
+      return `<form method="POST" action="/console/billing/zaprite/checkout" style="display:inline;">
+            <input type="hidden" name="csrf_token" value="${escConsoleHtml(csrfToken)}">
+            <input type="hidden" name="pack_id" value="${escConsoleHtml(pack.id)}">
+            <button type="submit" class="console-btn">${escConsoleHtml(label)}</button>
+          </form>`
+    }).join('\n          ')
+
+    parts.push(
+      `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+        <h3>Bitcoin / Lightning / Stablecoin Top-Up (Zero-PII via Zaprite)</h3>
+        <p class="console-sub">Fund your closed-loop prepaid USD API balance with zero personal data. Capped at $2,000/day and $2,000 stored balance.</p>
+        <div class="console-kv" style="margin-top:8px;">
+          <span class="console-kv-label">Remaining 24h Closed-Loop Cap ($2,000/day)</span>
+          <span class="console-kv-val">${escConsoleHtml(formatMicrosUsd(remainingDailyMicros))}</span>
+        </div>
+        <div class="console-actions-row">
+          ${packForms}
+        </div>
+      </div>`
+    )
+  }
+
+  if (!liveBillingEnabled && !zapriteEnabled) {
     parts.push(
       `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
         <p class="console-sub">Self-serve USD credit top-ups and plans are currently closed on this deployment.</p>
       </div>`
     )
-  } else {
+  } else if (liveBillingEnabled) {
     const sub = billing?.subscription || null
     const remainingDailyMicros = billing?.remaining_daily_cap_micros ?? 2_000_000_000
     const subSummary = sub
