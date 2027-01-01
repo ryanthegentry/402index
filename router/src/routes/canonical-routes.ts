@@ -3,6 +3,7 @@ import type { Database } from 'better-sqlite3';
 import { computeSpreadPriceMicros, satsToMicrosCeil } from '../billing/pricing.js';
 import { formatSqliteUtc } from '../db.js';
 import { fetchCandidates, isLocusProxyHost, type Candidate } from '../quote.js';
+import { filterSettleableRouteNames } from '../settlement/index.js';
 import { usdToMicros } from '../spend-caps.js';
 import type { VendorRegistry, VendorWrapperSpec } from '../vendors/registry.js';
 import type { UpstreamRequest } from './index.js';
@@ -395,9 +396,20 @@ const cryptoMarketBodySchema = z
 // Provider Request Translators & Response Normalizers
 // =========================================================================
 
-function matchesProvider(candidate: Candidate, keyword: string): boolean {
-  const hay = `${candidate.id} ${candidate.name} ${candidate.url}`.toLowerCase();
-  return hay.includes(keyword);
+export function matchesProvider(candidate: Candidate, keyword: string): boolean {
+  const target = keyword.trim().toLowerCase();
+  if (!target) return false;
+  try {
+    const hostLabels = new URL(candidate.url).hostname.toLowerCase().split('.');
+    if (hostLabels.includes(target)) return true;
+  } catch {
+    // ignore unparseable URL
+  }
+  const idTokens = (candidate.id || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (idTokens.includes(target)) return true;
+  const nameTokens = (candidate.name || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (nameTokens.includes(target)) return true;
+  return false;
 }
 
 function hasIncompatibleRequiredSchema(
@@ -970,7 +982,7 @@ export async function planCanonicalRoute(
       fetchImpl: ctx.deps.fetchImpl,
       apiBase: ctx.deps.config.indexApiBase,
       provenFallbacks: ctx.deps.config.provenFallbacks,
-      routeNames: ctx.routeNames,
+      routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
       nowMs: ctx.nowMs
     });
     const ranked = attachFallbackChain(rankNonLocusFirst(fetched));
@@ -1068,7 +1080,7 @@ export async function planCanonicalRoute(
       fetchImpl: ctx.deps.fetchImpl,
       apiBase: ctx.deps.config.indexApiBase,
       provenFallbacks: ctx.deps.config.provenFallbacks,
-      routeNames: ctx.routeNames,
+      routeNames: filterSettleableRouteNames(ctx.routeNames, ctx.deps.registry),
       nowMs: ctx.nowMs
     });
     const ranked = attachFallbackChain(rankNonLocusFirst(fetched));
@@ -1196,6 +1208,7 @@ export async function planCanonicalRoute(
     const isCve = CVE_RE.test(entity_name_or_vat);
 
     let chain: string[];
+    let domainCapability: string;
     if (check_type === 'vat') {
       if (!parsedVat) {
         return {
@@ -1206,23 +1219,29 @@ export async function planCanonicalRoute(
         };
       }
       chain = ['eu-vies-vat-check'];
+      domainCapability = 'compliance-payments';
     } else if (check_type === 'kev') {
       chain = ['cisa-kev-search'];
+      domainCapability = 'ai-security';
     } else if (check_type === 'sanctions') {
       chain = ['ofac-sdn-screen'];
+      domainCapability = 'compliance-sanctions';
     } else {
-      // auto mode
+      // auto mode — strict domain isolation, zero cross-domain failover
       if (parsedVat) {
-        chain = ['eu-vies-vat-check', 'ofac-sdn-screen'];
+        chain = ['eu-vies-vat-check'];
+        domainCapability = 'compliance-payments';
       } else if (isCve) {
         chain = ['cisa-kev-search'];
+        domainCapability = 'ai-security';
       } else {
-        chain = ['ofac-sdn-screen', 'cisa-kev-search'];
+        chain = ['ofac-sdn-screen'];
+        domainCapability = 'compliance-sanctions';
       }
     }
 
     return buildZeroCogsPlan(
-      'compliance-sanctions',
+      domainCapability,
       maxPriceUsd,
       chain,
       (wrapperSlug) => {

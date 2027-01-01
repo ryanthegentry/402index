@@ -623,8 +623,8 @@ describe('4. Offline verification tamper rejection', () => {
 // =========================================================================
 // 5. Credential Recovery (retryUnredeemed) & PII Scrubbing
 // =========================================================================
-describe('5. Credential recovery appends second immutable receipt & scrubs PII', () => {
-  test('retryUnredeemed repairs spend_ledger and appends seq=2 for same ledger_id; both seq=1 and seq=2 verify offline', async (t) => {
+describe('5. Credential recovery preserves single immutable receipt per ledger_id & scrubs PII', () => {
+  test('retryUnredeemed repairs spend_ledger without duplicating merkle_receipts for same ledger_id and signs crash-orphaned rows', async (t) => {
     const { createReceiptStore, verifyReceiptProof } = await import('../dist/receipts.js');
     const kp = makeEd25519Keypair();
     const { db } = freshDb(t);
@@ -679,31 +679,48 @@ describe('5. Credential recovery appends second immutable receipt & scrubs PII',
     assert.equal(results.length, 1);
     assert.equal(results[0].delivered, true);
 
-    // spend_ledger repaired
-    const ledgerRow = db.prepare('SELECT delivered, loss_sats FROM spend_ledger WHERE id = ?').get(ledgerId);
+    // spend_ledger repaired and original latency_ms preserved via COALESCE
+    const ledgerRow = db.prepare('SELECT delivered, loss_sats, latency_ms FROM spend_ledger WHERE id = ?').get(ledgerId);
     assert.equal(ledgerRow.delivered, 1);
     assert.equal(ledgerRow.loss_sats, 0);
+    assert.equal(ledgerRow.latency_ms, 3200);
 
-    // merkle_receipts has BOTH seq=1 (immutable) and seq=2 for same ledger_id
+    // merkle_receipts retains single immutable seq=1 for same ledger_id (no duplicate row)
     const allReceipts = db.prepare('SELECT seq, ledger_id, payload_json FROM merkle_receipts ORDER BY seq ASC').all();
-    assert.equal(allReceipts.length, 2);
+    assert.equal(allReceipts.length, 1);
     assert.equal(allReceipts[0].seq, 1);
     assert.equal(allReceipts[0].ledger_id, ledgerId);
-    assert.equal(allReceipts[1].seq, 2);
-    assert.equal(allReceipts[1].ledger_id, ledgerId);
 
-    const p2 = JSON.parse(allReceipts[1].payload_json);
-    assert.equal(p2.delivered, true);
-    assert.equal(p2.loss_sats, 0);
-    assert.equal(p2.refund_reason, null);
-
-    // Both seq=1 and seq=2 verify offline against tree_size=2
     const proof1 = store.getProof(1);
-    const proof2 = store.getProof(2);
-    assert.equal(proof1.tree_size, 2);
-    assert.equal(proof2.tree_size, 2);
-    assert.equal(proof1.tree_root, proof2.tree_root);
+    assert.equal(proof1.tree_size, 1);
     assert.equal(verifyReceiptProof(proof1).valid, true);
+
+    // Crash-orphaned delivered IS NULL row gets 1 signed receipt on recovery (seq=2)
+    const orphanLedgerId = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-orphan', settledSats: 500, feeSats: 0 }));
+    creds.record({
+      ledgerId: orphanLedgerId,
+      serviceId: 'svc-orphan',
+      upstream: 'https://api.example.com/v1',
+      route: 'direct-l402',
+      redeemUrl: 'https://api.example.com/v1',
+      httpMethod: 'GET',
+      body: null,
+      credential: 'MDAxOWxvY2F0aW9uFAKEMACAROON2',
+      proof: 'cd'.repeat(32),
+      settledSats: 500
+    });
+    const orphanRes = await retryUnredeemed({
+      db,
+      ledger,
+      creds,
+      routes: buildRoutes(['direct-l402'], { resolveDns: PUBLIC_DNS }),
+      fetchImpl: async () => new Response('orphan recovered', { status: 200 }),
+      timeoutMs: 5000
+    });
+    assert.equal(orphanRes.length, 1);
+    assert.equal(orphanRes[0].delivered, true);
+    const proof2 = store.getProof(2);
+    assert.equal(proof2.tree_size, 2);
     assert.equal(verifyReceiptProof(proof2).valid, true);
   });
 });

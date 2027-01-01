@@ -362,39 +362,30 @@ export class SqliteSpendCapStore implements SpendCapStore {
   readonly backend = 'sqlite' as const;
   private readonly db: Database;
   private readonly cfg: ReturnType<typeof resolveStoreConfig>;
-  private readonly activeKillSwitches = new Map<string, KillSwitchRecord>();
+  private readonly stmtGetActiveKill: ReturnType<Database['prepare']>;
 
   constructor(db: Database, config?: SpendCapStoreConfig) {
     this.db = db;
     this.cfg = resolveStoreConfig(config);
-    this.hydrateKillSwitches();
+    this.stmtGetActiveKill = this.db.prepare(
+      'SELECT scope, reason FROM kill_switches WHERE active = 1 AND scope = ? LIMIT 1'
+    );
   }
 
-  private hydrateKillSwitches(): void {
-    this.activeKillSwitches.clear();
-    const rows = this.db
-      .prepare('SELECT scope, active, reason, actor, updated_at_ms FROM kill_switches WHERE active = 1')
-      .all() as KillSwitchRow[];
-    for (const row of rows) {
-      this.activeKillSwitches.set(row.scope, {
-        scope: row.scope,
-        active: true,
-        reason: row.reason ?? null,
-        actor: row.actor ?? null,
-        updated_at_ms: row.updated_at_ms
-      });
-    }
+  private getActiveKillByScopeSync(scope: string): { scope: string; reason: string | null } | undefined {
+    const row = this.stmtGetActiveKill.get(scope) as { scope: string; reason: string | null } | undefined;
+    return row ? { scope: row.scope, reason: row.reason ?? null } : undefined;
   }
 
   private checkKillSync(principal: string, vkId: string | null): KillSwitchCheckResult {
-    const globalKs = this.activeKillSwitches.get('*');
+    const globalKs = this.getActiveKillByScopeSync('*');
     if (globalKs) return { killed: true, scope: '*', reason: globalKs.reason };
     const pScope = `principal:${principal}`;
-    const pKs = this.activeKillSwitches.get(pScope);
+    const pKs = this.getActiveKillByScopeSync(pScope);
     if (pKs) return { killed: true, scope: pScope, reason: pKs.reason };
     if (vkId) {
       const vScope = `vk:${vkId}`;
-      const vKs = this.activeKillSwitches.get(vScope);
+      const vKs = this.getActiveKillByScopeSync(vScope);
       if (vKs) return { killed: true, scope: vScope, reason: vKs.reason };
     }
     return { killed: false, scope: null, reason: null };
@@ -754,11 +745,6 @@ export class SqliteSpendCapStore implements SpendCapStore {
     });
     txn.immediate();
 
-    if (params.active) {
-      this.activeKillSwitches.set(scope, record);
-    } else {
-      this.activeKillSwitches.delete(scope);
-    }
     return record;
   }
 
@@ -833,8 +819,8 @@ export class SqliteSpendCapStore implements SpendCapStore {
            WHERE vk_id = ? AND recorded_at_ms > ?`
         )
         .get(params.vkId, cutoff) as { cnt: number; total: number };
-      const globalKs = this.activeKillSwitches.get('*');
-      const vkKs = this.activeKillSwitches.get(`vk:${params.vkId}`);
+      const globalKs = this.getActiveKillByScopeSync('*');
+      const vkKs = this.getActiveKillByScopeSync(`vk:${params.vkId}`);
       const activeKs = globalKs ?? vkKs ?? null;
       result.vk_summary = {
         vk_id: params.vkId,
@@ -962,12 +948,20 @@ local function sumActive(zKey, hKey, minExclusive)
   local ids = redis.call('ZRANGEBYSCORE', zKey, '(' .. tostring(minExclusive), '+inf')
   local total = 0
   local count = 0
-  for i = 1, #ids do
-    local v = redis.call('HGET', hKey, ids[i])
-    if v then
-      total = total + tonumber(v)
-      count = count + 1
+  local n = #ids
+  local i = 1
+  while i <= n do
+    local j = i + 255
+    if j > n then j = n end
+    local vals = redis.call('HMGET', hKey, unpack(ids, i, j))
+    for k = 1, #vals do
+      local v = vals[k]
+      if v then
+        total = total + tonumber(v)
+        count = count + 1
+      end
     end
+    i = j + 1
   end
   return count, total
 end
@@ -1038,10 +1032,10 @@ if vkId ~= '' and redis.call('HGET', ksKey, 'vk:' .. vkId) == '1' then
 end
 
 local function reapLe(zKey, hKey, maxScore)
-  local expired = redis.call('ZRANGEBYSCORE', zKey, '-inf', tostring(maxScore))
-  for i = 1, #expired do
-    redis.call('ZREM', zKey, expired[i])
-    redis.call('HDEL', hKey, expired[i])
+  local expired = redis.call('ZRANGEBYSCORE', zKey, '-inf', tostring(maxScore), 'LIMIT', 0, 256)
+  if #expired > 0 then
+    redis.call('ZREM', zKey, unpack(expired))
+    redis.call('HDEL', hKey, unpack(expired))
   end
 end
 
@@ -1049,12 +1043,20 @@ local function sumActive(zKey, hKey, minExclusive)
   local ids = redis.call('ZRANGEBYSCORE', zKey, '(' .. tostring(minExclusive), '+inf')
   local total = 0
   local count = 0
-  for i = 1, #ids do
-    local v = redis.call('HGET', hKey, ids[i])
-    if v then
-      total = total + tonumber(v)
-      count = count + 1
+  local n = #ids
+  local i = 1
+  while i <= n do
+    local j = i + 255
+    if j > n then j = n end
+    local vals = redis.call('HMGET', hKey, unpack(ids, i, j))
+    for k = 1, #vals do
+      local v = vals[k]
+      if v then
+        total = total + tonumber(v)
+        count = count + 1
+      end
     end
+    i = j + 1
   end
   return count, total
 end
@@ -1175,10 +1177,10 @@ if expiresAtMs <= nowMs then
 end
 
 local function reapLe(zKey, hKey, maxScore)
-  local expired = redis.call('ZRANGEBYSCORE', zKey, '-inf', tostring(maxScore))
-  for i = 1, #expired do
-    redis.call('ZREM', zKey, expired[i])
-    redis.call('HDEL', hKey, expired[i])
+  local expired = redis.call('ZRANGEBYSCORE', zKey, '-inf', tostring(maxScore), 'LIMIT', 0, 256)
+  if #expired > 0 then
+    redis.call('ZREM', zKey, unpack(expired))
+    redis.call('HDEL', hKey, unpack(expired))
   end
 end
 
@@ -1186,14 +1188,21 @@ local function sumActiveExcluding(zKey, hKey, minExclusive, excludeId)
   local ids = redis.call('ZRANGEBYSCORE', zKey, '(' .. tostring(minExclusive), '+inf')
   local total = 0
   local count = 0
-  for i = 1, #ids do
-    if ids[i] ~= excludeId then
-      local v = redis.call('HGET', hKey, ids[i])
-      if v then
+  local n = #ids
+  local i = 1
+  while i <= n do
+    local j = i + 255
+    if j > n then j = n end
+    local vals = redis.call('HMGET', hKey, unpack(ids, i, j))
+    for k = 1, #vals do
+      local id = ids[i + k - 1]
+      local v = vals[k]
+      if id ~= excludeId and v then
         total = total + tonumber(v)
         count = count + 1
       end
     end
+    i = j + 1
   end
   return count, total
 end
@@ -1359,16 +1368,29 @@ local nowMs = tonumber(ARGV[1])
 local windowMs = tonumber(ARGV[2])
 local cutoff = nowMs - windowMs
 
-local ids = redis.call('ZRANGEBYSCORE', pRefundsKey, '(' .. tostring(cutoff), '+inf')
-local count = 0
-local total = 0
-for i = 1, #ids do
-  local v = redis.call('HGET', pRefundAmtKey, ids[i])
-  if v then
-    count = count + 1
-    total = total + tonumber(v)
+local function sumActive(zKey, hKey, minExclusive)
+  local ids = redis.call('ZRANGEBYSCORE', zKey, '(' .. tostring(minExclusive), '+inf')
+  local total = 0
+  local count = 0
+  local n = #ids
+  local i = 1
+  while i <= n do
+    local j = i + 255
+    if j > n then j = n end
+    local vals = redis.call('HMGET', hKey, unpack(ids, i, j))
+    for k = 1, #vals do
+      local v = vals[k]
+      if v then
+        total = total + tonumber(v)
+        count = count + 1
+      end
+    end
+    i = j + 1
   end
+  return count, total
 end
+
+local count, total = sumActive(pRefundsKey, pRefundAmtKey, cutoff)
 return {tostring(count), tostring(total)}
 `;
 
@@ -1385,14 +1407,22 @@ local cutoff = nowMs - windowMs
 
 local function sumActive(zKey, hKey, minExclusive)
   local ids = redis.call('ZRANGEBYSCORE', zKey, '(' .. tostring(minExclusive), '+inf')
-  local count = 0
   local total = 0
-  for i = 1, #ids do
-    local v = redis.call('HGET', hKey, ids[i])
-    if v then
-      count = count + 1
-      total = total + tonumber(v)
+  local count = 0
+  local n = #ids
+  local i = 1
+  while i <= n do
+    local j = i + 255
+    if j > n then j = n end
+    local vals = redis.call('HMGET', hKey, unpack(ids, i, j))
+    for k = 1, #vals do
+      local v = vals[k]
+      if v then
+        total = total + tonumber(v)
+        count = count + 1
+      end
     end
+    i = j + 1
   end
   return count, total
 end

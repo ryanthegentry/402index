@@ -49,7 +49,41 @@ const DISCOVER_CACHE_MAX_ENTRIES = 256;
 const MAX_INPUT_SCHEMA_BYTES = 32 * 1024;
 
 const CURATED_VERIFIED_TIERS = new Set(['tier1_curated', 'curated', 'verified']);
-const EXCLUDED_TIERS = new Set(['quarantined', 'template']);
+const EXCLUDED_TIERS = new Set(['quarantined', 'template', 'rejected', 'disabled']);
+
+function tokenizeDiscoverQuery(q: string): string[] {
+  return [...new Set(q.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))];
+}
+
+function scoreLocalDiscoverMatch(
+  qLower: string,
+  qSlug: string,
+  qTokens: string[],
+  item: { slug: string; capabilities: string[]; hay: string }
+): number {
+  if (qTokens.length === 0) return 1;
+  const slugLower = item.slug.toLowerCase();
+  const exactMatch =
+    slugLower === qLower ||
+    (qSlug.length > 0 && slugLower === qSlug) ||
+    item.capabilities.some((c) => {
+      const cl = c.toLowerCase();
+      return cl === qLower || (qSlug.length > 0 && cl === qSlug);
+    });
+  const phraseMatch = item.hay.includes(qLower);
+  const idCapHay = `${slugLower} ${item.capabilities.join(' ').toLowerCase()}`;
+  let matchedTokens = 0;
+  let idCapHits = 0;
+  for (const tok of qTokens) {
+    if (item.hay.includes(tok)) {
+      matchedTokens += 1;
+      if (idCapHay.includes(tok)) idCapHits += 1;
+    }
+  }
+  const threshold = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length / 2);
+  if (!exactMatch && !phraseMatch && matchedTokens < threshold) return 0;
+  return (exactMatch ? 100 : 0) + (phraseMatch ? 50 : 0) + matchedTokens * 10 + idCapHits * 5;
+}
 
 const ZERO_COGS_CANONICAL_FALLBACKS: Partial<Record<CanonicalRouteSlug, readonly string[]>> = {
   'company-filings': ['sec-edgar-submissions', 'sec-edgar-fulltext-search', 'gleif-lei-lookup', 'gleif-lei-search', 'fr-annuaire-entreprises'],
@@ -465,7 +499,7 @@ const metaInvokeInputSchema = z
     route: z.enum(CANONICAL_ROUTE_SLUGS).optional(),
     input: z.string().optional(),
     params: z.record(z.string(), z.unknown()).optional(),
-    max_price_usd: z.number().finite().positive().max(1000).optional().default(1.0)
+    max_price_usd: z.number().finite().positive().max(1000).optional()
   })
   .strict();
 
@@ -643,12 +677,20 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
   async function fetchUpstreamDiscoverRows(params: {
     capabilitySlug: string;
     q: string;
+    protocol?: string;
+    maxPriceUsd?: number | null;
     timeoutMs: number;
   }): Promise<{ ok: true; rows: Record<string, unknown>[] } | { ok: false }> {
     const { v1Base, v2Base } = resolveApiBases(deps.config.indexApiBase);
     const startWall = Date.now();
     const deadlineWall = startWall + params.timeoutMs;
     const nowMs = currentNowMs();
+    const protoParam =
+      params.protocol && params.protocol !== 'reseller' ? params.protocol : '';
+    const maxPriceParam =
+      typeof params.maxPriceUsd === 'number' && Number.isFinite(params.maxPriceUsd)
+        ? String(params.maxPriceUsd)
+        : '';
 
     const readCachedOrFetch = async (
       url: string,
@@ -668,8 +710,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     };
 
     if (params.capabilitySlug) {
-      const routesUrl = `${v1Base}/capabilities/${encodeURIComponent(params.capabilitySlug)}/routes?limit=100`;
-      const routesRes = await readCachedOrFetch(routesUrl, (body) =>
+      const routesUrl = new URL(`${v1Base}/capabilities/${encodeURIComponent(params.capabilitySlug)}/routes`);
+      routesUrl.searchParams.set('limit', '100');
+      if (protoParam) routesUrl.searchParams.set('protocol', protoParam);
+      if (maxPriceParam) routesUrl.searchParams.set('max_price_usd', maxPriceParam);
+      const routesRes = await readCachedOrFetch(routesUrl.toString(), (body) =>
         Array.isArray(body.routes) ? body.routes.filter(isPlainObject) : null
       );
       if (routesRes.ok && routesRes.rows.length > 0) {
@@ -682,6 +727,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       }
       const discoverUrl = new URL(`${v2Base}/discover`);
       discoverUrl.searchParams.set('capability', params.capabilitySlug);
+      if (protoParam) discoverUrl.searchParams.set('protocol', protoParam);
+      if (maxPriceParam) discoverUrl.searchParams.set('max_price_usd', maxPriceParam);
       discoverUrl.searchParams.set('limit', '100');
       const fallbackRes = await readCachedOrFetch(discoverUrl.toString(), (body) =>
         Array.isArray(body.candidates) ? body.candidates.filter(isPlainObject) : null
@@ -691,6 +738,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
     const discoverUrl = new URL(`${v2Base}/discover`);
     if (params.q) discoverUrl.searchParams.set('q', params.q);
+    if (protoParam) discoverUrl.searchParams.set('protocol', protoParam);
+    if (maxPriceParam) discoverUrl.searchParams.set('max_price_usd', maxPriceParam);
     discoverUrl.searchParams.set('limit', '100');
     const discoverRes = await readCachedOrFetch(discoverUrl.toString(), (body) =>
       Array.isArray(body.candidates) ? body.candidates.filter(isPlainObject) : null
@@ -808,20 +857,30 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             : auth.maxUsdPerRun
           : args.max_price_usd ?? null;
 
+      const qSlug = q ? toCapabilitySlug(q) : '';
+      const qTokens = q ? tokenizeDiscoverQuery(q) : [];
+
       // 1. Eligible canonical routes (always surfaced with input_schema)
-      const canonicalRoutes = CANONICAL_ROUTE_CATALOG.filter((cr) => {
-        if (!checkCandidateCaveats(auth, cr.capabilities, cr.supply_tier).ok) return false;
+      const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
+      for (let idx = 0; idx < CANONICAL_ROUTE_CATALOG.length; idx++) {
+        const cr = CANONICAL_ROUTE_CATALOG[idx];
+        if (!checkCandidateCaveats(auth, cr.capabilities, cr.supply_tier).ok) continue;
         if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) {
-          return false;
+          continue;
         }
-        if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) return false;
-        if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) return false;
-        if (qLower) {
-          const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
-          if (!hay.includes(qLower)) return false;
-        }
-        return true;
-      });
+        if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+        if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
+        const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
+        const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+          slug: cr.slug,
+          capabilities: cr.capabilities,
+          hay
+        });
+        if (score <= 0) continue;
+        scoredCanonicalRoutes.push({ item: cr, score, idx });
+      }
+      scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
 
       // 2. Eligible in-process $0-COGS wrappers
       const localCatalog = serializeZeroCogsCatalog(vendorRegistry);
@@ -844,38 +903,48 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         source: 'zero-cogs' | 'directory';
       };
 
-      const localServices: DiscoveredServiceItem[] = [];
+      const scoredLocalServices: { item: DiscoveredServiceItem; score: number; idx: number }[] = [];
       const localIds = new Set<string>();
-      for (const w of localCatalog.wrappers) {
+      for (let idx = 0; idx < localCatalog.wrappers.length; idx++) {
+        const w = localCatalog.wrappers[idx];
         const caps = [w.capability];
         if (!checkCandidateCaveats(auth, caps, 'tier1_curated').ok) continue;
         if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
         if (protocolFilter && protocolFilter !== 'reseller') continue;
         if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
-        if (qLower) {
-          const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
-          if (!hay.includes(qLower)) continue;
-        }
-        localIds.add(w.slug);
-        localServices.push({
-          id: w.slug,
-          name: w.name,
-          provider: w.provider,
-          description: w.description,
-          protocol: 'reseller',
-          rails: ['reseller'],
+        const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
+        const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+          slug: w.slug,
           capabilities: caps,
-          supply_tier: 'tier1_curated',
-          resale_tier: w.resale_tier,
-          price_usd: w.price_usd,
-          input_schema: w.input_schema,
-          delivery_verified: null,
-          delivery_rate: null,
-          latency_p50_ms: null,
-          reliability_score: null,
-          source: 'zero-cogs'
+          hay
+        });
+        if (score <= 0) continue;
+        localIds.add(w.slug);
+        scoredLocalServices.push({
+          item: {
+            id: w.slug,
+            name: w.name,
+            provider: w.provider,
+            description: w.description,
+            protocol: 'reseller',
+            rails: ['reseller'],
+            capabilities: caps,
+            supply_tier: 'tier1_curated',
+            resale_tier: w.resale_tier,
+            price_usd: w.price_usd,
+            input_schema: w.input_schema,
+            delivery_verified: null,
+            delivery_rate: null,
+            latency_p50_ms: null,
+            reliability_score: null,
+            source: 'zero-cogs'
+          },
+          score,
+          idx
         });
       }
+      scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      const localServices = scoredLocalServices.map((s) => s.item);
 
       // 3. Bounded upstream discovery (<1.5s, 512 KiB cap, 30s cache)
       const upstreamServices: DiscoveredServiceItem[] = [];
@@ -885,6 +954,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           const upstream = await fetchUpstreamDiscoverRows({
             capabilitySlug: capabilityFilter,
             q,
+            protocol: protocolFilter || undefined,
+            maxPriceUsd: effectiveMaxPrice,
             timeoutMs: discoverTimeoutMs
           });
           if (!upstream.ok) {
@@ -911,10 +982,6 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               }
               const priceUsd = asNullableNumber(row.price_usd);
               if (effectiveMaxPrice !== null && priceUsd !== null && priceUsd > effectiveMaxPrice) continue;
-              if (qLower) {
-                const hay = `${id} ${String(row.name ?? '')} ${String(row.description ?? '')} ${caps.join(' ')}`.toLowerCase();
-                if (!hay.includes(qLower)) continue;
-              }
 
               seenUpstream.add(id);
               upstreamServices.push({
@@ -1162,10 +1229,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             skipDegrade: true
           });
 
+          const specPriceMicros = usdToMicros(localSpec.priceUsd, { allowZero: true });
           const feeMicros =
-            localSpec.resaleTier === 'zero_cogs_public'
-              ? deps.config.zeroCogsFeeMicros
-              : usdToMicros(localSpec.priceUsd, { allowZero: true });
+            specPriceMicros > 0 ? specPriceMicros : deps.config.zeroCogsFeeMicros;
           const quote = qRes.ok
             ? {
                 firm: true,
@@ -1463,6 +1529,18 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         }
       }
 
+      const execFailureToErrResult = (execResult: {
+        error: string;
+        details?: Record<string, unknown>;
+        receipt?: unknown;
+      }) => {
+        const meta: Record<string, unknown> = {
+          ...(execResult.details ?? {}),
+          ...(execResult.receipt ? { 'io.402index/receipt': { receipt: execResult.receipt } } : {})
+        };
+        return errResult(execResult.error, Object.keys(meta).length > 0 ? meta : undefined);
+      };
+
       // Path 1: Canonical route execution
       if (canonicalSlug !== null) {
         const guardErr = await enforceCommonAccessGuards(auth, mcpReq);
@@ -1475,10 +1553,16 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           return errResult('VALIDATION_ERROR: canonical routes require structured params, not raw input');
         }
 
-        const canonicalBody = {
-          ...(args.params ?? {}),
-          max_price_usd: args.max_price_usd
-        };
+        const rawParams = args.params ?? {};
+        const paramMax =
+          typeof rawParams.max_price_usd === 'number' && Number.isFinite(rawParams.max_price_usd)
+            ? rawParams.max_price_usd
+            : undefined;
+        const canonicalBody: Record<string, unknown> = { ...rawParams };
+        if (args.max_price_usd !== undefined) {
+          canonicalBody.max_price_usd =
+            paramMax !== undefined ? Math.min(args.max_price_usd, paramMax) : args.max_price_usd;
+        }
         const plan = await planCanonicalRoute(canonicalSlug, canonicalBody, {
           deps: effectiveDeps,
           vendorRegistry,
@@ -1511,10 +1595,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         );
 
         if (!execResult.ok) {
-          return errResult(
-            execResult.error,
-            execResult.receipt ? { 'io.402index/receipt': { receipt: execResult.receipt } } : undefined
-          );
+          return execFailureToErrResult(execResult);
         }
 
         const normalizedData = plan.normalizeResponse(execResult.text, execResult.serviceId);
@@ -1552,6 +1633,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           }
         };
       }
+
+      const effectiveMaxPriceUsd = args.max_price_usd ?? 1.0;
 
       // Path 2: Direct service_id execution
       if (args.service_id !== undefined) {
@@ -1597,7 +1680,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           capability: candidate.capabilities?.[0] ?? serviceId,
           ...(args.input !== undefined ? { input: args.input } : {}),
           ...(args.params !== undefined ? { params: args.params } : {}),
-          maxPriceUsd: args.max_price_usd,
+          maxPriceUsd: effectiveMaxPriceUsd,
           auth: authCheck.auth,
           candidatesOverride: [candidate],
           extraRoutes,
@@ -1612,10 +1695,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         );
 
         if (!execResult.ok) {
-          return errResult(
-            execResult.error,
-            execResult.receipt ? { 'io.402index/receipt': { receipt: execResult.receipt } } : undefined
-          );
+          return execFailureToErrResult(execResult);
         }
 
         const receipt = {
@@ -1651,14 +1731,111 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         };
       }
 
-      // Path 3: Existing MRTR capability path (deps.routes untouched)
+      // Path 3: Account-backed <vk>.<macaroon> cold calls run 1-RT direct ledger;
+      // in-flight rawState retries & non-account/legacy-card callers stay on executeLegacyInvoke.
+      if (
+        typeof rawState !== 'string' &&
+        auth?.authKind === 'vk_macaroon' &&
+        auth.vkId &&
+        ACCOUNT_ID_RE.test(auth.principal)
+      ) {
+        const guardErr = await enforceCommonAccessGuards(auth, mcpReq);
+        if (guardErr) return guardErr;
+
+        const authCheck = requireLedgerVkAuth(auth, false);
+        if (!authCheck.ok) return authCheck.res;
+
+        const rawCapability = typeof args.capability === 'string' ? args.capability.trim() : '';
+        if (!rawCapability || rawCapability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(rawCapability)) {
+          return errResult('VALIDATION_ERROR: capability must be a non-empty capability or wrapper slug (not a URL)');
+        }
+
+        const nowMs = currentNowMs();
+        const directSpec = vendorRegistry.get(rawCapability);
+        const candidatesOverride = directSpec
+          ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(deps.routerDb, directSpec.slug, nowMs))]
+          : undefined;
+        const attribution = getAttribution();
+
+        let execResult = await executeDirectLedgerCall(effectiveDeps, {
+          capability: rawCapability,
+          ...(args.input !== undefined ? { input: args.input } : {}),
+          ...(args.params !== undefined ? { params: args.params } : {}),
+          maxPriceUsd: effectiveMaxPriceUsd,
+          auth: authCheck.auth,
+          candidatesOverride,
+          extraRoutes,
+          attribution
+        });
+        if (!execResult.ok && execResult.code === 'NO_CANDIDATES' && !candidatesOverride) {
+          const localSpecs = vendorRegistry.findByCapability(rawCapability);
+          if (localSpecs.length > 0) {
+            execResult = await executeDirectLedgerCall(effectiveDeps, {
+              capability: rawCapability,
+              ...(args.input !== undefined ? { input: args.input } : {}),
+              ...(args.params !== undefined ? { params: args.params } : {}),
+              maxPriceUsd: effectiveMaxPriceUsd,
+              auth: authCheck.auth,
+              candidatesOverride: localSpecs.map((s) =>
+                buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs))
+              ),
+              extraRoutes,
+              attribution
+            });
+          }
+        }
+
+        recordToolAttribution(
+          authCheck.auth,
+          'invoke',
+          execResult.ok,
+          execResult.ok ? execResult.chargedMicros : 0
+        );
+
+        if (!execResult.ok) {
+          return execFailureToErrResult(execResult);
+        }
+
+        const receipt = {
+          upstream: execResult.upstream,
+          rail: execResult.rail,
+          route: execResult.route,
+          paid_sats: execResult.paidSats,
+          charged_usd: execResult.chargedUsd,
+          payment_intent: execResult.paymentIntent,
+          latency_ms: execResult.latencyMs,
+          candidates_considered: execResult.candidatesConsidered,
+          mandated: false,
+          stage_timings: execResult.stageTimings,
+          ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
+          service_id: execResult.serviceId
+        };
+        const host = new URL(execResult.upstream).host;
+        const receiptLine =
+          `Receipt: charged ${formatChargedUsd(execResult.chargedMicros)} for ${execResult.paidSats} sats to ` +
+          `${host} via ${execResult.route} — delivered in ${(execResult.latencyMs / 1000).toFixed(1)}s.`;
+
+        return {
+          content: [
+            { type: 'text' as const, text: execResult.text },
+            { type: 'text' as const, text: receiptLine }
+          ],
+          structuredContent: receipt,
+          _meta: {
+            'io.402index/receipt': receipt,
+            'io.402index/serviceId': execResult.serviceId,
+            'io.402index/chargedMicros': execResult.chargedMicros
+          }
+        };
+      }
+
       const legacyArgs = {
         capability: args.capability!,
         ...(args.input !== undefined ? { input: args.input } : {}),
         ...(args.params !== undefined ? { params: args.params } : {}),
-        max_price_usd: args.max_price_usd
+        max_price_usd: effectiveMaxPriceUsd
       };
-      const legacyRes = await executeLegacyInvoke(deps, legacyArgs, ctx);
+      const legacyRes = await executeLegacyInvoke(effectiveDeps, legacyArgs, ctx);
       const isDelivered =
         legacyRes !== null &&
         typeof legacyRes === 'object' &&

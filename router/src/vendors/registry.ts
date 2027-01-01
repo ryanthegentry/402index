@@ -483,6 +483,7 @@ interface RateBucket {
   tokens: number;
   lastRefillMs: number;
   nextAvailableMs: number;
+  lastDispatchedAtMs: number | null;
   queued: number;
 }
 
@@ -522,6 +523,7 @@ export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): Upst
           tokens: burst,
           lastRefillMs: now,
           nextAvailableMs: now,
+          lastDispatchedAtMs: null,
           queued: 0
         };
         buckets.set(bucketKey, bucket);
@@ -540,6 +542,7 @@ export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): Upst
 
       if (waitMs === 0) {
         bucket.tokens -= 1;
+        bucket.lastDispatchedAtMs = now;
         bucket.nextAvailableMs = minIntervalMs > 0 ? now + minIntervalMs : now;
         return;
       }
@@ -552,26 +555,39 @@ export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): Upst
       }
 
       // Reserve slot eagerly so concurrent callers serialize cleanly
+      const slotStepMs = minIntervalMs > 0 ? minIntervalMs : Math.ceil(1000 / rps);
       bucket.tokens -= 1;
-      bucket.nextAvailableMs = Math.max(now, bucket.nextAvailableMs) + (minIntervalMs > 0 ? minIntervalMs : Math.ceil(1000 / rps));
+      bucket.nextAvailableMs = Math.max(now, bucket.nextAvailableMs) + slotStepMs;
       bucket.queued += 1;
 
       try {
         await new Promise<void>((resolve, reject) => {
           let settled = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
           const finish = (err?: Error) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            if (timer !== undefined) {
+              clearTimeout(timer);
+            }
             if (signal) {
               signal.removeEventListener('abort', onAbort);
             }
-            if (err) reject(err);
-            else resolve();
+            if (err) {
+              reject(err);
+            } else {
+              bucket!.lastDispatchedAtMs = nowFn();
+              resolve();
+            }
           };
           const onAbort = () => {
-            // Refund reserved token on abort before dispatch
+            // Refund reserved token and roll back nextAvailableMs without violating lastDispatchedAtMs + minIntervalMs
             bucket!.tokens = Math.min(burst, bucket!.tokens + 1);
+            const minFloor =
+              bucket!.lastDispatchedAtMs !== null && minIntervalMs > 0
+                ? bucket!.lastDispatchedAtMs + minIntervalMs
+                : 0;
+            bucket!.nextAvailableMs = Math.max(minFloor, bucket!.nextAvailableMs - slotStepMs);
             finish(new VendorError('UPSTREAM_TIMEOUT', 'Rate-limit wait aborted'));
           };
           if (signal) {
@@ -581,7 +597,7 @@ export function createUpstreamRateLimiter(opts?: { nowMs?: () => number }): Upst
             }
             signal.addEventListener('abort', onAbort, { once: true });
           }
-          const timer = setTimeout(() => finish(), waitMs);
+          timer = setTimeout(() => finish(), waitMs);
         });
       } finally {
         bucket.queued = Math.max(0, bucket.queued - 1);

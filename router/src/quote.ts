@@ -274,13 +274,19 @@ function loadDegradedByService(routerDb: Database, nowMs?: number): Map<string, 
   return degradedBy;
 }
 
-function isFullyDegraded(degradedRoutes: Set<string> | undefined, routeNames?: string[]): boolean {
+function isFullyDegraded(
+  degradedRoutes: Set<string> | undefined,
+  routeNames?: string[],
+  isResellerTier = false
+): boolean {
   if (!degradedRoutes) return false;
   if (degradedRoutes.has('*')) return true;
-  if (routeNames && routeNames.length > 0 && routeNames.every((name) => degradedRoutes.has(name))) {
-    return true;
-  }
-  return false;
+  if (!routeNames || routeNames.length === 0) return false;
+  const applicable = isResellerTier
+    ? routeNames.filter((name) => name === 'saas-reseller')
+    : routeNames.filter((name) => name !== 'saas-reseller');
+  if (applicable.length === 0) return false;
+  return applicable.every((name) => degradedRoutes.has(name));
 }
 
 export function isLocusProxyHost(rawUrl: string): boolean {
@@ -304,10 +310,10 @@ function isExemptFromL402Floor(
   }
   const hasDirectX402 = configured.has('direct-x402');
   const hasDirectMpp = configured.has('direct-mpp');
-  if (hasDirectX402 && lowerRails.some((r) => r === 'x402' || r === 'mpp' || r === 'both')) {
+  if (hasDirectX402 && lowerRails.some((r) => r === 'x402' || r === 'both')) {
     return true;
   }
-  if (hasDirectMpp && lowerRails.some((r) => r === 'mpp' || r === 'x402' || r === 'both')) {
+  if (hasDirectMpp && lowerRails.some((r) => r === 'mpp')) {
     return true;
   }
   return false;
@@ -325,12 +331,15 @@ function buildV2Candidate(
   }
   if (row.health_status !== 'healthy') return null;
 
+  const resaleTier = normalizeSupplyTier(row.resale_tier);
+  const isResellerTier = resaleTier === 'zero_cogs_public' || resaleTier === 'commercial_wholesale';
+  const hasResellerRoute = Boolean(opts.routeNames?.includes('saas-reseller'));
   const rails = normalizeRails(row);
   if (wantedProtocols && wantedProtocols.size > 0) {
-    if (!rails.some((r) => wantedProtocols.has(r.toLowerCase()))) return null;
+    const allowViaReseller = isResellerTier && hasResellerRoute;
+    if (!allowViaReseller && !rails.some((r) => wantedProtocols.has(r.toLowerCase()))) return null;
   }
 
-  const resaleTier = normalizeSupplyTier(row.resale_tier);
   const wrapperSlug =
     typeof row.wrapper_slug === 'string' && row.wrapper_slug.trim().length > 0
       ? row.wrapper_slug.trim()
@@ -342,7 +351,6 @@ function buildV2Candidate(
   const isL402Only = lowerRails.length > 0 && lowerRails.every((r) => r === 'l402');
   const requiresDirectL402Only =
     wantedProtocols !== null && wantedProtocols.size === 1 && wantedProtocols.has('l402');
-  const isResellerTier = resaleTier === 'zero_cogs_public' || resaleTier === 'commercial_wholesale';
   const needsLngetCheck =
     !isResellerTier &&
     (isL402Only || (requiresDirectL402Only && lowerRails.includes('l402')));
@@ -373,7 +381,7 @@ function buildV2Candidate(
   }
 
   const degradedRoutes = degradedBy.get(row.id);
-  if (isFullyDegraded(degradedRoutes, opts.routeNames)) return null;
+  if (isFullyDegraded(degradedRoutes, opts.routeNames, isResellerTier)) return null;
 
   const authorityScore =
     typeof row.authority_score === 'number' && Number.isFinite(row.authority_score)
@@ -604,7 +612,9 @@ async function fetchCandidatesLegacy(
     if (row.lnget_compatible !== 1 && !isFallback) continue;
     if ((priceSats / 1e8) * opts.btcUsd > opts.maxPriceUsd) continue;
     const degradedRoutes = degradedBy.get(row.id);
-    if (isFullyDegraded(degradedRoutes, opts.routeNames)) continue;
+    const legacyResaleTier = normalizeSupplyTier(row.resale_tier);
+    const legacyIsReseller = legacyResaleTier === 'zero_cogs_public' || legacyResaleTier === 'commercial_wholesale';
+    if (isFullyDegraded(degradedRoutes, opts.routeNames, legacyIsReseller)) continue;
     const haystack = [row.name, row.description, row.category, row.capabilities, row.url]
       .filter(Boolean)
       .join(' ')

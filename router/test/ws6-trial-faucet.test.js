@@ -1290,7 +1290,8 @@ describe('WS6-3.5 Failover guard for paid-trial calls (1-RT mandated & 2-RT cons
     // Clear degraded state on primary so 2-RT test exercises the exact same failover chain
     r.routerDb.prepare('DELETE FROM degraded_candidates').run();
 
-    // 2-RT consent-retried flow (NO mandate)
+    // 2-RT consent-retried flow (NO mandate) exercised via executeLegacyInvoke
+    // (MCP Path 3 now executes acct_* <vk>.<macaroon> cold calls 1-RT per Track 2C)
     const login2 = await oauthLogin(r.baseUrl, {
       github_id: 'gh-fo-2',
       github_login: 'fo2',
@@ -1300,11 +1301,42 @@ describe('WS6-3.5 Failover guard for paid-trial calls (1-RT mandated & 2-RT cons
     const acct2 = login2.data.account.account_id;
     const key2 = await mintKey(r.baseUrl, acct2);
 
-    const coldRes = await callInvokeMcp(r.baseUrl, key2.token, {
+    const { authContext, resolveToken } = await import('../dist/auth.js');
+    const { executeLegacyInvoke } = await import('../dist/tools/invoke.js');
+    const { createGuards } = await import('../dist/guards.js');
+    const { createLedger } = await import('../dist/ledger.js');
+    const { createCredentials } = await import('../dist/credentials.js');
+    const { buildRoutes } = await import('../dist/routes/index.js');
+    const resolvedAuth2 = resolveToken(r.routerDb, `Bearer ${key2.token}`, {
+      nowMs: BASE_NOW_MS,
+      encryptionKeyHex: TEST_STATE_KEY
+    });
+    const legacyDeps2 = {
+      config: r.config,
+      routerDb: r.routerDb,
+      spendCapStore: r.spendCapStore,
+      billingLedger: r.billingLedger,
+      stripePlans: r.stripePlans,
+      guards: createGuards(r.routerDb, { maxSatsPerJob: r.config.maxSatsPerJob, maxTotalSats: r.config.maxTotalSats }),
+      ledger: createLedger(r.routerDb, { receiptStore: r.receiptStore }),
+      credentials: createCredentials(r.routerDb),
+      billing: { authorize: async () => { throw new Error('unused'); }, capture: async () => ({ status: 'ok' }), void: async () => ({ status: 'ok' }) },
+      registry: makeTestRegistry(),
+      routes: buildRoutes(['direct-x402'], { fetchImpl, resolveDns: async () => [{ address: '93.184.216.34', family: 4 }], nowMs: () => BASE_NOW_MS }),
+      fetchImpl,
+      btcUsd: async () => 100_000,
+      nowMs: () => BASE_NOW_MS,
+      resolveDns: async () => [{ address: '93.184.216.34', family: 4 }]
+    };
+
+    const args2 = {
       capability: 'web-search',
       max_price_usd: 0.1,
       params: { q: 'failover-2rt' }
-    });
+    };
+    const coldRes = await authContext.run(resolvedAuth2, () =>
+      executeLegacyInvoke(legacyDeps2, args2, { mcpReq: {} })
+    );
     // Expect input_required with requestState
     const reqState = coldRes._meta?.['io.modelcontextprotocol/requestState'] ?? coldRes.requestState;
     assert.ok(typeof reqState === 'string' && reqState.length > 0, `expected requestState in 2-RT cold response: ${JSON.stringify(coldRes)}`);
@@ -1313,20 +1345,15 @@ describe('WS6-3.5 Failover guard for paid-trial calls (1-RT mandated & 2-RT cons
     const pj = r.routerDb.prepare('SELECT used_paid_trial FROM pending_jobs LIMIT 1').get();
     assert.equal(pj.used_paid_trial, 1);
 
-    const retryRes = await callInvokeMcp(
-      r.baseUrl,
-      key2.token,
-      {
-        capability: 'web-search',
-        max_price_usd: 0.1,
-        params: { q: 'failover-2rt' }
-      },
-      {
-        requestState: reqState,
-        inputResponses: {
-          consent: { action: 'accept', content: { approve: true } }
+    const retryRes = await authContext.run(resolvedAuth2, () =>
+      executeLegacyInvoke(legacyDeps2, args2, {
+        mcpReq: {
+          requestState: () => reqState,
+          inputResponses: {
+            consent: { action: 'accept', content: { approve: true } }
+          }
         }
-      }
+      })
     );
     assert.ok(!retryRes.isError, JSON.stringify(retryRes));
     assert.equal(retryRes.structuredContent.upstream, 'https://fb-good.example/v1/search');

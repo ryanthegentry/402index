@@ -96,12 +96,12 @@ function parseX402Object(
 
   const wantedNetworks = new Set(opts.networks.map((n) => normalizeX402Network(n)));
   const accepts = acceptsRaw.filter((item): item is X402AcceptsEntry => isPlainObject(item));
-  const entry = accepts.find((a) => {
+  const networkMatches = accepts.filter((a) => {
     const normalized = normalizeX402Network(a.network);
     return normalized.length > 0 && wantedNetworks.has(normalized);
   });
 
-  if (!entry) {
+  if (networkMatches.length === 0) {
     const offered = accepts.map((a) => a.network).filter(Boolean).join(', ') || 'none';
     throw new X402ParseError(
       'NO_SETTLEABLE_NETWORK',
@@ -109,10 +109,31 @@ function parseX402Object(
     );
   }
 
-  if (entry.scheme !== 'exact') {
+  const entry = networkMatches.find((a) => {
+    if (a.scheme !== 'exact') return false;
+    if (typeof a.asset !== 'string' || !a.asset.trim()) return false;
+    const normNet = normalizeX402Network(a.network);
+    if (normNet === BASE_X402_NETWORK) {
+      const trimmedAsset = a.asset.trim();
+      if (!EVM_ADDRESS_HEX_RE.test(trimmedAsset) || !isAddress(trimmedAsset, { strict: false })) {
+        return false;
+      }
+      return trimmedAsset.toLowerCase() === BASE_USDC_ADDRESS.toLowerCase();
+    }
+    return true;
+  });
+
+  if (!entry) {
+    const first = networkMatches[0];
+    if (first.scheme !== 'exact') {
+      throw new X402ParseError(
+        'MALFORMED',
+        `unsupported x402 scheme "${String(first.scheme ?? '')}" (expected "exact")`
+      );
+    }
     throw new X402ParseError(
       'MALFORMED',
-      `unsupported x402 scheme "${String(entry.scheme ?? '')}" (expected "exact")`
+      `unsupported x402 asset "${String(first.asset ?? '')}" (expected Base USDC)`
     );
   }
 

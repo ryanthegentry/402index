@@ -754,7 +754,7 @@ describe('3. Config (TEMPO_RPC_URL), Registry rail selection, and SQLite pending
     const baseEnv = { ROUTER_STATE_KEY: 'ab'.repeat(32) };
     const cfg = loadConfig(baseEnv);
     assert.equal(cfg.tempoRpcUrl, 'https://rpc.tempo.xyz');
-    assert.deepEqual(cfg.routeOrder, ['direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
 
     const customCfg = loadConfig({ ...baseEnv, TEMPO_RPC_URL: 'https://custom-tempo.example.com/rpc/' });
     assert.equal(customCfg.tempoRpcUrl, 'https://custom-tempo.example.com/rpc');

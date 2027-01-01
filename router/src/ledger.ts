@@ -94,13 +94,16 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
         loss_sats = CASE WHEN @delivered = 1 THEN 0 ELSE sats END,
         loss_usd = CASE WHEN @delivered = 1 THEN 0 ELSE cogs_usd END,
         failure_reason = @failureReason,
-        latency_ms = @latencyMs,
-        stage_timings = @stageTimings,
+        latency_ms = COALESCE(@latencyMs, latency_ms),
+        stage_timings = COALESCE(@stageTimings, stage_timings),
         upstream_payment_proof = COALESCE(@upstreamPaymentProof, upstream_payment_proof),
         resolved_at = @resolvedAt,
         resolution_seq = (SELECT COALESCE(MAX(resolution_seq), 0) + 1 FROM spend_ledger)
     WHERE id = @id
   `);
+  const hasReceiptForLedger = db.prepare(
+    'SELECT 1 AS present FROM merkle_receipts WHERE ledger_id = ? LIMIT 1'
+  );
   const getResolvedRow = db.prepare(`
     SELECT id, vk_id, service_id, upstream, rail, charged_usd, delivered,
            loss_sats, failure_reason, latency_ms, resolved_at,
@@ -136,6 +139,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
       resolvedAt
     });
     if (!receiptStore) return null;
+    if (hasReceiptForLedger.get(id)) return null;
 
     const row = getResolvedRow.get(id) as
       | {
