@@ -593,12 +593,12 @@ router.post('/register', async (req, res) => {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           randomUUID(), url, protocol,
-          body.name || null, body.provider || null, body.contact_email || null,
+          body.name || null, body.provider || null, null,
           httpMethod, probeBody !== '{}' ? probeBody : null,
           probe.error || 'Probe failed',
           probe.httpStatus || null, probe.error || null,
           probe.suggestedProtocol || null,
-          req.ip || req.connection?.remoteAddress || null
+          null
         )
       } catch (logErr) {
         console.warn('[register] Failed to log registration attempt:', logErr.message)
