@@ -1281,6 +1281,139 @@ describe('5. OFAC SDN screening, CSV parsing, single-flight dedup & 6h dataset c
     assert.equal(new URL(fetchedUrl).searchParams.get('key'), secretVal);
     assert.equal(seenMetaUrl.includes(secretVal), false, 'parseResponse meta.url must NOT contain secret');
   });
+
+  test('ofac-sdn-screen follows cross-origin 302 redirect to HTTPS GovCloud S3 URL, serves cache HITs, and never leaks X-Amz-* or amazonaws.com (#640)', async () => {
+    const registry = createVendorRegistry();
+    registerComplianceFinanceWrappers(registry);
+    const spec = registry.get('ofac-sdn-screen');
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS });
+
+    const presignedUrl =
+      'https://wc2h-sls-prod-public-published.s3.us-gov-west-1.amazonaws.com/Published/SDN.CSV?X-Amz-Signature=deadbeef';
+    const fetchedUrls = [];
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      if (u === 'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.CSV') {
+        return new Response('', { status: 302, headers: { location: presignedUrl } });
+      }
+      if (u === presignedUrl) {
+        return new Response(SAMPLE_SDN_CSV, { status: 200, headers: { 'content-type': 'text/csv' } });
+      }
+      throw new Error(`unexpected URL: ${u}`);
+    };
+
+    const first = await quoteAndRedeem(
+      route,
+      spec,
+      { name: 'Aerocaribbean Airlines', type: 'entity' },
+      fetchImpl
+    );
+    assert.equal(first.res.status, 200);
+    assert.equal(first.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(first.json.matched, true);
+    assert.equal(first.json.match_count, 1);
+    assert.equal(first.json.matches[0].ent_num, '36');
+    assert.equal(first.json.matches[0].name, 'AEROCARIBBEAN AIRLINES');
+    assert.equal(fetchedUrls.length, 2);
+    assert.equal(fetchedUrls[1], presignedUrl);
+
+    const serialized = JSON.stringify(first.json);
+    assert.equal(serialized.includes('X-Amz-'), false, 'response JSON must not leak X-Amz-* query params');
+    assert.equal(serialized.includes('amazonaws.com'), false, 'response JSON must not leak amazonaws.com');
+
+    // Second query served from datasetCache with zero additional fetchImpl calls
+    const second = await quoteAndRedeem(
+      route,
+      spec,
+      { name: 'MV Sanctioned Vessel', type: 'vessel' },
+      fetchImpl
+    );
+    assert.equal(second.res.status, 200);
+    assert.equal(second.res.headers.get('x-402index-cache'), 'HIT');
+    assert.equal(second.json.matched, true);
+    assert.equal(second.json.matches[0].ent_num, '400');
+    assert.equal(fetchedUrls.length, 2, 'cached query must make zero additional fetchImpl calls');
+  });
+
+  test('ofac-sdn-screen enforces SSRF_BLOCKED on http://, private/metadata IPs, DNS rebinding, and >2 redirect hops (#640)', async () => {
+    const registry = createVendorRegistry();
+    registerComplianceFinanceWrappers(registry);
+    const spec = registry.get('ofac-sdn-screen');
+
+    const cases = [
+      {
+        label: 'http:// redirect target',
+        resolveDns: PUBLIC_DNS,
+        fetchImpl: async () =>
+          new Response('', {
+            status: 302,
+            headers: {
+              location: 'http://wc2h-sls-prod-public-published.s3.us-gov-west-1.amazonaws.com/Published/SDN.CSV'
+            }
+          })
+      },
+      {
+        label: 'metadata IP literal redirect target',
+        resolveDns: PUBLIC_DNS,
+        fetchImpl: async () =>
+          new Response('', {
+            status: 302,
+            headers: { location: 'https://169.254.169.254/latest/meta-data/' }
+          })
+      },
+      {
+        label: 'DNS resolving redirect target to 10.0.0.1',
+        resolveDns: async (hostname) =>
+          hostname === 'sanctionslistservice.ofac.treas.gov'
+            ? [{ address: '93.184.216.34', family: 4 }]
+            : [{ address: '10.0.0.1', family: 4 }],
+        fetchImpl: async () =>
+          new Response('', {
+            status: 302,
+            headers: { location: 'https://evil-private.example.com/SDN.CSV' }
+          })
+      },
+      {
+        label: 'DNS resolving redirect target to 169.254.169.254',
+        resolveDns: async (hostname) =>
+          hostname === 'sanctionslistservice.ofac.treas.gov'
+            ? [{ address: '93.184.216.34', family: 4 }]
+            : [{ address: '169.254.169.254', family: 4 }],
+        fetchImpl: async () =>
+          new Response('', {
+            status: 302,
+            headers: { location: 'https://evil-meta.example.com/SDN.CSV' }
+          })
+      },
+      {
+        label: '3-hop redirect chain (> maxRedirects: 2)',
+        resolveDns: PUBLIC_DNS,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.endsWith('/SDN.CSV')) {
+            return new Response('', { status: 302, headers: { location: 'https://hop1.example.com/step1' } });
+          }
+          if (u.endsWith('/step1')) {
+            return new Response('', { status: 302, headers: { location: 'https://hop2.example.com/step2' } });
+          }
+          if (u.endsWith('/step2')) {
+            return new Response('', { status: 302, headers: { location: 'https://hop3.example.com/step3' } });
+          }
+          return new Response(SAMPLE_SDN_CSV, { status: 200 });
+        }
+      }
+    ];
+
+    for (const c of cases) {
+      const route = createSaasResellerRoute({ registry, resolveDns: c.resolveDns });
+      await assert.rejects(
+        () => quoteAndRedeem(route, spec, { name: 'Aerocaribbean Airlines' }, c.fetchImpl),
+        (err) => err instanceof VendorError && err.code === 'SSRF_BLOCKED',
+        `Expected SSRF_BLOCKED for ${c.label}`
+      );
+    }
+  });
 });
 
 // =========================================================================
