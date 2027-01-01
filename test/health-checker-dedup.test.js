@@ -456,4 +456,88 @@ describe('Health checker dedup: single-probe dual-update', () => {
     assert.equal(head402FastPath.x402FacilitatorReachable, 1)
     assert.equal(head402FastPath.x402AssetKnown, 1)
   })
+
+  it('x402 sibling receiving 402 with invalid accepts entries (hasSiblingProtocol=true) degrades with x402_payment_valid=0 and null l402_degrade_reason (#642)', async () => {
+    const sharedUrl = `https://${TEST_PREFIX}-sib-invalid-x402.example.com/api`
+    const l402Svc = insertTestService({ protocol: 'L402', url: sharedUrl })
+    const x402Svc = insertTestService({ protocol: 'x402', url: sharedUrl })
+
+    const invalidAcceptsHeader = Buffer.from(JSON.stringify({
+      x402Version: 2,
+      accepts: [{
+        payTo: 'not-a-valid-address',
+        asset: 'invalid-asset',
+        network: 'eip155:8453',
+        amount: '10000',
+      }],
+    })).toString('base64')
+
+    globalThis.fetch = async () => mockResponse(402, {
+      'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
+      'payment-required': invalidAcceptsHeader,
+    })
+
+    await checkService({
+      ...l402Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      consecutive_latency_spikes: 0,
+      x402_payment_valid: null,
+    }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
+
+    const l402Updated = getService(l402Svc.id)
+    assert.equal(l402Updated.health_status, 'healthy')
+
+    const x402Updated = getService(x402Svc.id)
+    assert.equal(x402Updated.health_status, 'degraded', 'x402 sibling with invalid accepts must be degraded')
+    assert.equal(x402Updated.x402_payment_valid, 0)
+    assert.equal(x402Updated.l402_degrade_reason, null)
+
+    const x402Checks = getHealthChecks(x402Svc.id)
+    assert.equal(x402Checks[0].status, 'degraded')
+    assert.equal(x402Checks[0].http_status, 402)
+    assert.equal(x402Checks[0].error_message, null)
+  })
+
+  it('previously valid x402 sibling receiving 402 with L402 header and accepts:[] body (hasSiblingProtocol=false) degrades and clears x402_payment_valid to 0 (#642)', async () => {
+    const sharedUrl = `https://${TEST_PREFIX}-sib-clear-x402.example.com/api`
+    const l402Svc = insertTestService({ protocol: 'L402', url: sharedUrl })
+    const x402Svc = insertTestService({ protocol: 'x402', url: sharedUrl })
+    db.prepare("UPDATE services SET health_status = 'healthy', x402_payment_valid = 1 WHERE id = ?").run(x402Svc.id)
+
+    const emptyAcceptsBody = JSON.stringify({
+      x402Version: 2,
+      accepts: [],
+      error: 'Path not configured for x402 payment',
+    })
+
+    globalThis.fetch = async (_url, opts) => {
+      if (opts?.method === 'HEAD') return mockResponse(405, {})
+      return mockResponse(402, {
+        'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
+        'content-type': 'application/json',
+      }, emptyAcceptsBody)
+    }
+
+    await checkService({
+      ...l402Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      consecutive_latency_spikes: 0,
+      x402_payment_valid: null,
+    }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
+
+    const l402Updated = getService(l402Svc.id)
+    assert.equal(l402Updated.health_status, 'healthy')
+
+    const x402Updated = getService(x402Svc.id)
+    assert.equal(x402Updated.health_status, 'degraded')
+    assert.equal(x402Updated.x402_payment_valid, 0, 'stale x402_payment_valid=1 must be cleared to 0 when full response dropped/emptied x402 accepts')
+    assert.equal(x402Updated.l402_degrade_reason, null)
+
+    const x402Checks = getHealthChecks(x402Svc.id)
+    assert.equal(x402Checks[0].status, 'degraded')
+    assert.equal(x402Checks[0].http_status, 402)
+    assert.equal(x402Checks[0].error_message, null)
+  })
 })
