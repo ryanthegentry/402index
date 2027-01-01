@@ -1919,9 +1919,9 @@ describe('Track 2B.7: Bounded in_flight idempotency lease, 24h completion TTL, a
 // 8. Open-Meteo commercial-ToS gate & secret redaction
 // =========================================================================
 describe('Track 2B.8: Open-Meteo commercial API key gate, prepareFetch injection & redaction', () => {
-  test('omits all 3 Open-Meteo wrappers when OPEN_METEO_COMMERCIAL_API_KEY is unset (76 total); registers on customer-*.open-meteo.com with prepareFetch-only apikey & redaction when set', async () => {
+  test('omits all 3 Open-Meteo wrappers when OPEN_METEO_COMMERCIAL_API_KEY is unset (77 total); registers on customer-*.open-meteo.com with prepareFetch-only apikey & redaction when set', async () => {
     const defaultReg = createDefaultZeroCogsRegistry();
-    assert.equal(defaultReg.list().length, 76);
+    assert.equal(defaultReg.list().length, 77);
     assert.equal(defaultReg.get('open-meteo-forecast'), undefined);
     assert.equal(defaultReg.get('open-meteo-geocode'), undefined);
     assert.equal(defaultReg.get('open-meteo-archive'), undefined);
@@ -1939,7 +1939,7 @@ describe('Track 2B.8: Open-Meteo commercial API key gate, prepareFetch injection
     assert.ok(redacted.includes('[REDACTED]'));
 
     const commercialReg = createDefaultZeroCogsRegistry({ openMeteoCommercialApiKey: commercialKey });
-    assert.equal(commercialReg.list().length, 79);
+    assert.equal(commercialReg.list().length, 80);
     const forecast = commercialReg.get('open-meteo-forecast');
     const geocode = commercialReg.get('open-meteo-geocode');
     const archive = commercialReg.get('open-meteo-archive');

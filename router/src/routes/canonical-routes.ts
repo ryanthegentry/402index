@@ -1065,7 +1065,7 @@ function normalizeCryptoMarketResponse(
     };
   }
 
-  if (winningSlug === 'blockscout-address') {
+  if (winningSlug === 'evm-rpc-address' || winningSlug === 'blockscout-address') {
     return {
       symbol,
       metric,
@@ -1859,13 +1859,15 @@ export async function planCanonicalRoute(
         error: 'symbol must be a valid 0x EVM address or Bitcoin address when metric="address"'
       };
     }
-    const addrSlug = isEvmAddr ? 'blockscout-address' : 'mempool-address';
+    const addrSlugs = isEvmAddr ? ['evm-rpc-address', 'blockscout-address'] : ['mempool-address'];
     return buildZeroCogsPlan(
       'onchain-data',
       maxPriceUsd,
-      [addrSlug],
+      addrSlugs,
       (wSlug) => {
-        if (wSlug === 'blockscout-address') return { chain: chain ?? 'ethereum', address: symbol };
+        if (wSlug === 'evm-rpc-address' || wSlug === 'blockscout-address') {
+          return { chain: chain ?? 'ethereum', address: symbol };
+        }
         if (wSlug === 'mempool-address') return { address: symbol };
         return null;
       },

@@ -864,14 +864,14 @@ describe('2. WholesaleAuthConfig modes (basic_pair, split_headers, query_param, 
 // =========================================================================
 
 describe('3. Key-absent skip, key-present 23-wrapper registration, discovery & ToS/env hygiene', () => {
-  test('Zero keys configured registers 0 paid-green wrappers and leaves serializeZeroCogsCatalog at 76', () => {
+  test('Zero keys configured registers 0 paid-green wrappers and leaves serializeZeroCogsCatalog at 77', () => {
     const reg = createDefaultZeroCogsRegistry();
     const before = reg.list().length;
-    assert.equal(before, 76);
+    assert.equal(before, 77);
 
     registerPaidGreenWrappers(reg, { vendorKeys: {}, privacyTenantSalt: '', doclingBaseUrl: '' });
-    assert.equal(reg.list().length, 76);
-    assert.equal(serializeZeroCogsCatalog(reg).count, 76);
+    assert.equal(reg.list().length, 77);
+    assert.equal(serializeZeroCogsCatalog(reg).count, 77);
     assert.equal(serializeWholesaleCatalog(reg, {}).count, 0);
 
     // Malformed pair keys must also be skipped gracefully
@@ -960,7 +960,7 @@ describe('3. Key-absent skip, key-present 23-wrapper registration, discovery & T
     });
     assert.equal(catRes.status, 200);
     const catJson = await catRes.json();
-    assert.equal(catJson.count, 76);
+    assert.equal(catJson.count, 77);
     assert.equal(catJson.wrappers.some((w) => w.slug === 'serper-search'), false);
 
     // /v1/discover surfaces active wholesale wrappers with source: 'wholesale'

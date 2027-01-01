@@ -76,7 +76,7 @@ const CURATED_VERIFIED_TIERS = new Set(['tier1_curated', 'curated', 'verified'])
 const ZERO_COGS_CANONICAL_FALLBACKS: Partial<Record<CanonicalRouteSlug, readonly string[]>> = {
   'company-filings': ['sec-edgar-submissions', 'sec-edgar-fulltext-search', 'gleif-lei-lookup', 'gleif-lei-search', 'fr-annuaire-entreprises'],
   'compliance-check': ['ofac-sdn-screen', 'eu-vies-vat-check', 'cisa-kev-search'],
-  'crypto-market': ['hyperliquid-mids', 'hyperliquid-perp-meta', 'hyperliquid-candles', 'mempool-fees', 'mempool-address', 'blockscout-address'],
+  'crypto-market': ['hyperliquid-mids', 'hyperliquid-perp-meta', 'hyperliquid-candles', 'mempool-fees', 'mempool-address', 'evm-rpc-address', 'blockscout-address'],
   'doc-parse': ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse']
 };
 

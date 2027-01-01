@@ -64,9 +64,9 @@ export interface ZeroCogsCatalogResponse {
 
 /**
  * Creates a fresh VendorRegistry populated with $0-COGS wrappers across
- * Waves 1A–1D (44 default / 47 with Open-Meteo commercial key) and Wave 3B
- * (32 keyless default / 45 with all optional keys: 76 default, 79 with
- * Open-Meteo only, 92 max). Performs zero network or filesystem I/O.
+ * Waves 1A–1D (45 default / 48 with Open-Meteo commercial key) and Wave 3B
+ * (32 keyless default / 45 with all optional keys: 77 default, 80 with
+ * Open-Meteo only, 93 max). Performs zero network or filesystem I/O.
  */
 export function createDefaultZeroCogsRegistry(
   opts?: DefaultZeroCogsRegistryOptions
