@@ -5,6 +5,14 @@ import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js'
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import { formatChargedUsd } from './billing/pricing.js';
 import { formatSqliteUtc } from './db.js';
+import {
+  isExcludedCatalogRow,
+  isHealthyEligibleCatalogRow,
+  mergeDiscoverServices,
+  scoreLocalDiscoverMatch,
+  tokenizeDiscoverQuery,
+  tokenizeDiscoverWords
+} from './discover-helpers.js';
 import { PRIVACY_TIER_RANK, type PrivacyTier } from './macaroon.js';
 import { buildAnonymizedUpstreamHeaders, UNIFORM_ROUTER_USER_AGENT } from './privacy/headers.js';
 import { isWaveASettleableCandidate, resolveApiBases, toCapabilitySlug, type Candidate } from './quote.js';
@@ -30,6 +38,7 @@ import {
   isTokenExpired,
   isZeroPiiAccount,
   killSwitchMessage,
+  parseResponseData,
   principalOf,
   quoteDirectCandidates,
   receiptSchema,
@@ -63,41 +72,6 @@ const DISCOVER_CACHE_MAX_ENTRIES = 256;
 const MAX_INPUT_SCHEMA_BYTES = 32 * 1024;
 
 const CURATED_VERIFIED_TIERS = new Set(['tier1_curated', 'curated', 'verified']);
-const EXCLUDED_TIERS = new Set(['quarantined', 'template', 'rejected', 'disabled']);
-
-function tokenizeDiscoverQuery(q: string): string[] {
-  return [...new Set(q.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))];
-}
-
-function scoreLocalDiscoverMatch(
-  qLower: string,
-  qSlug: string,
-  qTokens: string[],
-  item: { slug: string; capabilities: string[]; hay: string }
-): number {
-  if (qTokens.length === 0) return 1;
-  const slugLower = item.slug.toLowerCase();
-  const exactMatch =
-    slugLower === qLower ||
-    (qSlug.length > 0 && slugLower === qSlug) ||
-    item.capabilities.some((c) => {
-      const cl = c.toLowerCase();
-      return cl === qLower || (qSlug.length > 0 && cl === qSlug);
-    });
-  const phraseMatch = item.hay.includes(qLower);
-  const idCapHay = `${slugLower} ${item.capabilities.join(' ').toLowerCase()}`;
-  let matchedTokens = 0;
-  let idCapHits = 0;
-  for (const tok of qTokens) {
-    if (item.hay.includes(tok)) {
-      matchedTokens += 1;
-      if (idCapHay.includes(tok)) idCapHits += 1;
-    }
-  }
-  const threshold = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length / 2);
-  if (!exactMatch && !phraseMatch && matchedTokens < threshold) return 0;
-  return (exactMatch ? 100 : 0) + (phraseMatch ? 50 : 0) + matchedTokens * 10 + idCapHits * 5;
-}
 
 const ZERO_COGS_CANONICAL_FALLBACKS: Partial<Record<CanonicalRouteSlug, readonly string[]>> = {
   'company-filings': ['sec-edgar-submissions', 'sec-edgar-fulltext-search', 'gleif-lei-lookup', 'gleif-lei-search', 'fr-annuaire-entreprises'],
@@ -242,17 +216,6 @@ function normalizeSupplyTier(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().toLowerCase();
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function isExcludedCatalogRow(row: Record<string, unknown>): boolean {
-  const tier = normalizeSupplyTier(row.supply_tier);
-  if (tier && EXCLUDED_TIERS.has(tier)) return true;
-  if (isTruthyFlag(row.is_template) || isTruthyFlag(row.is_demo)) return true;
-  if (isTruthyFlag(row.provider_deleted)) return true;
-  if (typeof row.status === 'string' && row.status.trim().length > 0 && row.status.trim().toLowerCase() !== 'active') {
-    return true;
-  }
-  return false;
 }
 
 function isCuratedOrVerifiedRow(row: Record<string, unknown>): boolean {
@@ -423,8 +386,7 @@ function catalogRowToCandidate(
   const id = asNullableString(row.id);
   const url = asNullableString(row.url);
   if (!id || !url) return null;
-  if (isExcludedCatalogRow(row)) return null;
-  if (row.health_status !== 'healthy') return null;
+  if (!isHealthyEligibleCatalogRow(row)) return null;
 
   const rails = normalizeRailsList(row);
   const priceSats = Math.max(0, Math.trunc(asNullableNumber(row.price_sats) ?? 0));
@@ -940,6 +902,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           : args.max_price_usd ?? null;
 
       const qSlug = q ? toCapabilitySlug(q) : '';
+      const qSeq = q ? tokenizeDiscoverWords(q) : [];
       const qTokens = q ? tokenizeDiscoverQuery(q) : [];
 
       // 1. Eligible canonical routes (always surfaced with input_schema)
@@ -952,11 +915,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         }
         if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
         if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
-        const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
-        const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+        const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
           slug: cr.slug,
           capabilities: cr.capabilities,
-          hay
+          fields: [cr.name, cr.description]
         });
         if (score <= 0) continue;
         scoredCanonicalRoutes.push({ item: cr, score, idx });
@@ -994,8 +956,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         ...localCatalog.wrappers.map((w) => ({ w, source: 'zero-cogs' as const })),
         ...wholesaleCatalog.wrappers.map((w) => ({ w, source: 'wholesale' as const }))
       ];
+      const localIds = new Set(combinedLocal.map(({ w }) => w.slug));
       const scoredLocalServices: { item: DiscoveredServiceItem; score: number; idx: number }[] = [];
-      const localIds = new Set<string>();
       for (let idx = 0; idx < combinedLocal.length; idx++) {
         const { w, source } = combinedLocal[idx];
         const caps = [w.capability];
@@ -1004,14 +966,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
         if (protocolFilter && protocolFilter !== 'reseller') continue;
         if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
-        const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
-        const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+        const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
           slug: w.slug,
           capabilities: caps,
-          hay
+          fields: [w.name, w.provider, w.description]
         });
         if (score <= 0) continue;
-        localIds.add(w.slug);
         scoredLocalServices.push({
           item: {
             id: w.slug,
@@ -1037,7 +997,6 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         });
       }
       scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
-      const localServices = scoredLocalServices.map((s) => s.item);
 
       // 3. Bounded upstream discovery (<1.5s, 512 KiB cap, 30s cache)
       const upstreamServices: DiscoveredServiceItem[] = [];
@@ -1058,9 +1017,16 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             const seenUpstream = new Set<string>();
             for (const row of upstream.rows) {
               const id = asNullableString(row.id);
-              if (!id || localIds.has(id) || seenUpstream.has(id)) continue;
-              if (isExcludedCatalogRow(row)) continue;
-              if (row.health_status === 'down' || row.health_status === 'unhealthy') continue;
+              const wrapperSlug = asNullableString(row.wrapper_slug);
+              if (
+                !id ||
+                localIds.has(id) ||
+                (wrapperSlug !== null && localIds.has(wrapperSlug)) ||
+                seenUpstream.has(id)
+              ) {
+                continue;
+              }
+              if (!isHealthyEligibleCatalogRow(row)) continue;
               if (!includeUnverified && !isCuratedOrVerifiedRow(row)) continue;
 
               const caps = normalizeCapabilitiesList(row.capabilities);
@@ -1112,23 +1078,30 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       }
 
       // Apply limit strictly AFTER filtering; preserve both directory & $0-COGS visibility
-      const total = upstreamServices.length + localServices.length;
-      let sliced: DiscoveredServiceItem[];
-      if (upstreamServices.length === 0) {
-        sliced = localServices.slice(0, limit);
-      } else if (localServices.length === 0) {
-        sliced = upstreamServices.slice(0, limit);
-      } else if (upstreamServices.length + localServices.length <= limit) {
-        sliced = [...upstreamServices, ...localServices];
-      } else if (limit >= 5 && upstreamServices.length >= limit) {
-        const reservedLocal = Math.min(localServices.length, 3);
-        sliced = [
-          ...upstreamServices.slice(0, limit - reservedLocal),
-          ...localServices.slice(0, reservedLocal)
-        ];
-      } else {
-        sliced = [...upstreamServices, ...localServices].slice(0, limit);
-      }
+      const total = upstreamServices.length + scoredLocalServices.length;
+      const sliced = mergeDiscoverServices({
+        upstream: upstreamServices,
+        local: scoredLocalServices,
+        limit,
+        hasQuery: qSeq.length > 0,
+        scoreUpstream: (item) =>
+          scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+            slug: item.id,
+            capabilities: item.capabilities,
+            fields: [item.name, item.provider, item.description]
+          }),
+        blendRest: (up, loc, rem) => {
+          if (rem <= 0) return [];
+          if (up.length === 0) return loc.slice(0, rem);
+          if (loc.length === 0) return up.slice(0, rem);
+          if (up.length + loc.length <= rem) return [...up, ...loc];
+          if (rem >= 5 && up.length >= rem) {
+            const reservedLocal = Math.min(loc.length, 3);
+            return [...up.slice(0, rem - reservedLocal), ...loc.slice(0, reservedLocal)];
+          }
+          return [...up, ...loc].slice(0, rem);
+        }
+      });
 
       const payload = {
         canonical_routes: canonicalRoutes,
@@ -1220,7 +1193,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             degraded = true;
           } else {
             const settleableRows = upstream.rows.filter(
-              (r) => isWaveASettleableCatalogRow(r) && isRowAllowedByPolicy(r)
+              (r) => isHealthyEligibleCatalogRow(r) && isWaveASettleableCatalogRow(r) && isRowAllowedByPolicy(r)
             );
             if (settleableRows.length > 0) {
               const firstRow = settleableRows[0];
@@ -1228,7 +1201,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               const rawFbs = Array.isArray(firstRow.fallbacks)
                 ? firstRow.fallbacks.filter(
                     (fb): fb is Record<string, unknown> =>
-                      isPlainObject(fb) && isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb)
+                      isPlainObject(fb) &&
+                      isHealthyEligibleCatalogRow(fb) &&
+                      isWaveASettleableCatalogRow(fb) &&
+                      isRowAllowedByPolicy(fb)
                   )
                 : [];
               if (rawFbs.length > 0) {
@@ -1495,7 +1471,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           quote,
           telemetry: buildTelemetryFromRow(fetched.row),
           fallback_chain: fetched.fallbacks
-            .filter((fb) => isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb))
+            .filter((fb) => isHealthyEligibleCatalogRow(fb) && isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb))
             .map((fb, idx) => fallbackDescriptorFromRow(fb, idx)),
           degraded: false
         };
@@ -1534,7 +1510,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         degraded = true;
       } else {
         const eligibleRows = upstream.rows.filter((r) => {
-          if (isExcludedCatalogRow(r) || r.health_status !== 'healthy') return false;
+          if (!isHealthyEligibleCatalogRow(r)) return false;
           if (!isWaveASettleableCatalogRow(r)) return false;
           const caps = normalizeCapabilitiesList(r.capabilities);
           const tier = normalizeSupplyTier(r.supply_tier);
@@ -1552,7 +1528,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           const rawFbs = Array.isArray(topRow.fallbacks)
             ? topRow.fallbacks.filter(
                 (fb): fb is Record<string, unknown> =>
-                  isPlainObject(fb) && isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb)
+                  isPlainObject(fb) &&
+                  isHealthyEligibleCatalogRow(fb) &&
+                  isWaveASettleableCatalogRow(fb) &&
+                  isRowAllowedByPolicy(fb)
               )
             : [];
           fallbackChain =
@@ -1592,7 +1571,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           if (
             unfiltered.ok &&
             unfiltered.rows.some(
-              (r) => !isExcludedCatalogRow(r) && r.health_status === 'healthy' && isWaveASettleableCatalogRow(r)
+              (r) => isHealthyEligibleCatalogRow(r) && isWaveASettleableCatalogRow(r)
             )
           ) {
             hadPrivacyBlockedCandidate = true;
@@ -1920,7 +1899,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           mandated: false,
           stage_timings: execResult.stageTimings,
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
-          service_id: execResult.serviceId
+          service_id: execResult.serviceId,
+          data: parseResponseData(execResult.text)
         };
         const host = new URL(execResult.upstream).host;
         const receiptLine =
@@ -2028,7 +2008,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           mandated: false,
           stage_timings: execResult.stageTimings,
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
-          service_id: execResult.serviceId
+          service_id: execResult.serviceId,
+          data: parseResponseData(execResult.text)
         };
         const host = new URL(execResult.upstream).host;
         const receiptLine =

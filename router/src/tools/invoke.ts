@@ -333,6 +333,14 @@ interface JobMaterial {
   args: InvokeArgs;
 }
 
+export function parseResponseData(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
 export function errResult(text: string, meta?: Record<string, unknown>) {
   return {
     content: [{ type: 'text' as const, text }],
@@ -2050,6 +2058,7 @@ async function executeJob(
     resolveCandidateRequest?: CandidateRequestResolver;
     attribution?: AttributionInfo;
     maxFailoverHops?: number;
+    includeReceiptData?: boolean;
   }
 ) {
   const secretEnv = secretEnvFromConfig(deps.config);
@@ -2311,7 +2320,9 @@ async function executeJob(
         candidates_considered: m.candidatesConsidered,
         mandated: opts.mandated,
         stage_timings: m.stageTimings,
-        ...(receiptSummary ? { receipt: receiptSummary } : {})
+        ...(receiptSummary ? { receipt: receiptSummary } : {}),
+        service_id: win.hop.serviceId,
+        ...(opts.includeReceiptData !== false ? { data: parseResponseData(win.text) } : {})
       };
       const receiptLine =
         `Receipt: charged ${formatChargedUsd(win.hop.chargedMicros)} for ${win.settlement.paidSats} sats to ` +
@@ -3534,7 +3545,8 @@ export async function executeDirectLedgerCall(
       auth,
       resolveCandidateRequest: options.resolveCandidateRequest,
       attribution: options.attribution,
-      maxFailoverHops: options.maxFailoverHops
+      maxFailoverHops: options.maxFailoverHops,
+      includeReceiptData: false
     }
   );
 

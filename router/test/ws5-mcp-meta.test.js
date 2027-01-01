@@ -600,7 +600,7 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
         return new Response(
           JSON.stringify({
             service_id: 'svc-exa-fail',
-            fallbacks: [{ id: 'svc-parallel-ok', name: 'Parallel Search', url: 'https://parallel-ok.example/search', hops: 1 }]
+            fallbacks: [{ id: 'svc-parallel-ok', name: 'Parallel Search', url: 'https://parallel-ok.example/search', health_status: 'healthy', hops: 1 }]
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
         );
@@ -1277,5 +1277,465 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       router.routerDb.prepare('SELECT COUNT(*) AS n FROM degraded_candidates WHERE service_id = ?').get('svc-broken-quote').n >= 1,
       'executeDirectLedgerCall must record quote-stage 5xx in degraded_candidates'
     );
+  });
+
+  test('invoke Paths 2 (service_id) and 3 (capability) populate structuredContent.data matching _meta across JSON, falsy JSON, and plain text', async (t) => {
+    let nextBody = JSON.stringify({ answer: 42 });
+    let nextContentType = 'application/json';
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/api/v1/services/svc-data-check/fallbacks')) {
+        return new Response(JSON.stringify({ service_id: 'svc-data-check', fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services/svc-data-check')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-data-check',
+            name: 'Data Check API',
+            url: 'https://data-check.example/run',
+            protocol: 'x402',
+            http_method: 'POST',
+            capabilities: JSON.stringify(['custom-data']),
+            supply_tier: 'tier1_curated',
+            health_status: 'healthy',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/custom-data/routes') || u.includes('/api/v2/discover')) {
+        const row = {
+          id: 'svc-data-check',
+          name: 'Data Check API',
+          url: 'https://data-check.example/run',
+          protocol: 'x402',
+          rails: ['x402'],
+          http_method: 'POST',
+          capabilities: ['custom-data'],
+          supply_tier: 'tier1_curated',
+          health_status: 'healthy',
+          price_usd: 0.01
+        };
+        return new Response(JSON.stringify({ routes: [row], candidates: [row] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://data-check.example/run') {
+        const hasPay = Boolean(init?.headers && new Headers(init.headers).get('payment-signature'));
+        if (!hasPay) {
+          return new Response(JSON.stringify({ error: 'payment required' }), {
+            status: 402,
+            headers: { 'payment-required': makeX402ChallengeHeader(10_000) }
+          });
+        }
+        return new Response(nextBody, {
+          status: 200,
+          headers: { 'content-type': nextContentType }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, {
+      accountId: 'acct_' + '61'.repeat(16),
+      paidMicros: 50_000_000
+    });
+
+    const cases = [
+      { label: 'json-object', body: JSON.stringify({ answer: 42, ok: true }), contentType: 'application/json', expected: { answer: 42, ok: true } },
+      { label: 'json-array', body: JSON.stringify([1, 'two', true]), contentType: 'application/json', expected: [1, 'two', true] },
+      { label: 'json-null', body: 'null', contentType: 'application/json', expected: null },
+      { label: 'json-false', body: 'false', contentType: 'application/json', expected: false },
+      { label: 'json-zero', body: '0', contentType: 'application/json', expected: 0 },
+      { label: 'json-empty-string', body: '""', contentType: 'application/json', expected: '' },
+      { label: 'plain-text', body: 'plain text payload', contentType: 'text/plain', expected: 'plain text payload' }
+    ];
+
+    for (const c of cases) {
+      nextBody = c.body;
+      nextContentType = c.contentType;
+
+      // Path 2: direct service_id
+      const p2 = await mcp2026CallTool(
+        router.baseUrl,
+        'invoke',
+        { service_id: 'svc-data-check', params: { case: c.label } },
+        { token: user.token }
+      );
+      assert.equal(p2.status, 200);
+      assert.ok(!p2.body.result.isError, `Path 2 ${c.label}: ${JSON.stringify(p2.body)}`);
+      const sc2 = p2.body.result.structuredContent;
+      assert.equal(sc2.service_id, 'svc-data-check');
+      assert.equal(Object.hasOwn(sc2, 'data'), true, `Path 2 ${c.label} must include data`);
+      assert.deepEqual(sc2.data, c.expected, `Path 2 ${c.label} data mismatch`);
+      assert.deepEqual(sc2, p2.body.result._meta['io.402index/receipt'], `Path 2 ${c.label} _meta parity`);
+      assert.equal(p2.body.result.content[0].text, c.body, `Path 2 ${c.label} content[0].text verbatim`);
+
+      // Path 3: account-backed capability
+      const p3 = await mcp2026CallTool(
+        router.baseUrl,
+        'invoke',
+        { capability: 'custom-data', params: { case: c.label } },
+        { token: user.token }
+      );
+      assert.equal(p3.status, 200);
+      assert.ok(!p3.body.result.isError, `Path 3 ${c.label}: ${JSON.stringify(p3.body)}`);
+      const sc3 = p3.body.result.structuredContent;
+      assert.equal(sc3.service_id, 'svc-data-check');
+      assert.equal(Object.hasOwn(sc3, 'data'), true, `Path 3 ${c.label} must include data`);
+      assert.deepEqual(sc3.data, c.expected, `Path 3 ${c.label} data mismatch`);
+      assert.deepEqual(sc3, p3.body.result._meta['io.402index/receipt'], `Path 3 ${c.label} _meta parity`);
+      assert.equal(p3.body.result.content[0].text, c.body, `Path 3 ${c.label} content[0].text verbatim`);
+    }
+  });
+
+  test('discover uses word-boundary scoring for "X API", deduplicates rejected local wrappers by id/wrapper_slug, rejects cross-field phrases, and preserves semantic upstream hits on single-word queries', async (t) => {
+    const fetchImpl = async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname.includes('/api/v2/discover')) {
+        const q = u.searchParams.get('q') ?? '';
+        if (q === 'X API') {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  id: 'svc-forex-api',
+                  name: 'Forex API',
+                  provider: 'FX Data',
+                  description: 'Real-time currency exchange rates via Forex API',
+                  url: 'https://forex.example/rates',
+                  protocol: 'x402',
+                  capabilities: ['finance-pricing'],
+                  supply_tier: 'verified',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'svc-index-api',
+                  name: 'Index API',
+                  provider: 'Index Provider',
+                  description: 'Market index snapshots via Index API',
+                  url: 'https://index.example/feed',
+                  protocol: 'x402',
+                  capabilities: ['finance-pricing'],
+                  supply_tier: 'verified',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'svc-cross-field-x',
+                  name: 'Project X',
+                  provider: 'Demo Corp',
+                  description: 'API for unrelated demos',
+                  url: 'https://cross.example/demo',
+                  protocol: 'x402',
+                  capabilities: ['utilities'],
+                  supply_tier: 'verified',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'wayback-cdx',
+                  name: 'Wayback Machine CDX Snapshot Index',
+                  provider: 'Internet Archive Wayback Machine',
+                  description: 'Query historical web capture timestamps from the Wayback Machine CDX API.',
+                  url: 'https://web.archive.org/cdx',
+                  protocol: 'reseller',
+                  capabilities: ['web-monitoring'],
+                  supply_tier: 'tier1_curated',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'svc-dir-wayback-dup',
+                  wrapper_slug: 'wayback-cdx',
+                  name: 'Wayback Machine CDX Directory Row',
+                  provider: 'Internet Archive',
+                  description: 'Directory mirror of Wayback Machine CDX API.',
+                  url: 'https://web.archive.org/cdx-dup',
+                  protocol: 'reseller',
+                  capabilities: ['web-monitoring'],
+                  supply_tier: 'tier1_curated',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                }
+              ]
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (q === 'search') {
+          const candidates = Array.from({ length: 15 }, (_, i) => ({
+            id: `svc-semantic-${i + 1}`,
+            name: `Vector Finder ${i + 1}`,
+            provider: 'Semantic Labs',
+            description: `Neural retrieval engine number ${i + 1}`,
+            url: `https://semantic-${i + 1}.example/query`,
+            protocol: 'x402',
+            capabilities: ['retrieval'],
+            supply_tier: 'verified',
+            verified: true,
+            price_usd: 0.01,
+            health_status: 'healthy'
+          }));
+          return new Response(JSON.stringify({ candidates }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+      }
+      return new Response(JSON.stringify({ candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_X_READ: 'test-x-read-token'
+      },
+      overrides: { fetchImpl }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '62'.repeat(16) });
+
+    // 1. Multi-word "X API" query
+    const rX = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'X API', limit: 15 }, { token: user.token });
+    assert.equal(rX.status, 200);
+    assert.ok(!rX.body.result.isError, JSON.stringify(rX.body));
+    const scX = rX.body.result.structuredContent;
+    const idsX = scX.services.map((s) => s.id);
+    assert.deepEqual(
+      idsX.slice(0, 3),
+      ['x-search-recent', 'x-post-lookup', 'x-user-lookup'],
+      `X wrappers must rank top 3 ahead of non-X/cross-field rows, got: ${JSON.stringify(idsX)}`
+    );
+    assert.equal(idsX.includes('wayback-cdx'), false, 'wayback-cdx must be excluded');
+    assert.equal(idsX.includes('svc-dir-wayback-dup'), false, 'upstream row with local wrapper_slug must be deduplicated');
+    assert.equal(
+      scX.canonical_routes.some((cr) => cr.slug === 'web-scrape'),
+      false,
+      'web-scrape must be excluded from canonical_routes for "X API"'
+    );
+    assert.ok(idsX.includes('svc-forex-api'), 'semantic upstream hits must not be dropped');
+    assert.ok(idsX.includes('svc-index-api'), 'semantic upstream hits must not be dropped');
+    assert.ok(
+      idsX.indexOf('x-user-lookup') < idsX.indexOf('svc-cross-field-x'),
+      'cross-field "Project X" / "API" must not get phrase bonus ahead of X wrappers'
+    );
+
+    // 2. Single-word "search" query with limit=15 must NOT crowd out semantic upstream directory hits
+    const rSearch = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'search', limit: 15 },
+      { token: user.token }
+    );
+    assert.equal(rSearch.status, 200);
+    assert.ok(!rSearch.body.result.isError, JSON.stringify(rSearch.body));
+    const idsSearch = rSearch.body.result.structuredContent.services.map((s) => s.id);
+    assert.equal(idsSearch.length, 15);
+    const semanticCount = idsSearch.filter((id) => id.startsWith('svc-semantic-')).length;
+    assert.ok(
+      semanticCount >= 12,
+      `single-word local matches must not crowd out semantic upstream results (got ${semanticCount}/15 semantic: ${JSON.stringify(idsSearch)})`
+    );
+  });
+
+  test('discover and describe_and_quote (Modes A, B, C) exclude degraded, down, unhealthy, unknown, missing health_status, and quarantined rows while preserving include_unverified for healthy rows', async (t) => {
+    const unhealthyFixtures = [
+      { id: 'svc-degraded', health_status: 'degraded', supply_tier: 'verified', verified: true },
+      { id: 'svc-down', health_status: 'down', supply_tier: 'verified', verified: true },
+      { id: 'svc-unhealthy', health_status: 'unhealthy', supply_tier: 'verified', verified: true },
+      { id: 'svc-unknown', health_status: 'unknown', supply_tier: 'verified', verified: true },
+      { id: 'svc-null-health', health_status: null, supply_tier: 'verified', verified: true },
+      { id: 'svc-missing-health', supply_tier: 'verified', verified: true },
+      { id: 'svc-quarantined', health_status: 'healthy', supply_tier: 'quarantined', verified: true }
+    ].map((f, idx) => ({
+      name: `Bad Service ${idx}`,
+      url: `https://bad-${idx}.example/search`,
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      price_usd: 0.01,
+      outcomes_count: 999,
+      delivery_verified: true,
+      ...f
+    }));
+
+    const healthyFallback = {
+      id: 'svc-healthy-fb',
+      name: 'Healthy Fallback',
+      url: 'https://healthy-fb.example/search',
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      supply_tier: 'tier1_curated',
+      verified: true,
+      health_status: 'healthy',
+      price_usd: 0.02,
+      hops: 1,
+      priority: 1
+    };
+
+    const healthyPrimary = {
+      id: 'svc-healthy-primary',
+      name: 'Healthy Primary',
+      url: 'https://healthy-primary.example/search',
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      supply_tier: 'tier1_curated',
+      verified: true,
+      health_status: 'healthy',
+      price_usd: 0.01,
+      delivery_verified: true,
+      outcomes_count: 42,
+      latency_p50_ms: 120,
+      fallbacks: [...unhealthyFixtures, healthyFallback]
+    };
+
+    const healthyUnverified = {
+      id: 'svc-healthy-unverified',
+      name: 'Healthy Unverified',
+      url: 'https://healthy-unverified.example/search',
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      supply_tier: 'standard',
+      verified: false,
+      health_status: 'healthy',
+      price_usd: 0.01
+    };
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [...unhealthyFixtures, healthyPrimary, healthyUnverified]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-healthy-primary/fallbacks')) {
+        return new Response(
+          JSON.stringify({
+            service_id: 'svc-healthy-primary',
+            fallbacks: [...unhealthyFixtures, healthyFallback]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-healthy-primary')) {
+        return new Response(JSON.stringify(healthyPrimary), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({ candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '63'.repeat(16) });
+    const badIds = new Set(unhealthyFixtures.map((f) => f.id));
+
+    // 1. discover with include_unverified: true excludes all unhealthy/excluded rows while keeping healthy unverified
+    const dRes = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { capability: 'web-search', include_unverified: true, limit: 20 },
+      { token: user.token }
+    );
+    assert.equal(dRes.status, 200);
+    assert.ok(!dRes.body.result.isError, JSON.stringify(dRes.body));
+    const dIds = dRes.body.result.structuredContent.services.map((s) => s.id);
+    assert.deepEqual(dIds, ['svc-healthy-primary', 'svc-healthy-unverified']);
+
+    // 2. describe_and_quote Mode A (route) skips unhealthy primary rows for telemetry and filters fallbacks
+    const modeA = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'web-search' },
+      { token: user.token }
+    );
+    assert.equal(modeA.status, 200);
+    assert.ok(!modeA.body.result.isError, JSON.stringify(modeA.body));
+    const scA = modeA.body.result.structuredContent;
+    assert.equal(scA.telemetry.outcomes_count, 42, 'Mode A telemetry must come from healthy primary, not degraded row');
+    assert.deepEqual(
+      scA.fallback_chain.map((f) => f.id),
+      ['svc-healthy-fb'],
+      'Mode A fallback_chain must exclude unhealthy/excluded rows'
+    );
+
+    // 3. describe_and_quote Mode B (service_id) filters unhealthy/excluded rows out of fallback_chain
+    const modeB = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-healthy-primary' },
+      { token: user.token }
+    );
+    assert.equal(modeB.status, 200);
+    assert.ok(!modeB.body.result.isError, JSON.stringify(modeB.body));
+    assert.deepEqual(
+      modeB.body.result.structuredContent.fallback_chain.map((f) => f.id),
+      ['svc-healthy-fb'],
+      'Mode B fallback_chain must exclude unhealthy/excluded rows'
+    );
+
+    // 4. describe_and_quote Mode C (capability) filters unhealthy/excluded rows out of primary and nested fallbacks
+    const modeC = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { capability: 'web-search' },
+      { token: user.token }
+    );
+    assert.equal(modeC.status, 200);
+    assert.ok(!modeC.body.result.isError, JSON.stringify(modeC.body));
+    const scC = modeC.body.result.structuredContent;
+    assert.equal(scC.target.service_id, 'svc-healthy-primary');
+    assert.deepEqual(
+      scC.fallback_chain.map((f) => f.id),
+      ['svc-healthy-fb'],
+      'Mode C fallback_chain must exclude unhealthy/excluded rows'
+    );
+    for (const badId of badIds) {
+      assert.equal(scA.fallback_chain.some((f) => f.id === badId), false);
+      assert.equal(modeB.body.result.structuredContent.fallback_chain.some((f) => f.id === badId), false);
+      assert.equal(scC.fallback_chain.some((f) => f.id === badId), false);
+    }
   });
 });
