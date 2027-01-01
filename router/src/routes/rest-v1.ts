@@ -9,13 +9,18 @@ import { AccountsError, type AccountsService } from '../accounts.js';
 import type { ReceiptStore } from '../receipts.js';
 import { canonicalJson } from '../receipts.js';
 import { authContext, resolveToken, type AuthPrincipal } from '../auth.js';
-import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
+import { secretEnvFromConfig } from '../backup.js';
+import { PRIVACY_TIER_RANK, parseStrictPrivacyTier, type PrivacyTier } from '../macaroon.js';
+import {
+  buildAnonymizedUpstreamHeaders,
+  sanitizePrivacyErrorText,
+  UNIFORM_ROUTER_USER_AGENT
+} from '../privacy/headers.js';
 import { microsToUsd } from '../spend-caps.js';
 import { resolveApiBases, toCapabilitySlug } from '../quote.js';
 import {
   isPrivacyTierAllowed,
   normalizePrivacyTier,
-  type PrivacyTier,
   type VendorRegistry
 } from '../vendors/registry.js';
 import { serializeZeroCogsCatalog } from '../vendors/zero-cogs/index.js';
@@ -75,7 +80,7 @@ const ATTRIBUTION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const ATTRIBUTION_MAX_ROWS = 100_000;
 const DISCOVER_UPSTREAM_TIMEOUT_MS = 5_000;
 const DISCOVER_UPSTREAM_MAX_BYTES = 512 * 1024;
-const ALLOWED_DISCOVER_QUERY_KEYS = new Set(['q', 'capability', 'protocol', 'max_price_usd', 'limit']);
+const ALLOWED_DISCOVER_QUERY_KEYS = new Set(['q', 'capability', 'protocol', 'max_price_usd', 'limit', 'privacy_tier']);
 const ALLOWED_DISCOVER_PROTOCOLS = new Set(['l402', 'x402', 'mpp', 'reseller']);
 const EXCLUDED_DISCOVER_TIERS = new Set(['quarantined', 'template', 'rejected', 'disabled']);
 
@@ -345,7 +350,10 @@ async function fetchBoundedUpstreamDiscover(
   try {
     const res = await fetchImpl(url, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: buildAnonymizedUpstreamHeaders({
+        headers: { Accept: 'application/json' },
+        userAgent: UNIFORM_ROUTER_USER_AGENT
+      }),
       redirect: 'manual',
       signal: controller.signal
     });
@@ -461,6 +469,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       registry: vendorRegistry,
       vendorKeys: config.vendorKeys,
       privacyTenantSalt: config.privacyTenantSalt,
+      privacyTenantEpoch: config.privacyTenantEpoch,
       openMeteoCommercialApiKey: config.openMeteoCommercialApiKey,
       zeroCogsKeys: config.zeroCogsKeys,
       fetchImpl: invokeDeps.fetchImpl,
@@ -717,13 +726,16 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+        error: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
       });
       return null;
     }
 
-    // 7. Extract sanitized optional attribution strictly post-auth
-    const attribution = extractAttributionHeaders(req.headers);
+    // 7. Extract sanitized optional attribution strictly post-auth (suppressed under privacy_tier=green)
+    const attribution: AttributionInfo =
+      resolved!.privacyTier === 'green'
+        ? { appReferer: null, appTitle: null }
+        : extractAttributionHeaders(req.headers);
 
     return {
       auth: resolved!,
@@ -820,7 +832,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+        error: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
       });
       return null;
     }
@@ -874,7 +886,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     res.status(500).json({
       ok: false,
       error: 'INTERNAL_ERROR',
-      detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+      detail: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
     });
   }
 
@@ -1001,13 +1013,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         deps: invokeDeps,
         vendorRegistry,
         routeNames: effectiveRouteNames,
+        auth: ctx.auth,
         nowMs: ctx.nowMs
       });
       if (!planRes.ok) {
         res.status(planRes.status).json({
           ok: false,
           error: planRes.code,
-          detail: sanitizeBackupText(planRes.error, secretEnv)
+          detail: sanitizePrivacyErrorText(planRes.error, secretEnv)
         });
         return;
       }
@@ -1078,18 +1091,24 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           });
           if (
             !res1.ok &&
-            res1.code === 'NO_CANDIDATES' &&
+            (res1.code === 'NO_CANDIDATES' || res1.code === 'PRIVACY_TIER_FORBIDDEN') &&
             !candidatesOverride
           ) {
             const localSpecs = vendorRegistry.findByCapability(capability);
-            if (localSpecs.length > 0) {
+            const fallbackSpecs =
+              res1.code === 'PRIVACY_TIER_FORBIDDEN'
+                ? localSpecs.filter(
+                    (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+                  )
+                : localSpecs;
+            if (fallbackSpecs.length > 0) {
               return executeDirectLedgerCall(invokeDeps, {
                 capability,
                 ...(inputVal !== undefined ? { input: inputVal } : {}),
                 ...(paramsVal !== undefined ? { params: paramsVal } : {}),
                 maxPriceUsd,
                 auth: ctx.auth,
-                candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
+                candidatesOverride: fallbackSpecs.map((s) => buildZeroCogsCandidate(s)),
                 extraRoutes,
                 attribution: ctx.attribution
               });
@@ -1118,7 +1137,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         res.status(execResult.status).json({
           ok: false,
           error: execResult.code,
-          detail: sanitizeBackupText(execResult.error, secretEnv),
+          detail: sanitizePrivacyErrorText(execResult.error, secretEnv),
           ...(execResult.receipt ? { receipt: execResult.receipt } : {})
         });
         return;
@@ -1182,7 +1201,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
-        detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+        detail: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
       });
     } finally {
       if (idemLeaseTimer !== null) {
@@ -1209,13 +1228,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       deps: invokeDeps,
       vendorRegistry,
       routeNames: effectiveRouteNames,
+      auth: ctx.auth,
       nowMs: ctx.nowMs
     });
     if (!plan.ok) {
       res.status(plan.status).json({
         ok: false,
         error: plan.code,
-        detail: sanitizeBackupText(plan.error, secretEnv)
+        detail: sanitizePrivacyErrorText(plan.error, secretEnv)
       });
       return;
     }
@@ -1288,7 +1308,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         res.status(execResult.status).json({
           ok: false,
           error: execResult.code,
-          detail: sanitizeBackupText(execResult.error, secretEnv),
+          detail: sanitizePrivacyErrorText(execResult.error, secretEnv),
           ...(execResult.receipt ? { receipt: execResult.receipt } : {})
         });
         return;
@@ -1340,7 +1360,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
-        detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+        detail: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
       });
     } finally {
       if (idemLeaseTimer !== null) {
@@ -1405,6 +1425,32 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       limit = parsedLim;
     }
 
+    let requestedPrivacyTier: PrivacyTier | null = null;
+    if (req.query.privacy_tier !== undefined) {
+      try {
+        requestedPrivacyTier = parseStrictPrivacyTier(req.query.privacy_tier);
+      } catch {
+        res.status(400).json({ ok: false, error: 'INVALID_QUERY' });
+        return;
+      }
+      if (
+        ctx.auth.privacyTier !== null &&
+        PRIVACY_TIER_RANK[requestedPrivacyTier] > PRIVACY_TIER_RANK[ctx.auth.privacyTier]
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: 'PRIVACY_TIER_FORBIDDEN',
+          detail: 'requested privacy_tier exceeds key policy'
+        });
+        return;
+      }
+    }
+    const effectivePrivacyTier: PrivacyTier | null = requestedPrivacyTier ?? ctx.auth.privacyTier ?? null;
+    const effectiveDiscoverAuth: AuthPrincipal =
+      effectivePrivacyTier !== ctx.auth.privacyTier
+        ? { ...ctx.auth, privacyTier: effectivePrivacyTier }
+        : ctx.auth;
+
     const effectiveMaxPrice =
       ctx.auth.maxUsdPerRun !== null && ctx.auth.maxUsdPerRun !== undefined
         ? maxPriceFilter !== null
@@ -1420,7 +1466,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
     for (let idx = 0; idx < CANONICAL_ROUTE_CATALOG.length; idx++) {
       const cr = CANONICAL_ROUTE_CATALOG[idx];
-      if (!checkCandidateCaveats(ctx.auth, cr.capabilities, cr.supply_tier).ok) continue;
+      if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) continue;
       if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) continue;
       if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
       if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
@@ -1466,7 +1512,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     for (let idx = 0; idx < combinedLocal.length; idx++) {
       const { w, source } = combinedLocal[idx];
       const caps = [w.capability];
-      if (!checkCandidateCaveats(ctx.auth, caps, 'tier1_curated').ok) continue;
+      if (!checkCandidateCaveats(effectiveDiscoverAuth, caps, 'tier1_curated', w.privacy_tier).ok) continue;
       if (!isPrivacyTierAllowed(zeroPii, w.privacy_tier)) continue;
       if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
       if (protocolFilter && protocolFilter !== 'reseller') continue;
@@ -1511,6 +1557,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         if (capabilityFilter) u.searchParams.set('capability', capabilityFilter);
         if (protocolFilter) u.searchParams.set('protocol', protocolFilter);
         if (effectiveMaxPrice !== null) u.searchParams.set('max_price_usd', String(effectiveMaxPrice));
+        if (effectivePrivacyTier) u.searchParams.set('privacy_tier', effectivePrivacyTier);
         const upstreamLimit = Math.min(100, Math.max(limit * 3, 50));
         u.searchParams.set('limit', String(upstreamLimit));
         const upstreamRes = await fetchBoundedUpstreamDiscover(invokeDeps.fetchImpl, u.toString());
@@ -1527,7 +1574,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
               : [];
             const supplyTier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
             const privacyTier = normalizePrivacyTier(row.privacy_tier);
-            if (!checkCandidateCaveats(ctx.auth, caps, supplyTier).ok) continue;
+            if (!checkCandidateCaveats(effectiveDiscoverAuth, caps, supplyTier, privacyTier).ok) continue;
             if (!isPrivacyTierAllowed(zeroPii, privacyTier)) continue;
             if (capabilityFilter && !caps.includes(capabilityFilter)) continue;
             const proto = typeof row.protocol === 'string' ? row.protocol : 'unknown';
@@ -1683,13 +1730,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           deps: invokeDeps,
           vendorRegistry,
           routeNames: effectiveRouteNames,
+          auth: ctx.auth,
           nowMs: ctx.nowMs
         });
         if (!plan.ok) {
           res.status(plan.status).json({
             ok: false,
             error: plan.code,
-            detail: sanitizeBackupText(plan.error, secretEnv)
+            detail: sanitizePrivacyErrorText(plan.error, secretEnv)
           });
           return;
         }
@@ -1717,16 +1765,26 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
             candidatesOverride,
             extraRoutes
           });
-          if (!q1.ok && q1.code === 'NO_CANDIDATES' && !candidatesOverride) {
+          if (
+            !q1.ok &&
+            (q1.code === 'NO_CANDIDATES' || q1.code === 'PRIVACY_TIER_FORBIDDEN') &&
+            !candidatesOverride
+          ) {
             const localSpecs = vendorRegistry.findByCapability(capability);
-            if (localSpecs.length > 0) {
+            const fallbackSpecs =
+              q1.code === 'PRIVACY_TIER_FORBIDDEN'
+                ? localSpecs.filter(
+                    (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+                  )
+                : localSpecs;
+            if (fallbackSpecs.length > 0) {
               return quoteDirectCandidates(invokeDeps, {
                 capability,
                 ...(inputVal !== undefined ? { input: inputVal } : {}),
                 ...(paramsVal !== undefined ? { params: paramsVal } : {}),
                 maxPriceUsd,
                 auth: ctx.auth,
-                candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),
+                candidatesOverride: fallbackSpecs.map((s) => buildZeroCogsCandidate(s)),
                 extraRoutes
               });
             }
@@ -1750,7 +1808,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         res.status(quoteRes.status).json({
           ok: false,
           error: quoteRes.code,
-          detail: sanitizeBackupText(quoteRes.error, secretEnv)
+          detail: sanitizePrivacyErrorText(quoteRes.error, secretEnv)
         });
         return;
       }
@@ -1773,7 +1831,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
-        detail: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+        detail: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
       });
     }
   });
@@ -1828,7 +1886,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
               max_usd_daily: ctx.auth.maxUsdDaily,
               expires_at: ctx.auth.expiresAt,
               allowed_capabilities: ctx.auth.allowedCapabilities,
-              allowed_tiers: ctx.auth.allowedTiers
+              allowed_tiers: ctx.auth.allowedTiers,
+              privacy_tier: ctx.auth.privacyTier
             }
           : null
     });
@@ -1891,7 +1950,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (res.headersSent || res.writableEnded) return;
       res.status(500).json({
         ok: false,
-        error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
+        error: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
       });
     }
   });
@@ -1967,7 +2026,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         max_usd_daily: body.max_usd_daily,
         expires_at: body.expires_at,
         allowed_capabilities: body.allowed_capabilities,
-        allowed_tiers: body.allowed_tiers
+        allowed_tiers: body.allowed_tiers,
+        privacy_tier: body.privacy_tier
       });
       res.status(201).json({ ok: true, ...issued });
     } catch (err) {
@@ -1989,7 +2049,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         max_usd_daily: req.body.max_usd_daily,
         expires_at: req.body.expires_at,
         allowed_capabilities: req.body.allowed_capabilities,
-        allowed_tiers: req.body.allowed_tiers
+        allowed_tiers: req.body.allowed_tiers,
+        privacy_tier: req.body.privacy_tier
       });
       res.status(200).json({ ok: true, ...result });
     } catch (err) {

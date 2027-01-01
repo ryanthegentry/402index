@@ -37,7 +37,9 @@ import { ChallengeError, extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
 import { clearDegradedCandidate, formatSqliteUtc, recordDegradedCandidate } from '../db.js';
-import { sanitizeBackupText, secretEnvFromConfig } from '../backup.js';
+import { secretEnvFromConfig } from '../backup.js';
+import { PRIVACY_TIER_RANK } from '../macaroon.js';
+import { sanitizePrivacyErrorText, stripUrlQueryAndFragment } from '../privacy/headers.js';
 import {
   computeToolSchemaHash,
   deriveUpstreamPaymentProof,
@@ -325,6 +327,7 @@ interface JobMaterial {
   stageTimings: Record<string, number>;
   candidateCapabilities?: string[];
   candidateSupplyTier?: string | null;
+  candidatePrivacyTier?: PrivacyTier | null;
   toolSchemaHash: string;
   failoverCandidates?: FailoverCandidateDescriptor[];
   args: InvokeArgs;
@@ -364,8 +367,23 @@ export function isTokenExpired(auth: AuthPrincipal | undefined, nowMs: number): 
 export function checkCandidateCaveats(
   auth: AuthPrincipal | undefined,
   candidateCapabilities: string[] | undefined,
-  candidateSupplyTier: string | null | undefined
-): { ok: true } | { ok: false; code: 'CAPABILITY_DENIED' | 'TIER_DENIED'; message: string } {
+  candidateSupplyTier: string | null | undefined,
+  candidatePrivacyTier?: PrivacyTier | string | null | undefined
+): { ok: true } | { ok: false; code: 'PRIVACY_TIER_FORBIDDEN' | 'CAPABILITY_DENIED' | 'TIER_DENIED'; message: string } {
+  if (auth?.privacyTier !== null && auth?.privacyTier !== undefined) {
+    const normalizedCandidate = normalizePrivacyTier(candidatePrivacyTier);
+    if (
+      normalizedCandidate === null ||
+      PRIVACY_TIER_RANK[normalizedCandidate] > PRIVACY_TIER_RANK[auth.privacyTier]
+    ) {
+      return {
+        ok: false,
+        code: 'PRIVACY_TIER_FORBIDDEN',
+        message: 'candidate does not satisfy key privacy_tier policy'
+      };
+    }
+  }
+
   if (auth?.allowedCapabilities !== null && auth?.allowedCapabilities !== undefined) {
     const allowedCaps = new Set(auth.allowedCapabilities.map(toCapabilitySlug).filter(Boolean));
     if (allowedCaps.size === 0) {
@@ -865,6 +883,7 @@ async function prepareJob(
         allowBetaPaid: boolean;
         candidateCapabilities: string[];
         candidateSupplyTier: string | null;
+        candidatePrivacyTier: PrivacyTier | null;
       };
     }
   | { ok: false; error: string; meta?: Record<string, unknown> }
@@ -899,9 +918,12 @@ async function prepareJob(
     limits.maxUsdPerRun !== null && limits.maxUsdPerRun !== undefined
       ? Math.min(args.max_price_usd, limits.maxUsdPerRun)
       : args.max_price_usd;
-  const rawCandidates = overrides?.candidatesOverride
-    ? overrides.candidatesOverride
-    : await fetchCandidates(deps.routerDb, {
+  let rawCandidates: Candidate[];
+  if (overrides?.candidatesOverride) {
+    rawCandidates = overrides.candidatesOverride;
+  } else {
+    try {
+      rawCandidates = await fetchCandidates(deps.routerDb, {
         capability: args.capability,
         maxPriceUsd: effectiveMaxPriceUsd,
         minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
@@ -911,19 +933,63 @@ async function prepareJob(
         provenFallbacks: deps.config.provenFallbacks,
         routeNames: effectiveRoutes.map((r) => r.name),
         nowMs: currentNowMs(deps),
+        privacyTier: auth?.privacyTier ?? null,
         ...(directOnly ? { protocols: ['L402'] } : {})
       });
+    } catch (err) {
+      if (err instanceof QuoteError) {
+        rawCandidates = [];
+      } else {
+        throw err;
+      }
+    }
+  }
   stages.candidates_ms = Date.now() - t;
   if (rawCandidates.length === 0) {
+    if (!overrides?.candidatesOverride && auth?.privacyTier) {
+      let unfilteredCheck: Candidate[] = [];
+      try {
+        unfilteredCheck = await fetchCandidates(deps.routerDb, {
+          capability: args.capability,
+          maxPriceUsd: effectiveMaxPriceUsd,
+          minSats: realFloors.length > 0 ? Math.min(...realFloors) : 0,
+          btcUsd,
+          fetchImpl: deps.fetchImpl,
+          apiBase: deps.config.indexApiBase,
+          provenFallbacks: deps.config.provenFallbacks,
+          routeNames: effectiveRoutes.map((r) => r.name),
+          nowMs: currentNowMs(deps),
+          privacyTier: null,
+          limit: 1,
+          ...(directOnly ? { protocols: ['L402'] } : {})
+        });
+      } catch (err) {
+        if (!(err instanceof QuoteError)) throw err;
+      }
+      if (unfilteredCheck.length > 0) {
+        return {
+          ok: false,
+          error: 'PRIVACY_TIER_FORBIDDEN: candidate does not satisfy key privacy_tier policy'
+        };
+      }
+    }
     return { ok: false, error: `NO_CANDIDATES: no healthy, payable endpoint matches "${args.capability}" under $${effectiveMaxPriceUsd}` };
   }
 
   const zeroPii = isZeroPiiAccount(deps.routerDb, limits.principal);
   const candidates: Candidate[] = [];
-  let firstCaveatDenial: { code: 'CAPABILITY_DENIED' | 'TIER_DENIED'; message: string } | null = null;
+  let firstCaveatDenial: {
+    code: 'PRIVACY_TIER_FORBIDDEN' | 'CAPABILITY_DENIED' | 'TIER_DENIED';
+    message: string;
+  } | null = null;
   let firstPrivacyDenial: { code: 'PRIVACY_TIER_DENIED'; message: string } | null = null;
   for (const candidate of rawCandidates) {
-    const check = checkCandidateCaveats(auth, candidate.capabilities, candidate.supplyTier);
+    const check = checkCandidateCaveats(
+      auth,
+      candidate.capabilities,
+      candidate.supplyTier,
+      candidate.privacyTier
+    );
     if (!check.ok) {
       if (!firstCaveatDenial) firstCaveatDenial = check;
       continue;
@@ -1080,7 +1146,9 @@ async function prepareJob(
         );
       } catch (err) {
         if (err instanceof RequestBuildError) {
-          failures.push(`${candidate.url}: ${err.code}: ${sanitizeBackupText(err.message, secretEnv)}`);
+          failures.push(
+            `${stripUrlQueryAndFragment(candidate.url)}: ${err.code}: ${sanitizePrivacyErrorText(err.message, secretEnv)}`
+          );
           continue;
         }
         throw err;
@@ -1118,7 +1186,7 @@ async function prepareJob(
           excludedHost: betaPolicy.excludedHost
         });
       } catch (err) {
-        const safeMsg = sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv);
+        const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
         if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
           if (!selfRoutingBlockedReason) selfRoutingBlockedReason = safeMsg;
           break;
@@ -1131,7 +1199,7 @@ async function prepareJob(
             nowMs: currentNowMs(deps)
           });
         }
-        failures.push(`${candidate.url} via ${route.name}: ${safeMsg}`);
+        failures.push(`${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: ${safeMsg}`);
         continue; // a dead or drifted route is stale data, not a bug — next route
       }
       stages.quote_ms = (stages.quote_ms ?? 0) + (Date.now() - t);
@@ -1248,7 +1316,12 @@ async function prepareJob(
         inputSchema: quote.inputSchema ?? candidate.inputSchema ?? null,
         requestShape: !isReseller && isStructuredParamsMode ? 'schema_params_v1' : undefined
       });
-      const failoverCandidates = toFailoverDescriptors(candidate.id, candidate.fallbacks);
+      const allowedFallbacks = (candidate.fallbacks ?? []).filter(
+        (fb) =>
+          checkCandidateCaveats(auth, fb.capabilities, fb.supplyTier, fb.privacyTier).ok &&
+          isPrivacyTierAllowed(zeroPii, fb.privacyTier)
+      );
+      const failoverCandidates = toFailoverDescriptors(candidate.id, allowedFallbacks);
       return {
         ok: true,
         material: {
@@ -1285,6 +1358,7 @@ async function prepareJob(
           stageTimings: stages,
           candidateCapabilities: candidate.capabilities ?? [],
           candidateSupplyTier: candidate.supplyTier ?? null,
+          candidatePrivacyTier: normalizePrivacyTier(candidate.privacyTier),
           toolSchemaHash,
           ...(failoverCandidates.length > 0 ? { failoverCandidates } : {})
         }
@@ -1475,6 +1549,7 @@ async function handleColdCall(
       vkId: auth?.vkId ?? null,
       candidateCapabilities: m.candidateCapabilities,
       candidateSupplyTier: m.candidateSupplyTier,
+      candidatePrivacyTier: m.candidatePrivacyTier,
       toolSchemaHash: m.toolSchemaHash,
       billingMode: 'ledger',
       reservedMicros,
@@ -1488,11 +1563,11 @@ async function handleColdCall(
         `INSERT INTO pending_jobs
            (nonce, invoice, token, wrapped_url, http_method, body, candidates_considered,
             route, rail, network, btc_usd, stage_timings,
-            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
+            vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, candidate_privacy_tier, tool_schema_hash,
             asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
             cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
             used_beta_paid, overage_authorized_micros)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -1502,6 +1577,7 @@ async function handleColdCall(
         m.chargedUsd,
         JSON.stringify(m.candidateCapabilities),
         m.candidateSupplyTier,
+        m.candidatePrivacyTier ?? null,
         m.toolSchemaHash,
         m.asset,
         m.amount,
@@ -1621,7 +1697,7 @@ async function handleRetry(
     .prepare(
       `SELECT invoice, token, wrapped_url, http_method, body, candidates_considered,
               route, rail, network, btc_usd, stage_timings, created_at,
-              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, tool_schema_hash,
+              vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, candidate_privacy_tier, tool_schema_hash,
               asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
               cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
               used_beta_paid, overage_authorized_micros
@@ -1635,6 +1711,7 @@ async function handleRetry(
         stage_timings: string | null; created_at: string;
         vk_id: string | null; charged_usd: number | null;
         candidate_capabilities: string | null; candidate_supply_tier: string | null;
+        candidate_privacy_tier: string | null;
         tool_schema_hash: string | null;
         asset: string | null; amount: string | null; amount_usd: number | null;
         pay_to: string | null; expires_at: number | null;
@@ -1660,7 +1737,11 @@ async function handleRetry(
   const boundCaps = payload.candidateCapabilities ?? parseStoredCapabilities(job.candidate_capabilities);
   const boundTier =
     payload.candidateSupplyTier !== undefined ? payload.candidateSupplyTier : (job.candidate_supply_tier ?? null);
-  const caveatCheck = checkCandidateCaveats(auth, boundCaps, boundTier);
+  const boundPrivacyTier =
+    payload.candidatePrivacyTier !== undefined
+      ? payload.candidatePrivacyTier
+      : normalizePrivacyTier(job.candidate_privacy_tier);
+  const caveatCheck = checkCandidateCaveats(auth, boundCaps, boundTier, boundPrivacyTier);
   if (!caveatCheck.ok) {
     return abortBeforeExecute(`${caveatCheck.code}: ${caveatCheck.message} — hold voided, you were charged $0.`);
   }
@@ -1809,6 +1890,7 @@ async function handleRetry(
       stageTimings: stages,
       candidateCapabilities: boundCaps,
       candidateSupplyTier: boundTier,
+      candidatePrivacyTier: boundPrivacyTier,
       toolSchemaHash,
       ...(failoverCandidates.length > 0 ? { failoverCandidates } : {}),
       args
@@ -1932,12 +2014,12 @@ async function redeemAndValidateHop(
         selfRoutingBlocked = true;
         isCallerInputError = true;
         degradeCandidate = false;
-        failure = sanitizeBackupText(err.message, secretEnv);
+        failure = sanitizePrivacyErrorText(err.message, secretEnv);
       } else {
         isCallerInputError = isCallerInputRedeemError(err);
         degradeCandidate = !isCallerInputError && shouldDegradeOnRedeemError(err);
         const rawMsg = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
-        failure = sanitizeBackupText(rawMsg, secretEnv);
+        failure = sanitizePrivacyErrorText(rawMsg, secretEnv);
       }
     }
   }
@@ -1945,7 +2027,7 @@ async function redeemAndValidateHop(
   return {
     ok: !failure && text !== undefined,
     text,
-    failure: failure ? sanitizeBackupText(failure, secretEnv) : undefined,
+    failure: failure ? sanitizePrivacyErrorText(failure, secretEnv) : undefined,
     degradeCandidate,
     isCallerInputError,
     selfRoutingBlocked,
@@ -2004,7 +2086,7 @@ async function executeJob(
   let reservationFinalized = false;
 
   const abortBeforeSettlement = async (reasonText: string) => {
-    const safeReason = sanitizeBackupText(reasonText, secretEnv);
+    const safeReason = sanitizePrivacyErrorText(reasonText, secretEnv);
     if (!billingFinalized) {
       if (m.reservedMicros > 0) safeReleaseLedger(deps.billingLedger, m.runId, currentNowMs(deps));
       billingFinalized = true;
@@ -2121,13 +2203,13 @@ async function executeJob(
                   await deps.stripePlans.reportOverageEvent(m.runId, currentNowMs(deps));
                 } catch (repErr) {
                   console.warn(
-                    `[invoke] reportOverageEvent(${m.runId}) failed after commit: ${sanitizeBackupText((repErr as Error)?.message ?? String(repErr), secretEnv)}`
+                    `[invoke] reportOverageEvent(${m.runId}) failed after commit: ${sanitizePrivacyErrorText((repErr as Error)?.message ?? String(repErr), secretEnv)}`
                   );
                 }
               }
             } catch (ovgErr) {
               console.warn(
-                `[invoke] recordOveragePending(${m.runId}) failed after commit: ${sanitizeBackupText((ovgErr as Error)?.message ?? String(ovgErr), secretEnv)}`
+                `[invoke] recordOveragePending(${m.runId}) failed after commit: ${sanitizePrivacyErrorText((ovgErr as Error)?.message ?? String(ovgErr), secretEnv)}`
               );
             }
           } else {
@@ -2145,7 +2227,7 @@ async function executeJob(
                 await deps.stripePlans.reportOverageEvent(m.runId, currentNowMs(deps));
               } catch (repErr) {
                 console.warn(
-                  `[invoke] reportOverageEvent(${m.runId}) failed after overage record: ${sanitizeBackupText((repErr as Error)?.message ?? String(repErr), secretEnv)}`
+                  `[invoke] reportOverageEvent(${m.runId}) failed after overage record: ${sanitizePrivacyErrorText((repErr as Error)?.message ?? String(repErr), secretEnv)}`
                 );
               }
             } else {
@@ -2167,7 +2249,7 @@ async function executeJob(
         reservationFinalized = true;
       } catch (err) {
         console.warn(
-          `[invoke] spendCapStore.commit(${m.runId}) failed after charge: ${sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv)}`
+          `[invoke] spendCapStore.commit(${m.runId}) failed after charge: ${sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv)}`
         );
       }
 
@@ -2187,7 +2269,7 @@ async function executeJob(
           });
         } catch (err) {
           console.warn(
-            `[invoke] ledger.recordDelivery(${win.ledgerId}) failed after charge: ${sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv)}`
+            `[invoke] ledger.recordDelivery(${win.ledgerId}) failed after charge: ${sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv)}`
           );
         }
       }
@@ -2196,7 +2278,7 @@ async function executeJob(
           deps.credentials.markRedeemed(win.credentialId);
         } catch (err) {
           console.warn(
-            `[invoke] credentials.markRedeemed(${win.credentialId}) failed after charge: ${sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv)}`
+            `[invoke] credentials.markRedeemed(${win.credentialId}) failed after charge: ${sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv)}`
           );
         }
       }
@@ -2205,7 +2287,7 @@ async function executeJob(
           deps.credentials.markSuperseded(prevCredId);
         } catch (err) {
           console.warn(
-            `[invoke] credentials.markSuperseded(${prevCredId}) failed after charge: ${sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv)}`
+            `[invoke] credentials.markSuperseded(${prevCredId}) failed after charge: ${sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv)}`
           );
         }
       }
@@ -2213,7 +2295,7 @@ async function executeJob(
         clearDegradedCandidate(deps.routerDb, win.hop.serviceId, win.hop.route);
       } catch (err) {
         console.warn(
-          `[invoke] clearDegradedCandidate(${win.hop.serviceId}) failed after charge: ${sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv)}`
+          `[invoke] clearDegradedCandidate(${win.hop.serviceId}) failed after charge: ${sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv)}`
         );
       }
 
@@ -2291,7 +2373,7 @@ async function executeJob(
           });
         } catch (err) {
           const rawDetail = err instanceof LedgerError ? `${err.code}: ${err.message}` : (err as Error).message;
-          return { settled: false, error: sanitizeBackupText(rawDetail, secretEnv) };
+          return { settled: false, error: sanitizePrivacyErrorText(rawDetail, secretEnv) };
         }
       }
 
@@ -2305,7 +2387,7 @@ async function executeJob(
         });
       } catch (err) {
         const rawDetail = err instanceof SettlementError ? `${err.code}: ${err.message}` : (err as Error).message;
-        const safeDetail = sanitizeBackupText(rawDetail, secretEnv);
+        const safeDetail = sanitizePrivacyErrorText(rawDetail, secretEnv);
         if (
           err instanceof SettlementError &&
           (err.code === 'SETTLEMENT_UNCERTAIN' || err.code === 'PREIMAGE_UNAVAILABLE')
@@ -2321,12 +2403,13 @@ async function executeJob(
           });
           let uncertainLedgerId: number | null = null;
           if (adapter.movesRealFunds || pr.rail === 'reseller') {
-            const attr = opts.attribution ?? attributionContext.getStore();
+            const isGreenPrivacy = opts.auth?.privacyTier === 'green';
+            const attr = isGreenPrivacy ? undefined : (opts.attribution ?? attributionContext.getStore());
             uncertainLedgerId = deps.ledger.recordSettlement({
               principal: opts.principal,
               vkId: opts.limits.vkId ?? null,
               serviceId: hop.serviceId,
-              upstream: hop.upstream,
+              upstream: stripUrlQueryAndFragment(hop.upstream),
               rail: hop.rail,
               network: hop.network,
               route: hop.route,
@@ -2341,8 +2424,8 @@ async function executeJob(
               jobNonce: null,
               upstreamPaymentProof: null,
               toolSchemaHash: hop.toolSchemaHash,
-              appReferer: attr?.appReferer ?? null,
-              appTitle: attr?.appTitle ?? null
+              appReferer: isGreenPrivacy ? null : (attr?.appReferer ?? null),
+              appTitle: isGreenPrivacy ? null : (attr?.appTitle ?? null)
             });
           }
           if ((m.usedPaidTrial || m.usedBetaPaid) && uncertainCogsUsd > 0) {
@@ -2406,13 +2489,14 @@ async function executeJob(
       });
 
       let ledgerId: number | null = null;
+      const isGreenPrivacy = opts.auth?.privacyTier === 'green';
       if (adapter.movesRealFunds || pr.rail === 'reseller') {
-        const attr = opts.attribution ?? attributionContext.getStore();
+        const attr = isGreenPrivacy ? undefined : (opts.attribution ?? attributionContext.getStore());
         ledgerId = deps.ledger.recordSettlement({
           principal: opts.principal,
           vkId: opts.limits.vkId ?? null,
           serviceId: hop.serviceId,
-          upstream: hop.upstream,
+          upstream: stripUrlQueryAndFragment(hop.upstream),
           rail: hop.rail,
           network: hop.network,
           route: hop.route,
@@ -2427,13 +2511,13 @@ async function executeJob(
           jobNonce: null,
           upstreamPaymentProof: initialPaymentProof,
           toolSchemaHash: hop.toolSchemaHash,
-          appReferer: attr?.appReferer ?? null,
-          appTitle: attr?.appTitle ?? null
+          appReferer: isGreenPrivacy ? null : (attr?.appReferer ?? null),
+          appTitle: isGreenPrivacy ? null : (attr?.appTitle ?? null)
         });
       }
 
       let credentialId: number | null = null;
-      if (hop.rail === 'l402') {
+      if (hop.rail === 'l402' && !isGreenPrivacy) {
         credentialId = deps.credentials.record({
           ledgerId,
           serviceId: hop.serviceId,
@@ -2459,7 +2543,7 @@ async function executeJob(
           });
         } catch (err) {
           console.warn(
-            `[invoke] post-pay billingLedger.extendReservation(${m.runId}) failed: ${sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv)}`
+            `[invoke] post-pay billingLedger.extendReservation(${m.runId}) failed: ${sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv)}`
           );
         }
       }
@@ -2657,7 +2741,7 @@ async function executeJob(
           lastFailure = `failover host matches excluded_host "${betaPolicy.excludedHost}"`;
           continue;
         }
-        const fbCaveat = checkCandidateCaveats(opts.auth, fb.capabilities, fb.supplyTier);
+        const fbCaveat = checkCandidateCaveats(opts.auth, fb.capabilities, fb.supplyTier, fb.privacyTier);
         if (!fbCaveat.ok) continue;
         if (!isPrivacyTierAllowed(zeroPii, fb.privacyTier)) continue;
 
@@ -2775,14 +2859,14 @@ async function executeJob(
           } catch (err) {
             if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
               hadSelfRoutingBlockedFailover = true;
-              lastFailure = sanitizeBackupText(err.message, secretEnv);
+              lastFailure = sanitizePrivacyErrorText(err.message, secretEnv);
               continue;
             }
             if (shouldDegradeOnQuoteError(err)) {
               recordDegradedCandidate(deps.routerDb, {
                 serviceId: fbCandidate.id,
                 route: route.name,
-                reason: sanitizeBackupText((err as Error)?.message ?? String(err), secretEnv),
+                reason: sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv),
                 nowMs: currentNowMs(deps)
               });
             }
@@ -2998,8 +3082,8 @@ async function executeJob(
     const releasePhrase = `reservation ${m.paymentIntentId} was released and you were charged $0.`;
     const failText =
       lastSelfRoutingBlocked || hadSelfRoutingBlockedFailover
-        ? `SELF_ROUTING_BLOCKED: ${sanitizeBackupText(lastFailure, secretEnv)} — ${releasePhrase}`
-        : `UPSTREAM_FAILED (${sanitizeBackupText(lastFailure, secretEnv)}) — ${releasePhrase}` +
+        ? `SELF_ROUTING_BLOCKED: ${sanitizePrivacyErrorText(lastFailure, secretEnv)} — ${releasePhrase}`
+        : `UPSTREAM_FAILED (${sanitizePrivacyErrorText(lastFailure, secretEnv)}) — ${releasePhrase}` +
           (lastDegradeCandidate
             ? lastCredentialId !== null
               ? ' The candidate was marked degraded; the paid credential is retained for retry.'
@@ -3041,6 +3125,7 @@ function parseErrorCodeAndStatus(rawError: string): { code: string; status: numb
     case 'KILL_SWITCH_ACTIVE':
     case 'CAPABILITY_DENIED':
     case 'TIER_DENIED':
+    case 'PRIVACY_TIER_FORBIDDEN':
     case 'PRIVACY_TIER_DENIED':
     case 'TRIAL_ENDPOINT_NOT_ALLOWED':
     case 'BETA_PRICE_CAP_EXCEEDED':

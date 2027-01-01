@@ -1195,8 +1195,8 @@ describe('4. All 23 Wave 3C adapters offline tests, COGS caps, Exa HMAC, Assembl
       }
     });
 
-    // Verify Exa sent opaque HMAC userIdentifier (never raw account_id)
-    const expectedHmac = createHmac('sha256', TEST_TENANT_SALT).update(principal, 'utf8').digest('hex');
+    // Verify Exa sent domain-separated opaque HMAC userIdentifier (never raw account_id)
+    const expectedHmac = `t_${createHmac('sha256', TEST_TENANT_SALT).update(`v1:exa-answer:0:${principal}`, 'utf8').digest('hex').slice(0, 32)}`;
     const exaAnswerBody = JSON.parse(seenRequests.get('https://api.exa.ai/answer').body);
     assert.equal(exaAnswerBody.userIdentifier, expectedHmac);
     assert.equal(JSON.stringify(exaAnswerBody).includes(principal), false);
@@ -1230,7 +1230,7 @@ describe('4. All 23 Wave 3C adapters offline tests, COGS caps, Exa HMAC, Assembl
       body: JSON.stringify({ capability: 'exa-answer', params: { query: 'L402 protocol' } })
     });
     assert.equal(res.status, 200);
-    const expectedHmac = createHmac('sha256', TEST_TENANT_SALT).update(acct.accountId, 'utf8').digest('hex');
+    const expectedHmac = `t_${createHmac('sha256', TEST_TENANT_SALT).update(`v1:exa-answer:0:${acct.accountId}`, 'utf8').digest('hex').slice(0, 32)}`;
     assert.equal(seenExaBody?.userIdentifier, expectedHmac);
     assert.equal(JSON.stringify(seenExaBody).includes(acct.accountId), false);
   });

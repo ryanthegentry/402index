@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
-import type { RouterConfig } from './config.js';
+import { resolveEffectivePrivacyTenantSalt, type RouterConfig } from './config.js';
 import {
   runSnapshotInWorker,
   type RunSnapshotInWorkerOptions,
@@ -557,7 +557,7 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     WTO_API_KEY: config.zeroCogsKeys?.wtoApiKey ?? '',
     GITHUB_ADVISORY_TOKEN: config.zeroCogsKeys?.githubAdvisoryToken ?? '',
     TRIAL_DEDUP_PEPPER: config.trialDedupPepper,
-    PRIVACY_TENANT_SALT: config.privacyTenantSalt,
+    PRIVACY_TENANT_SALT: resolveEffectivePrivacyTenantSalt(config),
     ...vendorKeyEntries
   };
 }

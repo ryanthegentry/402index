@@ -31,6 +31,7 @@ export const openapiSpec = {
           { name: 'featured', in: 'query', schema: { type: 'boolean' }, description: 'Only return featured services' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
           { name: 'payment_asset', in: 'query', schema: { type: 'string' }, description: 'Filter by payment asset (e.g. BTC, USDC)' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
           { name: 'sort', in: 'query', schema: { type: 'string', enum: Object.keys(SORT_COLUMNS) }, description: 'Sort field (omits featured override; NULLs always sort last with id ASC tiebreaker). Default directions: reliability, uptime, registered_at default to desc; name, price, latency default to asc.' },
           { name: 'order', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'] }, description: 'Sort direction override (asc or desc). When omitted or invalid, falls back to the sort column default (desc for reliability/uptime/registered_at; asc for name/price/latency); NULLs always sort last.' },
           { name: 'payment_valid', in: 'query', schema: { type: 'boolean' }, description: 'Filter by verified paywall validity across protocols (x402: x402_payment_valid=1; L402 and MPP: health_status=healthy)' },
@@ -116,7 +117,6 @@ export const openapiSpec = {
                   verified: { type: ['integer', 'null'], enum: [0, 1, null] },
                   resale_tier: { type: ['string', 'null'] },
                   mpp_intent: { type: ['string', 'null'], enum: ['charge', 'session', null] },
-                  privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
                   health_checks: { type: 'array', items: { $ref: '#/components/schemas/HealthCheck' } },
                   related_services: { type: 'array', items: { type: 'object', properties: {
                     id: { type: 'string' },
@@ -216,6 +216,7 @@ export const openapiSpec = {
         tags: ['Services'],
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Service ID' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 10 }, description: 'Maximum fallback candidates to return' },
         ],
         responses: {
@@ -232,6 +233,7 @@ export const openapiSpec = {
               },
             } } },
           },
+          '400': { description: 'Invalid privacy_tier query parameter' },
           '404': { description: 'Service not found' },
         },
       },
@@ -246,6 +248,7 @@ export const openapiSpec = {
           { name: 'slug', in: 'path', required: true, schema: { type: 'string' }, description: 'Capability slug (e.g. finance-pricing)' },
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'both'] }, description: 'Filter by payment protocol / rail' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, description: 'Maximum routes to return' },
         ],
         responses: {
@@ -277,6 +280,7 @@ export const openapiSpec = {
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'both'] }, description: 'Filter by payment protocol / rail' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
           { name: 'min_reliability', in: 'query', schema: { type: 'number', minimum: 0, maximum: 100 }, description: 'Minimum reliability score (0-100)' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (green -> green only; yellow -> green + yellow; red -> green + yellow + red; excludes unclassified NULL rows)' },
           { name: 'include_templates', in: 'query', schema: { type: 'boolean', default: false }, description: 'Include template, demo, and template-cluster endpoints' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, description: 'Maximum candidates to return' },
         ],
@@ -506,7 +510,7 @@ export const openapiSpec = {
         ],
         responses: {
           '200': {
-            description: 'Raw gzipped NDJSON stream of all listed services with full 32-field Service schema parity (including capabilities, related_protocols, and supply_tier; no Content-Encoding header). Rebuilt hourly in the background.',
+            description: 'Raw gzipped NDJSON stream of all listed services with full 33-field Service schema parity (including capabilities, related_protocols, supply_tier, and privacy_tier; no Content-Encoding header). Rebuilt hourly in the background.',
             headers: {
               ETag: { schema: { type: 'string' }, description: 'Strong SHA-256 ETag of the compressed snapshot bytes' },
               'Last-Modified': { schema: { type: 'string' }, description: 'UTC timestamp when the snapshot was built' },
@@ -1427,6 +1431,7 @@ export const openapiSpec = {
           { name: 'q', in: 'query', schema: { type: 'string', maxLength: 200 }, description: 'Search query' },
           { name: 'capability', in: 'query', schema: { type: 'string', maxLength: 64 }, description: 'Canonical capability filter' },
           { name: 'protocol', in: 'query', schema: { type: 'string', enum: ['L402', 'x402', 'MPP', 'reseller'] }, description: 'Protocol filter' },
+          { name: 'privacy_tier', in: 'query', schema: { type: 'string', enum: ['green', 'yellow', 'red'] }, description: 'Monotonic privacy tier ceiling filter (cannot widen active key privacy_tier caveat)' },
           { name: 'max_price_usd', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Maximum price in USD' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 25 }, description: 'Max service results' },
           { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL' },
@@ -1549,6 +1554,7 @@ export const openapiSpec = {
                     expires_at: { type: ['string', 'null'] },
                     allowed_capabilities: { type: ['array', 'null'], items: { type: 'string' } },
                     allowed_tiers: { type: ['array', 'null'], items: { type: 'string' } },
+                    privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
                   },
                 },
               },
@@ -1626,6 +1632,7 @@ export const openapiSpec = {
           category: { type: ['string', 'null'] },
           capabilities: { type: 'array', items: { type: 'string' } },
           supply_tier: { type: ['string', 'null'] },
+          privacy_tier: { type: ['string', 'null'], enum: ['green', 'yellow', 'red', null] },
           provider: { type: ['string', 'null'] },
           source: { type: 'string' },
           featured: { type: ['integer', 'null'], enum: [0, 1, null], description: 'SQLite 0/1 integer flag on /api/v1/services and /api/v1/services/{id} (1=featured listing, 0=standard, null=unset).' },

@@ -915,8 +915,8 @@ describe('Track 2F-A1.5: paid_credentials.markRedeemed() scrubbing & bounded 7-d
     assert.equal(badRow.redeemed, 1);
     assert.equal(badRow.body, null);
     assert.equal(badRow.headers_json, null);
-    assert.equal(badRow.upstream, 'not a valid url');
-    assert.equal(badRow.redeem_url, '://broken-url');
+    assert.equal(badRow.upstream, '[invalid-url]');
+    assert.equal(badRow.redeem_url, '[invalid-url]');
 
     const remainingOldAfterSecond = db
       .prepare("SELECT COUNT(*) AS n FROM paid_credentials WHERE service_id = 'svc-old'")

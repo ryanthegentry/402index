@@ -1,5 +1,10 @@
-import { createHash, createHmac } from 'node:crypto';
-import { sanitizeBackupText } from '../backup.js';
+import { createHash } from 'node:crypto';
+import {
+  isForbiddenPrivacyHeaderName,
+  sanitizePrivacyErrorText,
+  UNIFORM_ROUTER_USER_AGENT
+} from '../privacy/headers.js';
+import { deriveOpaqueVendorTenantId } from '../privacy/tenant-id.js';
 import type { Candidate } from '../quote.js';
 import { canonicalJson } from '../receipts.js';
 import {
@@ -29,6 +34,7 @@ export interface SaasResellerRouteOptions {
   registry: VendorRegistry;
   vendorKeys?: Record<string, string>;
   privacyTenantSalt?: string;
+  privacyTenantEpoch?: string;
   openMeteoCommercialApiKey?: string;
   zeroCogsKeys?: ZeroCogsApiKeys;
   fetchImpl?: typeof fetch;
@@ -108,8 +114,11 @@ function sanitizeHeaders(
   for (const [k, v] of Object.entries(raw)) {
     if (typeof v !== 'string') continue;
     const lower = k.toLowerCase();
-    // Never transmit Authorization: L402 on reseller upstreams
+    // Never transmit Authorization: L402 or forbidden privacy headers on reseller upstreams
     if (lower === 'authorization' && /^\s*l402\b/i.test(v)) {
+      continue;
+    }
+    if (isForbiddenPrivacyHeaderName(lower)) {
       continue;
     }
     if (stripHeaderLower && stripHeaderLower.has(lower)) {
@@ -139,6 +148,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
   const wtoKey = trimOpt(zc.wtoApiKey);
   const githubAdvisoryToken = trimOpt(zc.githubAdvisoryToken);
   const privacyTenantSalt = trimOpt(options.privacyTenantSalt);
+  const privacyTenantEpoch = trimOpt(options.privacyTenantEpoch) || '0';
 
   // Explicitly exclude non-secret unpaywallEmail from redactionEnv and secretCandidates
   const redactionEnv: Record<string, string> = {
@@ -259,7 +269,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
   function scrubError(err: unknown, extraSecrets?: readonly string[]): never {
     if (err instanceof VendorError) {
       const cleaned = scrubExtraSecrets(
-        sanitizeBackupText(scrubExtraSecrets(err.message, extraSecrets), redactionEnv),
+        sanitizePrivacyErrorText(scrubExtraSecrets(err.message, extraSecrets), redactionEnv),
         extraSecrets
       );
       throw new VendorError(err.code, cleaned, {
@@ -269,7 +279,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
     }
     const rawMsg = err instanceof Error ? err.message : String(err);
     const msg = scrubExtraSecrets(
-      sanitizeBackupText(scrubExtraSecrets(rawMsg, extraSecrets), redactionEnv),
+      sanitizePrivacyErrorText(scrubExtraSecrets(rawMsg, extraSecrets), redactionEnv),
       extraSecrets
     );
     throw new VendorError('UPSTREAM_HTTP_ERROR', msg);
@@ -308,6 +318,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           maxRedirects: 0,
           allowCrossOriginRedirects: false,
           timeoutMs: effectiveTimeoutMs,
+          userAgent: UNIFORM_ROUTER_USER_AGENT,
           fetchImpl: fetchImplOverride ?? defaultFetchImpl,
           resolveDns
         });
@@ -411,6 +422,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           maxRedirects: 0,
           allowCrossOriginRedirects: false,
           timeoutMs: effectiveTimeoutMs,
+          userAgent: UNIFORM_ROUTER_USER_AGENT,
           fetchImpl: fetchImplOverride ?? defaultFetchImpl,
           resolveDns
         });
@@ -697,7 +709,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           privacyTenantSalt.length > 0 &&
           typeof job.principal === 'string' &&
           job.principal.trim().length > 0
-            ? createHmac('sha256', privacyTenantSalt).update(job.principal.trim(), 'utf8').digest('hex')
+            ? deriveOpaqueVendorTenantId(job.principal.trim(), {
+                salt: privacyTenantSalt,
+                vendorSlug: spec.slug,
+                rotationEpoch: privacyTenantEpoch
+              })
             : undefined;
 
         const applyAuthAndBuildRequest = async (
@@ -781,6 +797,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             allowCrossOriginRedirects: hasCredentialLockdown ? false : spec.allowCrossOriginRedirects === true,
             allowPrivateBaseUrl: spec.allowPrivateBaseUrl === true,
             binaryResponse: spec.binaryResponse === true,
+            userAgent: UNIFORM_ROUTER_USER_AGENT,
             fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
             resolveDns
           });
@@ -970,6 +987,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
                 maxRedirects: 0,
                 allowCrossOriginRedirects: false,
                 allowPrivateBaseUrl: spec.allowPrivateBaseUrl === true,
+                userAgent: UNIFORM_ROUTER_USER_AGENT,
                 fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
                 resolveDns
               });

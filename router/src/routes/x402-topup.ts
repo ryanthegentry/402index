@@ -22,6 +22,10 @@ import {
   normalizeX402Network
 } from '../challenge-x402.js';
 import {
+  buildAnonymizedUpstreamHeaders,
+  UNIFORM_ROUTER_USER_AGENT
+} from '../privacy/headers.js';
+import {
   safeFetch,
   validateBaseUrl,
   VendorError,
@@ -432,13 +436,17 @@ function createHttpX402Facilitator(opts: {
 
   return {
     async settle(params: X402FacilitatorSettleParams): Promise<X402FacilitatorSettleResult> {
-      const headers: Record<string, string> = {
+      const rawHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json'
       };
       if (opts.apiKey.length > 0) {
-        headers.Authorization = `Bearer ${opts.apiKey}`;
+        rawHeaders.Authorization = `Bearer ${opts.apiKey}`;
       }
+      const headers = buildAnonymizedUpstreamHeaders({
+        routerHeaders: rawHeaders,
+        userAgent: UNIFORM_ROUTER_USER_AGENT
+      });
       const bodyStr = JSON.stringify(params);
 
       let status: number;

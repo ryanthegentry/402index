@@ -1,6 +1,9 @@
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { sanitizePrivacyErrorText, stripUrlQueryAndFragment } from './privacy/headers.js';
+
+export { stripUrlQueryAndFragment };
 
 // The router's own SQLite state: nonce single-use, spend ledger, degraded candidates.
 // Separate file from the 402index catalog DB, which the router only reads.
@@ -86,6 +89,7 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['charged_usd', 'REAL'],
   ['candidate_capabilities', 'TEXT'],
   ['candidate_supply_tier', 'TEXT'],
+  ['candidate_privacy_tier', 'TEXT'],
   ['tool_schema_hash', 'TEXT'],
   ['asset', 'TEXT'],
   ['amount', 'TEXT'],
@@ -127,23 +131,6 @@ const PEPPERED_TRIAL_GRANT_COLUMNS = [
   'ref_id',
   'granted_at_ms'
 ] as const;
-
-export function stripUrlQueryAndFragment(raw: string): string {
-  if (typeof raw !== 'string' || raw.length === 0) return raw;
-  try {
-    const parsed = new URL(raw);
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.toString();
-  } catch {
-    const qIdx = raw.indexOf('?');
-    const hIdx = raw.indexOf('#');
-    let cut = raw.length;
-    if (qIdx !== -1 && qIdx < cut) cut = qIdx;
-    if (hIdx !== -1 && hIdx < cut) cut = hIdx;
-    return raw.slice(0, cut);
-  }
-}
 
 // Canonical SQLite UTC format (`YYYY-MM-DD HH:MM:SS`) matching SQLite datetime('now').
 export function formatSqliteUtc(ms: number): string {
@@ -199,7 +186,7 @@ export function recordDegradedCandidate(
   `).run({
     serviceId: opts.serviceId,
     route: opts.route,
-    reason: opts.reason,
+    reason: sanitizePrivacyErrorText(opts.reason),
     nowUtc,
     staleCutoffUtc,
     exp1,
@@ -337,6 +324,15 @@ function migratePendingJobs(db: Database.Database): void {
     }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_pending_jobs_vk_id ON pending_jobs (vk_id)');
+}
+
+function migrateVerificationKeys(db: Database.Database): void {
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(verification_keys)').all() as { name: string }[]).map((c) => c.name)
+  );
+  if (!existing.has('privacy_tier')) {
+    db.exec('ALTER TABLE verification_keys ADD COLUMN privacy_tier TEXT');
+  }
 }
 
 function migrateAccounts(db: Database.Database): void {
@@ -734,6 +730,7 @@ export function openRouterDb(dataDir: string): Database.Database {
       expires_at TEXT,
       allowed_capabilities TEXT,
       allowed_tiers TEXT,
+      privacy_tier TEXT,
       reputation_weight REAL NOT NULL DEFAULT 0.0 CHECK (reputation_weight >= 0.0),
       revoked_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -1090,6 +1087,7 @@ export function openRouterDb(dataDir: string): Database.Database {
   `);
   migrateSpendLedger(db);
   migratePendingJobs(db);
+  migrateVerificationKeys(db);
   migrateDegradedCandidates(db);
   migratePaidCredentials(db);
   migrateAccounts(db);

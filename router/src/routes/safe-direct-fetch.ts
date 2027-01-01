@@ -1,4 +1,8 @@
 import { assertSafeUpstreamUrl, RequestBuildError } from '../request-builder.js';
+import {
+  buildAnonymizedUpstreamHeaders,
+  UNIFORM_ROUTER_USER_AGENT
+} from '../privacy/headers.js';
 import type { ResolveDnsFn } from '../vendors/safe-fetch.js';
 import type { UpstreamRequest } from './index.js';
 import { mergeQuoteHeaders } from './index.js';
@@ -127,7 +131,10 @@ export async function fetchWithSafeRedirects(
   let currentUrl = initialUrl;
   let currentMethod = opts.method.toUpperCase();
   let currentBody = opts.body;
-  let currentHeaders = opts.headers ? { ...opts.headers } : undefined;
+  let currentHeaders: Record<string, string> | undefined = buildAnonymizedUpstreamHeaders({
+    routerHeaders: opts.headers,
+    userAgent: UNIFORM_ROUTER_USER_AGENT
+  });
   const signal =
     opts.signal ??
     (typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0

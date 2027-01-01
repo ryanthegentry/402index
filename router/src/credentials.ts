@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type { Route } from './routes/index.js';
 import type { Ledger } from './ledger.js';
 import { clearDegradedCandidate, stripUrlQueryAndFragment } from './db.js';
+import { sanitizePrivacyErrorText } from './privacy/headers.js';
 import { readAndValidateResponse } from './response-validator.js';
 
 // A paid L402 credential is a bearer asset, not a receipt. We bought it with
@@ -116,12 +117,12 @@ export function createCredentials(db: Database) {
     markSuperseded(id: number, reason = 'superseded_by_failover'): void {
       db.prepare(
         "UPDATE paid_credentials SET ledger_id = NULL, last_error = ?, last_attempt_at = datetime('now') WHERE id = ?"
-      ).run(reason, id);
+      ).run(sanitizePrivacyErrorText(reason), id);
     },
     recordAttempt(id: number, error: string): void {
       db.prepare(
         "UPDATE paid_credentials SET attempts = attempts + 1, last_error = ?, last_attempt_at = datetime('now') WHERE id = ?"
-      ).run(error, id);
+      ).run(sanitizePrivacyErrorText(error), id);
     },
     unredeemed(): StoredCredential[] {
       return db

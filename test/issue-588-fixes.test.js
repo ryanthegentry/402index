@@ -964,9 +964,9 @@ describe('#588 Parts 3 & 4: CDN Cache-Control hardening, crawler Link headers, e
       }))
 
       const declaredKeys = Object.keys(openapiSpec.components.schemas.Service.properties).sort()
-      assert.equal(declaredKeys.length, 32)
+      assert.equal(declaredKeys.length, 33)
 
-      // Compare every row's keys against 32-key Service schema and verify zero leaks
+      // Compare every row's keys against 33-key Service schema and verify zero leaks
       for (const row of byId.values()) {
         assert.deepEqual(Object.keys(row).sort(), declaredKeys)
         assert.equal('contact_email' in row, false)

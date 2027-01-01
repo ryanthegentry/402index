@@ -558,11 +558,11 @@ describe('3. Cross-origin RDAP 302 redirects, header stripping, and SSRF lockdow
     });
     assert.equal(directRes.status, 200);
     assert.equal(directCalls.length, 2);
-    // Hop 0 had headers
+    // Hop 0 preserves non-L402 Authorization while hard privacy/hop-by-hop blocklist strips Cookie & Proxy-Authorization on all hops
     assert.equal(directCalls[0].headers.Authorization, 'Bearer secret-token');
-    assert.equal(directCalls[0].headers.Cookie, 'session=abc');
-    assert.equal(directCalls[0].headers['Proxy-Authorization'], 'Basic dXNlcjpwYXNz');
-    // Hop 1 (cross-origin) stripped sensitive headers while preserving Accept & User-Agent
+    assert.equal(directCalls[0].headers.Cookie, undefined);
+    assert.equal(directCalls[0].headers['Proxy-Authorization'], undefined);
+    // Hop 1 (cross-origin) stripped Authorization too while preserving Accept & User-Agent
     assert.equal(directCalls[1].headers.Authorization, undefined);
     assert.equal(directCalls[1].headers.Cookie, undefined);
     assert.equal(directCalls[1].headers['Proxy-Authorization'], undefined);

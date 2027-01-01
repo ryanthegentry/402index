@@ -1,5 +1,6 @@
 import dns from 'node:dns';
 import { isIPv4, isIPv6 } from 'node:net';
+import { buildAnonymizedUpstreamHeaders } from '../privacy/headers.js';
 
 // Standalone SSRF-safe fetch and IP/URL validation for $0-COGS public API wrappers.
 // Kept strictly self-contained inside router/src/ (no cross-package imports).
@@ -498,25 +499,20 @@ function buildSafeHeaders(
   inputHeaders: Record<string, string> | undefined,
   userAgent: string
 ): Record<string, string> {
-  const out: Record<string, string> = {};
-  let hasUserAgent = false;
+  let hasExplicitUa = false;
   if (inputHeaders) {
-    for (const [k, v] of Object.entries(inputHeaders)) {
-      const lower = k.toLowerCase();
-      // Defense in depth: never transmit L402 credentials to public upstreams
-      if (lower === 'authorization' && /^\s*l402\b/i.test(v)) {
-        continue;
+    for (const k of Object.keys(inputHeaders)) {
+      if (k.toLowerCase() === 'user-agent') {
+        hasExplicitUa = true;
+        break;
       }
-      if (lower === 'user-agent') {
-        hasUserAgent = true;
-      }
-      out[k] = v;
     }
   }
-  if (!hasUserAgent) {
-    out['User-Agent'] = userAgent;
-  }
-  return out;
+  return buildAnonymizedUpstreamHeaders({
+    routerHeaders: inputHeaders,
+    userAgent: hasExplicitUa ? undefined : userAgent,
+    stripL402Authorization: true
+  });
 }
 
 async function cancelBodyQuietly(res: Response): Promise<void> {
