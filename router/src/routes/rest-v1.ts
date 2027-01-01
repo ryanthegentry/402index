@@ -1430,8 +1430,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
     const inputVal = typeof body.input === 'string' ? body.input : undefined;
     const paramsVal = isPlainObject(body.params) ? body.params : undefined;
+    const hasExplicitMaxPrice = body.max_price_usd !== undefined;
     let maxPriceUsd = 1.0;
-    if (body.max_price_usd !== undefined) {
+    if (hasExplicitMaxPrice) {
       if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
         res.status(400).json({
           ok: false,
@@ -1445,13 +1446,37 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     try {
       const lowerCap = capability.toLowerCase();
+      let canonicalSlug: CanonicalRouteSlug | null = null;
+      if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
+        canonicalSlug = lowerCap;
+      } else if (lowerCap === 'web-search' && paramsVal && typeof paramsVal.query === 'string') {
+        canonicalSlug = 'web-search';
+      } else if (lowerCap === 'web-scrape' && paramsVal && typeof paramsVal.url === 'string') {
+        canonicalSlug = 'web-scrape';
+      }
+
       let quoteRes;
 
-      if (isCanonicalRouteSlug(lowerCap)) {
-        const canonicalBody = isPlainObject(body.params)
-          ? { ...body.params, ...(body.max_price_usd !== undefined ? { max_price_usd: body.max_price_usd } : {}) }
-          : {};
-        const plan = await planCanonicalRoute(lowerCap, canonicalBody, {
+      if (canonicalSlug !== null) {
+        if (inputVal !== undefined) {
+          res.status(400).json({
+            ok: false,
+            error: 'VALIDATION_ERROR',
+            detail: 'canonical routes require structured params, not raw input'
+          });
+          return;
+        }
+        const rawCanonicalParams = paramsVal ?? {};
+        const paramMax =
+          typeof rawCanonicalParams.max_price_usd === 'number' && Number.isFinite(rawCanonicalParams.max_price_usd)
+            ? rawCanonicalParams.max_price_usd
+            : undefined;
+        const canonicalBody: Record<string, unknown> = { ...rawCanonicalParams };
+        if (hasExplicitMaxPrice) {
+          canonicalBody.max_price_usd =
+            paramMax !== undefined ? Math.min(maxPriceUsd, paramMax) : maxPriceUsd;
+        }
+        const plan = await planCanonicalRoute(canonicalSlug, canonicalBody, {
           deps: invokeDeps,
           vendorRegistry,
           routeNames: effectiveRouteNames,
@@ -1479,8 +1504,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
         quoteRes = await quoteDirectCandidates(invokeDeps, {
           capability,
-          ...(body.input !== undefined ? { input: body.input } : {}),
-          ...(body.params !== undefined ? { params: body.params } : {}),
+          ...(inputVal !== undefined ? { input: inputVal } : {}),
+          ...(paramsVal !== undefined ? { params: paramsVal } : {}),
           maxPriceUsd,
           auth: ctx.auth,
           candidatesOverride,
@@ -1491,8 +1516,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           if (localSpecs.length > 0) {
             quoteRes = await quoteDirectCandidates(invokeDeps, {
               capability,
-              ...(body.input !== undefined ? { input: body.input } : {}),
-              ...(body.params !== undefined ? { params: body.params } : {}),
+              ...(inputVal !== undefined ? { input: inputVal } : {}),
+              ...(paramsVal !== undefined ? { params: paramsVal } : {}),
               maxPriceUsd,
               auth: ctx.auth,
               candidatesOverride: localSpecs.map((s) => buildZeroCogsCandidate(s)),

@@ -5,8 +5,8 @@ export declare const USER_AGENT = "402index-mcp/0.3.0";
  * Fetch JSON from the 402 Index API with retry on 5xx.
  *
  * @internal Exported for test access only. Not part of the public library API.
- * Consumers should use the MCP tool handlers (`search_services`, `get_service_detail`,
- * `list_categories`, `get_directory_stats`) which wrap this function.
+ * Consumers should use the MCP tool handlers (`search_services`, `discover_services`,
+ * `get_service_detail`, `list_categories`, `get_directory_stats`) which wrap this function.
  *
  * Retry behavior is controlled by the `FETCH_RETRIES` env var:
  * - unset (default): 2 attempts with 500ms backoff between

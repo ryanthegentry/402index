@@ -132,8 +132,86 @@ export async function readBoundedText(response, maxBytes = DEFAULT_MAX_BYTES) {
   return text
 }
 
+function resolveAuthAndBaseUrl({
+  baseUrl,
+  token,
+  env = process.env,
+  homeDir = homedir(),
+  requireAuth = true,
+} = {}) {
+  const hasExplicitBaseUrl = baseUrl !== undefined
+
+  // 1. Explicit token passed by caller (never inherits stored.base_url)
+  if (token !== undefined) {
+    const resolvedToken = typeof token === 'string' && token.trim() ? token.trim() : null
+    if (requireAuth && !resolvedToken) {
+      throw new Error(
+        'Not authenticated. Run `npx 402index init` to authenticate, or set INDEX402_API_KEY.'
+      )
+    }
+    return {
+      token: resolvedToken,
+      baseUrl: validateBaseUrl(hasExplicitBaseUrl ? baseUrl : DEFAULT_BASE_URL),
+    }
+  }
+
+  // 2. Environment INDEX402_API_KEY (never inherits stored.base_url)
+  if (typeof env?.INDEX402_API_KEY === 'string' && env.INDEX402_API_KEY.trim()) {
+    return {
+      token: env.INDEX402_API_KEY.trim(),
+      baseUrl: validateBaseUrl(hasExplicitBaseUrl ? baseUrl : DEFAULT_BASE_URL),
+    }
+  }
+
+  // 3. Unauthenticated request (never reads credentials.json)
+  if (!requireAuth) {
+    return {
+      token: null,
+      baseUrl: validateBaseUrl(hasExplicitBaseUrl ? baseUrl : DEFAULT_BASE_URL),
+    }
+  }
+
+  // 4. Stored ~/.402index/credentials.json auth (coupled with stored.base_url)
+  const stored = readCredentials(homeDir)
+  const resolvedToken =
+    stored && typeof stored.api_key === 'string' && stored.api_key.trim()
+      ? stored.api_key.trim()
+      : null
+  if (!resolvedToken) {
+    throw new Error(
+      'Not authenticated. Run `npx 402index init` to authenticate, or set INDEX402_API_KEY.'
+    )
+  }
+
+  const storedBase =
+    stored.base_url !== undefined && stored.base_url !== null
+      ? validateBaseUrl(stored.base_url)
+      : DEFAULT_BASE_URL
+
+  if (!hasExplicitBaseUrl) {
+    return {
+      token: resolvedToken,
+      baseUrl: storedBase,
+    }
+  }
+
+  const overrideBase = validateBaseUrl(baseUrl)
+  const storedOrigin = new URL(storedBase).origin
+  const overrideOrigin = new URL(overrideBase).origin
+  if (overrideOrigin !== storedOrigin) {
+    throw new Error(
+      `Refusing to send stored credentials for ${storedOrigin} to different origin ${overrideOrigin}. Set INDEX402_API_KEY or re-run \`402index init --base-url ${overrideBase}\`.`
+    )
+  }
+
+  return {
+    token: resolvedToken,
+    baseUrl: overrideBase,
+  }
+}
+
 export async function apiRequest({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   method = 'GET',
   path,
   query,
@@ -147,14 +225,13 @@ export async function apiRequest({
   fetchImpl = globalThis.fetch,
   requireAuth = true,
 }) {
-  const normalizedBase = validateBaseUrl(baseUrl)
-  const resolvedToken = token !== undefined ? token : resolveCredential({ env, homeDir })
-
-  if (requireAuth && !resolvedToken) {
-    throw new Error(
-      'Not authenticated. Run `npx 402index init` to authenticate, or set INDEX402_API_KEY.'
-    )
-  }
+  const { token: resolvedToken, baseUrl: normalizedBase } = resolveAuthAndBaseUrl({
+    baseUrl,
+    token,
+    env,
+    homeDir,
+    requireAuth,
+  })
 
   const url = new URL(`${normalizedBase}${path}`)
   if (query && typeof query === 'object') {
@@ -236,7 +313,7 @@ export async function apiRequest({
 }
 
 export async function searchServices({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   query,
   capability,
   protocol,
@@ -269,7 +346,7 @@ export async function searchServices({
 }
 
 export async function quoteCapability({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   capability,
   params,
   input,
@@ -310,7 +387,7 @@ export async function quoteCapability({
 }
 
 export async function routeCanonical({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   slug,
   params,
   maxUsd,
@@ -355,7 +432,7 @@ export async function routeCanonical({
 }
 
 export async function invokeCapability({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   capability,
   params,
   input,
@@ -403,7 +480,7 @@ export async function invokeCapability({
 }
 
 export async function getBalance({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   token,
   env,
   homeDir,
@@ -424,7 +501,7 @@ export async function getBalance({
 }
 
 export async function getReceiptProof({
-  baseUrl = DEFAULT_BASE_URL,
+  baseUrl,
   seq,
   token,
   env,

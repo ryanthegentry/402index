@@ -29,8 +29,8 @@ jobs:
 
       - name: Verify SKILL.md 3-way byte-for-byte parity
         run: |
-          cmp -s SKILL.md skills/402index/SKILL.md || { echo "::error::SKILL.md and skills/402index/SKILL.md differ"; exit 1; }
-          cmp -s SKILL.md packages/cli/SKILL.md || { echo "::error::SKILL.md and packages/cli/SKILL.md differ"; exit 1; }
+          cmp -s docs/SKILL.v2.md skills/402index/SKILL.md || { echo "::error::docs/SKILL.v2.md and skills/402index/SKILL.md differ"; exit 1; }
+          cmp -s docs/SKILL.v2.md packages/cli/SKILL.md || { echo "::error::docs/SKILL.v2.md and packages/cli/SKILL.md differ"; exit 1; }
 
       - name: Run CLI tests
         run: npm --prefix packages/cli test

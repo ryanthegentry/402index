@@ -962,6 +962,164 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_ledger').get().c, 0);
   });
 
+  test('POST /v1/quote aligns canonical dispatch, raw input handling, and max_price_usd capping with POST /v1/invoke', async (t) => {
+    let sentUpstreamBody = null;
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (
+        u.includes('/api/v1/capabilities/web-search/routes') ||
+        u.includes('/api/v2/discover') ||
+        u.includes('/api/v1/services')
+      ) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-raw-search',
+                name: 'Raw Search Wrapper',
+                url: 'https://api.rawsearch.example/query',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallbacks: []
+              }
+            ],
+            candidates: [
+              {
+                id: 'svc-raw-search',
+                name: 'Raw Search Wrapper',
+                url: 'https://api.rawsearch.example/query',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01
+              }
+            ],
+            services: [
+              {
+                id: 'svc-raw-search',
+                name: 'Raw Search Wrapper',
+                url: 'https://api.rawsearch.example/query',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://api.rawsearch.example/query') {
+        sentUpstreamBody = init.body ? JSON.parse(String(init.body)) : null;
+        return new Response('', {
+          status: 402,
+          headers: { 'payment-required': makeX402ChallengeHeader(10_000) }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '55'.repeat(16), email: 'quote@example.com' });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. web-search with raw input falls through to non-canonical quoting (forwarding input)
+    const wsInputRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ capability: 'web-search', input: 'bitcoin lightning news', max_price_usd: 0.05 })
+    });
+    assert.equal(wsInputRes.status, 200);
+    const wsInputBody = await wsInputRes.json();
+    assert.equal(wsInputBody.ok, true);
+    assert.equal(wsInputBody.service_id, 'svc-raw-search');
+    assert.equal(sentUpstreamBody?.messages?.[0]?.content, 'bitcoin lightning news');
+
+    // 2. Strictly structured canonical slug (company-filings) with raw input returns 400 VALIDATION_ERROR
+    const cfInputRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ capability: 'company-filings', input: 'AAPL 10-K' })
+    });
+    assert.equal(cfInputRes.status, 400);
+    const cfInputBody = await cfInputRes.json();
+    assert.equal(cfInputBody.ok, false);
+    assert.equal(cfInputBody.error, 'VALIDATION_ERROR');
+
+    // 3. Tighter params.max_price_usd is NOT overwritten by looser top-level max_price_usd (Math.min)
+    // hyperliquid-mids costs $0.005 (5_000 micros). Tighter param cap 0.001 MUST reject even when body.max_price_usd is 1.0!
+    const tighterParamRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'crypto-market',
+        params: { symbol: 'BTC', metric: 'price', max_price_usd: 0.001 },
+        max_price_usd: 1.0
+      })
+    });
+    assert.equal(tighterParamRes.status, 502);
+    const tighterParamBody = await tighterParamRes.json();
+    assert.equal(tighterParamBody.ok, false);
+    assert.match(tighterParamBody.detail, /exceeds max_price_usd|0\.001/i);
+
+    // 4. Tighter top-level max_price_usd caps looser params.max_price_usd
+    const tighterTopRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'crypto-market',
+        params: { symbol: 'BTC', metric: 'price', max_price_usd: 1.0 },
+        max_price_usd: 0.001
+      })
+    });
+    assert.equal(tighterTopRes.status, 502);
+    const tighterTopBody = await tighterTopRes.json();
+    assert.equal(tighterTopBody.ok, false);
+    assert.match(tighterTopBody.detail, /exceeds max_price_usd|0\.001/i);
+
+    // 5. Omitting params preserves top-level max_price_usd (both non-canonical wrapper & web-search fallthrough)
+    const noParamsWrapperRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'mempool-fees',
+        max_price_usd: 0.001
+      })
+    });
+    const noParamsWrapperBody = await noParamsWrapperRes.json();
+    assert.equal(noParamsWrapperRes.status, 502);
+    assert.equal(noParamsWrapperBody.ok, false);
+    assert.match(noParamsWrapperBody.detail, /exceeds max_price_usd|0\.001/i);
+
+    const noParamsRes = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        capability: 'web-search',
+        max_price_usd: 0.001
+      })
+    });
+    const noParamsBody = await noParamsRes.json();
+    assert.equal(noParamsRes.status, 503, `unexpected status ${noParamsRes.status}: ${JSON.stringify(noParamsBody)}`);
+    assert.equal(noParamsBody.ok, false);
+    assert.equal(noParamsBody.error, 'NO_CANDIDATES');
+    assert.match(noParamsBody.detail, /0\.001/);
+  });
+
   test('enforces strict tenant isolation on GET /v1/receipts/:seq/proof (no cross-tenant IDOR)', async (t) => {
     const mockFetch = async (url) => {
       if (String(url).includes('mempool.space/api/v1/fees/recommended')) {

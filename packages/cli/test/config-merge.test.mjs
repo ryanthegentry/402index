@@ -24,6 +24,7 @@ import {
   readCredentials,
   writeBackupAndAtomic,
 } from '../src/config-merge.mjs'
+import { configureClient, getClientSpec } from '../src/init.mjs'
 
 function makeTmpDir(t, prefix = 'cli-merge-') {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -386,5 +387,297 @@ describe('filesystem security: permissions, backups, and symlink rejection', () 
     assert.equal(readFileSync(victim, 'utf8'), 'untouched')
     assert.equal(readFileSync(target2, 'utf8'), '{"a":1}\n', 'target must remain unmutated on backup symlink rejection')
     assert.ok(lstatSync(`${target2}.402index.bak`).isSymbolicLink())
+  })
+
+  it('configureClient rejects symlinked config targets, non-regular files, and dangling opencode.jsonc symlinks before reading', (t) => {
+    // 1. Symlinked .claude.json (pointing to a non-existent or unreadable/sensitive target)
+    const home1 = makeTmpDir(t)
+    const secretFile = join(home1, 'not-json-secret.txt')
+    writeFileSync(secretFile, 'THIS IS NOT JSON', 'utf8')
+    symlinkSync(secretFile, join(home1, '.claude.json'))
+    assert.throws(
+      () => configureClient({
+        clientName: 'claude',
+        homeDir: home1,
+        mcpUrl: TEST_URL,
+        token: TEST_TOKEN,
+        skillContent: '# skill\n',
+      }),
+      /symlink/i,
+      'must fail on symlink BEFORE attempting readFileSync/JSON.parse'
+    )
+
+    // 2. Non-regular config target (a directory at configPath)
+    const home2 = makeTmpDir(t)
+    mkdirSync(join(home2, '.claude.json'))
+    assert.throws(
+      () => configureClient({
+        clientName: 'claude',
+        homeDir: home2,
+        mcpUrl: TEST_URL,
+        token: TEST_TOKEN,
+        skillContent: '# skill\n',
+      }),
+      /non-regular|regular/i
+    )
+
+    // 3. Non-regular credentials.json (a directory)
+    const home3 = makeTmpDir(t)
+    mkdirSync(join(home3, '.402index', 'credentials.json'), { recursive: true })
+    assert.throws(() => readCredentials(home3), /non-regular|regular/i)
+
+    // 4. Dangling symlink at opencode.jsonc MUST be selected and rejected (not silently bypassed to opencode.json)
+    const home4 = makeTmpDir(t)
+    const ocDir = join(home4, '.config', 'opencode')
+    mkdirSync(ocDir, { recursive: true })
+    const danglingJsonc = join(ocDir, 'opencode.jsonc')
+    symlinkSync(join(home4, 'does-not-exist-target'), danglingJsonc)
+    assert.equal(getClientSpec('opencode', home4).configPath, danglingJsonc)
+    assert.throws(
+      () => configureClient({
+        clientName: 'opencode',
+        homeDir: home4,
+        mcpUrl: TEST_URL,
+        token: TEST_TOKEN,
+        skillContent: '# skill\n',
+      }),
+      /symlink/i
+    )
+    assert.equal(existsSync(join(ocDir, 'opencode.json')), false, 'must not silently write opencode.json when opencode.jsonc is a dangling symlink')
+  })
+})
+
+describe('config-merge TOML hardening (Track 2D)', () => {
+  it('preserves comments preceding neighboring sections and trailing EOF comments', () => {
+    const existing = [
+      '# Top comment',
+      'model = "o3"',
+      '',
+      '[mcp_servers.402index]',
+      'url = "https://old.example/mcp"',
+      '',
+      '# Sandbox configuration comment',
+      '[sandbox]',
+      'mode = "workspace-write"',
+      '',
+    ].join('\n')
+
+    const merged = mergeTomlMcpServer(existing, '402index', {
+      url: TEST_URL,
+      headers: TEST_HEADERS,
+    })
+    assert.ok(merged.includes('# Sandbox configuration comment'), 'must preserve comment before neighboring [sandbox] section')
+    assert.ok(merged.includes('[sandbox]'))
+    assert.ok(merged.includes(`url = "${TEST_URL}"`))
+
+    // Trailing EOF comment after [mcp_servers.402index]
+    const withEofComment = [
+      'model = "o3"',
+      '',
+      '[mcp_servers.402index]',
+      'url = "https://old.example/mcp"',
+      '',
+      '# Trailing EOF note',
+      '',
+    ].join('\n')
+    const mergedEof = mergeTomlMcpServer(withEofComment, '402index', {
+      url: TEST_URL,
+      headers: TEST_HEADERS,
+    })
+    assert.ok(mergedEof.includes('# Trailing EOF note'), 'must preserve trailing EOF comment')
+    assert.equal(
+      mergeTomlMcpServer(mergedEof, '402index', { url: TEST_URL, headers: TEST_HEADERS }),
+      mergedEof,
+      'TOML merge with trailing EOF comment must be idempotent'
+    )
+  })
+
+  it('handles quoted keys containing "="', () => {
+    const existing = [
+      '"a=b" = "val=1"',
+      "'x=y'.z = 42",
+      '',
+    ].join('\n')
+    const merged = mergeTomlMcpServer(existing, '402index', {
+      url: TEST_URL,
+      headers: TEST_HEADERS,
+    })
+    assert.ok(merged.includes('"a=b" = "val=1"'))
+    assert.ok(merged.includes("'x=y'.z = 42"))
+    assert.ok(merged.includes('[mcp_servers.402index]'))
+  })
+
+  it('fails closed on quoted or bare root inline mcp_servers table', () => {
+    assert.throws(
+      () => mergeTomlMcpServer('mcp_servers = { other = { url = "https://a.test" } }\n', '402index', {
+        url: TEST_URL,
+        headers: TEST_HEADERS,
+      }),
+      /inline/i
+    )
+    assert.throws(
+      () => mergeTomlMcpServer('"mcp_servers" = { other = { url = "https://a.test" } }\n', '402index', {
+        url: TEST_URL,
+        headers: TEST_HEADERS,
+      }),
+      /inline/i
+    )
+  })
+
+  it('deduplicates root dotted/inline mcp_servers.402index and [mcp_servers] child 402index without stealing sibling keys', () => {
+    // 1. Root dotted + inline entries
+    const rootDotted = [
+      'model = "o3"',
+      'mcp_servers.402index.url = "https://old.example/mcp"',
+      'mcp_servers.402index.http_headers = { Authorization = "Bearer old_tok" }',
+      'mcp_servers.github.url = "https://api.githubcopilot.com/mcp"',
+      '',
+    ].join('\n')
+    const mergedRoot = mergeTomlMcpServer(rootDotted, '402index', {
+      url: TEST_URL,
+      headers: TEST_HEADERS,
+    })
+    assert.ok(!mergedRoot.includes('old.example'))
+    assert.ok(!mergedRoot.includes('old_tok'))
+    assert.ok(mergedRoot.includes('mcp_servers.github.url = "https://api.githubcopilot.com/mcp"'))
+    assert.equal((mergedRoot.match(/\[mcp_servers\.402index\]/g) || []).length, 1)
+
+    // 2. [mcp_servers] table with child 402index before sibling github — MUST NOT splice [mcp_servers.402index] ahead of github!
+    const tableChild = [
+      '[mcp_servers]',
+      '402index = { url = "https://old.example/mcp", http_headers = { Authorization = "Bearer old_tok" } }',
+      'github = { url = "https://api.githubcopilot.com/mcp" }',
+      '',
+    ].join('\n')
+    const mergedChild = mergeTomlMcpServer(tableChild, '402index', {
+      url: TEST_URL,
+      headers: TEST_HEADERS,
+    })
+    assert.ok(!mergedChild.includes('old.example'))
+    assert.ok(!mergedChild.includes('old_tok'))
+    const githubIdx = mergedChild.indexOf('github = {')
+    const headerIdx = mergedChild.indexOf('[mcp_servers.402index]')
+    assert.ok(githubIdx !== -1, 'sibling github key must be preserved')
+    assert.ok(headerIdx !== -1, '[mcp_servers.402index] must be emitted')
+    assert.ok(githubIdx < headerIdx, 'sibling github key must remain under [mcp_servers], before appended [mcp_servers.402index]')
+  })
+})
+
+describe('config-merge YAML multiline & sequence hardening (Track 2D)', () => {
+  it('validates and merges Hermes/PyYAML configs with multiline plain scalars, quoted strings, flow collections, sequence-item block scalars, indent-before-chomping, and indent-0 sequences', () => {
+    const existing = [
+      'model: claude-sonnet',
+      'description: A long plain scalar',
+      '  that continues onto line two',
+      '  and line three',
+      'quoted_double: "hello',
+      '  world with fake',
+      '  mcp_servers: inside quote"',
+      "quoted_single: 'single",
+      "  line with ''escaped'' quote'",
+      'flow_list: [',
+      '  "a",',
+      '  "b"',
+      ']',
+      'flow_map: {',
+      '  alpha: 1,',
+      '  beta: 2',
+      '}',
+      'system_prompt: |2-',
+      '  You are Hermes.',
+      '  mcp_servers: fake inside block scalar',
+      'summary_prompt: >2+',
+      '  Folded block scalar',
+      '  second line',
+      'prompts:',
+      '  - |',
+      '    sequence item block scalar',
+      '  - title: greet',
+      '    body: |2-',
+      '      nested mapping block scalar',
+      '    enabled: true',
+      'disabled_tools:',
+      '- bash',
+      '- browser',
+      'mcp_servers:',
+      '  filesystem:',
+      '    command: npx',
+      '    args: [',
+      '      "-y",',
+      '      "@modelcontextprotocol/server-filesystem"',
+      '    ]',
+      '  402index:',
+      '    url: "https://old.example/mcp"',
+      '    notes: [',
+      '      "old multiline value"',
+      '    ]',
+      'logging:',
+      '  level: info',
+      '',
+    ].join('\n')
+
+    const merged = mergeYamlMcpServer(existing, 'mcp_servers', '402index', {
+      url: TEST_URL,
+      headers: TEST_HEADERS,
+    })
+    assert.ok(merged.includes('that continues onto line two'))
+    assert.ok(merged.includes('system_prompt: |2-'))
+    assert.ok(merged.includes('summary_prompt: >2+'))
+    assert.ok(merged.includes('- bash'))
+    assert.ok(merged.includes('filesystem:'))
+    assert.ok(merged.includes('logging:'))
+    assert.ok(!merged.includes('old.example'))
+    assert.ok(!merged.includes('old multiline value'))
+    assert.ok(merged.includes(`url: "${TEST_URL}"`))
+    assert.equal((merged.match(/^\s{2}402index:/gm) || []).length, 1)
+
+    const mergedTwice = mergeYamlMcpServer(merged, 'mcp_servers', '402index', {
+      url: TEST_URL,
+      headers: TEST_HEADERS,
+    })
+    assert.equal(mergedTwice, merged, 'multiline YAML merge must be idempotent')
+  })
+
+  it('rejects sequence-typed mcp_servers (indent 0 or indented), indent-0 sequence under non-empty key, and unterminated multiline constructs', () => {
+    // Sequence at indent 0 under mcp_servers:
+    assert.throws(
+      () => mergeYamlMcpServer('mcp_servers:\n- url: https://a.test\n', 'mcp_servers', '402index', {
+        url: TEST_URL,
+        headers: TEST_HEADERS,
+      }),
+      /mapping|sequence/i
+    )
+    // Indented sequence under mcp_servers:
+    assert.throws(
+      () => mergeYamlMcpServer('mcp_servers:\n  - url: https://a.test\n', 'mcp_servers', '402index', {
+        url: TEST_URL,
+        headers: TEST_HEADERS,
+      }),
+      /mapping|sequence/i
+    )
+    // Indent-0 sequence under non-empty top-level mapping key
+    assert.throws(
+      () => mergeYamlMcpServer('model: claude\n- stray_item\n', 'mcp_servers', '402index', {
+        url: TEST_URL,
+        headers: TEST_HEADERS,
+      }),
+      /sequence|malformed/i
+    )
+    // Unterminated multiline flow collection at EOF
+    assert.throws(
+      () => mergeYamlMcpServer('items: [\n  "a",\n  "b"\n', 'mcp_servers', '402index', {
+        url: TEST_URL,
+        headers: TEST_HEADERS,
+      }),
+      /flow|unclosed/i
+    )
+    // Unterminated multiline quoted string at EOF
+    assert.throws(
+      () => mergeYamlMcpServer('note: "hello\n  world\n', 'mcp_servers', '402index', {
+        url: TEST_URL,
+        headers: TEST_HEADERS,
+      }),
+      /unterminated|quote/i
+    )
   })
 })

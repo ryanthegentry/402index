@@ -77,9 +77,18 @@ describe('.tarball-allowlist.txt', () => {
 // ─── Helper unit tests ────────────────────────────────────────────────────────
 
 describe('DEFAULT_FIELDS / filterFields / toCsv helpers (unit)', () => {
-  it('DEFAULT_FIELDS is ["name","url","protocol","price_sats","health_status"]', async () => {
+  it('DEFAULT_FIELDS is ["id","name","url","protocol","price_sats","price_usd","health_status","related_protocols"]', async () => {
     const { DEFAULT_FIELDS } = await import('../dist/index.js')
-    assert.deepStrictEqual(DEFAULT_FIELDS, ['name', 'url', 'protocol', 'price_sats', 'health_status'])
+    assert.deepStrictEqual(DEFAULT_FIELDS, [
+      'id',
+      'name',
+      'url',
+      'protocol',
+      'price_sats',
+      'price_usd',
+      'health_status',
+      'related_protocols',
+    ])
   })
 
   it('filterFields([{a:1,b:2}], "a") returns [{a:1}]', async () => {
@@ -101,7 +110,17 @@ describe('DEFAULT_FIELDS / filterFields / toCsv helpers (unit)', () => {
 
   it('filterFields(data, undefined) uses DEFAULT_FIELDS', async () => {
     const { filterFields, DEFAULT_FIELDS } = await import('../dist/index.js')
-    const svc = { name: 'x', url: 'https://x.io', protocol: 'L402', price_sats: 1, health_status: 'healthy', extra: 'drop' }
+    const svc = {
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      name: 'x',
+      url: 'https://x.io',
+      protocol: 'L402',
+      price_sats: 1,
+      price_usd: 0.001,
+      health_status: 'healthy',
+      related_protocols: ['x402'],
+      extra: 'drop',
+    }
     const result = filterFields([svc], undefined)
     assert.deepStrictEqual(Object.keys(result[0]).sort(), [...DEFAULT_FIELDS].sort())
   })
@@ -127,6 +146,12 @@ describe('DEFAULT_FIELDS / filterFields / toCsv helpers (unit)', () => {
     const { toCsv } = await import('../dist/index.js')
     const csv = toCsv([{ name: 'line1\nline2', val: 1 }])
     assert.ok(csv.includes('"line1\nline2"'), `expected quoted newline value, got: ${csv}`)
+  })
+
+  it('toCsv quotes values containing carriage returns (RFC-4180)', async () => {
+    const { toCsv } = await import('../dist/index.js')
+    const csv = toCsv([{ name: 'line1\rline2', val: 1 }])
+    assert.ok(csv.includes('"line1\rline2"'), `expected quoted carriage-return value, got: ${csv}`)
   })
 })
 

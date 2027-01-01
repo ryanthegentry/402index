@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 
 import { DEFAULT_BASE_URL, redactSecrets, validateBaseUrl } from './api.mjs'
 import {
+  assertNotSymlink,
   atomicWriteFile,
   mergeJsonConfig,
   mergeJsoncConfig,
@@ -14,6 +15,16 @@ import {
   writeBackupAndAtomic,
 } from './config-merge.mjs'
 import { runDeviceAuth } from './device-auth.mjs'
+
+function pathExistsOrSymlink(filePath) {
+  try {
+    lstatSync(filePath)
+    return true
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false
+    throw err
+  }
+}
 
 export const SUPPORTED_CLIENTS = ['claude', 'cursor', 'codex', 'hermes', 'opencode', 'openclaw']
 const SUPPORTED_CLIENT_SET = new Set(SUPPORTED_CLIENTS)
@@ -85,7 +96,7 @@ export function getClientSpec(clientName, homeDir) {
         name: 'opencode',
         format: 'jsonc',
         topKey: 'mcp',
-        configPath: existsSync(jsoncPath) ? jsoncPath : jsonPath,
+        configPath: pathExistsOrSymlink(jsoncPath) ? jsoncPath : jsonPath,
         skillPath: join(homeDir, '.config', 'opencode', 'skills', '402index', 'SKILL.md'),
         detectPaths: [join(homeDir, '.config', 'opencode')],
         buildEntry: (mcpUrl, authHeader) => ({
@@ -177,7 +188,11 @@ export function configureClient({ clientName, homeDir, mcpUrl, token, skillConte
   const entry = spec.buildEntry(mcpUrl, authHeader)
 
   let existingText = ''
-  if (existsSync(spec.configPath)) {
+  const existingStat = assertNotSymlink(spec.configPath)
+  if (existingStat !== null) {
+    if (!existingStat.isFile()) {
+      throw new Error(`Refusing to read or write non-regular config file: ${spec.configPath}`)
+    }
     existingText = readFileSync(spec.configPath, 'utf8')
   }
 
