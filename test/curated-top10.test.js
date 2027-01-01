@@ -3968,4 +3968,60 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       }
     }
   })
+
+  it('syncs coinmarketcap-dex-pairs at /x402/v4/dex/pairs/quotes/latest as tier1_curated and retires a sole-source v4.1 row with curated capabilities pruned (#642)', () => {
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const cmcDex = manifests.find(m => m.slug === 'coinmarketcap-dex-pairs')
+    assert.ok(cmcDex, 'coinmarketcap-dex-pairs manifest must exist')
+    assert.equal(cmcDex.url, 'https://pro-api.coinmarketcap.com/x402/v4/dex/pairs/quotes/latest')
+    assert.equal(
+      resolveProbeUrl(cmcDex.url, cmcDex.input_schema),
+      'https://pro-api.coinmarketcap.com/x402/v4/dex/pairs/quotes/latest?network_slug=ethereum&contract_address=0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640'
+    )
+
+    const testDb = createRichTestDb()
+    const oldId = 'cmc-dex-v41-legacy'
+    const oldUrl = 'https://pro-api.coinmarketcap.com/x402/v4.1/dex/pairs/quotes/latest'
+    testDb.prepare(`
+      INSERT INTO services (
+        id, name, description, url, protocol, http_method, provider,
+        supply_tier, resale_tier, probe_status, source, source_id, status, hostname
+      ) VALUES (
+        @id, 'CoinMarketCap DEX Pair Quotes', 'Legacy v4.1 row', @url, 'x402', 'GET', 'CoinMarketCap',
+        'tier1_curated', 'open_x402', 'probeable', 'curated', 'curated/coinmarketcap-dex-pairs.yaml',
+        'active', 'pro-api.coinmarketcap.com'
+      )
+    `).run({ id: oldId, url: oldUrl })
+
+    testDb.prepare(`
+      INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source)
+      VALUES (?, 'onchain-data', 1.0, 'curated'), (?, 'finance-pricing', 1.0, 'curated')
+    `).run(oldId, oldId)
+
+    const res = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+    assert.ok(res.orphansReconciled >= 1, 'pre-existing sole-source v4.1 row must be reconciled as an orphan')
+
+    const activeV4 = testDb.prepare(
+      'SELECT * FROM services WHERE url = ? AND protocol = ?'
+    ).get('https://pro-api.coinmarketcap.com/x402/v4/dex/pairs/quotes/latest', 'x402')
+    assert.ok(activeV4, 'v4 coinmarketcap-dex-pairs service row must be created')
+    assert.equal(activeV4.status, 'active')
+    assert.equal(activeV4.supply_tier, 'tier1_curated')
+    assert.equal(activeV4.source_id, 'curated/coinmarketcap-dex-pairs.yaml')
+
+    const v4Caps = testDb.prepare(
+      "SELECT capability_slug FROM endpoint_capabilities WHERE service_id = ? AND source = 'curated' ORDER BY capability_slug"
+    ).all(activeV4.id).map(r => r.capability_slug)
+    assert.deepEqual(v4Caps, ['finance-pricing', 'onchain-data'])
+
+    const retiredOld = testDb.prepare('SELECT * FROM services WHERE id = ?').get(oldId)
+    assert.equal(retiredOld.status, 'retired', 'sole-source v4.1 row must be retired')
+    assert.equal(retiredOld.supply_tier, null, 'retired v4.1 row must have supply_tier cleared')
+    assert.equal(retiredOld.source_id, null, 'retired v4.1 row must have source_id cleared')
+
+    const oldCaps = testDb.prepare(
+      "SELECT capability_slug FROM endpoint_capabilities WHERE service_id = ? AND source = 'curated'"
+    ).all(oldId)
+    assert.equal(oldCaps.length, 0, 'curated endpoint_capabilities for retired v4.1 row must be pruned')
+  })
 })
