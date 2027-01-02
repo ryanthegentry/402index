@@ -2111,3 +2111,171 @@ describe('POST /api/v1/claim/verify discovery cache invalidation (#562)', () => 
     }
   })
 })
+
+// ─── PATCH /api/v1/services/:id public service projection (#631) ───────────
+
+describe('PATCH /api/v1/services/:id public service projection (#631)', () => {
+  const INTERNAL_COLUMNS = [
+    'contact_email',
+    'approval_reason',
+    'provider_deleted',
+    'deleted_at',
+    'janitor_flagged_template',
+    'probe_body',
+    'source_id',
+    'upstream_missing_since',
+    'bazaar_seen_pass',
+    'is_template',
+    'is_demo',
+    'consecutive_failures',
+    'consecutive_latency_spikes',
+    'last_seen_healthy',
+    'hostname',
+    'retired_at',
+    'retired_batch',
+    'updated_at',
+  ]
+
+  const EXPECTED_PATCH_KEYS = [
+    'id', 'name', 'description', 'url', 'protocol', 'price_sats', 'price_usd',
+    'payment_asset', 'payment_network', 'category', 'provider', 'source',
+    'featured', 'health_status', 'probe_status', 'uptime_30d', 'latency_p50_ms',
+    'last_checked', 'registered_at', 'http_method', 'reliability_score',
+    'x402_payment_valid', 'domain_verified', 'x402_facilitator_reachable',
+    'x402_asset_known', 'l402_compliant', 'l402_degrade_reason', 'l402_format',
+    'lnget_compatible',
+    'input_schema', 'output_schema', 'agent_spec_url', 'verified',
+    'resale_tier', 'mpp_intent', 'privacy_tier',
+    'status',
+  ].sort()
+
+  function seedFullService(domain, token, svcId) {
+    db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain)
+    db.prepare('DELETE FROM services WHERE id = ?').run(svcId)
+
+    db.prepare(
+      "INSERT INTO domain_claims (id, domain, verification_token, token_hashed, status, verified_at, expires_at) VALUES (?, ?, ?, 1, 'verified', datetime('now'), datetime('now', '+30 days'))"
+    ).run(randomUUID(), domain, hashToken(token))
+
+    db.prepare(`
+      INSERT INTO services (
+        id, name, description, url, protocol, price_sats, price_usd,
+        payment_asset, payment_network, category, provider, source, status,
+        contact_email, approval_reason, probe_body, source_id,
+        is_template, is_demo, hostname, consecutive_failures,
+        consecutive_latency_spikes, last_seen_healthy, janitor_flagged_template,
+        bazaar_seen_pass, upstream_missing_since, retired_batch, retired_at,
+        provider_deleted, deleted_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, 'L402', 100, 0.05,
+        'BTC', 'Lightning', 'uncategorized', 'ProjectionProvider', 'self-registered', 'active',
+        'private-owner@example.com', 'domain-verified', '{"probe":true}', 'src-internal-631',
+        0, 0, ?, 2,
+        1, '2026-01-01 00:00:00', 0,
+        7, '2026-01-02 00:00:00', 'batch-631', NULL,
+        0, NULL, '2026-01-01 00:00:00'
+      )
+    `).run(svcId, 'Original Name', 'Original Desc', `https://${domain}/v1/paid`, domain)
+  }
+
+  it('editService() returns exact 37-key PUBLIC_DETAIL_COLUMNS + status projection without PII or internal columns', async (t) => {
+    if (!db) return t.skip('requires DB access')
+
+    const tag = randomUUID().slice(0, 8)
+    const domain = `patch-unit-631-${tag}.example.com`
+    const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    const svcId = `dv-test-631-unit-${tag}`
+
+    try {
+      seedFullService(domain, token, svcId)
+      const { editService } = await import('../src/services/domain-verify.js')
+
+      const res = editService(svcId, {
+        domain,
+        verification_token: token,
+        name: 'Updated Unit Name',
+        description: 'Updated Unit Description',
+        category: 'ai/agents',
+        price_usd: 0.25,
+      })
+
+      assert.equal(res.status, 200)
+      assert.equal(res.data.id, svcId)
+      assert.equal(res.data.name, 'Updated Unit Name')
+      assert.equal(res.data.description, 'Updated Unit Description')
+      assert.equal(res.data.category, 'ai/agents')
+      assert.equal(res.data.price_usd, 0.25)
+      assert.equal(res.data.domain_verified, 1)
+      assert.equal(res.data.status, 'active')
+      assert.equal(Object.keys(res.data).length, 37)
+      assert.deepEqual(Object.keys(res.data).sort(), EXPECTED_PATCH_KEYS)
+
+      for (const key of INTERNAL_COLUMNS) {
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(res.data, key),
+          false,
+          `editService() response must not include ${key}`
+        )
+      }
+    } finally {
+      try { db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain) } catch {}
+      try { db.prepare('DELETE FROM services WHERE id = ?').run(svcId) } catch {}
+    }
+  })
+
+  it('HTTP PATCH /api/v1/services/:id returns exact 37-key PUBLIC_DETAIL_COLUMNS + status projection without PII or internal columns', async (t) => {
+    if (!db) return t.skip('requires DB access')
+
+    const tag = randomUUID().slice(0, 8)
+    const domain = `patch-http-631-${tag}.example.com`
+    const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    const svcId = `dv-test-631-http-${tag}`
+
+    try {
+      seedFullService(domain, token, svcId)
+
+      const r = await apiPatch(svcId, {
+        domain,
+        verification_token: token,
+        name: 'Updated HTTP Name',
+        description: 'Updated HTTP Description',
+        category: 'finance/data',
+        price_sats: 300,
+      })
+
+      assert.equal(r.status, 200)
+      assert.equal(r.body.id, svcId)
+      assert.equal(r.body.name, 'Updated HTTP Name')
+      assert.equal(r.body.description, 'Updated HTTP Description')
+      assert.equal(r.body.category, 'finance/data')
+      assert.equal(r.body.price_sats, 300)
+      assert.equal(r.body.domain_verified, 1)
+      assert.equal(r.body.status, 'active')
+      assert.equal(Object.keys(r.body).length, 37)
+      assert.deepEqual(Object.keys(r.body).sort(), EXPECTED_PATCH_KEYS)
+
+      for (const key of INTERNAL_COLUMNS) {
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(r.body, key),
+          false,
+          `PATCH /api/v1/services/:id response must not include ${key}`
+        )
+      }
+    } finally {
+      try { db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain) } catch {}
+      try { db.prepare('DELETE FROM services WHERE id = ?').run(svcId) } catch {}
+    }
+  })
+
+  it('canonical API_COLUMNS and PUBLIC_DETAIL_COLUMNS exports match re-exports identically', async () => {
+    const serviceParams = await import('../src/queries/service-params.js')
+    const servicesQueries = await import('../src/queries/services.js')
+    const apiServicesRoute = await import('../src/routes/api/services.js')
+
+    assert.equal(serviceParams.API_COLUMNS, servicesQueries.API_COLUMNS)
+    assert.equal(serviceParams.PUBLIC_DETAIL_COLUMNS, apiServicesRoute.PUBLIC_DETAIL_COLUMNS)
+    assert.equal(serviceParams.API_COLUMN_LIST.join(', '), serviceParams.API_COLUMNS)
+    assert.equal(serviceParams.PUBLIC_DETAIL_EXTRA_COLUMN_LIST.join(', '), serviceParams.PUBLIC_DETAIL_EXTRA_COLUMNS)
+    assert.equal(serviceParams.PUBLIC_DETAIL_COLUMN_LIST.join(', '), serviceParams.PUBLIC_DETAIL_COLUMNS)
+  })
+})

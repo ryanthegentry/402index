@@ -1338,6 +1338,14 @@ export function matchesProvider(candidate: Candidate, keyword: string): boolean 
   return false;
 }
 
+function parseCandidateUrl(rawUrl: string): URL | null {
+  try {
+    return new URL(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
 function hasIncompatibleRequiredSchema(
   schema: Record<string, unknown> | null | undefined,
   supportedKeys: readonly string[]
@@ -2072,11 +2080,12 @@ export async function planCanonicalRoute(
         error: `No healthy providers available for canonical route "${slug}"`
       };
     }
-    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const startPublishedDate = freshness
       ? new Date(ctx.nowMs - WEB_SEARCH_FRESHNESS_DELTA_MS[freshness]).toISOString()
       : undefined;
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
+      const parsedUrl = parseCandidateUrl(candidate.url);
+      if (!parsedUrl) return null;
       if (matchesProvider(candidate, 'exa')) {
         if (
           hasIncompatibleRequiredSchema(candidate.inputSchema, [
@@ -2121,12 +2130,11 @@ export async function planCanonicalRoute(
         ) {
           return null;
         }
-        const u = new URL(candidate.url);
-        u.searchParams.set('q', query);
-        u.searchParams.set('count', String(num_results));
-        if (freshness) u.searchParams.set('freshness', freshness);
+        parsedUrl.searchParams.set('q', query);
+        parsedUrl.searchParams.set('count', String(num_results));
+        if (freshness) parsedUrl.searchParams.set('freshness', freshness);
         return {
-          url: u.toString(),
+          url: parsedUrl.toString(),
           method: 'GET',
           headers: { accept: 'application/json' }
         };
@@ -2136,11 +2144,10 @@ export async function planCanonicalRoute(
       }
       const method = (candidate.httpMethod || 'POST').toUpperCase();
       if (method === 'GET') {
-        const u = new URL(candidate.url);
-        u.searchParams.set('q', query);
-        u.searchParams.set('count', String(num_results));
-        if (freshness) u.searchParams.set('freshness', freshness);
-        return { url: u.toString(), method: 'GET', headers: { accept: 'application/json' } };
+        parsedUrl.searchParams.set('q', query);
+        parsedUrl.searchParams.set('count', String(num_results));
+        if (freshness) parsedUrl.searchParams.set('freshness', freshness);
+        return { url: parsedUrl.toString(), method: 'GET', headers: { accept: 'application/json' } };
       }
       return {
         url: candidate.url,
@@ -2153,6 +2160,15 @@ export async function planCanonicalRoute(
         })
       };
     };
+    const compatibleCandidates = privacyAllowed
+      .filter((c) => resolveCandidateRequest(c) !== null)
+      .map((c) => ({
+        ...c,
+        ...(c.fallbacks
+          ? { fallbacks: c.fallbacks.filter((fb) => resolveCandidateRequest(fb) !== null) }
+          : {})
+      }));
+    const ranked = attachFallbackChain(rankNonLocusFirst(compatibleCandidates));
 
     return {
       ok: true,
@@ -2255,8 +2271,9 @@ export async function planCanonicalRoute(
         error: `No healthy providers available for canonical route "${slug}"`
       };
     }
-    const ranked = attachFallbackChain(rankNonLocusFirst(privacyAllowed));
     const resolveCandidateRequest: CandidateRequestResolver = (candidate): UpstreamRequest | null => {
+      const parsedUrl = parseCandidateUrl(candidate.url);
+      if (!parsedUrl) return null;
       if (matchesProvider(candidate, 'firecrawl')) {
         if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['url', 'formats'])) {
           return null;
@@ -2323,10 +2340,9 @@ export async function planCanonicalRoute(
       }
       const method = (candidate.httpMethod || 'POST').toUpperCase();
       if (method === 'GET') {
-        const u = new URL(candidate.url);
-        u.searchParams.set('url', url);
-        u.searchParams.set('format', format);
-        return { url: u.toString(), method: 'GET', headers: { accept: 'application/json' } };
+        parsedUrl.searchParams.set('url', url);
+        parsedUrl.searchParams.set('format', format);
+        return { url: parsedUrl.toString(), method: 'GET', headers: { accept: 'application/json' } };
       }
       return {
         url: candidate.url,
@@ -2335,6 +2351,15 @@ export async function planCanonicalRoute(
         body: JSON.stringify({ url, format })
       };
     };
+    const compatibleCandidates = privacyAllowed
+      .filter((c) => resolveCandidateRequest(c) !== null)
+      .map((c) => ({
+        ...c,
+        ...(c.fallbacks
+          ? { fallbacks: c.fallbacks.filter((fb) => resolveCandidateRequest(fb) !== null) }
+          : {})
+      }));
+    const ranked = attachFallbackChain(rankNonLocusFirst(compatibleCandidates));
 
     return {
       ok: true,

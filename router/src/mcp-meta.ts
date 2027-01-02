@@ -838,6 +838,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               }
               if (!isHealthyEligibleCatalogRow(row)) continue;
               if (!includeUnverified && !isCuratedOrVerifiedRow(row)) continue;
+              if (!isWaveASettleableCatalogRow(row)) continue;
 
               const caps = normalizeCapabilitiesList(row.capabilities);
               const supplyTier = normalizeSupplyTier(row.supply_tier);

@@ -238,9 +238,10 @@ export function clearDegradedCandidate(db: Database.Database, serviceId: string,
 export function loadActiveDegradedRoutes(
   db: Database.Database,
   serviceId: string,
-  nowMs: number
+  nowMs?: number
 ): string[] {
-  const nowUtc = formatSqliteUtc(nowMs);
+  const effectiveNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const nowUtc = formatSqliteUtc(effectiveNowMs);
   const rows = db
     .prepare(
       `SELECT route FROM degraded_candidates
@@ -251,6 +252,8 @@ export function loadActiveDegradedRoutes(
     .all(serviceId, nowUtc, nowUtc) as { route: string }[];
   return rows.map((r) => r.route);
 }
+
+export { loadActiveDegradedRoutes as loadDegradedRoutesForService };
 
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table
 // (D5): failures are per endpoint AND per route, and one shared row blinded

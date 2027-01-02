@@ -20,7 +20,7 @@ import {
   UNIFORM_ROUTER_USER_AGENT
 } from '../privacy/headers.js';
 import { microsToUsd } from '../spend-caps.js';
-import { resolveApiBases, toCapabilitySlug, type Candidate } from '../quote.js';
+import { isWaveASettleableCatalogRow, resolveApiBases, toCapabilitySlug, type Candidate } from '../quote.js';
 import {
   isExcludedCatalogRow,
   isHealthyEligibleCatalogRow,
@@ -1859,6 +1859,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
               continue;
             }
             if (!isHealthyEligibleCatalogRow(row)) continue;
+            if (!isWaveASettleableCatalogRow(row)) continue;
             const caps = Array.isArray(row.capabilities)
               ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
               : [];

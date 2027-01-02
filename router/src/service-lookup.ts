@@ -3,7 +3,14 @@ import { loadActiveDegradedRoutes } from './db.js';
 import { isExcludedCatalogRow, isHealthyEligibleCatalogRow } from './discover-helpers.js';
 import type { PrivacyTier } from './macaroon.js';
 import { buildAnonymizedUpstreamHeaders, UNIFORM_ROUTER_USER_AGENT } from './privacy/headers.js';
-import { isWaveASettleableCandidate, resolveApiBases, toCapabilitySlug, type Candidate } from './quote.js';
+import {
+  isWaveASettleableCandidate,
+  isWaveASettleableCatalogRow,
+  resolveApiBases,
+  toCapabilitySlug,
+  type Candidate
+} from './quote.js';
+export { isWaveASettleableCatalogRow };
 import { normalizePrivacyTier } from './vendors/registry.js';
 
 const SERVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -253,17 +260,6 @@ export function buildTelemetryFromRow(row: Record<string, unknown> | null): {
     latency_p50_ms: asNullableNumber(row.latency_p50_ms),
     reliability_score: asNullableNumber(row.reliability_score)
   };
-}
-
-export function isWaveASettleableCatalogRow(row: Record<string, unknown>): boolean {
-  return isWaveASettleableCandidate({
-    resaleTier: normalizeSupplyTier(row.resale_tier),
-    protocol: asNullableString(row.protocol),
-    rails: normalizeRailsList(row),
-    paymentNetwork: asNullableString(row.payment_network),
-    paymentAsset: asNullableString(row.payment_asset),
-    mppIntent: asNullableString(row.mpp_intent)
-  });
 }
 
 export function catalogRowToCandidate(

@@ -1,6 +1,85 @@
 // Zero-dependency shared service query parameter constants and validation helpers.
-// Imported by src/queries/services.js, src/openapi.js, and src/views/api-docs.js
+// Imported by src/queries/services.js, src/openapi.js, src/views/api-docs.js,
+// src/services/webhooks.js, and src/services/domain-verify.js
 // without triggering database initialization.
+
+export const API_COLUMN_LIST = Object.freeze([
+  'id',
+  'name',
+  'description',
+  'url',
+  'protocol',
+  'price_sats',
+  'price_usd',
+  'payment_asset',
+  'payment_network',
+  'category',
+  'provider',
+  'source',
+  'featured',
+  'health_status',
+  'probe_status',
+  'uptime_30d',
+  'latency_p50_ms',
+  'last_checked',
+  'registered_at',
+  'http_method',
+  'reliability_score',
+  'x402_payment_valid',
+  'domain_verified',
+  'x402_facilitator_reachable',
+  'x402_asset_known',
+  'l402_compliant',
+  'l402_degrade_reason',
+  'l402_format',
+  'lnget_compatible',
+])
+
+export const PUBLIC_DETAIL_EXTRA_COLUMN_LIST = Object.freeze([
+  'input_schema',
+  'output_schema',
+  'agent_spec_url',
+  'verified',
+  'resale_tier',
+  'mpp_intent',
+  'privacy_tier',
+])
+
+export const PUBLIC_DETAIL_COLUMN_LIST = Object.freeze([
+  ...API_COLUMN_LIST,
+  ...PUBLIC_DETAIL_EXTRA_COLUMN_LIST,
+])
+
+export const API_COLUMNS = API_COLUMN_LIST.join(', ')
+export const PUBLIC_DETAIL_EXTRA_COLUMNS = PUBLIC_DETAIL_EXTRA_COLUMN_LIST.join(', ')
+export const PUBLIC_DETAIL_COLUMNS = PUBLIC_DETAIL_COLUMN_LIST.join(', ')
+
+/**
+ * Project a service row/object onto the canonical public detail allowlist
+ * (PUBLIC_DETAIL_COLUMN_LIST) plus any caller-specified extraFields.
+ * Returns null/undefined unchanged, returns null for primitives or arrays,
+ * copies only own properties (preserving own null values, omitting absent keys),
+ * and never mutates the input object.
+ */
+export function sanitizePublicService(row, { extraFields = [] } = {}) {
+  if (row == null) return row
+  if (typeof row !== 'object' || Array.isArray(row)) return null
+
+  const sanitized = {}
+  for (const key of PUBLIC_DETAIL_COLUMN_LIST) {
+    if (Object.prototype.hasOwnProperty.call(row, key)) {
+      sanitized[key] = row[key]
+    }
+  }
+  if (Array.isArray(extraFields)) {
+    for (const key of extraFields) {
+      if (typeof key === 'string' && key.length > 0 && key !== '__proto__' && Object.prototype.hasOwnProperty.call(row, key)) {
+        sanitized[key] = row[key]
+      }
+    }
+  }
+  return sanitized
+}
 
 export const VALID_SOURCE = new Set([
   'bazaar',
