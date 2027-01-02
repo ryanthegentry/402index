@@ -4,7 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openRouterDb } from '../dist/db.js';
-import { backfillJuly29, parseGolemBalance, computeReconciliation } from '../dist/backfill.js';
+import { backfillJuly29, computeReconciliation } from '../dist/backfill.js';
 
 // The five known payments of 2026-07-28/29. Three exist as unlabelled rows in
 // the live ledger and must be UPDATED; the two pre-ledger T0 payments must be
@@ -42,12 +42,6 @@ test('M3b: backfill is idempotent — a second run changes nothing', () => {
   assert.equal(sums.n, 5);
   assert.equal(sums.s, 3352);
   assert.equal(sums.l, 2190);
-});
-
-test('M3c: parseGolemBalance reads the Available line from real CLI output', () => {
-  const stdout = 'Connecting to Ark server...\n\n  Network:    mainnet\n  Ark addr:   ark1qq…\n\n  Total:      46,523 sats\n  Available:  46,523 sats\n  Settled:    0 sats\n';
-  assert.equal(parseGolemBalance(stdout), 46523);
-  assert.equal(parseGolemBalance('garbage'), null);
 });
 
 test('M3d: computeReconciliation matches ledger outflow against the wallet delta', () => {

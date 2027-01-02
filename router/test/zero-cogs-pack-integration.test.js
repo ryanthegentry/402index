@@ -360,7 +360,7 @@ describe('2. GET /zero-cogs/catalog HTTP integration, validation, rate limiting 
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'router-default-reseller-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem',
+      SETTLEMENT_ADAPTER: 'breez-spark',
       ROUTER_ROUTE_ORDER: 'saas-reseller'
     });
 

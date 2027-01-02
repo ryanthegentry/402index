@@ -60,7 +60,8 @@ const SECRET_ENV_KEYS = [
   'ZAPRITE_API_KEY',
   'ZAPRITE_WEBHOOK_TOKEN',
   'ZAPRITE_WEBHOOK_HMAC_SECRET',
-  'GOLEM_HTTP_API_KEY',
+  'BREEZ_API_KEY',
+  'BREEZ_MNEMONIC',
   'REDIS_URL',
   'ROUTER_RECEIPT_SIGNING_KEY',
   'PRIVY_APP_SECRET',
@@ -433,6 +434,20 @@ function addZeroCogsBasicAuthRedactionTokens(
   }
 }
 
+function addBreezRedactionTokens(
+  source: Record<string, string | undefined>,
+  secretValues: Set<string>
+): void {
+  const rawMnemonic = source.BREEZ_MNEMONIC;
+  if (typeof rawMnemonic === 'string' && rawMnemonic.trim().length > 0) {
+    addSecretToken(secretValues, rawMnemonic, 1);
+    const collapsed = rawMnemonic.trim().replace(/\s+/g, ' ');
+    if (collapsed.length > 0) {
+      addSecretToken(secretValues, collapsed, 1);
+    }
+  }
+}
+
 export function sanitizeBackupText(
   input: unknown,
   env: Record<string, string | undefined> = {},
@@ -471,6 +486,7 @@ export function sanitizeBackupText(
   addPemRedactionTokens(source.ROUTER_RECEIPT_SIGNING_KEY, secretValues);
   addPrivyRedactionTokens(source, secretValues);
   addZeroCogsBasicAuthRedactionTokens(source, secretValues);
+  addBreezRedactionTokens(source, secretValues);
 
   const sortedSecrets = Array.from(secretValues).sort((a, b) => b.length - a.length);
   for (const secret of sortedSecrets) {
@@ -547,7 +563,8 @@ export function secretEnvFromConfig(config: RouterConfig): Record<string, string
     ZAPRITE_API_KEY: config.zapriteApiKey ?? '',
     ZAPRITE_WEBHOOK_TOKEN: config.zapriteWebhookToken ?? '',
     ZAPRITE_WEBHOOK_HMAC_SECRET: config.zapriteWebhookHmacSecret ?? '',
-    GOLEM_HTTP_API_KEY: config.golemHttpApiKey,
+    BREEZ_API_KEY: config.breez?.apiKey ?? '',
+    BREEZ_MNEMONIC: config.breez?.mnemonic ?? '',
     REDIS_URL: config.redisUrl,
     ROUTER_RECEIPT_SIGNING_KEY: config.receiptSigningKey,
     PRIVY_APP_ID: config.privy.appId,

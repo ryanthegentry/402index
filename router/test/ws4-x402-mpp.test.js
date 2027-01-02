@@ -788,7 +788,7 @@ describe('3. Config (TEMPO_RPC_URL), Registry rail selection, and SQLite pending
     const [mppReq] = parseMppChallenges(makeMppHeader());
 
     // Unconfigured: x402-stub, mpp -> null
-    const regUnconf = buildRegistry({ settlementAdapter: 'golem', golemCliDir: '/nowhere' });
+    const regUnconf = buildRegistry({ settlementAdapter: 'breez-spark' });
     assert.equal(regUnconf.select(x402Req)?.name, 'x402-stub');
     assert.equal(regUnconf.select(mppReq), null);
 
@@ -796,18 +796,29 @@ describe('3. Config (TEMPO_RPC_URL), Registry rail selection, and SQLite pending
     const bothSigner = createMockSignerProvider({ configuredRails: ['base', 'tempo'] });
     const regBothMock = buildRegistry({
       settlementAdapter: 'mock',
-      golemCliDir: '/nowhere',
       signerProvider: bothSigner
     });
     assert.equal(regBothMock.select(x402Req)?.name, 'x402-base');
     assert.equal(regBothMock.select(mppReq)?.name, 'mpp-tempo');
 
-    // L402 realFloors remains [333] even with minSats: 0 x402-base and mpp-tempo registered
-    const l402RealFloors = regBothMock
+    // Configured breez-spark alongside Base + Tempo: L402 realFloors is [1]
+    const regAll = buildRegistry({
+      settlementAdapter: 'breez-spark',
+      breez: {
+        apiKey: 'test-key',
+        mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+        storageDir: '/tmp/unused-ws4-breez',
+        maxFeeSats: 15,
+        maxFeeBps: 500,
+        configured: true
+      },
+      signerProvider: bothSigner
+    });
+    const l402RealFloors = regAll
       .all()
       .filter((a) => a.movesRealFunds && a.rails.includes('l402'))
       .map((a) => a.minSats);
-    assert.deepEqual(l402RealFloors, [333]);
+    assert.deepEqual(l402RealFloors, [1]);
   });
 
   test('openRouterDb migrates pre-existing pending_jobs lacking pay_to/expires_at and ledger updates proof before Merkle append', () => {

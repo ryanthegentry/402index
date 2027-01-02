@@ -312,6 +312,7 @@ interface JobMaterial {
   expiresAt: number | null;
   maxUsd: number;
   quotedSats: number;
+  quotedFeeSats: number;
   chargedMicros: number;
   reservedMicros: number;
   overageAuthorizedMicros: number;
@@ -1305,12 +1306,26 @@ async function prepareJob(
         candidateHadNonValidationFailure = true;
         continue;
       }
+      let quotedFeeSats = 0;
+      if (pr.rail === 'l402' && typeof adapter.quoteFeeSats === 'function') {
+        try {
+          quotedFeeSats = await adapter.quoteFeeSats(pr, { nowMs: currentNowMs(deps) });
+        } catch (err) {
+          const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+          const msg = `${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: fee quote failed (${safeMsg})`;
+          allFailures.push(msg);
+          nonValidationFailures.push(msg);
+          candidateHadNonValidationFailure = true;
+          continue;
+        }
+      }
       let priced: PricedQuote;
       try {
         priced = priceQuoteMicros({
           paymentRequest: pr,
           cogsUsd: quote.cogsUsd,
           btcUsd,
+          ...(pr.rail === 'l402' ? { feeSats: quotedFeeSats } : {}),
           spreadBps: deps.config.spreadBps,
           zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
         });
@@ -1387,7 +1402,7 @@ async function prepareJob(
           maxDailyUsd: limits.maxUsdDaily ?? null,
           nowMs: currentNowMs(deps)
         });
-        deps.guards.checkJob(pr.amountSats ?? 0, limits);
+        deps.guards.checkJob((pr.amountSats ?? 0) + quotedFeeSats, limits);
       } catch (err) {
         if (err instanceof GuardError) return { ok: false, error: `${err.code}: ${err.message}` };
         throw err;
@@ -1426,6 +1441,7 @@ async function prepareJob(
           expiresAt: pr.expiresAt ?? null,
           maxUsd: effectiveMaxPriceUsd,
           quotedSats: pr.amountSats ?? 0,
+          quotedFeeSats,
           chargedMicros,
           quoteUsd,
           chargedUsd,
@@ -1644,6 +1660,7 @@ async function handleColdCall(
       serviceId: m.serviceId,
       argsDigest,
       quotedSats: m.quotedSats,
+      quotedFeeSats: m.quotedFeeSats,
       quotedUsd: m.chargedUsd,
       paymentIntentId,
       issuedAt: Math.floor(currentNowMs(deps) / 1000),
@@ -1669,8 +1686,8 @@ async function handleColdCall(
             vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, candidate_privacy_tier, tool_schema_hash,
             asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
             cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
-            used_beta_paid, overage_authorized_micros)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            used_beta_paid, overage_authorized_micros, quoted_fee_sats)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -1696,7 +1713,8 @@ async function handleColdCall(
         usedZeroCogsTrial ? 1 : 0,
         usedPaidTrial ? 1 : 0,
         usedBetaPaid ? 1 : 0,
-        overageAuthorizedMicros
+        overageAuthorizedMicros,
+        m.quotedFeeSats
       );
     blob = mintState(deps.config.stateKeyHex, payload);
   } catch (err) {
@@ -1803,7 +1821,7 @@ async function handleRetry(
               vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, candidate_privacy_tier, tool_schema_hash,
               asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
               cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
-              used_beta_paid, overage_authorized_micros
+              used_beta_paid, overage_authorized_micros, quoted_fee_sats
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -1824,6 +1842,7 @@ async function handleRetry(
         used_zero_cogs_trial: number | null; used_paid_trial: number | null;
         used_beta_paid: number | null;
         overage_authorized_micros: number | null;
+        quoted_fee_sats: number | null;
       }
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
@@ -1953,6 +1972,16 @@ async function handleRetry(
     totalAuthorizedMicros > 0 ? totalAuthorizedMicros : usdToMicros(primaryChargedUsd),
     usdToMicros(primaryChargedUsd)
   );
+  const quotedFeeSats =
+    typeof payload.quotedFeeSats === 'number' &&
+    Number.isSafeInteger(payload.quotedFeeSats) &&
+    payload.quotedFeeSats >= 0
+      ? payload.quotedFeeSats
+      : typeof job.quoted_fee_sats === 'number' &&
+          Number.isSafeInteger(job.quoted_fee_sats) &&
+          job.quoted_fee_sats >= 0
+        ? job.quoted_fee_sats
+        : 0;
 
   return executeJob(
     deps,
@@ -1973,6 +2002,7 @@ async function handleRetry(
       expiresAt: typeof job.expires_at === 'number' && Number.isFinite(job.expires_at) ? job.expires_at : null,
       maxUsd: effectiveMaxPriceUsd,
       quotedSats: payload.quotedSats,
+      quotedFeeSats,
       chargedMicros: primaryChargedMicros,
       reservedMicros,
       overageAuthorizedMicros,
@@ -2016,6 +2046,7 @@ interface HopExecutionTarget {
   payTo: string | null;
   expiresAt: number | null;
   quotedSats: number;
+  quotedFeeSats: number;
   chargedMicros: number;
   chargedUsd: number;
   invoiceRaw: string;
@@ -2247,7 +2278,7 @@ async function executeJob(
     }
 
     try {
-      deps.guards.checkJob(m.quotedSats, opts.limits);
+      deps.guards.checkJob(m.quotedSats + m.quotedFeeSats, opts.limits);
     } catch (err) {
       if (err instanceof GuardError) {
         return await abortBeforeSettlement(`${err.code}: ${err.message} — hold voided, you were charged $0.`);
@@ -2516,9 +2547,13 @@ async function executeJob(
 
       let settlement: Settlement;
       const settleStart = Date.now();
+      let payMaxSats = Math.min(deps.config.maxSatsPerJob, opts.limits.maxSatsPerJob);
+      if (pr.rail === 'l402' && typeof adapter.quoteFeeSats === 'function') {
+        payMaxSats = Math.min(payMaxSats, hop.quotedSats + hop.quotedFeeSats);
+      }
       try {
         settlement = await adapter.pay(pr, {
-          maxSats: deps.config.maxSatsPerJob,
+          maxSats: payMaxSats,
           maxUsd: payMaxUsd,
           nowMs: currentNowMs(deps)
         });
@@ -2530,12 +2565,13 @@ async function executeJob(
           (err.code === 'SETTLEMENT_UNCERTAIN' || err.code === 'PREIMAGE_UNAVAILABLE')
         ) {
           m.stageTimings.settle_ms = (m.stageTimings.settle_ms ?? 0) + (Date.now() - settleStart);
+          const uncertainFeeSats = hop.rail === 'l402' ? hop.quotedFeeSats : 0;
           const uncertainCogsUsd = computeHopCogsUsd({
             rail: hop.rail,
             cogsUsd: hop.cogsUsd,
             amountUsd: hop.amountUsd,
             settledSats: hop.amountSats ?? 0,
-            feeSats: 0,
+            feeSats: uncertainFeeSats,
             btcUsd: effectiveBtcUsd
           });
           let uncertainLedgerId: number | null = null;
@@ -2553,7 +2589,7 @@ async function executeJob(
               adapter: adapter.name,
               quotedSats: hop.quotedSats,
               settledSats: hop.amountSats ?? 0,
-              feeSats: 0,
+              feeSats: uncertainFeeSats,
               chargedUsd: hop.chargedUsd,
               cogsUsd: uncertainCogsUsd,
               btcUsd: effectiveBtcUsd,
@@ -2801,6 +2837,7 @@ async function executeJob(
       payTo: m.payTo,
       expiresAt: m.expiresAt,
       quotedSats: m.quotedSats,
+      quotedFeeSats: m.quotedFeeSats,
       chargedMicros: m.chargedMicros,
       chargedUsd: m.chargedUsd,
       invoiceRaw: m.invoiceRaw,
@@ -3039,12 +3076,24 @@ async function executeJob(
             if (hopBtcUsd === null) continue;
           }
 
+          let fbQuotedFeeSats = 0;
+          if (fbPr.rail === 'l402' && typeof fbAdapter.quoteFeeSats === 'function') {
+            try {
+              fbQuotedFeeSats = await fbAdapter.quoteFeeSats(fbPr, { nowMs: currentNowMs(deps) });
+            } catch (err) {
+              const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+              lastFailure = `fee quote failed (${safeMsg})`;
+              continue;
+            }
+          }
+
           let fbPriced: PricedQuote;
           try {
             fbPriced = priceQuoteMicros({
               paymentRequest: fbPr,
               cogsUsd: fbQuote.cogsUsd,
               btcUsd: effectiveBtcUsd,
+              ...(fbPr.rail === 'l402' ? { feeSats: fbQuotedFeeSats } : {}),
               spreadBps: deps.config.spreadBps,
               zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
             });
@@ -3094,7 +3143,7 @@ async function executeJob(
             cogsUsd: fbCogsUsd,
             amountUsd: fbPr.amountUsd ?? null,
             settledSats: fbPr.amountSats ?? 0,
-            feeSats: 0,
+            feeSats: fbPr.rail === 'l402' ? fbQuotedFeeSats : 0,
             btcUsd: effectiveBtcUsd
           });
           const nextHopCogsMicros = usdToMicros(nextHopCogsUsd, { allowZero: true });
@@ -3103,7 +3152,7 @@ async function executeJob(
           }
 
           try {
-            deps.guards.checkJob(fbPr.amountSats ?? 0, opts.limits);
+            deps.guards.checkJob((fbPr.amountSats ?? 0) + fbQuotedFeeSats, opts.limits);
           } catch (err) {
             if (err instanceof GuardError) continue;
             throw err;
@@ -3137,6 +3186,7 @@ async function executeJob(
               payTo: fbPr.payTo ?? null,
               expiresAt: fbPr.expiresAt ?? null,
               quotedSats: fbPr.amountSats ?? 0,
+              quotedFeeSats: fbQuotedFeeSats,
               chargedMicros: fbChargedMicros,
               chargedUsd: fbChargedUsd,
               invoiceRaw: fbPr.raw,

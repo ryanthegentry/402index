@@ -720,7 +720,7 @@ describe('4. HTTP 404 negative lookups (uncached, non-degrading) vs 503 failures
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'wave1c-404-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem',
+      SETTLEMENT_ADAPTER: 'breez-spark',
       ROUTER_ROUTE_ORDER: 'saas-reseller',
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
@@ -1180,7 +1180,7 @@ describe('6. CISA KEV shared cache, >2 MiB payload, post-cache filtering, and SQ
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'wave1c-kev-e2e-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem',
+      SETTLEMENT_ADAPTER: 'breez-spark',
       ROUTER_ROUTE_ORDER: 'saas-reseller',
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'

@@ -130,7 +130,8 @@ const PENDING_JOB_COLUMNS: [string, string][] = [
   ['used_zero_cogs_trial', 'INTEGER'],
   ['used_paid_trial', 'INTEGER'],
   ['used_beta_paid', 'INTEGER'],
-  ['overage_authorized_micros', 'INTEGER NOT NULL DEFAULT 0']
+  ['overage_authorized_micros', 'INTEGER NOT NULL DEFAULT 0'],
+  ['quoted_fee_sats', 'INTEGER NOT NULL DEFAULT 0']
 ];
 
 const ZERO_PII_ACCOUNT_COLUMNS = [
