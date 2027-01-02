@@ -1826,7 +1826,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
               {
                 id: 'fb-yellow-blocked',
                 name: 'Yellow Fallback',
-                url: 'https://yellow-fb.example/v1/run',
+                url: 'https://curated-primary.example/v1/run/',
                 protocol: 'x402',
                 rails: ['x402'],
                 capabilities: ['data-enrichment'],
@@ -1835,13 +1835,14 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
                 health_status: 'healthy',
                 http_method: 'POST',
                 price_usd: 0.01,
+                fallback_source: 'exact_url',
                 hops: 1,
                 priority: 1
               },
               {
                 id: 'fb-green-ok',
                 name: 'Green Fallback',
-                url: 'https://green-fb.example/v1/run',
+                url: 'http://curated-primary.example/v1/run',
                 protocol: 'x402',
                 rails: ['x402'],
                 capabilities: ['data-enrichment'],
@@ -1850,6 +1851,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
                 health_status: 'healthy',
                 http_method: 'POST',
                 price_usd: 0.01,
+                fallback_source: 'exact_url',
                 hops: 1,
                 priority: 2
               }
@@ -1940,7 +1942,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
           headers: { 'content-type': 'application/json' }
         });
       }
-      if (u === 'https://green-fb.example/v1/run') {
+      if (u === 'http://curated-primary.example/v1/run') {
         if (!paidSig) {
           return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
         }
@@ -1949,7 +1951,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
           headers: { 'content-type': 'application/json' }
         });
       }
-      if (u === 'https://yellow-fb.example/v1/run' || u === 'https://yellow-target.example/v1/run') {
+      if (u === 'https://curated-primary.example/v1/run/' || u === 'https://yellow-target.example/v1/run') {
         throw new Error(`Privacy-blocked upstream MUST NOT be probed: ${u}`);
       }
       return new Response('not found', { status: 404 });
@@ -2137,7 +2139,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     const fbWinBody = await fbWin.json();
     assert.equal(fbWinBody.provider.service_id, 'fb-green-ok');
     assert.equal(fbWinBody.data.source, 'green-fallback');
-    assert.equal(fetchedUrls.includes('https://yellow-fb.example/v1/run'), false);
+    assert.equal(fetchedUrls.includes('https://curated-primary.example/v1/run/'), false);
   });
 
   test('Issue #663: POST /v1/quote and POST /v1/invoke support top-level JSON array params for POST array-schema endpoints and guard canonical/reseller routes', async (t) => {
@@ -2819,5 +2821,188 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     const bodyBtc = await resBtc.json();
     assert.equal(bodyBtc.ok, true);
     assert.equal(bodyBtc.degraded, false);
+  });
+
+  test('Issue #681: POST /v1/invoke with explicit service_id rejects non-exact_url and 2-hop different-URL exact_url fallbacks while allowing 1-hop same-URL exact_url sibling', async (t) => {
+    const probedUrls = [];
+    const SERVICE_REJECT = '66666666-2222-4333-8444-555555555555';
+    const SERVICE_ACCEPT = '77777777-2222-4333-8444-555555555555';
+    let acceptPaidAttempts = 0;
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith(`/api/v1/services/${SERVICE_REJECT}`)) {
+        return new Response(
+          JSON.stringify({
+            id: SERVICE_REJECT,
+            name: 'Primary Reject Fallbacks',
+            url: 'https://reject-primary.example/v1/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-enrichment'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes(`/api/v1/services/${SERVICE_REJECT}/fallbacks`)) {
+        return new Response(
+          JSON.stringify({
+            fallbacks: [
+              {
+                id: 'fb-rest-cap',
+                name: 'Capability Fallback',
+                url: 'https://unrelated-rest-cap.example/v1/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-enrichment'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'capability',
+                hops: 1
+              },
+              {
+                id: 'fb-rest-2hop-exact',
+                name: '2-Hop Propagated exact_url Different URL',
+                url: 'https://unrelated-rest-2hop.example/v1/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-enrichment'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 2
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.endsWith(`/api/v1/services/${SERVICE_ACCEPT}`)) {
+        return new Response(
+          JSON.stringify({
+            id: SERVICE_ACCEPT,
+            name: 'Primary Accept Exact Sibling',
+            url: 'https://Accept-Primary.example:443/v1/run/?x=1#top',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-enrichment'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes(`/api/v1/services/${SERVICE_ACCEPT}/fallbacks`)) {
+        return new Response(
+          JSON.stringify({
+            fallbacks: [
+              {
+                id: 'fb-rest-exact-1hop',
+                name: 'Same-URL 1-hop Exact Sibling',
+                url: 'http://accept-primary.example/v1/run?x=1',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-enrichment'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 1
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+
+      probedUrls.push(u);
+      if (u.includes('unrelated-rest-')) {
+        throw new Error(`Unrelated REST fallback MUST NOT be probed: ${u}`);
+      }
+      const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+      if (u.includes('reject-primary.example')) {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response('Primary 502', { status: 502 });
+      }
+      if (u.includes('accept-primary.example')) {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        acceptPaidAttempts += 1;
+        if (acceptPaidAttempts === 1) {
+          return new Response('Primary 502', { status: 502 });
+        }
+        return new Response(JSON.stringify({ source: 'exact-sibling-ok' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => { throw new Error('unused'); },
+      pay: async (req) => ({
+        proof: 'x402-proof',
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1,
+        txHash: '0x' + 'ee'.repeat(32)
+      })
+    });
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller' },
+      overrides: { fetchImpl: mockFetch, registry }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'e7'.repeat(16) });
+
+    // 1. Primary 502 with only non-exact_url & 2-hop fallbacks -> fails without probing unrelated URLs
+    const rejectRes = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ service_id: SERVICE_REJECT, params: { q: 'hello' } })
+    });
+    assert.notEqual(rejectRes.status, 200);
+    assert.equal(probedUrls.some((u) => u.includes('unrelated-rest-')), false);
+
+    // 2. Primary 502 with 1-hop same-URL exact_url sibling -> fails over and succeeds
+    const acceptRes = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ service_id: SERVICE_ACCEPT, params: { q: 'hello' } })
+    });
+    assert.equal(acceptRes.status, 200);
+    const acceptBody = await acceptRes.json();
+    assert.equal(acceptBody.provider.service_id, 'fb-rest-exact-1hop');
+    assert.equal(acceptBody.data.source, 'exact-sibling-ok');
   });
 });

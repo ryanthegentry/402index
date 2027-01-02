@@ -589,7 +589,7 @@ describe('fail-closed privacy_tier enforcement across REST, MCP, failover & 403/
               {
                 id: 'fb-yellow-1',
                 name: 'Yellow Fallback',
-                url: 'https://fb-yellow.example/api',
+                url: 'https://green.example/api',
                 protocol: 'x402',
                 rails: ['x402'],
                 capabilities: ['data-api'],
@@ -597,12 +597,14 @@ describe('fail-closed privacy_tier enforcement across REST, MCP, failover & 403/
                 privacy_tier: 'yellow',
                 health_status: 'healthy',
                 http_method: 'GET',
-                price_usd: 0.01
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 1
               },
               {
                 id: 'fb-green-1',
                 name: 'Green Fallback',
-                url: 'https://fb-green.example/api',
+                url: 'https://green.example/api',
                 protocol: 'x402',
                 rails: ['x402'],
                 capabilities: ['data-api'],
@@ -610,7 +612,9 @@ describe('fail-closed privacy_tier enforcement across REST, MCP, failover & 403/
                 privacy_tier: 'green',
                 health_status: 'healthy',
                 http_method: 'GET',
-                price_usd: 0.01
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 1
               }
             ]
           }),

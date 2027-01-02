@@ -60,6 +60,7 @@ import {
   fetchCachedCapabilityRoutes,
   isCandidateSettleableOnActiveRoutes,
   isCanonicalRouteSlug,
+  isExactUrlFallbackForPrimary,
   planCanonicalRoute,
   resolveCanonicalRouteCatalogEntries,
   resolveLazyBtcUsd,
@@ -1019,6 +1020,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (fetched.fallbacks.length > 0) {
       const fbCandidates: Candidate[] = [];
       for (const fbRow of fetched.fallbacks) {
+        if (!isExactUrlFallbackForPrimary(candidate.url, fbRow)) continue;
         if (isExcludedCatalogRow(fbRow) || fbRow.health_status !== 'healthy') continue;
         const fbCand = catalogRowToCandidate(fbRow, db, nowMs, true);
         if (

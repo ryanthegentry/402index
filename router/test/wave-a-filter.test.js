@@ -267,14 +267,14 @@ describe('Track 2E (#594): Wave-A settleability filtering across quote, routes, 
       if (u.includes('/api/v1/services/good-svc/fallbacks')) {
         return jsonRes({
           fallbacks: [
-            makeCatalogRow({ id: 'fb-ousd', protocol: 'MPP', payment_network: 'Tempo', payment_asset: 'OUSD', hops: 1, priority: 10 }),
-            makeCatalogRow({ id: 'fb-session', protocol: 'MPP', payment_network: 'Tempo', payment_asset: 'USDC', mpp_intent: 'session', hops: 1, priority: 20 }),
-            makeCatalogRow({ id: 'fb-good-x402', protocol: 'x402', payment_network: 'Base', payment_asset: 'USD Coin', hops: 1, priority: 30 })
+            { ...makeCatalogRow({ id: 'fb-ousd', url: 'https://good-svc.example/api', protocol: 'MPP', payment_network: 'Tempo', payment_asset: 'OUSD' }), fallback_source: 'exact_url', hops: 1, priority: 10 },
+            { ...makeCatalogRow({ id: 'fb-session', url: 'https://good-svc.example/api', protocol: 'MPP', payment_network: 'Tempo', payment_asset: 'USDC', mpp_intent: 'session' }), fallback_source: 'exact_url', hops: 1, priority: 20 },
+            { ...makeCatalogRow({ id: 'fb-good-x402', url: 'https://good-svc.example/api', protocol: 'x402', payment_network: 'Base', payment_asset: 'USD Coin' }), fallback_source: 'exact_url', hops: 1, priority: 30 }
           ]
         });
       }
       if (u.includes('/api/v1/services/good-svc')) {
-        return jsonRes(makeCatalogRow({ id: 'good-svc', protocol: 'x402', payment_network: 'Base', payment_asset: 'USDC' }));
+        return jsonRes(makeCatalogRow({ id: 'good-svc', url: 'https://good-svc.example/api', protocol: 'x402', payment_network: 'Base', payment_asset: 'USDC' }));
       }
       if (u.includes('/api/v1/capabilities/web-search/routes')) {
         return jsonRes({
