@@ -57,6 +57,44 @@ function httpsUrlString(field: string) {
   }, `${field} must be a valid https: URL without userinfo`);
 }
 
+function asOptionalNonEmptyString(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asOptionalFiniteNumber(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function synthesizeAiOverviewText(item: Record<string, unknown>): string | null {
+  if (item.type !== 'ai_overview') return null;
+  const direct = asOptionalNonEmptyString(item.markdown);
+  if (direct) return direct;
+  if (!Array.isArray(item.items)) return null;
+  const parts: string[] = [];
+  for (const sub of item.items) {
+    if (!isPlainObject(sub)) continue;
+    const text = asOptionalNonEmptyString(sub.markdown) ?? asOptionalNonEmptyString(sub.text);
+    if (text) parts.push(text);
+  }
+  return parts.length > 0 ? parts.join('\n\n') : null;
+}
+
+function projectDataForSeoSerpItem(item: Record<string, unknown>) {
+  return {
+    rank_group: asOptionalFiniteNumber(item.rank_group),
+    rank_absolute: asOptionalFiniteNumber(item.rank_absolute),
+    type: typeof item.type === 'string' ? item.type : null,
+    title: typeof item.title === 'string' ? item.title : null,
+    url: typeof item.url === 'string' ? item.url : null,
+    domain: typeof item.domain === 'string' ? item.domain : null,
+    breadcrumb: typeof item.breadcrumb === 'string' ? item.breadcrumb : null,
+    description: typeof item.description === 'string' ? item.description : null,
+    ai_overview_text: synthesizeAiOverviewText(item)
+  };
+}
+
 function assertDataForSeoSuccess(data: Record<string, unknown>, slug: string): Record<string, unknown> {
   if (data.status_code !== 20000) {
     const msg = typeof data.status_message === 'string' ? data.status_message : `status_code=${String(data.status_code)}`;
@@ -94,7 +132,8 @@ export function registerSeoSerpWrappers(
       slug: 'dataforseo-serp',
       name: 'DataForSEO Google Organic SERP',
       provider: 'DataForSEO',
-      description: 'Live Google organic SERP results (capped at depth <= 20) via DataForSEO.',
+      description:
+        'Live Google organic SERP results (capped at depth <= 20) via DataForSEO with resolved URLs and compact item projection by default (set raw: true for full DataForSEO items).',
       capability: 'web-seo-audit',
       upstreamBaseUrl: 'https://api.dataforseo.com',
       httpMethod: 'POST',
@@ -106,14 +145,15 @@ export function registerSeoSerpWrappers(
       rateLimit: dfsRateLimit,
       cacheTtlMs: 10 * MIN_MS,
       maxRedirects: 0,
-      timeoutMs: 25_000,
+      timeoutMs: 60_000,
       paramsSchema: z
         .object({
           keyword: safeNonEmptyString(300, 'keyword'),
           location_code: z.number().int().min(1).max(999_999).optional().default(2840),
           language_code: z.string().trim().regex(LANG_CODE_RE, 'invalid language_code').optional().default('en'),
           device: z.enum(['desktop', 'mobile']).optional().default('desktop'),
-          depth: z.number().int().min(1).max(20).optional().default(10)
+          depth: z.number().int().min(1).max(20).optional().default(10),
+          raw: z.boolean().optional().default(false)
         })
         .strict(),
       inputSchema: {
@@ -125,7 +165,8 @@ export function registerSeoSerpWrappers(
           location_code: { type: 'integer', minimum: 1, default: 2840 },
           language_code: { type: 'string', default: 'en' },
           device: { type: 'string', enum: ['desktop', 'mobile'], default: 'desktop' },
-          depth: { type: 'integer', minimum: 1, maximum: 20, default: 10 }
+          depth: { type: 'integer', minimum: 1, maximum: 20, default: 10 },
+          raw: { type: 'boolean', default: false }
         }
       },
       buildRequest(params) {
@@ -139,21 +180,27 @@ export function registerSeoSerpWrappers(
               location_code: params.location_code,
               language_code: params.language_code,
               device: params.device,
-              depth: params.depth
+              depth: params.depth,
+              resolve_goto_urls: true
             }
           ])
         };
       },
-      parseResponse(_res, bodyText) {
+      parseResponse(_res, bodyText, params) {
         const data = parseJsonObject(bodyText, 'dataforseo-serp');
         const task = assertDataForSeoSuccess(data, 'dataforseo-serp');
         const resultArr = Array.isArray(task.result) ? task.result : [];
         const first = isPlainObject(resultArr[0]) ? resultArr[0] : {};
+        const rawItems = Array.isArray(first.items) ? first.items.slice(0, 20) : [];
+        const items =
+          params?.raw === true
+            ? rawItems
+            : rawItems.filter(isPlainObject).map(projectDataForSeoSerpItem);
         return {
           provider: 'dataforseo',
           keyword: first.keyword ?? null,
           se_results_count: first.se_results_count ?? null,
-          items: Array.isArray(first.items) ? first.items.slice(0, 20) : []
+          items
         };
       }
     });
@@ -163,7 +210,8 @@ export function registerSeoSerpWrappers(
       slug: 'dataforseo-keywords',
       name: 'DataForSEO Keyword Search Volume',
       provider: 'DataForSEO',
-      description: 'Google Ads keyword search volume, CPC, and competition metrics (capped at <= 20 keywords).',
+      description:
+        'Google Ads keyword search volume, CPC, and competition metrics (flat $0.06 per call for up to 20 keywords; batch up to 20 keywords per request; search_volume: null means low or unindexed Google Ads search volume).',
       capability: 'web-seo-audit',
       upstreamBaseUrl: 'https://api.dataforseo.com',
       httpMethod: 'POST',

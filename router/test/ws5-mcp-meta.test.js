@@ -2629,4 +2629,648 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       assert.equal(denied.body.result.content[0].text, 'NOT_FOUND: Receipt not found');
     }
   });
+
+  test('MCP discover aligns dynamic canonical pricing/descriptions, deep-freezes catalog, handles edge prices & 404 enrichment, and guards lazy btcUsd (#662)', async (t) => {
+    // 1. CANONICAL_ROUTE_CATALOG must be deep-frozen
+    assert.throws(() => {
+      CANONICAL_ROUTE_CATALOG[0].min_price_usd = 999;
+    }, TypeError);
+    assert.throws(() => {
+      CANONICAL_ROUTE_CATALOG[0].capabilities.push('mutated');
+    }, TypeError);
+    assert.throws(() => {
+      CANONICAL_ROUTE_CATALOG[0].input_schema.properties.mutated = true;
+    }, TypeError);
+
+    let btcUsdCalls = 0;
+    let rejectBtcUsd = false;
+    let vendorProbeCalls = 0;
+    const seenUrls = [];
+    let mode = 'standard';
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.startsWith('https://vendor-probe.example/')) {
+        vendorProbeCalls += 1;
+        return new Response('should never probe during discover', { status: 402 });
+      }
+      if (mode === 'enrichment-404') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (mode === 'sats-only-btc-fail') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  id: 'svc-l402-sats-only',
+                  name: 'L402 Search',
+                  url: 'https://vendor-probe.example/l402',
+                  protocol: 'L402',
+                  rails: ['L402'],
+                  capabilities: ['web-search'],
+                  supply_tier: 'tier1_curated',
+                  verified: true,
+                  health_status: 'healthy',
+                  price_usd: null,
+                  price_sats: 100
+                }
+              ]
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (u.includes('/api/v2/discover')) {
+        const parsed = new URL(u);
+        const maxP = parsed.searchParams.get('max_price_usd');
+        // Simulate upstream returning 0 rows when max_price_usd=0.01 (below $0.02 live provider)
+        if (maxP !== null && Number(maxP) < 0.02) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-exa-live',
+                name: 'Exa Search',
+                url: 'https://vendor-probe.example/exa',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.02
+              },
+              {
+                id: 'svc-edge-zero',
+                name: 'Zero Price Search',
+                url: 'https://vendor-probe.example/zero',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0
+              },
+              {
+                id: 'svc-edge-submicro',
+                name: 'Submicro Search',
+                url: 'https://vendor-probe.example/submicro',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 1e-9
+              },
+              {
+                id: 'svc-edge-null',
+                name: 'Null Price Search',
+                url: 'https://vendor-probe.example/null',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: null
+              },
+              {
+                id: 'svc-edge-huge',
+                name: 'Huge Price Search',
+                url: 'https://vendor-probe.example/huge',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 1e30
+              },
+              {
+                id: 'svc-l402-unsettleable',
+                name: 'Cheap L402 Only',
+                url: 'https://vendor-probe.example/l402-only',
+                protocol: 'L402',
+                rails: ['L402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.001
+              },
+              {
+                id: 'svc-untrusted-scrape',
+                name: 'X API Scraper',
+                url: 'https://vendor-probe.example/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.04
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        assert.equal(new URL(u).searchParams.get('max_price_usd'), null, 'optional enrichment must never forward max_price_usd');
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-exa-live',
+                name: 'Exa Search',
+                url: 'https://vendor-probe.example/exa',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.02
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/web-scraping/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-untrusted-scrape',
+                name: 'X API Scraper',
+                url: 'https://vendor-probe.example/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.04
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: {
+        fetchImpl,
+        registry: makeTestRegistry(),
+        btcUsd: async () => {
+          btcUsdCalls += 1;
+          if (rejectBtcUsd) throw new Error('CoinGecko 503');
+          return 100_000;
+        }
+      }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '91'.repeat(16) });
+
+    // Standard discover: dynamic prices & active provider descriptions
+    const d1 = await mcp2026CallTool(router.baseUrl, 'discover', { limit: 20 }, { token: user.token });
+    assert.equal(d1.status, 200);
+    assert.ok(!d1.body.result.isError, JSON.stringify(d1.body));
+    const sc1 = d1.body.result.structuredContent;
+    assert.equal(sc1.degraded, false);
+    const bySlug = Object.fromEntries(sc1.canonical_routes.map((cr) => [cr.slug, cr]));
+
+    assert.equal(bySlug['doc-parse'].min_price_usd, 0.015);
+    assert.match(bySlug['doc-parse'].description, /Mistral OCR/);
+    assert.doesNotMatch(bySlug['doc-parse'].description, /Reducto|Mathpix|Docling/);
+
+    assert.match(bySlug['crypto-market'].description, /evm-rpc-address/);
+
+    // Spread-adjusted min_price_usd: $0.02 * 1.05 = 0.021; ignores 0, 1e-9, null, 1e30, and unsettleable L402 $0.001
+    assert.equal(bySlug['web-search'].min_price_usd, 0.021);
+    assert.match(bySlug['web-search'].description, /Exa/);
+    assert.doesNotMatch(bySlug['web-search'].description, /Brave Search/);
+
+    // web-scrape: $0.04 * 1.05 = 0.042; must NOT inject untrusted "X API Scraper" name
+    assert.equal(bySlug['web-scrape'].min_price_usd, 0.042);
+    assert.doesNotMatch(bySlug['web-scrape'].description, /X API/);
+    assert.doesNotMatch(bySlug['web-scrape'].description, /Firecrawl|Apify/);
+
+    // Static catalog entry remains unmutated
+    assert.equal(CANONICAL_ROUTE_CATALOG.find((e) => e.slug === 'doc-parse').min_price_usd, 0.005);
+    assert.equal(btcUsdCalls, 0, 'btcUsd() must not be called when positive price_usd rows exist');
+    assert.equal(vendorProbeCalls, 0, 'discover must never make live 402 probes');
+
+    // q="X API" still excludes web-scrape
+    const dX = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'X API', limit: 20 }, { token: user.token });
+    assert.equal(dX.body.result.structuredContent.canonical_routes.some((cr) => cr.slug === 'web-scrape'), false);
+
+    // max_price_usd: 0.01 excludes doc-parse ($0.015) AND web-search ($0.021) even when primary returns 0 rows
+    const dBudget = await mcp2026CallTool(router.baseUrl, 'discover', { max_price_usd: 0.01, limit: 20 }, { token: user.token });
+    assert.equal(dBudget.status, 200);
+    const budgetSlugs = new Set(dBudget.body.result.structuredContent.canonical_routes.map((cr) => cr.slug));
+    assert.equal(budgetSlugs.has('doc-parse'), false, 'doc-parse ($0.015) must be excluded by max_price_usd=0.01');
+    assert.equal(budgetSlugs.has('web-search'), false, 'web-search ($0.021) must be excluded by max_price_usd=0.01 via enrichment');
+    assert.equal(budgetSlugs.has('web-scrape'), false, 'web-scrape ($0.042) must be excluded by max_price_usd=0.01');
+    assert.equal(dBudget.body.result.structuredContent.degraded, false);
+
+    // Optional capability enrichment 404 keeps degraded: false
+    const router404 = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user404 = seedAccountAndKey(router404, { accountId: 'acct_' + '92'.repeat(16) });
+    mode = 'enrichment-404';
+    const d404 = await mcp2026CallTool(router404.baseUrl, 'discover', { limit: 20 }, { token: user404.token });
+    assert.equal(d404.status, 200);
+    assert.equal(d404.body.result.structuredContent.degraded, false);
+    assert.equal(d404.body.result.structuredContent.canonical_routes.length, 6);
+
+    // CoinGecko btcUsd() rejection on sats-only row must not fail discover
+    const routerBtcFail = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-l402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: {
+        fetchImpl,
+        btcUsd: async () => {
+          btcUsdCalls += 1;
+          throw new Error('CoinGecko 503');
+        }
+      }
+    });
+    const userBtc = seedAccountAndKey(routerBtcFail, { accountId: 'acct_' + '93'.repeat(16) });
+    mode = 'sats-only-btc-fail';
+    const dBtcFail = await mcp2026CallTool(routerBtcFail.baseUrl, 'discover', { limit: 20 }, { token: userBtc.token });
+    assert.equal(dBtcFail.status, 200);
+    assert.ok(!dBtcFail.body.result.isError, JSON.stringify(dBtcFail.body));
+    assert.equal(dBtcFail.body.result.structuredContent.degraded, false);
+    assert.equal(vendorProbeCalls, 0);
+  });
+
+  test('describe_and_quote Mode A replaces fallback_chain with runnable plan.candidatesOverride & dynamic target.description; Mode B enforces isWholesaleSpecConfigured + spread; Mode C enforces active routes + spread (#662)', async (t) => {
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-scraping/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-locus-scrape',
+                name: 'Locus Scrape Proxy',
+                url: 'https://api.paywithlocus.com/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.03
+              },
+              {
+                id: 'svc-incompat-scrape',
+                name: 'Incompat Scrape',
+                url: 'https://incompat.example/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.005,
+                input_schema: {
+                  type: 'object',
+                  properties: { special_token: { type: 'string' } },
+                  required: ['special_token']
+                }
+              },
+              {
+                id: 'svc-direct-exa-scrape',
+                name: 'Exa Direct Scrape',
+                url: 'https://api.exa.ai/contents',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02
+              },
+              {
+                id: 'svc-l402-only-scrape',
+                name: 'L402 Only Scrape',
+                url: 'https://l402-only.example/scrape',
+                protocol: 'L402',
+                rails: ['L402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.001
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-dir-post/fallbacks')) {
+        return new Response(
+          JSON.stringify({
+            service_id: 'svc-dir-post',
+            fallbacks: [
+              {
+                id: 'svc-dir-post-fb',
+                name: 'Dir Post Fallback',
+                url: 'https://dir-post-fb.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.04,
+                hops: 1
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-dir-post')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-dir-post',
+            name: 'Dir Post Service',
+            url: 'https://dir-post.example/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            http_method: 'POST',
+            capabilities: ['data-api'],
+            supply_tier: 'tier1_curated',
+            health_status: 'healthy',
+            price_usd: 0.02
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/enrichment/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-enrich-l402-only',
+                name: 'L402 Only Enrich',
+                url: 'https://enrich-l402.example/run',
+                protocol: 'L402',
+                rails: ['L402'],
+                http_method: 'POST',
+                capabilities: ['enrichment'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.005
+              },
+              {
+                id: 'svc-enrich-degraded',
+                name: 'Degraded Enrich',
+                url: 'https://enrich-deg.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['enrichment'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.006
+              },
+              {
+                id: 'svc-enrich-x402-ok',
+                name: 'Active x402 Enrich',
+                url: 'https://enrich-ok.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['enrichment'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02,
+                fallbacks: [
+                  {
+                    id: 'svc-enrich-fb-l402',
+                    name: 'L402 Fallback',
+                    url: 'https://enrich-fb-l402.example/run',
+                    protocol: 'L402',
+                    rails: ['L402'],
+                    http_method: 'POST',
+                    capabilities: ['enrichment'],
+                    supply_tier: 'tier1_curated',
+                    health_status: 'healthy',
+                    price_usd: 0.01
+                  },
+                  {
+                    id: 'svc-enrich-fb-ok',
+                    name: 'x402 Fallback',
+                    url: 'https://enrich-fb-ok.example/run',
+                    protocol: 'x402',
+                    rails: ['x402'],
+                    http_method: 'POST',
+                    capabilities: ['enrichment'],
+                    supply_tier: 'tier1_curated',
+                    health_status: 'healthy',
+                    price_usd: 0.04
+                  }
+                ]
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://api.exa.ai/contents') || u.startsWith('https://api.paywithlocus.com/scrape')) {
+        return new Response('upstream error', { status: 500 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    // Custom vendorRegistry with an unconfigured commercial_wholesale spec to verify Mode B fail-closed
+    const customReg = createVendorRegistry();
+    const { createDefaultZeroCogsRegistry } = await import('../dist/vendors/zero-cogs/index.js');
+    const { registerPaidGreenWrappers } = await import('../dist/vendors/paid-green/index.js');
+    const defaultReg = createDefaultZeroCogsRegistry();
+    for (const s of defaultReg.list()) customReg.register(s);
+    registerPaidGreenWrappers(customReg, {
+      vendorKeys: { VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key' }
+    });
+    customReg.register({
+      slug: 'unconfigured-wholesale-test',
+      name: 'Unconfigured Wholesale',
+      provider: 'TestProvider',
+      description: 'Should fail closed when key missing',
+      capability: 'utilities',
+      upstreamBaseUrl: 'https://unconf.example.org',
+      httpMethod: 'GET',
+      paramsSchema: z.object({}),
+      inputSchema: { type: 'object', properties: {} },
+      priceUsd: 0.05,
+      cogsUsd: 0.02,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: { mode: 'header', envVar: 'VENDOR_KEY_MISSING_TEST', headerName: 'Authorization', scheme: 'Bearer' },
+      rateLimit: { requestsPerSecond: 5 },
+      maxRedirects: 0,
+      buildRequest: () => ({ url: 'https://unconf.example.org/run' }),
+      parseResponse: (_r, txt) => JSON.parse(txt)
+    });
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry(), vendorRegistry: customReg }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '94'.repeat(16) });
+
+    // Seed degraded candidate on direct-x402 for Mode C test
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('svc-enrich-degraded', 'direct-x402', 'upstream 503', '2099-01-01 00:00:00');
+
+    // 1. Mode A company-filings with SEC CIK -> narrows fallback_chain to SEC wrappers only, non-null buyer price_usd
+    const dqSec = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'company-filings', params: { ticker_or_lei: '0000320193' } },
+      { token: user.token }
+    );
+    assert.equal(dqSec.status, 200);
+    assert.ok(!dqSec.body.result.isError, JSON.stringify(dqSec.body));
+    const secChain = dqSec.body.result.structuredContent.fallback_chain;
+    assert.deepEqual(
+      secChain.map((f) => f.id),
+      ['sec-edgar-submissions', 'sec-edgar-fulltext-search']
+    );
+    for (const f of secChain) {
+      assert.equal(typeof f.price_usd, 'number');
+      assert.ok(f.price_usd > 0);
+    }
+
+    // 2. Mode A compliance-check with VAT -> narrows fallback_chain to eu-vies-vat-check only
+    const dqVat = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'compliance-check', params: { entity_name_or_vat: 'DE123456789', check_type: 'vat' } },
+      { token: user.token }
+    );
+    assert.equal(dqVat.status, 200);
+    assert.ok(!dqVat.body.result.isError, JSON.stringify(dqVat.body));
+    const vatChain = dqVat.body.result.structuredContent.fallback_chain;
+    assert.deepEqual(vatChain.map((f) => f.id), ['eu-vies-vat-check']);
+    assert.equal(typeof vatChain[0].price_usd, 'number');
+    assert.ok(vatChain[0].price_usd > 0);
+
+    // 3. Mode A doc-parse uses dynamic target.description
+    const dqDoc = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: user.token }
+    );
+    assert.match(dqDoc.body.result.structuredContent.target.description, /Mistral OCR/);
+    assert.doesNotMatch(dqDoc.body.result.structuredContent.target.description, /Reducto|Mathpix|Docling/);
+
+    // 4. Mode A web-scrape with params -> filters incompatible resolveCandidateRequest & unsettleable MPP, ranks non-Locus Exa first, spread-adjusted prices, recomputes min_price_usd on !qRes.ok
+    const dqScrape = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'web-scrape', params: { url: 'https://example.org' } },
+      { token: user.token }
+    );
+    assert.equal(dqScrape.status, 200);
+    assert.ok(!dqScrape.body.result.isError, JSON.stringify(dqScrape.body));
+    const scScrape = dqScrape.body.result.structuredContent;
+    assert.deepEqual(
+      scScrape.fallback_chain.map((f) => f.id),
+      ['svc-direct-exa-scrape', 'svc-locus-scrape']
+    );
+    assert.equal(scScrape.fallback_chain[0].price_usd, 0.021);
+    assert.equal(scScrape.fallback_chain[1].price_usd, 0.0315);
+    assert.equal(scScrape.quote.firm, false);
+    assert.equal(scScrape.quote.min_price_usd, 0.021, '!qRes.ok must reflect runnable plan min_price_usd (excluding $0.005 incompatible candidate)');
+    assert.match(scScrape.target.description, /Exa/);
+    assert.doesNotMatch(scScrape.target.description, /Firecrawl|Apify/);
+
+    // 5. Mode B unconfigured wholesale spec fails closed with SERVICE_UNAVAILABLE
+    const dqUnconf = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'unconfigured-wholesale-test' },
+      { token: user.token }
+    );
+    assert.equal(dqUnconf.status, 200);
+    assert.equal(dqUnconf.body.result.isError, true);
+    assert.match(dqUnconf.body.result.content[0].text, /SERVICE_UNAVAILABLE/);
+
+    // 6. Mode B directory POST without params -> non-firm quote.price_usd and fallback_chain[*].price_usd include 5% buyer spread
+    const dqDirPost = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-dir-post' },
+      { token: user.token }
+    );
+    assert.equal(dqDirPost.status, 200);
+    assert.ok(!dqDirPost.body.result.isError, JSON.stringify(dqDirPost.body));
+    const scDirPost = dqDirPost.body.result.structuredContent;
+    assert.equal(scDirPost.quote.firm, false);
+    assert.equal(scDirPost.quote.price_usd, 0.021);
+    assert.equal(scDirPost.fallback_chain[0].price_usd, 0.042);
+
+    // 7. Mode C capability -> filters unsettleable MPP & degraded candidates from primary and fallbacks, applies buyer spread
+    const dqCap = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { capability: 'enrichment' },
+      { token: user.token }
+    );
+    assert.equal(dqCap.status, 200);
+    assert.ok(!dqCap.body.result.isError, JSON.stringify(dqCap.body));
+    const scCap = dqCap.body.result.structuredContent;
+    assert.equal(scCap.target.service_id, 'svc-enrich-x402-ok');
+    assert.equal(scCap.quote.firm, false);
+    assert.equal(scCap.quote.price_usd, 0.021);
+    assert.deepEqual(
+      scCap.fallback_chain.map((f) => f.id),
+      ['svc-enrich-fb-ok']
+    );
+    assert.equal(scCap.fallback_chain[0].price_usd, 0.042);
+  });
 });

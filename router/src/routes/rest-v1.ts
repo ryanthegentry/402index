@@ -57,12 +57,18 @@ import {
 import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
+  fetchCachedCapabilityRoutes,
+  isCandidateSettleableOnActiveRoutes,
   isCanonicalRouteSlug,
   planCanonicalRoute,
+  resolveCanonicalRouteCatalogEntries,
+  resolveLazyBtcUsd,
+  ZERO_COGS_CANONICAL_FALLBACKS,
   type CanonicalRouteCatalogEntry,
   type CanonicalRoutePlan,
   type CanonicalRouteSlug
 } from './canonical-routes.js';
+import { filterSettleableRoutes } from '../settlement/index.js';
 
 export interface RestV1RateLimitConfig {
   maxRequests: number;
@@ -445,6 +451,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       : IDEMPOTENCY_IN_FLIGHT_LEASE_MS;
 
   const extraRoutes = [saasResellerRoute];
+  const effectiveRoutes: Route[] = [
+    ...invokeDeps.routes,
+    ...(invokeDeps.routes.some((r) => r.name === saasResellerRoute.name) ? [] : [saasResellerRoute])
+  ];
+  const getActiveRoutes = (): Route[] => filterSettleableRoutes(effectiveRoutes, invokeDeps.registry);
   const effectiveRouteNames = [
     ...new Set([...invokeDeps.routes.map((r) => r.name), saasResellerRoute.name])
   ];
@@ -1750,27 +1761,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const qSlug = q ? toCapabilitySlug(q) : '';
     const qSeq = q ? tokenizeDiscoverWords(q) : [];
     const qTokens = q ? tokenizeDiscoverQuery(q) : [];
+    const discoverDeadlineWall = Date.now() + DISCOVER_UPSTREAM_TIMEOUT_MS;
+    const nowMs = currentNowMs();
+    const activeRoutes = getActiveRoutes();
 
-    // 1. Filter & score canonical routes by query + caveats
-    const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
-    for (let idx = 0; idx < CANONICAL_ROUTE_CATALOG.length; idx++) {
-      const cr = CANONICAL_ROUTE_CATALOG[idx];
-      if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) continue;
-      if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) continue;
-      if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
-      if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
-      const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
-        slug: cr.slug,
-        capabilities: cr.capabilities,
-        fields: [cr.name, cr.description]
-      });
-      if (score <= 0) continue;
-      scoredCanonicalRoutes.push({ item: cr, score, idx });
-    }
-    scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
-    const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
-
-    // 2. Local $0-COGS + active commercial wholesale catalog (scored and kept separate from directory results)
+    // 1. Local $0-COGS + active commercial wholesale catalog (scored and kept separate from directory results)
     type RestDiscoverService = {
       id: string;
       name: string;
@@ -1831,8 +1826,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
     scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
 
-    // 3. Bounded upstream index discovery with headroom, hygiene filtering, and semantic preservation
+    // 2. Bounded upstream index discovery with headroom, hygiene filtering, and semantic preservation
     const upstreamServices: RestDiscoverService[] = [];
+    let rawUpstreamRows: Record<string, unknown>[] = [];
     let degraded = false;
     if (protocolFilter !== 'reseller') {
       try {
@@ -1849,6 +1845,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         if (!upstreamRes.ok) {
           degraded = true;
         } else {
+          rawUpstreamRows = upstreamRes.candidates;
           const seenUpstreamIds = new Set<string>();
           for (const row of upstreamRes.candidates) {
             const id = typeof row.id === 'string' ? row.id.trim() : '';
@@ -1897,6 +1894,133 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         degraded = true;
       }
     }
+
+    // 3. Dynamic canonical routes (reuse primary rows, enrich missing eligible directory routes within capped deadline)
+    const directoryRowsByCapability = new Map<string, Record<string, unknown>[]>();
+    for (const row of rawUpstreamRows) {
+      const caps = Array.isArray(row.capabilities)
+        ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
+        : [];
+      const matchedCaps =
+        caps.length > 0
+          ? caps.filter((c) => c === 'web-search' || c === 'web-scraping')
+          : capabilityFilter === 'web-search' || capabilityFilter === 'web-scraping'
+            ? [capabilityFilter]
+            : [];
+      for (const cap of matchedCaps) {
+        const list = directoryRowsByCapability.get(cap) ?? [];
+        list.push(row);
+        directoryRowsByCapability.set(cap, list);
+      }
+    }
+
+    if (protocolFilter !== 'reseller' && !degraded) {
+      const missingCaps: string[] = [];
+      for (const cr of CANONICAL_ROUTE_CATALOG) {
+        if (ZERO_COGS_CANONICAL_FALLBACKS[cr.slug]) continue;
+        if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) {
+          continue;
+        }
+        if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) {
+          continue;
+        }
+        if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+        const baseScore = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+          slug: cr.slug,
+          capabilities: cr.capabilities,
+          fields: [cr.name, cr.description]
+        });
+        if (baseScore <= 0) continue;
+        const cap = cr.capabilities[0];
+        if ((directoryRowsByCapability.get(cap)?.length ?? 0) === 0) {
+          missingCaps.push(cap);
+        }
+      }
+      const remainingEnrichMs = Math.min(Math.max(0, discoverDeadlineWall - Date.now()), 1_500);
+      if (missingCaps.length > 0 && remainingEnrichMs > 0) {
+        const enrichDeadlineWall = Date.now() + remainingEnrichMs;
+        const enriched = await Promise.all(
+          missingCaps.map(async (cap) => ({
+            cap,
+            rows: await fetchCachedCapabilityRoutes(db, {
+              fetchImpl: invokeDeps.fetchImpl,
+              indexApiBase: config.indexApiBase,
+              capability: cap,
+              privacyTier: effectivePrivacyTier,
+              timeoutMs: Math.max(0, enrichDeadlineWall - Date.now()),
+              nowMs
+            })
+          }))
+        );
+        for (const { cap, rows } of enriched) {
+          if (rows) {
+            directoryRowsByCapability.set(cap, rows);
+          }
+        }
+      }
+    }
+
+    const settleableDirRowsForBtc: Record<string, unknown>[] = [];
+    for (const [cap, rows] of directoryRowsByCapability) {
+      for (const r of rows) {
+        const candidatesToCheck = [
+          r,
+          ...(Array.isArray(r.fallbacks) ? r.fallbacks.filter(isPlainObject) : [])
+        ];
+        for (const item of candidatesToCheck) {
+          if (!isHealthyEligibleCatalogRow(item)) continue;
+          const cand = catalogRowToCandidate(item, db, nowMs);
+          if (!cand) continue;
+          if (Array.isArray(cand.capabilities) && cand.capabilities.length > 0 && !cand.capabilities.includes(cap)) {
+            continue;
+          }
+          if (!checkCandidateCaveats(effectiveDiscoverAuth, cand.capabilities, cand.supplyTier, cand.privacyTier).ok) {
+            continue;
+          }
+          if (!isPrivacyTierAllowed(zeroPii, cand.privacyTier)) continue;
+          if (!isCandidateSettleableOnActiveRoutes(cand, activeRoutes)) continue;
+          settleableDirRowsForBtc.push(item);
+        }
+      }
+    }
+    const btcUsdForPricing = await resolveLazyBtcUsd(
+      invokeDeps.btcUsd,
+      settleableDirRowsForBtc,
+      Math.min(Math.max(0, discoverDeadlineWall - Date.now()), 1_500),
+      vendorRegistry
+    );
+
+    const resolvedCanonicalCatalog = resolveCanonicalRouteCatalogEntries({
+      routerDb: db,
+      vendorRegistry,
+      vendorKeys: config.vendorKeys,
+      spreadBps: config.spreadBps,
+      zeroCogsFeeMicros: config.zeroCogsFeeMicros,
+      btcUsd: btcUsdForPricing,
+      auth: effectiveDiscoverAuth,
+      zeroPii,
+      activeRoutes,
+      nowMs,
+      directoryRowsByCapability
+    });
+
+    const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
+    for (let idx = 0; idx < resolvedCanonicalCatalog.length; idx++) {
+      const cr = resolvedCanonicalCatalog[idx];
+      if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) continue;
+      if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) continue;
+      if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+      if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
+      const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+        slug: cr.slug,
+        capabilities: cr.capabilities,
+        fields: [cr.name, cr.description]
+      });
+      if (score <= 0) continue;
+      scoredCanonicalRoutes.push({ item: cr, score, idx });
+    }
+    scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
 
     const total = scoredLocalServices.length + upstreamServices.length;
     const sliced = mergeDiscoverServices({

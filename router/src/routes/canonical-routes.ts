@@ -1,19 +1,41 @@
 import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
-import { computeSpreadPriceMicros, satsToMicrosCeil } from '../billing/pricing.js';
+import {
+  computeSpreadPriceMicros,
+  DEFAULT_ZERO_COGS_FEE_MICROS,
+  satsToMicrosCeil
+} from '../billing/pricing.js';
 import { loadActiveDegradedRoutes } from '../db.js';
-import { fetchCandidates, isLocusProxyHost, QuoteError, type Candidate } from '../quote.js';
+import { isHealthyEligibleCatalogRow } from '../discover-helpers.js';
+import {
+  buildAnonymizedUpstreamHeaders,
+  UNIFORM_ROUTER_USER_AGENT
+} from '../privacy/headers.js';
+import {
+  fetchCandidates,
+  isLocusProxyHost,
+  isWaveASettleableCandidate,
+  QuoteError,
+  resolveApiBases,
+  toCapabilitySlug,
+  type Candidate
+} from '../quote.js';
 import { filterSettleableRouteNames } from '../settlement/index.js';
-import { usdToMicros } from '../spend-caps.js';
+import { microsToUsd, usdToMicros } from '../spend-caps.js';
 import type { AuthPrincipal } from '../auth.js';
 import type { PrivacyTier } from '../macaroon.js';
-import type { VendorRegistry, VendorWrapperSpec } from '../vendors/registry.js';
+import {
+  isPrivacyTierAllowed,
+  normalizePrivacyTier,
+  type VendorRegistry,
+  type VendorWrapperSpec
+} from '../vendors/registry.js';
 import { DEFAULT_USER_AGENT, safeFetch } from '../vendors/safe-fetch.js';
 import {
   computeWholesaleBuyerPriceMicros,
   isWholesaleSpecConfigured
 } from '../vendors/paid-green/index.js';
-import type { UpstreamRequest } from './index.js';
+import type { Route, UpstreamRequest } from './index.js';
 import {
   checkCandidateCaveats,
   type CandidateRequestResolver,
@@ -50,7 +72,44 @@ export interface CanonicalRouteCatalogEntry {
   input_schema: Record<string, unknown>;
 }
 
-export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Object.freeze([
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreeze(item);
+    }
+  } else {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return Object.freeze(value);
+}
+
+export const ZERO_COGS_CANONICAL_FALLBACKS: Readonly<
+  Partial<Record<CanonicalRouteSlug, readonly string[]>>
+> = deepFreeze({
+  'company-filings': [
+    'sec-edgar-submissions',
+    'sec-edgar-fulltext-search',
+    'gleif-lei-lookup',
+    'gleif-lei-search',
+    'fr-annuaire-entreprises'
+  ],
+  'compliance-check': ['ofac-sdn-screen', 'eu-vies-vat-check', 'cisa-kev-search'],
+  'crypto-market': [
+    'hyperliquid-mids',
+    'hyperliquid-perp-meta',
+    'hyperliquid-candles',
+    'mempool-fees',
+    'mempool-address',
+    'evm-rpc-address',
+    'blockscout-address'
+  ],
+  'doc-parse': ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse']
+});
+
+export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = deepFreeze([
   {
     slug: 'web-search',
     path: '/v1/route/web-search',
@@ -465,8 +524,652 @@ function attachFallbackChain(candidates: Candidate[]): Candidate[] {
   });
 }
 
-function rankNonLocusFirst(candidates: Candidate[]): Candidate[] {
+export function rankNonLocusFirst(candidates: Candidate[]): Candidate[] {
   return [...candidates].sort((a, b) => Number(isLocusProxyHost(a.url)) - Number(isLocusProxyHost(b.url)));
+}
+
+// =========================================================================
+// Shared Dynamic Canonical Catalog, Enrichment Cache & Buyer Spread Pricing
+// =========================================================================
+
+const CAPABILITY_ROUTES_CACHE_TTL_MS = 30_000;
+const CAPABILITY_ROUTES_CACHE_MAX_ENTRIES = 64;
+const CAPABILITY_ROUTES_MAX_BYTES = 512 * 1024;
+const MAX_CATALOG_INPUT_SCHEMA_BYTES = 32 * 1024;
+
+interface CapabilityRoutesCacheEntry {
+  rows: Record<string, unknown>[];
+  expiresAt: number;
+}
+
+const capabilityRoutesCachesByDb = new WeakMap<Database, Map<string, CapabilityRoutesCacheEntry>>();
+
+function getCapabilityRoutesCache(db: Database): Map<string, CapabilityRoutesCacheEntry> {
+  let cache = capabilityRoutesCachesByDb.get(db);
+  if (!cache) {
+    cache = new Map();
+    capabilityRoutesCachesByDb.set(db, cache);
+  }
+  return cache;
+}
+
+function isTruthyCatalogFlag(val: unknown): boolean {
+  return val === true || val === 1;
+}
+
+function normalizeCatalogCapabilities(raw: unknown): string[] {
+  let items: unknown[] = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch {
+        items = [];
+      }
+    } else if (trimmed.length > 0) {
+      items = trimmed.split(',');
+    }
+  }
+  const slugs = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const slug = toCapabilitySlug(item);
+    if (slug) slugs.add(slug);
+  }
+  return [...slugs];
+}
+
+function normalizeCatalogRails(row: Record<string, unknown>): string[] {
+  if (Array.isArray(row.rails) && row.rails.length > 0) {
+    const out: string[] = [];
+    for (const r of row.rails) {
+      if (typeof r !== 'string') continue;
+      const t = r.trim();
+      if (!t) continue;
+      if (t.toLowerCase() === 'both') {
+        out.push('L402', 'x402');
+      } else {
+        out.push(t);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  if (typeof row.protocol === 'string') {
+    const p = row.protocol.trim();
+    if (!p) return [];
+    if (p.toLowerCase() === 'both') return ['L402', 'x402'];
+    return [p];
+  }
+  return [];
+}
+
+function normalizeCatalogTier(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseCatalogBoundedInputSchema(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > MAX_CATALOG_INPUT_SCHEMA_BYTES) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return isPlainObject(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  if (isPlainObject(raw)) {
+    try {
+      return Buffer.byteLength(JSON.stringify(raw), 'utf8') <= MAX_CATALOG_INPUT_SCHEMA_BYTES ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function catalogRowToCandidate(
+  row: Record<string, unknown>,
+  db: Database,
+  nowMs: number,
+  fallback = false
+): Candidate | null {
+  const id = asNullableString(row.id);
+  const url = asNullableString(row.url);
+  if (!id || !url) return null;
+  if (!isHealthyEligibleCatalogRow(row)) return null;
+
+  const rails = normalizeCatalogRails(row);
+  const priceSats = Math.max(0, Math.trunc(asNullableNumber(row.price_sats) ?? 0));
+  const priceUsd = asNullableNumber(row.price_usd);
+  const degradedRoutes = loadActiveDegradedRoutes(db, id, nowMs);
+  const resaleTier = normalizeCatalogTier(row.resale_tier);
+  const wrapperSlug = asNullableString(row.wrapper_slug);
+  const paymentNetwork = asNullableString(row.payment_network);
+  const paymentAsset = asNullableString(row.payment_asset);
+  const mppIntent = asNullableString(row.mpp_intent);
+
+  const candidate: Candidate = {
+    id,
+    name: asNullableString(row.name) ?? url,
+    url,
+    priceSats,
+    priceUsd,
+    latencyMs: asNullableNumber(row.latency_p50_ms),
+    httpMethod: asNullableString(row.http_method) ?? 'GET',
+    score: asNullableNumber(row.authority_score) ?? 0,
+    fallback,
+    degradedRoutes,
+    belowCatalogFloor: false,
+    protocol: asNullableString(row.protocol) ?? undefined,
+    rails,
+    ...(paymentNetwork !== null ? { paymentNetwork } : {}),
+    ...(paymentAsset !== null ? { paymentAsset } : {}),
+    ...(mppIntent !== null ? { mppIntent } : {}),
+    deliveryRate: asNullableNumber(row.delivery_rate),
+    deliveryVerified: isTruthyCatalogFlag(row.delivery_verified),
+    capabilities: normalizeCatalogCapabilities(row.capabilities),
+    supplyTier: normalizeCatalogTier(row.supply_tier),
+    privacyTier: normalizePrivacyTier(row.privacy_tier),
+    inputSchema: parseCatalogBoundedInputSchema(row.input_schema),
+    ...(resaleTier ? { resaleTier } : {}),
+    ...(wrapperSlug ? { wrapperSlug } : {})
+  };
+  if (!isWaveASettleableCandidate(candidate)) return null;
+  return candidate;
+}
+
+export function computeWrapperBuyerPriceUsd(
+  spec: VendorWrapperSpec,
+  spreadBps?: number,
+  zeroCogsFeeMicros: number = DEFAULT_ZERO_COGS_FEE_MICROS
+): number {
+  if (spec.resaleTier === 'commercial_wholesale') {
+    return microsToUsd(computeWholesaleBuyerPriceMicros(spec, spreadBps));
+  }
+  return microsToUsd(usdToMicros(spec.priceUsd, { allowZero: true }) || zeroCogsFeeMicros);
+}
+
+export interface CatalogBuyerPriceOptions {
+  spreadBps?: number;
+  zeroCogsFeeMicros?: number;
+  btcUsd?: number;
+  vendorRegistry?: VendorRegistry;
+}
+
+export function computeCatalogBuyerPriceUsd(
+  item: Record<string, unknown> | Candidate,
+  opts: CatalogBuyerPriceOptions = {}
+): number | null {
+  const rec = item as Record<string, unknown>;
+  const wrapperSlug = asNullableString(rec.wrapperSlug) ?? asNullableString(rec.wrapper_slug);
+  const protocol = asNullableString(rec.protocol)?.toLowerCase() ?? '';
+  const id = asNullableString(rec.id);
+
+  if (opts.vendorRegistry) {
+    const spec =
+      (wrapperSlug ? opts.vendorRegistry.get(wrapperSlug) : undefined) ??
+      (protocol === 'reseller' && id ? opts.vendorRegistry.get(id) : undefined);
+    if (spec) {
+      return computeWrapperBuyerPriceUsd(spec, opts.spreadBps, opts.zeroCogsFeeMicros);
+    }
+  }
+
+  const rawUsd = rec.price_usd !== undefined ? rec.price_usd : rec.priceUsd;
+  const rawSats = rec.price_sats !== undefined ? rec.price_sats : rec.priceSats;
+
+  try {
+    let baseMicros = 0;
+    if (typeof rawUsd === 'number' && Number.isFinite(rawUsd) && rawUsd > 0) {
+      baseMicros = usdToMicros(rawUsd, { allowZero: true });
+    } else if (
+      typeof rawSats === 'number' &&
+      Number.isSafeInteger(rawSats) &&
+      rawSats > 0 &&
+      typeof opts.btcUsd === 'number' &&
+      Number.isFinite(opts.btcUsd) &&
+      opts.btcUsd > 0
+    ) {
+      baseMicros = satsToMicrosCeil(rawSats, opts.btcUsd);
+    }
+    if (baseMicros <= 0) return null;
+    return microsToUsd(computeSpreadPriceMicros(baseMicros, opts.spreadBps));
+  } catch {
+    return null;
+  }
+}
+
+export function isCandidateSettleableOnActiveRoutes(
+  candidate: Candidate,
+  activeRoutes: readonly Route[]
+): boolean {
+  if (candidate.degradedRoutes.includes('*')) return false;
+  return activeRoutes.some(
+    (r) => !candidate.degradedRoutes.includes(r.name) && r.supports(candidate)
+  );
+}
+
+export function itemNeedsBtcUsd(
+  item: Record<string, unknown> | Candidate,
+  vendorRegistry?: VendorRegistry
+): boolean {
+  const rec = item as Record<string, unknown>;
+  if (vendorRegistry) {
+    const wrapperSlug = asNullableString(rec.wrapperSlug) ?? asNullableString(rec.wrapper_slug);
+    const protocol = asNullableString(rec.protocol)?.toLowerCase() ?? '';
+    const id = asNullableString(rec.id);
+    if (
+      (wrapperSlug && vendorRegistry.get(wrapperSlug)) ||
+      (protocol === 'reseller' && id && vendorRegistry.get(id))
+    ) {
+      return false;
+    }
+  }
+  const rawUsd = rec.price_usd !== undefined ? rec.price_usd : rec.priceUsd;
+  if (typeof rawUsd === 'number' && Number.isFinite(rawUsd) && rawUsd > 0) {
+    return false;
+  }
+  const rawSats = rec.price_sats !== undefined ? rec.price_sats : rec.priceSats;
+  return typeof rawSats === 'number' && Number.isSafeInteger(rawSats) && rawSats > 0;
+}
+
+export async function resolveLazyBtcUsd(
+  btcUsdFn: () => Promise<number>,
+  items: readonly (Record<string, unknown> | Candidate)[],
+  timeoutMs: number,
+  vendorRegistry?: VendorRegistry
+): Promise<number> {
+  if (timeoutMs <= 0) return 0;
+  let needed = false;
+  for (const item of items) {
+    if (itemNeedsBtcUsd(item, vendorRegistry)) {
+      needed = true;
+      break;
+    }
+    const fbs = (item as Record<string, unknown>).fallbacks;
+    if (Array.isArray(fbs)) {
+      for (const fb of fbs) {
+        if (isPlainObject(fb) && itemNeedsBtcUsd(fb, vendorRegistry)) {
+          needed = true;
+          break;
+        }
+      }
+      if (needed) break;
+    }
+  }
+  if (!needed) return 0;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const btcPromise = Promise.resolve()
+      .then(() => btcUsdFn())
+      .catch(() => 0);
+    const timeoutPromise = new Promise<number>((resolve) => {
+      timer = setTimeout(() => resolve(0), timeoutMs);
+      timer.unref?.();
+    });
+    const val = await Promise.race([btcPromise, timeoutPromise]);
+    return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 0;
+  } catch {
+    return 0;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function fetchCachedCapabilityRoutes(
+  db: Database,
+  opts: {
+    fetchImpl: typeof fetch;
+    indexApiBase: string;
+    capability: string;
+    privacyTier?: PrivacyTier | null;
+    timeoutMs: number;
+    nowMs?: number;
+  }
+): Promise<Record<string, unknown>[] | null> {
+  try {
+    const nowMs = opts.nowMs ?? Date.now();
+    const { v1Base } = resolveApiBases(opts.indexApiBase);
+    const urlObj = new URL(`${v1Base}/capabilities/${encodeURIComponent(opts.capability)}/routes`);
+    urlObj.searchParams.set('limit', '100');
+    if (opts.privacyTier) urlObj.searchParams.set('privacy_tier', opts.privacyTier);
+    const urlKey = urlObj.toString();
+
+    const cache = getCapabilityRoutesCache(db);
+    const cached = cache.get(urlKey);
+    if (cached) {
+      if (nowMs < cached.expiresAt) return cached.rows;
+      cache.delete(urlKey);
+    }
+
+    if (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+    timer.unref?.();
+    try {
+      const res = await opts.fetchImpl(urlKey, {
+        method: 'GET',
+        headers: buildAnonymizedUpstreamHeaders({
+          headers: { Accept: 'application/json' },
+          userAgent: UNIFORM_ROUTER_USER_AGENT
+        }),
+        redirect: 'manual',
+        signal: controller.signal
+      });
+      if (res.status < 200 || res.status >= 300) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const cl = res.headers.get('content-length');
+      if (cl && Number.isFinite(Number(cl)) && Number(cl) > CAPABILITY_ROUTES_MAX_BYTES) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+
+      let text: string;
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+            total += chunk.byteLength;
+            if (total > CAPABILITY_ROUTES_MAX_BYTES) {
+              await reader.cancel().catch(() => {});
+              return null;
+            }
+            chunks.push(chunk);
+          }
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+        }
+        text = Buffer.concat(chunks).toString('utf8');
+      } else {
+        text = await res.text();
+        if (Buffer.byteLength(text, 'utf8') > CAPABILITY_ROUTES_MAX_BYTES) {
+          return null;
+        }
+      }
+
+      const parsed: unknown = JSON.parse(text);
+      if (!isPlainObject(parsed) || !Array.isArray(parsed.routes)) return null;
+      const rows = parsed.routes.filter(isPlainObject);
+
+      if (!cache.has(urlKey) && cache.size >= CAPABILITY_ROUTES_CACHE_MAX_ENTRIES) {
+        for (const [k, v] of cache) {
+          if (nowMs >= v.expiresAt) cache.delete(k);
+        }
+        if (cache.size >= CAPABILITY_ROUTES_CACHE_MAX_ENTRIES) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+      }
+      cache.set(urlKey, { rows, expiresAt: nowMs + CAPABILITY_ROUTES_CACHE_TTL_MS });
+      return rows;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+const RESELLER_PROVIDER_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  'sec-edgar-submissions': 'SEC EDGAR',
+  'sec-edgar-fulltext-search': 'SEC EDGAR',
+  'gleif-lei-lookup': 'GLEIF LEI',
+  'gleif-lei-search': 'GLEIF LEI',
+  'fr-annuaire-entreprises': 'France Annuaire des Entreprises',
+  'ofac-sdn-screen': 'OFAC SDN',
+  'eu-vies-vat-check': 'EU VIES',
+  'cisa-kev-search': 'CISA KEV',
+  'hyperliquid-mids': 'Hyperliquid',
+  'hyperliquid-perp-meta': 'Hyperliquid',
+  'hyperliquid-candles': 'Hyperliquid',
+  'mempool-fees': 'Mempool.space',
+  'mempool-address': 'Mempool.space',
+  'evm-rpc-address': 'Public EVM RPC (evm-rpc-address)',
+  'blockscout-address': 'Blockscout',
+  'mistral-ocr': 'Mistral OCR',
+  'reducto-parse': 'Reducto',
+  'mathpix-ocr': 'Mathpix',
+  'docling-parse': 'Docling'
+});
+
+const DIRECTORY_PROVIDER_ALLOWLIST: Readonly<
+  Partial<Record<CanonicalRouteSlug, readonly (readonly [string, string])[]>>
+> = Object.freeze({
+  'web-search': [
+    ['exa', 'Exa'],
+    ['parallel', 'Parallel'],
+    ['brave', 'Brave Search']
+  ],
+  'web-scrape': [
+    ['firecrawl', 'Firecrawl'],
+    ['apify', 'Apify'],
+    ['exa', 'Exa'],
+    ['parallel', 'Parallel'],
+    ['tako', 'Tako']
+  ]
+});
+
+function formatProviderDisplayList(labels: readonly string[]): string {
+  if (labels.length === 0) return '';
+  if (labels.length === 1) return labels[0];
+  if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
+  return `${labels.slice(0, -1).join(', ')}, and ${labels[labels.length - 1]}`;
+}
+
+function renderResellerRouteDescription(slug: CanonicalRouteSlug, labels: readonly string[]): string {
+  const formatted = formatProviderDisplayList(labels);
+  if (slug === 'company-filings') {
+    return formatted
+      ? `Company filings and legal entity records across ${formatted}.`
+      : 'Company filings and legal entity records with automatic provider failover.';
+  }
+  if (slug === 'compliance-check') {
+    return formatted
+      ? `Sanctions screening, VAT validation, and vulnerability checks via ${formatted}.`
+      : 'Sanctions screening, VAT validation, and vulnerability checks.';
+  }
+  if (slug === 'crypto-market') {
+    return formatted
+      ? `Crypto spot/perp prices, funding, candles, Bitcoin fees, and BTC/EVM address balances via ${formatted}.`
+      : 'Crypto spot/perp prices, funding, candles, Bitcoin fees, and BTC/EVM address balances.';
+  }
+  if (slug === 'doc-parse') {
+    if (labels.length === 0) {
+      return 'Normalized PDF/image OCR and document parsing to markdown, pages, and tables.';
+    }
+    if (labels.length === 1) {
+      return `Normalized PDF/image OCR and document parsing to markdown, pages, and tables via ${formatted}.`;
+    }
+    return `Normalized PDF/image OCR and document parsing to markdown, pages, and tables across ${formatted} with automatic failover.`;
+  }
+  return '';
+}
+
+function renderDirectoryRouteDescription(slug: CanonicalRouteSlug, labels: readonly string[]): string {
+  const formatted = formatProviderDisplayList(labels);
+  if (slug === 'web-search') {
+    return formatted
+      ? `Normalized web search across ${formatted} and compatible web-search fallbacks with automatic failover.`
+      : 'Normalized web search across active web-search providers with automatic failover.';
+  }
+  if (slug === 'web-scrape') {
+    return formatted
+      ? `Normalized webpage scraping to markdown/text/html across ${formatted} and compatible web-scraping fallbacks.`
+      : 'Normalized webpage scraping to markdown/text/html across active web-scraping providers with automatic failover.';
+  }
+  return '';
+}
+
+export interface ResolveCanonicalCatalogOptions {
+  routerDb: Database;
+  vendorRegistry: VendorRegistry;
+  vendorKeys?: Record<string, string>;
+  spreadBps?: number;
+  zeroCogsFeeMicros?: number;
+  btcUsd?: number;
+  auth?: AuthPrincipal;
+  zeroPii?: boolean;
+  activeRoutes: readonly Route[];
+  nowMs: number;
+  directoryRowsByCapability?:
+    | ReadonlyMap<string, readonly Record<string, unknown>[]>
+    | Readonly<Record<string, readonly Record<string, unknown>[]>>;
+  slugs?: readonly CanonicalRouteSlug[];
+}
+
+export function resolveCanonicalRouteCatalogEntries(
+  opts: ResolveCanonicalCatalogOptions
+): CanonicalRouteCatalogEntry[] {
+  const slugFilter = opts.slugs ? new Set<CanonicalRouteSlug>(opts.slugs) : null;
+  const zeroPii = opts.zeroPii === true;
+  const priceOpts: CatalogBuyerPriceOptions = {
+    spreadBps: opts.spreadBps,
+    zeroCogsFeeMicros: opts.zeroCogsFeeMicros,
+    btcUsd: opts.btcUsd ?? 0,
+    vendorRegistry: opts.vendorRegistry
+  };
+
+  const getDirRows = (cap: string): readonly Record<string, unknown>[] => {
+    if (!opts.directoryRowsByCapability) return [];
+    if (opts.directoryRowsByCapability instanceof Map) {
+      return opts.directoryRowsByCapability.get(cap) ?? [];
+    }
+    const rec = opts.directoryRowsByCapability as Record<string, readonly Record<string, unknown>[]>;
+    return Object.prototype.hasOwnProperty.call(rec, cap) ? (rec[cap] ?? []) : [];
+  };
+
+  const out: CanonicalRouteCatalogEntry[] = [];
+  for (const entry of CANONICAL_ROUTE_CATALOG) {
+    if (slugFilter && !slugFilter.has(entry.slug)) continue;
+
+    let minPriceUsd = entry.min_price_usd;
+    let description = entry.description;
+    const resellerSlugs = ZERO_COGS_CANONICAL_FALLBACKS[entry.slug];
+
+    if (resellerSlugs) {
+      const prices: number[] = [];
+      const labels: string[] = [];
+      const seenLabels = new Set<string>();
+
+      for (const wSlug of resellerSlugs) {
+        const spec = opts.vendorRegistry.get(wSlug);
+        if (!spec) continue;
+        if (!isWholesaleSpecConfigured(spec, opts.vendorKeys)) continue;
+        if (!checkCandidateCaveats(opts.auth, [spec.capability], 'tier1_curated', spec.privacyTier).ok) {
+          continue;
+        }
+        if (!isPrivacyTierAllowed(zeroPii, spec.privacyTier)) continue;
+        const degraded = loadActiveDegradedRoutes(opts.routerDb, spec.slug, opts.nowMs);
+        if (degraded.includes('*') || degraded.includes('saas-reseller')) continue;
+
+        const price = computeWrapperBuyerPriceUsd(spec, opts.spreadBps, opts.zeroCogsFeeMicros);
+        if (Number.isFinite(price) && price > 0) {
+          prices.push(price);
+        }
+        const label = RESELLER_PROVIDER_LABELS[spec.slug];
+        if (label && !seenLabels.has(label)) {
+          seenLabels.add(label);
+          labels.push(label);
+        }
+      }
+
+      if (prices.length > 0) {
+        minPriceUsd = Math.min(...prices);
+      }
+      description = renderResellerRouteDescription(entry.slug, labels);
+    } else {
+      const primaryCap = entry.capabilities[0];
+      const rawRows = getDirRows(primaryCap);
+      const flatRows: Record<string, unknown>[] = [];
+      const seenIds = new Set<string>();
+
+      const pushRow = (r: Record<string, unknown>) => {
+        const id = asNullableString(r.id);
+        if (!id || seenIds.has(id)) return;
+        seenIds.add(id);
+        flatRows.push(r);
+      };
+      for (const r of rawRows) {
+        pushRow(r);
+        if (Array.isArray(r.fallbacks)) {
+          for (const fb of r.fallbacks) {
+            if (isPlainObject(fb)) pushRow(fb);
+          }
+        }
+      }
+
+      const settleableCandidates: Candidate[] = [];
+      const prices: number[] = [];
+
+      for (const r of flatRows) {
+        if (!isHealthyEligibleCatalogRow(r)) continue;
+        const cand = catalogRowToCandidate(r, opts.routerDb, opts.nowMs);
+        if (!cand) continue;
+        if (
+          Array.isArray(cand.capabilities) &&
+          cand.capabilities.length > 0 &&
+          !cand.capabilities.includes(primaryCap)
+        ) {
+          continue;
+        }
+        if (!checkCandidateCaveats(opts.auth, cand.capabilities, cand.supplyTier, cand.privacyTier).ok) {
+          continue;
+        }
+        if (!isPrivacyTierAllowed(zeroPii, cand.privacyTier)) continue;
+        if (!isCandidateSettleableOnActiveRoutes(cand, opts.activeRoutes)) continue;
+
+        settleableCandidates.push(cand);
+        const buyerPrice = computeCatalogBuyerPriceUsd(r, priceOpts);
+        if (buyerPrice !== null && Number.isFinite(buyerPrice) && buyerPrice > 0) {
+          prices.push(buyerPrice);
+        }
+      }
+
+      if (prices.length > 0) {
+        minPriceUsd = Math.min(...prices);
+      }
+
+      const allowlist = DIRECTORY_PROVIDER_ALLOWLIST[entry.slug] ?? [];
+      const labels: string[] = [];
+      for (const [keyword, label] of allowlist) {
+        if (settleableCandidates.some((c) => matchesProvider(c, keyword))) {
+          labels.push(label);
+        }
+      }
+      description = renderDirectoryRouteDescription(entry.slug, labels);
+    }
+
+    out.push({
+      ...entry,
+      capabilities: [...entry.capabilities],
+      protocols: [...entry.protocols],
+      input_schema: structuredClone(entry.input_schema),
+      min_price_usd: minPriceUsd,
+      description
+    });
+  }
+
+  return out;
 }
 
 function parseEuVat(
