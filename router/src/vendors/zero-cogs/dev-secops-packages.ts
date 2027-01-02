@@ -33,6 +33,8 @@ const MAVEN_COORD_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const WAYBACK_TS_RE = /^\d{4,14}$/;
 const CRTSH_TZLESS_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 const RESERVED_TLDS = new Set([
   'localhost',
@@ -112,6 +114,175 @@ function parseCrtshNotAfterMs(val: string | null): number | null {
     : val;
   const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? ms : null;
+}
+
+interface CrtshCertificate {
+  id: number | null;
+  issuer_name: string | null;
+  common_name: string | null;
+  name_value: string | null;
+  not_before: string | null;
+  not_after: string | null;
+  serial_number: string | null;
+}
+
+interface CrtshCertsResponse {
+  domain: string | null;
+  include_subdomains: boolean;
+  include_expired: boolean;
+  total: number;
+  active_count: number;
+  expired_count: number;
+  count: number;
+  certificates: CrtshCertificate[];
+  expired_certs?: CrtshCertificate[];
+  note?: string;
+  source?: 'certspotter_fallback';
+}
+
+function parseCertSpotterId(val: unknown): { id: number | null; rawId: string | null } {
+  if (typeof val === 'number') {
+    if (Number.isSafeInteger(val)) {
+      return { id: val, rawId: String(val) };
+    }
+    return { id: null, rawId: Number.isFinite(val) ? String(val) : null };
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return { id: null, rawId: null };
+    if (DIGITS_ONLY_RE.test(trimmed)) {
+      if (BigInt(trimmed) <= MAX_SAFE_INTEGER_BIGINT) {
+        return { id: Number(trimmed), rawId: trimmed };
+      }
+      return { id: null, rawId: trimmed };
+    }
+    return { id: null, rawId: trimmed };
+  }
+  return { id: null, rawId: null };
+}
+
+function extractCertSpotterIssuerName(issuer: unknown): string | null {
+  if (isPlainObject(issuer)) {
+    const operator = isPlainObject(issuer.operator) ? issuer.operator : null;
+    return (
+      asNullableString(issuer.name) ??
+      asNullableString(issuer.friendly_name) ??
+      (operator ? asNullableString(operator.name) : null)
+    );
+  }
+  return asNullableString(issuer);
+}
+
+function mergeCertSpotterFallback(
+  primary: CrtshCertsResponse,
+  bodyText: string,
+  params?: { domain?: string; limit?: number }
+): CrtshCertsResponse {
+  const parsed: unknown = JSON.parse(bodyText);
+  if (!Array.isArray(parsed)) {
+    throw new Error('CertSpotter response must be a JSON array');
+  }
+
+  const nowMs = Date.now();
+  const targetDomainLower =
+    typeof params?.domain === 'string' ? params.domain.trim().toLowerCase() : '';
+
+  const rows: Array<{
+    cert: CrtshCertificate;
+    notAfterMs: number;
+    tbsSha256: string | null;
+    certSha256: string | null;
+    rawId: string | null;
+    index: number;
+  }> = [];
+
+  for (let index = 0; index < parsed.length; index++) {
+    const item = parsed[index];
+    if (!isPlainObject(item)) continue;
+    if (item.revoked === true) continue;
+
+    const notAfter = asNullableString(item.not_after);
+    const notAfterMs = parseCrtshNotAfterMs(notAfter);
+    if (notAfterMs === null || notAfterMs <= nowMs) continue;
+
+    const { id, rawId } = parseCertSpotterId(item.id);
+    const dnsNames: string[] = [];
+    if (Array.isArray(item.dns_names)) {
+      for (const rawName of item.dns_names) {
+        const cleaned = asNullableString(rawName);
+        if (cleaned !== null) dnsNames.push(cleaned);
+      }
+    }
+
+    const matchedDomain =
+      targetDomainLower.length > 0
+        ? dnsNames.find((name) => name.toLowerCase() === targetDomainLower)
+        : undefined;
+
+    const cert: CrtshCertificate = {
+      id,
+      issuer_name: extractCertSpotterIssuerName(item.issuer),
+      common_name: matchedDomain ?? dnsNames[0] ?? null,
+      name_value: dnsNames.length > 0 ? dnsNames.join('\n') : null,
+      not_before: asNullableString(item.not_before),
+      not_after: notAfter,
+      serial_number: null
+    };
+
+    rows.push({
+      cert,
+      notAfterMs,
+      tbsSha256: asNullableString(item.tbs_sha256),
+      certSha256: asNullableString(item.cert_sha256),
+      rawId,
+      index
+    });
+  }
+
+  rows.sort((a, b) => {
+    if (a.notAfterMs !== b.notAfterMs) {
+      return b.notAfterMs - a.notAfterMs;
+    }
+    if (a.cert.id !== b.cert.id) {
+      if (a.cert.id === null) return 1;
+      if (b.cert.id === null) return -1;
+      return b.cert.id - a.cert.id;
+    }
+    return a.index - b.index;
+  });
+
+  const seenKeys = new Set<string>();
+  const deduped: typeof rows = [];
+  for (const row of rows) {
+    const key =
+      row.tbsSha256 !== null
+        ? `tbs:${row.tbsSha256.toLowerCase()}`
+        : row.certSha256 !== null
+          ? `cert:${row.certSha256.toLowerCase()}`
+          : row.rawId !== null
+            ? `id:${row.rawId}`
+            : `row:${row.index}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    deduped.push(row);
+  }
+
+  const activeCount = deduped.length;
+  if (activeCount === 0) {
+    return primary;
+  }
+
+  const limit = params?.limit ?? 50;
+  const certificates = deduped.slice(0, limit).map((r) => r.cert);
+  const { note: _omittedNote, ...rest } = primary;
+  return {
+    ...rest,
+    total: activeCount + primary.expired_count,
+    active_count: activeCount,
+    count: certificates.length,
+    certificates,
+    source: 'certspotter_fallback'
+  };
 }
 
 function validateStrictPublicDomain(raw: string): string | null {
@@ -616,7 +787,7 @@ export function registerDevSecOpsPackageWrappers(
         headers: { ...JSON_ACCEPT_HEADERS }
       };
     },
-    parseResponse(_res, bodyText, params) {
+    parseResponse(_res, bodyText, params): CrtshCertsResponse {
       const parsed: unknown = JSON.parse(bodyText);
       if (!Array.isArray(parsed)) {
         throw new Error('crt.sh response must be a JSON array');
@@ -708,6 +879,48 @@ export function registerDevSecOpsPackageWrappers(
     },
     shouldCache(cached) {
       return cached.total > 0;
+    },
+    secondaryFallback: {
+      allowedBaseUrls: ['https://api.certspotter.com'],
+      rateLimit: {
+        bucketKey: 'api.certspotter.com',
+        requestsPerSecond: 1 / 40,
+        burst: 3,
+        minIntervalMs: 1_000,
+        maxWaitMs: 0,
+        maxQueueDepth: 0,
+        maxConcurrency: 2
+      },
+      timeoutMs: 10_000,
+      maxBytes: 2 * 1024 * 1024,
+      degradedCacheTtlMs: 5 * MIN_MS,
+      shouldFallback(primary, params) {
+        return (
+          primary.active_count === 0 &&
+          params?.include_expired === false &&
+          params?.include_subdomains === false &&
+          typeof params?.domain === 'string' &&
+          params.domain.length > 0
+        );
+      },
+      buildRequest(params) {
+        const domain = typeof params?.domain === 'string' ? params.domain.trim() : '';
+        if (!domain) {
+          throw new Error('crtsh-certs CertSpotter fallback requires a validated domain');
+        }
+        const url = new URL('/v1/issuances', 'https://api.certspotter.com');
+        url.searchParams.set('domain', domain);
+        url.searchParams.set('include_subdomains', 'false');
+        url.searchParams.append('expand', 'dns_names');
+        url.searchParams.append('expand', 'issuer');
+        return {
+          url: url.toString(),
+          headers: { ...JSON_ACCEPT_HEADERS }
+        };
+      },
+      mergeResponse(primary, _res, bodyText, params) {
+        return mergeCertSpotterFallback(primary, bodyText, params);
+      }
     }
   });
 
