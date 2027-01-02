@@ -85,17 +85,24 @@ export interface RouterZeroCogsKeys {
   unpaywallEmail: string;
 }
 
+export interface BreezConfig {
+  apiKey: string;
+  mnemonic: string;
+  storageDir: string;
+  maxFeeSats: number;
+  maxFeeBps: number;
+  configured: boolean;
+}
+
 export interface RouterConfig {
   port: number;
   dataDir: string;
   stateKeyHex: string;
   stripeSecretKey: string;
-  settlementAdapter: 'golem' | 'mock' | 'golem-http';
-  golemHttpUrl: string;
-  golemHttpApiKey: string;
+  settlementAdapter: 'breez-spark' | 'mock';
+  breez: BreezConfig;
   maxSatsPerJob: number;
   maxTotalSats: number;
-  golemCliDir: string;
   stateTtlSeconds: number;
   provenFallbacks: string[];
   routeOrder: string[];
@@ -482,15 +489,50 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
         'refusing to expose the settlement path on an open port without bearer auth'
     );
   }
+  const dataDir = env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data');
   const maxSatsPerJob = Number(env.ROUTER_MAX_SATS_PER_JOB || 2000);
   const maxTotalSats = Number(env.ROUTER_MAX_TOTAL_SATS || 20000);
-  const settlementAdapter =
-    env.SETTLEMENT_ADAPTER === 'mock' ? 'mock' : env.SETTLEMENT_ADAPTER === 'golem-http' ? 'golem-http' : 'golem';
-  const golemHttpUrl = env.GOLEM_HTTP_URL || '';
-  const golemHttpApiKey = env.GOLEM_HTTP_API_KEY || '';
-  if (settlementAdapter === 'golem-http' && (!golemHttpUrl || !golemHttpApiKey)) {
-    throw new Error('SETTLEMENT_ADAPTER=golem-http requires GOLEM_HTTP_URL and GOLEM_HTTP_API_KEY');
+  const rawSettlementAdapter = (env.SETTLEMENT_ADAPTER ?? '').trim();
+  let settlementAdapter: 'breez-spark' | 'mock';
+  if (rawSettlementAdapter === '' || rawSettlementAdapter === 'breez-spark') {
+    settlementAdapter = 'breez-spark';
+  } else if (rawSettlementAdapter === 'mock') {
+    settlementAdapter = 'mock';
+  } else if (rawSettlementAdapter === 'golem' || rawSettlementAdapter === 'golem-http') {
+    console.warn(
+      `[config] Legacy SETTLEMENT_ADAPTER="${rawSettlementAdapter}" is deprecated and coerced to "breez-spark"`
+    );
+    settlementAdapter = 'breez-spark';
+  } else {
+    throw new Error(
+      `Unsupported SETTLEMENT_ADAPTER "${rawSettlementAdapter}" (expected "breez-spark" or "mock")`
+    );
   }
+  const breezApiKey = (env.BREEZ_API_KEY ?? '').trim();
+  const breezMnemonic = (env.BREEZ_MNEMONIC ?? '').trim();
+  const breezStorageDir = (env.BREEZ_STORAGE_DIR ?? '').trim() || join(dataDir, 'breez');
+  const breezMaxFeeSats = parseStrictIntRange(
+    env.BREEZ_MAX_FEE_SATS,
+    'BREEZ_MAX_FEE_SATS',
+    15,
+    0,
+    10_000
+  );
+  const breezMaxFeeBps = parseStrictIntRange(
+    env.BREEZ_MAX_FEE_BPS,
+    'BREEZ_MAX_FEE_BPS',
+    500,
+    0,
+    5000
+  );
+  const breez: BreezConfig = {
+    apiKey: breezApiKey,
+    mnemonic: breezMnemonic,
+    storageDir: breezStorageDir,
+    maxFeeSats: breezMaxFeeSats,
+    maxFeeBps: breezMaxFeeBps,
+    configured: breezApiKey.length > 0 && breezMnemonic.length > 0
+  };
 
   const receiptSigningKey = (env.ROUTER_RECEIPT_SIGNING_KEY ?? '').trim();
   const rawReceiptsEnabled = (env.ROUTER_RECEIPTS_ENABLED ?? '').trim();
@@ -661,15 +703,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
 
   const cfg: RouterConfig = {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
-    dataDir: env.ROUTER_DATA_DIR || join(import.meta.dirname, '..', 'data'),
+    dataDir,
     stateKeyHex,
     stripeSecretKey,
     settlementAdapter,
-    golemHttpUrl,
-    golemHttpApiKey,
+    breez,
     maxSatsPerJob,
     maxTotalSats,
-    golemCliDir: env.GOLEM_CLI_DIR || join(process.env.HOME || '', 'workspace', 'projects', 'golem'),
     stateTtlSeconds: Number(env.ROUTER_STATE_TTL_SECONDS || 90),
     provenFallbacks: (env.ROUTER_PROVEN_FALLBACKS || '').split(',').map((s) => s.trim()).filter(Boolean),
     routeOrder: (env.ROUTER_ROUTE_ORDER || 'saas-reseller,direct-x402,direct-mpp,direct-l402,l402space').split(',').map((s) => s.trim()).filter(Boolean),

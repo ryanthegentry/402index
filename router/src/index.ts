@@ -62,6 +62,12 @@ import {
   type SettlementAdapter,
   type AdapterRegistry
 } from './settlement/index.js';
+import {
+  createBreezSparkSettlement,
+  MAX_ADMIN_INVOICE_SATS,
+  MAX_INVOICE_DESCRIPTION_LEN,
+  type BreezSparkSettlementAdapter
+} from './settlement/breez-spark.js';
 import type { TempoClientInput } from './settlement/mpp-tempo.js';
 import { createPrivySignerProvider } from './settlement/privy-signer.js';
 import type { SignerProvider } from './settlement/signer.js';
@@ -111,6 +117,8 @@ export interface RouterOverrides {
   billingLedger?: BillingLedger;
   // single-adapter override, wrapped in a registry; test doubles may be partial
   adapter?: Partial<SettlementAdapter> & { name: string; minSats: number };
+  breezSpark?: BreezSparkSettlementAdapter | null;
+  breezDisconnectTimeoutMs?: number;
   registry?: AdapterRegistry;
   fetchImpl?: typeof fetch;
   btcUsd?: () => Promise<number>;
@@ -179,7 +187,11 @@ function extractProofClientIp(req: Request): string {
   return remoteAddr.toLowerCase().slice(0, 128);
 }
 
-function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterRegistry {
+function registryFor(
+  config: RouterConfig,
+  overrides: RouterOverrides,
+  breezSpark: BreezSparkSettlementAdapter | null
+): AdapterRegistry {
   if (overrides.registry) return overrides.registry;
   if (overrides.adapter) {
     // test doubles may implement only part of the surface; fill the rest
@@ -194,6 +206,7 @@ function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterR
       networks: a.networks ?? ['*'],
       movesRealFunds: a.movesRealFunds ?? false,
       canSettle: a.canSettle ?? ((req) => req.rail === 'l402'),
+      ...(a.quoteFeeSats ? { quoteFeeSats: a.quoteFeeSats } : {}),
       payInvoice: a.payInvoice ?? fallbackPayInvoice,
       pay: a.pay ?? ((req, opts) => (a.payInvoice ?? fallbackPayInvoice)(req.raw, opts))
     };
@@ -207,10 +220,13 @@ function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterR
     signerProvider.isConfigured('base') ||
     signerProvider.isConfigured('tempo');
   return buildRegistry({
-    ...config,
+    settlementAdapter: config.settlementAdapter,
+    breez: config.breez,
+    breezSpark,
     ...(hasConfiguredSigner ? { signerProvider } : {}),
     tempoRpcUrl: config.tempoRpcUrl,
-    tempoClient: overrides.tempoClient
+    tempoClient: overrides.tempoClient,
+    vendorKeys: config.vendorKeys
   });
 }
 
@@ -306,6 +322,23 @@ export function createRouterApp(
       ? stripePlans.startOverageRetryScheduler(config.stripeOverageRetryIntervalMs)
       : null;
 
+  const breezSpark: BreezSparkSettlementAdapter | null =
+    overrides.breezSpark !== undefined
+      ? overrides.breezSpark
+      : !overrides.registry &&
+          !overrides.adapter &&
+          config.settlementAdapter !== 'mock' &&
+          config.breez.configured
+        ? createBreezSparkSettlement({
+            apiKey: config.breez.apiKey,
+            mnemonic: config.breez.mnemonic,
+            storageDir: config.breez.storageDir,
+            maxFeeSats: config.breez.maxFeeSats,
+            maxFeeBps: config.breez.maxFeeBps,
+            nowMs: overrides.nowMs
+          })
+        : null;
+
   const deps: InvokeDeps = {
     config,
     routerDb,
@@ -315,7 +348,7 @@ export function createRouterApp(
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
     ledger: createLedger(routerDb, { receiptStore }),
     credentials: createCredentials(routerDb),
-    registry: registryFor(config, overrides),
+    registry: registryFor(config, overrides, breezSpark),
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry,
       vendorKeys: config.vendorKeys,
@@ -1888,6 +1921,114 @@ export function createRouterApp(
     }
   });
 
+  const requireAdminLightningAuth = (req: Request, res: express.Response): boolean => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (config.adminSecret.trim().length === 0) {
+      res.status(503).json({ ok: false, error: 'Admin not configured' });
+      return false;
+    }
+    const authHeader = req.headers.authorization;
+    const bearerMatch = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const candidate = bearerMatch ? bearerMatch[1].trim() : '';
+    if (!candidate || !constantTimeSecretEqual(candidate, config.adminSecret)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return false;
+    }
+    return true;
+  };
+
+  mcpApp.get('/admin/lightning/balance', async (req, res) => {
+    if (!requireAdminLightningAuth(req, res)) return;
+    const activeBreez = config.settlementAdapter !== 'mock' ? breezSpark : null;
+    if (!activeBreez) {
+      res.status(200).json({
+        ok: true,
+        configured: false,
+        adapter: 'breez-spark',
+        balance_sats: null
+      });
+      return;
+    }
+    try {
+      const { balanceSats } = await activeBreez.getBalance();
+      if (res.headersSent || res.writableEnded) return;
+      res.status(200).json({
+        ok: true,
+        configured: true,
+        adapter: 'breez-spark',
+        balance_sats: balanceSats
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      const error = sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv);
+      res.status(500).json({ ok: false, error });
+    }
+  });
+
+  const ADMIN_INVOICE_CONTROL_RE = /[\u0000-\u001F\u007F]/;
+
+  mcpApp.post('/admin/lightning/invoice', async (req, res) => {
+    if (!requireAdminLightningAuth(req, res)) return;
+    const activeBreez = config.settlementAdapter !== 'mock' ? breezSpark : null;
+    if (!activeBreez) {
+      res.status(503).json({ ok: false, error: 'LIGHTNING_NOT_CONFIGURED' });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+      return;
+    }
+    const amountSats = body.amount_sats;
+    if (
+      typeof amountSats !== 'number' ||
+      !Number.isSafeInteger(amountSats) ||
+      amountSats < 1 ||
+      amountSats > MAX_ADMIN_INVOICE_SATS
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: `amount_sats must be an integer between 1 and ${MAX_ADMIN_INVOICE_SATS}`
+      });
+      return;
+    }
+    let description: string | undefined;
+    if (body.description !== undefined) {
+      if (
+        typeof body.description !== 'string' ||
+        body.description.length > MAX_INVOICE_DESCRIPTION_LEN ||
+        ADMIN_INVOICE_CONTROL_RE.test(body.description)
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: `description must be printable text <= ${MAX_INVOICE_DESCRIPTION_LEN} chars`
+        });
+        return;
+      }
+      description = body.description;
+    }
+    try {
+      const inv = await activeBreez.createInvoice({
+        amountSats,
+        ...(description !== undefined ? { description } : {})
+      });
+      if (res.headersSent || res.writableEnded) return;
+      res.status(200).json({
+        ok: true,
+        adapter: 'breez-spark',
+        invoice: inv.invoice,
+        amount_sats: inv.amountSats,
+        payment_hash: inv.paymentHash,
+        expires_at: inv.expiresAt,
+        fee_sats: inv.feeSats
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      const error = sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv);
+      res.status(500).json({ ok: false, error });
+    }
+  });
+
   const checkDeviceStartRateLimit = createFixedWindowRateLimiter({
     maxRequests: overrides.deviceStartRateLimit?.maxRequests ?? 20,
     windowMs: overrides.deviceStartRateLimit?.windowMs ?? 15 * 60_000,
@@ -2078,6 +2219,26 @@ export function createRouterApp(
       await overageRetryScheduler?.stop();
       await handler.close();
       await spendCapStore.close();
+      if (breezSpark) {
+        const disconnectTimeoutMs = overrides.breezDisconnectTimeoutMs ?? 5_000;
+        const disconnectPromise = breezSpark.disconnect().catch((err) => {
+          console.warn(
+            `[router] breezSpark.disconnect() failed during shutdown: ${sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv)}`
+          );
+        });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            disconnectPromise,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, disconnectTimeoutMs);
+              timer.unref?.();
+            })
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
       if (routerDb.open) routerDb.close();
     }
   };

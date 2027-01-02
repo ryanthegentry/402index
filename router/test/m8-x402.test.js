@@ -34,7 +34,7 @@ test('M8c: malformed base64 or JSON is a typed error', () => {
 
 test('M8d: the parsed request selects the x402 stub, which refuses with RAIL_UNAVAILABLE', async () => {
   const req = parseX402Challenge(fx.paymentRequiredHeader, { networks: ['eip155:8453'] });
-  const registry = buildRegistry({ settlementAdapter: 'golem', golemCliDir: '/nowhere' });
+  const registry = buildRegistry({ settlementAdapter: 'breez-spark' });
   const adapter = registry.select(req);
   assert.equal(adapter.name, 'x402-stub');
   await assert.rejects(

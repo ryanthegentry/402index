@@ -1554,7 +1554,7 @@ describe('6. Real SQLite pending_jobs.wrapper_params_json migration & createRout
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'router-wave1a-e2e-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem',
+      SETTLEMENT_ADAPTER: 'breez-spark',
       ROUTER_ROUTE_ORDER: 'saas-reseller',
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'

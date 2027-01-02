@@ -1,6 +1,6 @@
 import { decode as decodeBolt11 } from 'light-bolt11-decoder';
-import { createGolemSettlement } from './golem.js';
-import { createGolemHttpSettlement } from './golem-http.js';
+import type { BreezConfig } from '../config.js';
+import { createBreezSparkSettlement } from './breez-spark.js';
 import { createMockSettlement } from './mock.js';
 import {
   createMppTempoSettlement,
@@ -57,6 +57,7 @@ export interface SettlementAdapter {
   minSats: number;
   movesRealFunds: boolean;
   canSettle(req: PaymentRequest): boolean;
+  quoteFeeSats?(req: PaymentRequest, opts?: { nowMs?: number }): Promise<number>;
   pay(req: PaymentRequest, opts: SettlementPayOptions): Promise<Settlement>;
   /** @deprecated bolt11-only PoC surface; use pay() */
   payInvoice(invoice: string, opts: { maxSats: number }): Promise<Settlement>;
@@ -77,19 +78,59 @@ export class SettlementError extends Error {
   }
 }
 
-export function decodeInvoice(invoice: string): { amountSats: number; paymentHash: string } {
-  const decoded = decodeBolt11(invoice) as { sections: { name: string; value?: unknown }[] };
+const POSITIVE_DIGITS_RE = /^\d+$/;
+const PAYMENT_HASH_HEX_RE = /^[0-9a-fA-F]{64}$/;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+export function decodeInvoice(invoice: string): {
+  amountSats: number;
+  paymentHash: string;
+  expiresAt: number | null;
+} {
+  let decoded: { sections: { name: string; value?: unknown }[]; expiry?: unknown };
+  try {
+    decoded = decodeBolt11(invoice) as {
+      sections: { name: string; value?: unknown }[];
+      expiry?: unknown;
+    };
+  } catch {
+    throw new SettlementError('PAY_FAILED', 'bolt11 invoice could not be decoded');
+  }
+
   const amountMsat = decoded.sections.find((s) => s.name === 'amount')?.value;
   const paymentHash = decoded.sections.find((s) => s.name === 'payment_hash')?.value;
-  if (typeof amountMsat !== 'string' || typeof paymentHash !== 'string') {
-    throw new SettlementError('PAY_FAILED', 'bolt11 invoice missing amount or payment hash');
+  if (typeof amountMsat !== 'string' || !POSITIVE_DIGITS_RE.test(amountMsat)) {
+    throw new SettlementError('PAY_FAILED', 'bolt11 invoice missing positive amount');
   }
-  return { amountSats: Number(amountMsat) / 1000, paymentHash };
+  const msats = BigInt(amountMsat);
+  if (msats <= 0n) {
+    throw new SettlementError('PAY_FAILED', 'bolt11 invoice amount must be positive');
+  }
+  const satsBig = (msats + 999n) / 1000n;
+  if (satsBig > MAX_SAFE_BIGINT) {
+    throw new SettlementError('PAY_FAILED', 'bolt11 invoice amount exceeds safe integer range');
+  }
+  if (typeof paymentHash !== 'string' || !PAYMENT_HASH_HEX_RE.test(paymentHash)) {
+    throw new SettlementError('PAY_FAILED', 'bolt11 invoice missing valid 64-hex payment hash');
+  }
+
+  const timestampSec = Number(decoded.sections.find((s) => s.name === 'timestamp')?.value);
+  const expirySec = Number(decoded.expiry);
+  const expiresAt =
+    Number.isFinite(timestampSec) && Number.isFinite(expirySec)
+      ? (timestampSec + expirySec) * 1000
+      : null;
+
+  return {
+    amountSats: Number(satsBig),
+    paymentHash: paymentHash.toLowerCase(),
+    expiresAt
+  };
 }
 
 // Turns a bolt11 into the canonical l402 PaymentRequest shape.
 export function paymentRequestFromInvoice(invoice: string, credential: string): PaymentRequest {
-  const { amountSats } = decodeInvoice(invoice);
+  const { amountSats, expiresAt } = decodeInvoice(invoice);
   return {
     rail: 'l402',
     network: 'lightning',
@@ -99,7 +140,7 @@ export function paymentRequestFromInvoice(invoice: string, credential: string): 
     payTo: null,
     credential,
     raw: invoice,
-    expiresAt: null
+    expiresAt
   };
 }
 
@@ -138,9 +179,8 @@ export function createAdapterRegistry(opts: { pinned?: string } = {}): AdapterRe
 
 export function buildRegistry(config: {
   settlementAdapter: string;
-  golemCliDir: string;
-  golemHttpUrl?: string;
-  golemHttpApiKey?: string;
+  breez?: BreezConfig;
+  breezSpark?: SettlementAdapter | null;
   signerProvider?: SignerProvider;
   tempoRpcUrl?: string;
   tempoClient?: TempoClientInput;
@@ -148,16 +188,14 @@ export function buildRegistry(config: {
   vendorKeys?: Record<string, string>;
 }): AdapterRegistry {
   const registry = createAdapterRegistry({
-    pinned:
-      config.settlementAdapter === 'mock' || config.settlementAdapter === 'golem-http'
-        ? config.settlementAdapter
-        : undefined
+    pinned: config.settlementAdapter === 'mock' ? 'mock' : undefined
   });
-  registry.register(createGolemSettlement({ golemCliDir: config.golemCliDir }));
-  if (config.golemHttpUrl && config.golemHttpApiKey) {
-    registry.register(
-      createGolemHttpSettlement({ baseUrl: config.golemHttpUrl, apiKey: config.golemHttpApiKey })
-    );
+  if (config.breezSpark !== undefined) {
+    if (config.breezSpark !== null) {
+      registry.register(config.breezSpark);
+    }
+  } else if (config.settlementAdapter !== 'mock' && config.breez?.configured) {
+    registry.register(createBreezSparkSettlement(config.breez));
   }
   const signer = config.signerProvider;
   // When an explicit SignerProvider is supplied (or Privy wallets are configured),
@@ -210,8 +248,8 @@ export function hasSettleableAdapterForRail(registry: AdapterRegistry, rail: Rai
     rail,
     network,
     asset,
-    amount: '1',
-    amountSats: null,
+    amount: rail === 'l402' ? String(Number.MAX_SAFE_INTEGER) : '1',
+    amountSats: rail === 'l402' ? Number.MAX_SAFE_INTEGER : null,
     amountUsd: null,
     payTo: null,
     credential: '',
@@ -226,9 +264,11 @@ export function hasSettleableAdapterForRail(registry: AdapterRegistry, rail: Rai
 export function filterSettleableRouteNames(routeNames: string[], registry: AdapterRegistry): string[] {
   const canX402 = hasSettleableAdapterForRail(registry, 'x402');
   const canMpp = hasSettleableAdapterForRail(registry, 'mpp');
+  const canL402 = hasSettleableAdapterForRail(registry, 'l402');
   return routeNames.filter((name) => {
     if (name === 'direct-x402' && !canX402) return false;
     if (name === 'direct-mpp' && !canMpp) return false;
+    if ((name === 'direct-l402' || name === 'l402space') && !canL402) return false;
     return true;
   });
 }
@@ -236,16 +276,11 @@ export function filterSettleableRouteNames(routeNames: string[], registry: Adapt
 export function filterSettleableRoutes<T extends { name: string }>(routes: T[], registry: AdapterRegistry): T[] {
   const canX402 = hasSettleableAdapterForRail(registry, 'x402');
   const canMpp = hasSettleableAdapterForRail(registry, 'mpp');
+  const canL402 = hasSettleableAdapterForRail(registry, 'l402');
   return routes.filter((r) => {
     if (r.name === 'direct-x402' && !canX402) return false;
     if (r.name === 'direct-mpp' && !canMpp) return false;
+    if ((r.name === 'direct-l402' || r.name === 'l402space') && !canL402) return false;
     return true;
   });
-}
-
-/** @deprecated PoC-era single-adapter selection; kept for existing tests. */
-export function selectAdapter(config: { settlementAdapter: string; golemCliDir: string }): SettlementAdapter {
-  return config.settlementAdapter === 'mock'
-    ? createMockSettlement()
-    : createGolemSettlement({ golemCliDir: config.golemCliDir });
 }

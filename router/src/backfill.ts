@@ -55,11 +55,6 @@ export function backfillJuly29(db: Database): void {
   run();
 }
 
-export function parseGolemBalance(stdout: string): number | null {
-  const m = /Available:\s+([\d,]+) sats/.exec(stdout);
-  return m ? Number(m[1].replaceAll(',', '')) : null;
-}
-
 export function computeReconciliation(input: { ledgerSats: number; baselineSats: number; walletSats: number }) {
   const walletDelta = input.baselineSats - input.walletSats;
   return {

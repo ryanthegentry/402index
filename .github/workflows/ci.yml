@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [24, 20]
+        node-version: [24, 22]
     steps:
       - uses: actions/checkout@v7
       - name: Use Node.js ${{ matrix.node-version }}
@@ -428,6 +428,17 @@ jobs:
             }
             const dbFiles = fs.readdirSync('/app').filter((f) => f.endsWith('.db'));
             assert.deepEqual(dbFiles, [], 'No *.db files may exist in router /app');
+
+            (async () => {
+              const breez = await import('@breeztech/breez-sdk-spark/nodejs');
+              assert.equal(typeof breez.connect, 'function', 'breez-sdk-spark connect must be a function');
+              assert.equal(typeof breez.defaultConfig, 'function', 'breez-sdk-spark defaultConfig must be a function');
+              const cfg = breez.defaultConfig('mainnet');
+              assert.equal(cfg.network, 'mainnet', 'breez defaultConfig network must be mainnet');
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
           "
 
           # 4. Boot router image via default CMD (--network none) and verify /health + router.db

@@ -810,14 +810,24 @@ describe('3. Hostname-shared rate limiter & dual-bounded LRU cache', () => {
 // =========================================================================
 
 describe('4. ZeroCogsSettlementAdapter, realFloors preservation, and receipt proofs', () => {
-  test('selects zero-cogs for reseller alongside live golem without changing L402 realFloors or x402-stub', async () => {
-    const registry = buildRegistry({ settlementAdapter: 'golem', golemCliDir: '/nowhere' });
+  test('selects zero-cogs for reseller alongside live breez-spark without changing L402 realFloors or x402-stub', async () => {
+    const registry = buildRegistry({
+      settlementAdapter: 'breez-spark',
+      breez: {
+        apiKey: 'test-key',
+        mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+        storageDir: '/tmp/unused-saas-breez',
+        maxFeeSats: 15,
+        maxFeeBps: 500,
+        configured: true
+      }
+    });
 
     const realFloors = registry
       .all()
       .filter((a) => a.movesRealFunds)
       .map((a) => a.minSats);
-    assert.deepEqual(realFloors, [333], 'realFloors for L402 must remain 333 sats');
+    assert.deepEqual(realFloors, [1], 'realFloors for L402 must remain 1 sat for breez-spark');
 
     const slug64 = 'a'.repeat(64);
     const resellerReq = {
@@ -991,7 +1001,7 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
     const cfg = loadConfig({
       ROUTER_DATA_DIR: dataDir,
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem', // live non-mock settlement config!
+      SETTLEMENT_ADAPTER: 'breez-spark', // live non-mock settlement config!
       ROUTER_ROUTE_ORDER: 'saas-reseller,direct-l402',
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000',
@@ -1135,7 +1145,7 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'reseller-fail-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem',
+      SETTLEMENT_ADAPTER: 'breez-spark',
       ROUTER_ROUTE_ORDER: 'saas-reseller',
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'

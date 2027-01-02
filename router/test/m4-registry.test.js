@@ -2,11 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { buildRegistry, SettlementError } from '../dist/settlement/index.js';
-import { createGolemSettlement } from '../dist/settlement/golem.js';
+import { createBreezSparkSettlement } from '../dist/settlement/breez-spark.js';
 import { createMockSettlement } from '../dist/settlement/mock.js';
-import { createX402Stub } from '../dist/settlement/x402.js';
 
 const fx = JSON.parse(readFileSync(new URL('./fixtures/settlement.json', import.meta.url), 'utf8'));
+const FX_NOW_MS = 1_785_300_000 * 1000;
+const TEST_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 
 const l402Req = (over = {}) => ({
   rail: 'l402', network: 'lightning', asset: 'BTC',
@@ -20,18 +21,33 @@ const x402Req = {
   credential: '', raw: 'base64stuff', expiresAt: null
 };
 
+const configuredBreez = {
+  apiKey: 'test-key',
+  mnemonic: TEST_MNEMONIC,
+  storageDir: '/tmp/unused-m4-breez',
+  maxFeeSats: 15,
+  maxFeeBps: 500,
+  configured: true
+};
+
 function registry(pin) {
-  return buildRegistry({ settlementAdapter: pin ?? 'golem', golemCliDir: '/nowhere' });
+  return buildRegistry({
+    settlementAdapter: pin ?? 'breez-spark',
+    breez: configuredBreez
+  });
 }
 
-test('M4a: an in-range l402/lightning request selects golem', () => {
-  const adapter = registry().select(l402Req());
-  assert.equal(adapter.name, 'golem');
+test('M4a: an in-range l402/lightning request selects breez-spark when configured', () => {
+  const adapter = registry().select(l402Req({ amountSats: 1, amount: '1' }));
+  assert.equal(adapter.name, 'breez-spark');
   assert.equal(adapter.movesRealFunds, true);
+  assert.equal(adapter.minSats, 1);
 });
 
-test('M4b: a request under the settlement floor selects nothing', () => {
-  assert.equal(registry().select(l402Req({ amountSats: 100, amount: '100' })), null);
+test('M4b: a request under the settlement floor (0 sats) or with unconfigured breez selects nothing', () => {
+  assert.equal(registry().select(l402Req({ amountSats: 0, amount: '0' })), null);
+  const unconf = buildRegistry({ settlementAdapter: 'breez-spark' });
+  assert.equal(unconf.select(l402Req()), null);
 });
 
 test('M4c: an x402 request selects the stub, which refuses to pay with RAIL_UNAVAILABLE', async () => {
@@ -54,18 +70,33 @@ test('M4e: pinning SETTLEMENT_ADAPTER=mock wins over movesRealFunds preference',
   assert.equal(adapter.movesRealFunds, false);
 });
 
-test('M4f: golem pays a PaymentRequest through the new pay() surface', async () => {
-  const golem = createGolemSettlement({
-    golemCliDir: '/nowhere',
-    swapsDbPath: '/nonexistent/boltz-swaps.db',
-    spawnImpl: async () => ({ stdout: 'Payment sent!\n  Preimage: 9228d3c4...\n  Duration: 8.3s\n  Balance:  48,713 sats\n', exitCode: 0 })
+test('M4f: breez-spark pays a PaymentRequest through the pay() surface and enforces preimage verification', async () => {
+  const breez = createBreezSparkSettlement({
+    apiKey: 'test-key',
+    mnemonic: TEST_MNEMONIC,
+    storageDir: '/tmp/unused-m4f-breez',
+    nowMs: () => FX_NOW_MS,
+    sdkLoader: async () => ({
+      defaultConfig: (network) => ({ network, apiKey: undefined, preferSparkOverLightning: true }),
+      connect: async () => ({
+        prepareSendPayment: async () => ({ paymentMethod: { type: 'bolt11Invoice', lightningFeeSats: 1n }, amount: 580n }),
+        sendPayment: async () => ({
+          payment: { id: 'p1', status: 'completed', amount: 580n, fees: 1n, details: { type: 'lightning', htlcDetails: {} } }
+        }),
+        getInfo: async () => ({ balanceSats: 0n }),
+        receivePayment: async () => ({ paymentRequest: '', fee: 0n }),
+        disconnect: async () => {}
+      })
+    })
   });
-  assert.deepEqual(golem.rails, ['l402']);
-  assert.ok(golem.canSettle(l402Req()));
-  assert.ok(!golem.canSettle(x402Req), 'golem cannot settle x402');
-  // pay() routes through the same swaps-db preimage flow payInvoice used;
-  // with no swaps db the preimage check must fail loudly, not silently pass
-  await assert.rejects(() => golem.pay(l402Req(), { maxSats: 2000 }), (err) => err instanceof SettlementError);
+  assert.deepEqual(breez.rails, ['l402']);
+  assert.ok(breez.canSettle(l402Req()));
+  assert.ok(!breez.canSettle(x402Req), 'breez-spark cannot settle x402');
+  // missing preimage must fail loudly with PREIMAGE_UNAVAILABLE, never silently pass
+  await assert.rejects(
+    () => breez.pay(l402Req(), { maxSats: 2000 }),
+    (err) => err instanceof SettlementError && err.code === 'PREIMAGE_UNAVAILABLE'
+  );
 });
 
 test('M4g: mock settles any rail it claims, deterministically, with movesRealFunds false', async () => {
