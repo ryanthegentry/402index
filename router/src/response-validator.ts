@@ -238,6 +238,18 @@ function detectJsonSoftError(parsed: unknown): { isSoftError: boolean; isClientI
     softError = true;
   }
 
+  // 7. Zero-credit empty API status envelope (e.g. CoinMarketCap v3 unknown symbol `{ data: [], status: { error_code: 0, credit_count: 0 } }`)
+  if (
+    !softError &&
+    isPlainObject(parsed.status) &&
+    parsed.status.error_code === 0 &&
+    parsed.status.credit_count === 0 &&
+    Object.prototype.hasOwnProperty.call(parsed, 'data') &&
+    (Array.isArray(parsed.data) || isPlainObject(parsed.data) || parsed.data === null)
+  ) {
+    return { isSoftError: true, isClientInputError: true };
+  }
+
   if (!softError) {
     return { isSoftError: false, isClientInputError: false };
   }

@@ -1659,7 +1659,9 @@ describe('7. Issue #657: OFAC core-token scoring, SEC EDGAR document_url/index_u
       '107,"TORNADO CASH","-0-","CYBER2","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
       '108,"SBERBANK OF RUSSIA","-0-","RUSSIA-EO14024","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
       '109,"PUBLIC JOINT STOCK COMPANY SBERBANK OF RUSSIA","-0-","RUSSIA-EO14024","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
-      '110,"THE BANK","-0-","IRAN","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"'
+      '110,"THE BANK","-0-","IRAN","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '111,"JOINT STOCK COMPANY STRATEGY PARTNERS GROUP","-0-","RUSSIA-EO14024","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '112,"EVORIT STRATEGY CONSULTING LLC-FZ","-0-","RUSSIA-EO14024","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"'
     ].join('\r\n') + '\r\n\x1a';
 
   test('ofac-sdn-screen strips corporate suffixes/stopwords, tiers potential_matches, guards fallback-only queries, and keeps true SDN hits', async () => {
@@ -1683,18 +1685,64 @@ describe('7. Issue #657: OFAC core-token scoring, SEC EDGAR document_url/index_u
     assert.equal('tokenSet' in constelloRec, false);
     const theBankRec = parsedRecords.find((r) => r.ent_num === '110');
     assert.equal(theBankRec.usedFallback, true);
+    const evoritRec = parsedRecords.find((r) => r.ent_num === '112');
+    assert.ok(evoritRec);
+    assert.equal(evoritRec.coreNormName, 'evorit strategy consulting');
+    assert.equal(evoritRec.usedFallback, false);
 
     const fetchImpl = async () =>
       new Response(ISSUE_657_SDN_CSV, { status: 200, headers: { 'content-type': 'text/csv' } });
 
+    const EXPECTED_MATCH_KEYS = ['ent_num', 'name', 'program', 'score', 'sdn_type'];
+
     // 1. Corporate-suffix-only queries MUST NOT false-positive
-    for (const cleanName of ['Strategy Inc', 'Apple Inc', 'Stripe LLC']) {
+    for (const cleanName of ['Apple Inc', 'Stripe LLC']) {
       const r = await quoteAndRedeem(route, spec, { name: cleanName }, fetchImpl);
       assert.equal(r.json.matched, false, `Expected matched=false for ${cleanName}`);
       assert.equal(r.json.match_count, 0, `Expected match_count=0 for ${cleanName}`);
       assert.deepEqual(r.json.matches, [], `Expected matches=[] for ${cleanName}`);
       assert.deepEqual(r.json.potential_matches, [], `Expected potential_matches=[] for ${cleanName}`);
     }
+
+    // 1b. Issue #683: 1-core-token query partially overlapping multi-core-token SDN records -> potential_matches, monotonically ranked
+    const rStrategy = await quoteAndRedeem(route, spec, { name: 'Strategy Inc' }, fetchImpl);
+    assert.equal(rStrategy.json.matched, false);
+    assert.equal(rStrategy.json.match_count, 0);
+    assert.deepEqual(rStrategy.json.matches, []);
+    assert.equal(rStrategy.json.potential_matches.length, 2);
+    for (const m of rStrategy.json.potential_matches) {
+      assert.ok(m.score >= 0.45 && m.score <= 0.69, `Expected score in [0.45, 0.69], got ${m.score}`);
+      assert.deepEqual(Object.keys(m).sort(), EXPECTED_MATCH_KEYS);
+    }
+    assert.equal(rStrategy.json.potential_matches[0].ent_num, '112');
+    assert.equal(rStrategy.json.potential_matches[1].ent_num, '111');
+    assert.ok(
+      rStrategy.json.potential_matches[0].score > rStrategy.json.potential_matches[1].score,
+      `Expected ent 112 (${rStrategy.json.potential_matches[0].score}) > ent 111 (${rStrategy.json.potential_matches[1].score})`
+    );
+
+    const rStrategyLimit1 = await quoteAndRedeem(route, spec, { name: 'Strategy Inc', limit: 1 }, fetchImpl);
+    assert.equal(rStrategyLimit1.json.matched, false);
+    assert.equal(rStrategyLimit1.json.potential_matches.length, 1);
+    assert.equal(rStrategyLimit1.json.potential_matches[0].ent_num, '112');
+
+    // 'fz' suffix stripping verification
+    const rEvorit = await quoteAndRedeem(route, spec, { name: 'Evorit Strategy Consulting' }, fetchImpl);
+    assert.equal(rEvorit.json.matched, true);
+    assert.equal(rEvorit.json.matches[0].ent_num, '112');
+    assert.equal(rEvorit.json.matches[0].score, 1);
+    assert.deepEqual(Object.keys(rEvorit.json.matches[0]).sort(), EXPECTED_MATCH_KEYS);
+
+    const rFzLlc = await quoteAndRedeem(route, spec, { name: 'FZ LLC' }, fetchImpl);
+    assert.equal(rFzLlc.json.matched, false);
+    assert.equal(rFzLlc.json.match_count, 0);
+    assert.deepEqual(rFzLlc.json.matches, []);
+    assert.deepEqual(rFzLlc.json.potential_matches, []);
+
+    const rStrategyPartners = await quoteAndRedeem(route, spec, { name: 'Strategy Partners Group' }, fetchImpl);
+    assert.equal(rStrategyPartners.json.matched, true);
+    assert.equal(rStrategyPartners.json.matches[0].ent_num, '111');
+    assert.ok(rStrategyPartners.json.matches[0].score >= 0.7);
 
     // 2. Multi-core-token query sharing only 1 core token with a 1-token SDN entry -> potential_matches <= 0.69
     const rOcean = await quoteAndRedeem(route, spec, { name: 'Blue Ocean Capital LLC' }, fetchImpl);
@@ -1734,25 +1782,53 @@ describe('7. Issue #657: OFAC core-token scoring, SEC EDGAR document_url/index_u
     assert.equal(rTheBank.json.matches[0].score, 1);
     assert.deepEqual(rTheBank.json.potential_matches, []);
 
-    // 4. True SDN targets qualify as matched: true
+    // 4. Exact-core hits remain matched: true; single-core-token partial overlaps demote to potential_matches
     const rLazarus = await quoteAndRedeem(route, spec, { name: 'Lazarus' }, fetchImpl);
     assert.equal(rLazarus.json.matched, true);
     assert.equal(rLazarus.json.matches[0].name, 'LAZARUS GROUP');
     assert.equal(rLazarus.json.matches[0].score, 1);
 
     const rTornado = await quoteAndRedeem(route, spec, { name: 'Tornado' }, fetchImpl);
-    assert.equal(rTornado.json.matched, true);
-    assert.equal(rTornado.json.matches[0].name, 'TORNADO CASH');
-    assert.ok(rTornado.json.matches[0].score >= 0.7 && rTornado.json.matches[0].score < 1);
+    assert.equal(rTornado.json.matched, false);
+    assert.equal(rTornado.json.match_count, 0);
+    assert.deepEqual(rTornado.json.matches, []);
+    assert.equal(rTornado.json.potential_matches.length, 1);
+    assert.equal(rTornado.json.potential_matches[0].name, 'TORNADO CASH');
+    assert.ok(
+      rTornado.json.potential_matches[0].score >= 0.45 && rTornado.json.potential_matches[0].score <= 0.69,
+      `Expected score in [0.45, 0.69] for TORNADO CASH, got ${rTornado.json.potential_matches[0].score}`
+    );
 
     const rSberbank = await quoteAndRedeem(route, spec, { name: 'Sberbank' }, fetchImpl);
-    assert.equal(rSberbank.json.matched, true);
-    const sberNames = rSberbank.json.matches.map((m) => m.name);
-    assert.ok(sberNames.includes('SBERBANK OF RUSSIA'));
-    assert.ok(sberNames.includes('PUBLIC JOINT STOCK COMPANY SBERBANK OF RUSSIA'));
-    for (const m of rSberbank.json.matches) {
-      assert.ok(m.score >= 0.7 && m.score < 1, `Expected 0.7 <= score < 1 for ${m.name}, got ${m.score}`);
+    assert.equal(rSberbank.json.matched, false);
+    assert.equal(rSberbank.json.match_count, 0);
+    assert.deepEqual(rSberbank.json.matches, []);
+    assert.equal(rSberbank.json.potential_matches.length, 2);
+    assert.equal(rSberbank.json.potential_matches[0].name, 'SBERBANK OF RUSSIA');
+    assert.equal(rSberbank.json.potential_matches[1].name, 'PUBLIC JOINT STOCK COMPANY SBERBANK OF RUSSIA');
+    assert.ok(
+      rSberbank.json.potential_matches[0].score > rSberbank.json.potential_matches[1].score,
+      `Expected SBERBANK OF RUSSIA (${rSberbank.json.potential_matches[0].score}) > PJSC (${rSberbank.json.potential_matches[1].score})`
+    );
+    for (const m of rSberbank.json.potential_matches) {
+      assert.ok(m.score >= 0.45 && m.score <= 0.69, `Expected 0.45 <= score <= 0.69 for ${m.name}, got ${m.score}`);
+      assert.deepEqual(Object.keys(m).sort(), EXPECTED_MATCH_KEYS);
     }
+
+    const rSberbankLimit1 = await quoteAndRedeem(route, spec, { name: 'Sberbank', limit: 1 }, fetchImpl);
+    assert.equal(rSberbankLimit1.json.matched, false);
+    assert.equal(rSberbankLimit1.json.potential_matches.length, 1);
+    assert.equal(rSberbankLimit1.json.potential_matches[0].ent_num, '108');
+
+    // Multi-word overlap >= 2 still matches both 108 (exact core) and 109 (partial multi-token)
+    const rSberbankRussia = await quoteAndRedeem(route, spec, { name: 'Sberbank of Russia' }, fetchImpl);
+    assert.equal(rSberbankRussia.json.matched, true);
+    const sber108 = rSberbankRussia.json.matches.find((m) => m.ent_num === '108');
+    const sber109 = rSberbankRussia.json.matches.find((m) => m.ent_num === '109');
+    assert.ok(sber108, 'Expected ent 108 in matches for Sberbank of Russia');
+    assert.equal(sber108.score, 1);
+    assert.ok(sber109, 'Expected ent 109 in matches for Sberbank of Russia');
+    assert.ok(sber109.score >= 0.7 && sber109.score < 1, `Expected 0.7 <= score < 1 for ent 109, got ${sber109.score}`);
 
     // Multi-word exact and reordered targets
     const rExact = await quoteAndRedeem(route, spec, { name: 'Tornado Cash' }, fetchImpl);

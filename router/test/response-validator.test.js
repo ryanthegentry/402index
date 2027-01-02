@@ -240,6 +240,78 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
       assert.equal(res.ok, true, `expected ok:true for ${JSON.stringify(bodyObj)}, got ${JSON.stringify(res)}`);
     }
   });
+
+  test('detects CoinMarketCap v3 zero-credit empty data envelopes as $0 client-input soft-errors without misclassifying valid or server-error shapes (#682)', () => {
+    // Positive cases: error_code === 0, credit_count === 0, own empty data ([], {}, or null)
+    const positiveCases = [
+      {
+        data: [],
+        status: {
+          timestamp: '2027-01-02T11:49:49.164Z',
+          error_code: 0,
+          error_message: '',
+          elapsed: 671,
+          credit_count: 0
+        }
+      },
+      {
+        data: {},
+        status: {
+          error_code: 0,
+          error_message: 'SECRET_CMC_MSG',
+          credit_count: 0
+        }
+      },
+      {
+        data: null,
+        status: {
+          error_code: 0,
+          error_message: '',
+          credit_count: 0
+        }
+      }
+    ];
+
+    for (const bodyObj of positiveCases) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, false, `expected soft-error rejection for ${JSON.stringify(bodyObj)}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(res.isClientInputError, true, `expected isClientInputError=true for ${JSON.stringify(bodyObj)}`);
+      assert.equal(res.code.includes('SECRET_CMC_MSG'), false);
+      assert.equal(res.reason.includes('SECRET_CMC_MSG'), false);
+    }
+
+    // Negative cases: substantive data, non-zero credit_count, non-numeric 0, or missing own data property -> ok: true
+    const negativeCases = [
+      { data: [{ symbol: 'USDC', quote: { USD: { price: 1 } } }], status: { error_code: 0, credit_count: 0 } },
+      { data: { BTC: { price: 95000 } }, status: { error_code: 0, credit_count: 0 } },
+      { data: [], status: { error_code: 0, credit_count: 1 } },
+      { status: { error_code: 0, credit_count: 0 }, quote: { price: 100 } },
+      { status: { error_code: 0, credit_count: 0 } },
+      { data: [], status: { error_code: 0, credit_count: '0' } }
+    ];
+
+    for (const bodyObj of negativeCases) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, true, `expected ok:true for ${JSON.stringify(bodyObj)}, got ${JSON.stringify(res)}`);
+    }
+
+    // Explicit server-error non-misclassification regressions (Rules 1-5) -> isClientInputError: false
+    const serverErrorCases = [
+      { error: { code: 500, message: 'Internal failure' }, status: { error_code: 0, credit_count: 0 }, data: [] },
+      { data: null, errors: [{ message: 'Backend timeout' }], status: { error_code: 0, credit_count: 0 } },
+      { ok: false, status: { error_code: 0, credit_count: 0 }, data: [] }
+    ];
+
+    for (const bodyObj of serverErrorCases) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, false, `expected soft-error rejection for ${JSON.stringify(bodyObj)}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(res.isClientInputError, false, `expected isClientInputError=false for ${JSON.stringify(bodyObj)}`);
+    }
+  });
 });
 
 describe('3. End-to-end invoke & retryUnredeemed response validation integration', () => {
@@ -450,5 +522,170 @@ describe('3. End-to-end invoke & retryUnredeemed response validation integration
       0,
       'client input soft-error must NOT degrade candidate'
     );
+  });
+
+  test('CoinMarketCap v3 zero-credit empty data response charges $0, avoids candidate degradation, and records refund_events and receipt (#682)', async (t) => {
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const kpPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const dataDir = mkdtempSync(join(tmpdir(), 'resp-val-cmc-zero-credit-'));
+    const config = loadConfig({
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_STATE_KEY: 'ab'.repeat(32),
+      ROUTER_AUTH_MODE: 'off',
+      ROUTER_ROUTE_ORDER: 'direct-l402',
+      SETTLEMENT_ADAPTER: 'mock',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kpPem,
+      ROUTER_MAX_SATS_PER_JOB: '2000',
+      ROUTER_MAX_TOTAL_SATS: '20000'
+    });
+
+    const realAdapter = {
+      name: 'fake-real',
+      minSats: 333,
+      movesRealFunds: true,
+      payInvoice: async () => ({
+        proof: 'ef'.repeat(32),
+        proofKind: 'preimage',
+        preimage: 'ef'.repeat(32),
+        paidSats: 500,
+        paidAmount: '500',
+        feeSats: 1,
+        durationMs: 5
+      })
+    };
+
+    const cmcZeroCreditPayload = JSON.stringify({
+      data: [],
+      status: {
+        timestamp: '2027-01-02T11:49:49.164Z',
+        error_code: 0,
+        error_message: '',
+        elapsed: 671,
+        credit_count: 0
+      }
+    });
+
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-cmc-v3',
+                name: 'CoinMarketCap v3 Quotes',
+                url: 'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest',
+                protocol: 'L402',
+                rails: ['L402'],
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_sats: 500,
+                lnget_compatible: true,
+                input_schema: {
+                  type: 'object',
+                  properties: { symbol: { type: 'string' } },
+                  required: ['symbol']
+                },
+                fallbacks: []
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://pro-api.coinmarketcap.com/')) {
+        const auth = init.headers?.Authorization ?? init.headers?.authorization;
+        if (!auth) {
+          return new Response(JSON.stringify(fxDirect.body), {
+            status: 402,
+            headers: { 'www-authenticate': fxDirect.wwwAuthenticate, 'content-type': 'application/json' }
+          });
+        }
+        return new Response(cmcZeroCreditPayload, {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      throw new Error(`unexpected URL ${u}`);
+    };
+
+    const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(config, {
+      fetchImpl,
+      adapter: realAdapter,
+      btcUsd: async () => 50000,
+      resolveDns: PUBLIC_DNS
+    });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    const accountId = 'acct_' + 'dd'.repeat(16);
+    const nowMs = Date.now();
+    const initialPaidMicros = 50_000_000;
+    routerDb
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(accountId, nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: initialPaidMicros,
+      refId: 'seed:cmc-agent',
+      nowMs
+    });
+    const { token } = issueVerificationKey(routerDb, accountId, { encryptionKeyHex: config.stateKeyHex });
+
+    const res = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'invoke'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'invoke',
+          arguments: { capability: 'crypto-quotes', params: { symbol: 'UNKNOWN_SYMBOL' }, max_price_usd: 1.0 },
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+            'io.modelcontextprotocol/clientInfo': { name: 'cmc-agent', version: '1.0.0' }
+          }
+        }
+      })
+    }).then((r) => r.json());
+
+    assert.equal(res.result.isError, true);
+    assert.match(res.result.content[0].text, /upstream_soft_error/);
+    assert.equal(
+      billingLedger.getBalance(accountId).paidMicros,
+      initialPaidMicros,
+      'ledger hold must be released ($0 charged) on CMC v3 zero-credit empty data response'
+    );
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c,
+      0,
+      'CMC v3 zero-credit empty data response must NOT degrade candidate'
+    );
+
+    const refund = routerDb.prepare('SELECT refunded_micros, reason FROM refund_events').get();
+    assert.ok(refund, 'refund_events row must be recorded');
+    assert.equal(refund.reason, 'upstream_soft_error');
+    assert.ok(refund.refunded_micros > 0, 'refunded_micros must be > 0');
+
+    const proof = receiptStore.getProof(1);
+    assert.equal(proof.payload.delivered, false);
+    assert.equal(proof.payload.refund_reason, 'upstream_soft_error');
   });
 });

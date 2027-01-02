@@ -1569,7 +1569,11 @@ describe('7. Dev, SecOps, Packages, OTS & Wayback wrappers (12)', () => {
       resolveDns: PUBLIC_DNS,
       nowMs: () => fakeNow,
       fetchImpl: async (url) => {
-        seenUrls.push(String(url));
+        const u = String(url);
+        if (new URL(u).hostname === 'api.certspotter.com') {
+          return new Response('[]', { status: 200 });
+        }
+        seenUrls.push(u);
         return new Response(JSON.stringify(upstreamPayload), { status: 200 });
       }
     });
@@ -1700,6 +1704,747 @@ describe('7. Dev, SecOps, Packages, OTS & Wayback wrappers (12)', () => {
     const empty2 = await quoteAndRedeem(route, spec, { domain: 'empty-ct.example.org' });
     assert.equal(empty2.res.headers.get('x-402index-cache'), 'MISS');
     assert.equal(seenUrls.length, fetchCountBeforeEmpty + 2, 'empty [] upstream must bypass cache and re-fetch');
+  });
+
+  test('secondaryFallback registration-time validation rejects unsafe configs and accepts valid ones (#685)', () => {
+    const baseSpec = () => ({
+      slug: 'fb-val-test',
+      name: 'Fallback Validation Test',
+      capability: 'domain-intel',
+      upstreamBaseUrl: 'https://primary.example.org',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ domain: z.string() }),
+      inputSchema: { type: 'object', properties: { domain: { type: 'string' } } },
+      priceUsd: 0.01,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 1, burst: 1 },
+      buildRequest: (p) => ({ url: `https://primary.example.org/?q=${encodeURIComponent(p.domain)}` }),
+      parseResponse: (_r, text) => JSON.parse(text)
+    });
+
+    const validFallback = () => ({
+      allowedBaseUrls: ['https://api.certspotter.com'],
+      rateLimit: {
+        bucketKey: 'api.certspotter.com',
+        requestsPerSecond: 1 / 40,
+        burst: 3,
+        minIntervalMs: 1_000,
+        maxWaitMs: 0,
+        maxQueueDepth: 0,
+        maxConcurrency: 2
+      },
+      timeoutMs: 10_000,
+      maxBytes: 2 * 1024 * 1024,
+      degradedCacheTtlMs: 5 * 60_000,
+      shouldFallback: () => true,
+      buildRequest: () => ({ url: 'https://api.certspotter.com/v1/issuances' }),
+      mergeResponse: (primary) => primary
+    });
+
+    // Valid config (including explicit undefined optional security flags) must register cleanly
+    {
+      const reg = createVendorRegistry();
+      assert.doesNotThrow(() =>
+        reg.register({
+          ...baseSpec(),
+          secondaryFallback: {
+            ...validFallback(),
+            maxRedirects: undefined,
+            allowPrivateBaseUrl: undefined,
+            allowCrossOriginRedirects: undefined
+          }
+        })
+      );
+    }
+
+    const invalidCases = [
+      ['non-plain-object', 'not-an-object'],
+      ['allowedBaseUrls: []', { ...validFallback(), allowedBaseUrls: [] }],
+      ['http:// origin', { ...validFallback(), allowedBaseUrls: ['http://api.certspotter.com'] }],
+      ['private IP origin', { ...validFallback(), allowedBaseUrls: ['https://127.0.0.1'] }],
+      ['localhost origin', { ...validFallback(), allowedBaseUrls: ['https://localhost'] }],
+      ['.internal origin', { ...validFallback(), allowedBaseUrls: ['https://svc.railway.internal'] }],
+      ['userinfo in origin', { ...validFallback(), allowedBaseUrls: ['https://user:pass@api.certspotter.com'] }],
+      ['allowPrivateBaseUrl: true', { ...validFallback(), allowPrivateBaseUrl: true }],
+      ['maxRedirects: 1', { ...validFallback(), maxRedirects: 1 }],
+      ['allowCrossOriginRedirects: true', { ...validFallback(), allowCrossOriginRedirects: true }],
+      ['timeoutMs: 15_000', { ...validFallback(), timeoutMs: 15_000 }],
+      ['timeoutMs: 0', { ...validFallback(), timeoutMs: 0 }],
+      ['maxBytes: 0', { ...validFallback(), maxBytes: 0 }],
+      ['invalid rateLimit', { ...validFallback(), rateLimit: { requestsPerSecond: 0 } }],
+      ['negative degradedCacheTtlMs', { ...validFallback(), degradedCacheTtlMs: -1 }],
+      ['missing shouldFallback', { ...validFallback(), shouldFallback: undefined }],
+      ['missing buildRequest', { ...validFallback(), buildRequest: undefined }],
+      ['missing mergeResponse', { ...validFallback(), mergeResponse: undefined }]
+    ];
+
+    for (const [label, fbCfg] of invalidCases) {
+      const reg = createVendorRegistry();
+      assert.throws(
+        () => reg.register({ ...baseSpec(), secondaryFallback: fbCfg }),
+        (err) => err.code === 'VALIDATION_ERROR' || err.code === 'SSRF_BLOCKED',
+        `Expected secondaryFallback rejection for case: ${label}`
+      );
+    }
+  });
+
+  test('crtsh-certs CertSpotter fallback: normalization, sorting, dedupe, 7-field parity, privacy headers, and 1h caching (#685)', async () => {
+    const reg = createDefaultZeroCogsRegistry();
+    const spec = reg.get('crtsh-certs');
+    assert.ok(spec);
+    assert.ok(spec.secondaryFallback, 'crtsh-certs must register secondaryFallback');
+
+    let fakeNow = 1_760_000_000_000;
+    const crtCalls = [];
+    const csCalls = [];
+    const csPayloads = [
+      // 1. Revoked -> must be excluded
+      {
+        id: '101',
+        tbs_sha256: 'revoked-tbs',
+        dns_names: ['aerodrome.finance'],
+        issuer: { name: 'Revoked CA' },
+        not_before: '2026-01-01T00:00:00Z',
+        not_after: '2099-12-01T00:00:00Z',
+        revoked: true
+      },
+      // 2. Expired -> must be excluded
+      {
+        id: '102',
+        tbs_sha256: 'expired-tbs',
+        dns_names: ['aerodrome.finance'],
+        issuer: { name: 'Expired CA' },
+        not_before: '2020-01-01T00:00:00Z',
+        not_after: '2020-06-01T00:00:00Z',
+        revoked: false
+      },
+      // 3. Unparseable / missing not_after -> must be excluded
+      {
+        id: '103',
+        tbs_sha256: 'bad-date-tbs',
+        dns_names: ['aerodrome.finance'],
+        issuer: { name: 'Bad Date CA' },
+        not_before: '2026-01-01T00:00:00Z',
+        not_after: 'not-a-timestamp'
+      },
+      {
+        id: '104',
+        tbs_sha256: 'missing-date-tbs',
+        dns_names: ['aerodrome.finance'],
+        issuer: { name: 'Missing Date CA' }
+      },
+      // 4. Older duplicate of tbs_sha256 -> must be dropped in favor of newer entry
+      {
+        id: 200,
+        tbs_sha256: 'AABBCC',
+        dns_names: ['www.aerodrome.finance', 'AERODROME.FINANCE'],
+        issuer: { name: 'Older Dup CA' },
+        not_before: '2026-01-01T00:00:00Z',
+        not_after: '2099-01-01T00:00:00Z'
+      },
+      // 5. Newer duplicate of tbs_sha256 (case-insensitive) -> wins dedupe; common_name prefers exact domain match
+      {
+        id: '9007199254740991',
+        tbs_sha256: 'aabbcc',
+        dns_names: ['www.aerodrome.finance', 'AERODROME.FINANCE'],
+        issuer: { name: '  Google Trust Services WE1  ', friendly_name: 'GTS Friendly' },
+        not_before: ' 2026-06-01T00:00:00Z ',
+        not_after: ' 2099-09-01T00:00:00Z '
+      },
+      // 6. > MAX_SAFE_INTEGER numeric string id -> id: null, still deduped by raw id; issuer.friendly_name fallback
+      {
+        id: '9007199254740993',
+        dns_names: ['api.aerodrome.finance', 'app.aerodrome.finance'],
+        issuer: { friendly_name: 'Friendly Fallback CA', operator: { name: 'Op Name' } },
+        not_before: '2026-05-01T00:00:00Z',
+        not_after: '2099-08-01T00:00:00Z'
+      },
+      // 7. Duplicate > MAX_SAFE_INTEGER numeric string id -> must dedupe via rawId fallback
+      {
+        id: '9007199254740993',
+        dns_names: ['dup.aerodrome.finance'],
+        issuer: { friendly_name: 'Should Be Deduped' },
+        not_before: '2026-05-01T00:00:00Z',
+        not_after: '2099-07-01T00:00:00Z'
+      },
+      // 8. cert_sha256 dedupe + issuer.operator.name fallback + tie-break by id desc on same not_after
+      {
+        id: 50,
+        cert_sha256: 'deadbeef',
+        dns_names: ['tie-low.aerodrome.finance'],
+        issuer: { operator: { name: 'Operator Only CA' } },
+        not_before: '2026-04-01T00:00:00Z',
+        not_after: '2099-05-01T00:00:00Z'
+      },
+      {
+        id: 90,
+        cert_sha256: 'cafebabe',
+        dns_names: ['tie-high.aerodrome.finance'],
+        issuer: 'String Issuer CA',
+        not_before: '2026-04-01T00:00:00Z',
+        not_after: '2099-05-01T00:00:00Z'
+      }
+    ];
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      resolveDns: PUBLIC_DNS,
+      nowMs: () => fakeNow,
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const hdrs = new Headers(init?.headers);
+        if (u.startsWith('https://crt.sh/')) {
+          crtCalls.push({ url: u, headers: hdrs });
+          return new Response(
+            JSON.stringify([
+              { id: 1, common_name: 'aerodrome.finance', not_after: '2020-01-01T00:00:00', serial_number: 'exp1' },
+              { id: 2, common_name: 'aerodrome.finance', not_after: '2020-02-01T00:00:00', serial_number: 'exp2' }
+            ]),
+            { status: 200 }
+          );
+        }
+        if (u.startsWith('https://api.certspotter.com/')) {
+          csCalls.push({ url: u, method: init?.method, headers: hdrs });
+          return new Response(JSON.stringify(csPayloads), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        throw new Error(`unexpected fetch ${u}`);
+      }
+    });
+
+    const quote = await route.quote(
+      makeCandidate(spec),
+      { url: spec.upstreamBaseUrl, method: 'GET', params: { domain: 'aerodrome.finance', limit: 3 } },
+      {}
+    );
+    // Inject sensitive client headers into job.headers to verify zero leakage to CertSpotter
+    const res = await route.redeem(
+      {
+        redeem_url: quote.redeemUrl,
+        http_method: quote.httpMethod,
+        body: null,
+        credential: spec.slug,
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer client-secret-token',
+          'X-Api-Key': 'client-api-key',
+          'X-Forwarded-For': '203.0.113.5',
+          Cookie: 'session=leak'
+        },
+        wrapper_params: quote.wrapperParams,
+        params: quote.params
+      },
+      { proof: `zero-cogs:${spec.slug}:${'0'.repeat(64)}` },
+      { timeoutMs: 10_000 }
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-402index-cache'), 'MISS');
+    const data = await res.json();
+
+    // Verify CertSpotter request URL & privacy headers
+    assert.equal(crtCalls.length, 1);
+    assert.equal(csCalls.length, 1);
+    const csUrl = new URL(csCalls[0].url);
+    assert.equal(csUrl.origin, 'https://api.certspotter.com');
+    assert.equal(csUrl.pathname, '/v1/issuances');
+    assert.equal(csUrl.searchParams.get('domain'), 'aerodrome.finance');
+    assert.equal(csUrl.searchParams.get('include_subdomains'), 'false');
+    assert.deepEqual(csUrl.searchParams.getAll('expand'), ['dns_names', 'issuer']);
+    assert.equal(csCalls[0].method, 'GET');
+    assert.equal(csCalls[0].headers.get('user-agent'), '402index-router/1.0');
+    assert.equal(csCalls[0].headers.get('accept'), 'application/json');
+    assert.equal(csCalls[0].headers.get('authorization'), null);
+    assert.equal(csCalls[0].headers.get('x-api-key'), null);
+    assert.equal(csCalls[0].headers.get('x-forwarded-for'), null);
+    assert.equal(csCalls[0].headers.get('cookie'), null);
+
+    // Verify merged response shape & counts (4 deduped active certs, sliced to limit=3)
+    assert.equal(data.domain, 'aerodrome.finance');
+    assert.equal(data.source, 'certspotter_fallback');
+    assert.equal(data.active_count, 4);
+    assert.equal(data.expired_count, 2);
+    assert.equal(data.total, 6);
+    assert.equal(data.count, 3);
+    assert.equal(data.certificates.length, 3);
+    assert.equal(data.expired_certs.length, 2, 'expired_certs must be preserved');
+    assert.equal('note' in data, false, 'stale no-active note must be omitted');
+
+    // Exact 7-field parity with crt.sh items
+    const expectedKeys = [
+      'common_name',
+      'id',
+      'issuer_name',
+      'name_value',
+      'not_after',
+      'not_before',
+      'serial_number'
+    ];
+    for (const cert of data.certificates) {
+      assert.deepEqual(Object.keys(cert).sort(), expectedKeys);
+      assert.equal(cert.serial_number, null);
+    }
+
+    // Newest-first ordering & field extraction
+    assert.equal(data.certificates[0].id, 9007199254740991);
+    assert.equal(data.certificates[0].issuer_name, 'Google Trust Services WE1');
+    assert.equal(data.certificates[0].common_name, 'AERODROME.FINANCE');
+    assert.equal(data.certificates[0].name_value, 'www.aerodrome.finance\nAERODROME.FINANCE');
+    assert.equal(data.certificates[0].not_before, '2026-06-01T00:00:00Z');
+    assert.equal(data.certificates[0].not_after, '2099-09-01T00:00:00Z');
+
+    assert.equal(data.certificates[1].id, null, '> MAX_SAFE_INTEGER numeric string id must normalize to null');
+    assert.equal(data.certificates[1].issuer_name, 'Friendly Fallback CA');
+    assert.equal(data.certificates[1].common_name, 'api.aerodrome.finance');
+    assert.equal(data.certificates[1].name_value, 'api.aerodrome.finance\napp.aerodrome.finance');
+
+    assert.equal(data.certificates[2].id, 90, 'tie-break on equal not_after must sort higher id first');
+    assert.equal(data.certificates[2].issuer_name, 'String Issuer CA');
+
+    // Cached for 1 hour: HIT at +50m, MISS at +61m
+    fakeNow += 50 * 60_000;
+    const hit = await quoteAndRedeem(route, spec, { domain: 'aerodrome.finance', limit: 3 });
+    assert.equal(hit.res.headers.get('x-402index-cache'), 'HIT');
+    assert.equal(hit.data.source, 'certspotter_fallback');
+    assert.equal(crtCalls.length, 1);
+    assert.equal(csCalls.length, 1);
+
+    fakeNow += 11 * 60_000;
+    const miss = await quoteAndRedeem(route, spec, { domain: 'aerodrome.finance', limit: 3 });
+    assert.equal(miss.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(crtCalls.length, 2);
+    assert.equal(csCalls.length, 2);
+  });
+
+  test('crtsh-certs CertSpotter fallback: empty crt.sh enrichment vs empty+empty cache bypass, and zero calls when skipped (#685)', async () => {
+    const reg = createDefaultZeroCogsRegistry();
+    const spec = reg.get('crtsh-certs');
+
+    let fakeNow = 1_760_100_000_000;
+    let crtPayload = [];
+    let csPayload = [];
+    let csCalls = 0;
+    let crtCalls = 0;
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      resolveDns: PUBLIC_DNS,
+      nowMs: () => fakeNow,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://crt.sh/')) {
+          crtCalls += 1;
+          return new Response(JSON.stringify(crtPayload), { status: 200 });
+        }
+        if (u.startsWith('https://api.certspotter.com/')) {
+          csCalls += 1;
+          return new Response(JSON.stringify(csPayload), { status: 200 });
+        }
+        throw new Error(`unexpected ${u}`);
+      }
+    });
+
+    // (a) Brand-new empty crt.sh ([]) enriched by CertSpotter sets source and caches
+    crtPayload = [];
+    csPayload = [
+      {
+        id: 777,
+        tbs_sha256: 'brand-new-tbs',
+        dns_names: ['brandnew.example.org'],
+        issuer: { operator: { name: 'GTS Operator' } },
+        not_before: '2026-01-01T00:00:00Z',
+        not_after: '2099-01-01T00:00:00Z'
+      }
+    ];
+    const enriched1 = await quoteAndRedeem(route, spec, { domain: 'brandnew.example.org' });
+    assert.equal(enriched1.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(enriched1.data.source, 'certspotter_fallback');
+    assert.equal(enriched1.data.active_count, 1);
+    assert.equal(enriched1.data.expired_count, 0);
+    assert.equal(enriched1.data.total, 1);
+    assert.equal(enriched1.data.certificates[0].issuer_name, 'GTS Operator');
+    assert.equal('expired_certs' in enriched1.data, false);
+    assert.equal(csCalls, 1);
+
+    const enriched2 = await quoteAndRedeem(route, spec, { domain: 'brandnew.example.org' });
+    assert.equal(enriched2.res.headers.get('x-402index-cache'), 'HIT');
+    assert.equal(crtCalls, 1);
+    assert.equal(csCalls, 1);
+
+    // (b) Empty crt.sh ([]) + empty CertSpotter ([]) leaves total: 0, omits source, and bypasses cache
+    fakeNow += 5_000;
+    crtPayload = [];
+    csPayload = [];
+    const empty1 = await quoteAndRedeem(route, spec, { domain: 'truly-empty.example.org' });
+    assert.equal(empty1.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(empty1.data.total, 0);
+    assert.equal(empty1.data.active_count, 0);
+    assert.equal('source' in empty1.data, false);
+    assert.equal(csCalls, 2);
+
+    fakeNow += 5_000;
+    const empty2 = await quoteAndRedeem(route, spec, { domain: 'truly-empty.example.org' });
+    assert.equal(empty2.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(csCalls, 3, 'empty crt.sh + empty CertSpotter must bypass cache');
+
+    // (c) Active crt.sh (> 0), include_expired: true, and include_subdomains: true each make 0 calls to CertSpotter
+    const csBeforeSkip = csCalls;
+
+    fakeNow += 5_000;
+    crtPayload = [{ id: 1, common_name: 'active.example.org', not_after: '2099-01-01T00:00:00', serial_number: 'a1' }];
+    const activeRes = await quoteAndRedeem(route, spec, { domain: 'active.example.org' });
+    assert.equal(activeRes.data.active_count, 1);
+    assert.equal('source' in activeRes.data, false);
+
+    fakeNow += 5_000;
+    crtPayload = [{ id: 2, common_name: 'exp.example.org', not_after: '2020-01-01T00:00:00', serial_number: 'e1' }];
+    const incExpRes = await quoteAndRedeem(route, spec, { domain: 'exp.example.org', include_expired: true });
+    assert.equal(incExpRes.data.expired_count, 1);
+    assert.equal('source' in incExpRes.data, false);
+
+    fakeNow += 5_000;
+    crtPayload = [{ id: 3, common_name: 'sub.example.org', not_after: '2020-01-01T00:00:00', serial_number: 's1' }];
+    const incSubRes = await quoteAndRedeem(route, spec, { domain: 'sub.example.org', include_subdomains: true });
+    assert.equal(incSubRes.data.active_count, 0);
+    assert.equal('source' in incSubRes.data, false);
+
+    assert.equal(csCalls, csBeforeSkip, 'active crt.sh, include_expired: true, and include_subdomains: true must make 0 CertSpotter calls');
+  });
+
+  test('crtsh-certs CertSpotter fallback failures degrade to intact primary HTTP 200 with 5-min cache TTL (#685)', async () => {
+    const reg = createDefaultZeroCogsRegistry();
+    const spec = reg.get('crtsh-certs');
+    const expiredPrimary = [
+      { id: 10, common_name: 'degrade.example.org', not_after: '2020-01-01T00:00:00', serial_number: 'd1' }
+    ];
+
+    const failureModes = [
+      {
+        name: 'http-429',
+        csFetch: async () => new Response('rate limited', { status: 429 })
+      },
+      {
+        name: 'http-503',
+        csFetch: async () => new Response('service unavailable', { status: 503 })
+      },
+      {
+        name: 'timeout-abort',
+        csFetch: async () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          throw err;
+        }
+      },
+      {
+        name: 'http-302-redirect',
+        csFetch: async () =>
+          new Response('', { status: 302, headers: { location: 'https://evil.example.com/steal' } })
+      },
+      {
+        name: 'invalid-json',
+        csFetch: async () => new Response('{not-valid-json', { status: 200 })
+      },
+      {
+        name: 'dns-error',
+        resolveDns: async (host) => {
+          if (host === 'api.certspotter.com') throw new Error('ENOTFOUND');
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        csFetch: async () => {
+          throw new Error('fetchImpl must not be called when DNS fails');
+        }
+      }
+    ];
+
+    for (const mode of failureModes) {
+      let fakeNow = 1_760_200_000_000;
+      let crtCalls = 0;
+      const route = createSaasResellerRoute({
+        registry: reg,
+        resolveDns: mode.resolveDns ?? PUBLIC_DNS,
+        nowMs: () => fakeNow,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.startsWith('https://crt.sh/')) {
+            crtCalls += 1;
+            return new Response(JSON.stringify(expiredPrimary), { status: 200 });
+          }
+          if (u.startsWith('https://api.certspotter.com/')) {
+            return mode.csFetch(url);
+          }
+          throw new Error(`unexpected ${u}`);
+        }
+      });
+
+      const r1 = await quoteAndRedeem(route, spec, { domain: `${mode.name}.example.org` });
+      assert.equal(r1.res.status, 200, `${mode.name} must degrade to HTTP 200`);
+      assert.equal(r1.res.headers.get('x-402index-cache'), 'MISS');
+      assert.equal(r1.data.active_count, 0);
+      assert.equal(r1.data.expired_count, 1);
+      assert.equal(r1.data.expired_certs.length, 1);
+      assert.equal(typeof r1.data.note, 'string');
+      assert.equal('source' in r1.data, false);
+      assert.equal(crtCalls, 1);
+
+      // Degraded cache TTL = 5 minutes: HIT at +4m, MISS at +5m+1s
+      fakeNow += 4 * 60_000;
+      const rHit = await quoteAndRedeem(route, spec, { domain: `${mode.name}.example.org` });
+      assert.equal(rHit.res.headers.get('x-402index-cache'), 'HIT', `${mode.name} should hit degraded cache within 5m`);
+      assert.equal(crtCalls, 1);
+
+      fakeNow += 61_000;
+      const rMiss = await quoteAndRedeem(route, spec, { domain: `${mode.name}.example.org` });
+      assert.equal(rMiss.res.headers.get('x-402index-cache'), 'MISS', `${mode.name} should expire after 5m`);
+      assert.equal(crtCalls, 2);
+    }
+
+    // Local fallback bucket exhaustion (burst: 3, maxWaitMs: 0): 4th domain fails open immediately with 0 CertSpotter fetch & 5m cache
+    let fakeNow = 1_760_300_000_000;
+    let csCalls = 0;
+    const rateRoute = createSaasResellerRoute({
+      registry: reg,
+      resolveDns: PUBLIC_DNS,
+      nowMs: () => fakeNow,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://crt.sh/')) {
+          return new Response(JSON.stringify(expiredPrimary), { status: 200 });
+        }
+        if (u.startsWith('https://api.certspotter.com/')) {
+          csCalls += 1;
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        throw new Error(`unexpected ${u}`);
+      }
+    });
+
+    for (let i = 1; i <= 3; i++) {
+      await quoteAndRedeem(rateRoute, spec, { domain: `burst-${i}.example.org` });
+      fakeNow += 2_500; // satisfy crt.sh minIntervalMs (2000ms) while staying far under 40s CertSpotter refill
+    }
+    assert.equal(csCalls, 3);
+
+    // 4th call exhausts CertSpotter burst=3 -> fails open immediately (no 4th CertSpotter fetch), 5m degraded cache
+    const r4 = await quoteAndRedeem(rateRoute, spec, { domain: 'burst-4.example.org' });
+    assert.equal(r4.res.status, 200);
+    assert.equal(r4.data.expired_count, 1);
+    assert.equal('source' in r4.data, false);
+    assert.equal(csCalls, 3, 'exhausted fallback bucket must fail open without calling CertSpotter');
+
+    fakeNow += 4 * 60_000;
+    const r4Hit = await quoteAndRedeem(rateRoute, spec, { domain: 'burst-4.example.org' });
+    assert.equal(r4Hit.res.headers.get('x-402index-cache'), 'HIT');
+
+    fakeNow += 61_000;
+    const r4Miss = await quoteAndRedeem(rateRoute, spec, { domain: 'burst-4.example.org' });
+    assert.equal(r4Miss.res.headers.get('x-402index-cache'), 'MISS');
+  });
+
+  test('secondaryFallback deadline clamping, header stripping, SSRF isolation, and primary allowlist separation (#685)', async () => {
+    const reg = createDefaultZeroCogsRegistry();
+    const crtSpec = reg.get('crtsh-certs');
+
+    // (a) Exhausted caller deadline skips fallback completely (0 DNS calls, 0 fetchImpl calls, 0 tokens)
+    let fakeNow = 1_760_400_000_000;
+    let csDnsCalls = 0;
+    let csFetchCalls = 0;
+    const deadlineRoute = createSaasResellerRoute({
+      registry: reg,
+      nowMs: () => fakeNow,
+      resolveDns: async (host) => {
+        if (host === 'api.certspotter.com') csDnsCalls += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://crt.sh/')) {
+          // Advance clock past caller timeoutMs (5000ms) during primary fetch
+          fakeNow += 6_000;
+          return new Response(
+            JSON.stringify([{ id: 1, common_name: 'slow.example.org', not_after: '2020-01-01T00:00:00', serial_number: 's1' }]),
+            { status: 200 }
+          );
+        }
+        csFetchCalls += 1;
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+    });
+    const slowRes = await quoteAndRedeem(
+      deadlineRoute,
+      crtSpec,
+      { domain: 'slow.example.org' },
+      { timeoutMs: 5_000 }
+    );
+    assert.equal(slowRes.res.status, 200);
+    assert.equal(slowRes.data.expired_count, 1);
+    assert.equal(csDnsCalls, 0, 'exhausted deadline must skip fallback before DNS');
+    assert.equal(csFetchCalls, 0, 'exhausted deadline must skip fallback before fetchImpl');
+
+    // Exhausted-deadline degraded response must also use the 5-minute degraded cache TTL
+    fakeNow += 4 * 60_000;
+    const slowHit = await quoteAndRedeem(deadlineRoute, crtSpec, { domain: 'slow.example.org' }, { timeoutMs: 5_000 });
+    assert.equal(slowHit.res.headers.get('x-402index-cache'), 'HIT');
+    fakeNow += 61_000;
+    const slowMiss = await quoteAndRedeem(deadlineRoute, crtSpec, { domain: 'slow.example.org' }, { timeoutMs: 5_000 });
+    assert.equal(slowMiss.res.headers.get('x-402index-cache'), 'MISS');
+
+    // (b) Primary quote() / redeem() validation MUST reject secondaryFallback origins (e.g. api.certspotter.com)
+    //     and null-safety when validatedParams is undefined must not throw
+    assert.equal(crtSpec.secondaryFallback.shouldFallback({ active_count: 0 }, undefined), false);
+    const quoteLeakReg = createVendorRegistry();
+    quoteLeakReg.register({
+      slug: 'quote-fb-leak-test',
+      name: 'Quote Fallback Leak Test',
+      capability: 'domain-intel',
+      upstreamBaseUrl: 'https://crt.sh',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ domain: z.string() }),
+      inputSchema: { type: 'object', properties: { domain: { type: 'string' } } },
+      priceUsd: 0.01,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 1, burst: 1 },
+      buildRequest: (p) => ({ url: `https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(p.domain)}` }),
+      parseResponse: (_r, text) => JSON.parse(text),
+      secondaryFallback: {
+        allowedBaseUrls: ['https://api.certspotter.com'],
+        rateLimit: { requestsPerSecond: 1, burst: 1, maxWaitMs: 0, maxQueueDepth: 0 },
+        shouldFallback: () => false,
+        buildRequest: () => ({ url: 'https://api.certspotter.com/v1/issuances' }),
+        mergeResponse: (primary) => primary
+      }
+    });
+    const quoteLeakRoute = createSaasResellerRoute({ registry: quoteLeakReg, resolveDns: PUBLIC_DNS });
+    await assert.rejects(
+      () =>
+        quoteLeakRoute.quote(
+          makeCandidate(quoteLeakReg.get('quote-fb-leak-test')),
+          { url: 'https://crt.sh', method: 'GET', params: { domain: 'example.com' } },
+          {}
+        ),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+    await assert.rejects(
+      () =>
+        deadlineRoute.redeem(
+          {
+            redeem_url: 'https://api.certspotter.com/v1/issuances?domain=example.com',
+            http_method: 'GET',
+            body: null,
+            credential: 'crtsh-certs',
+            headers: null,
+            wrapper_params: { domain: 'example.com' },
+            params: { domain: 'example.com' }
+          },
+          { proof: `zero-cogs:crtsh-certs:${'0'.repeat(64)}` },
+          { timeoutMs: 5_000 }
+        ),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+
+    // (c) Runtime SSRF/allowlist enforcement + FALLBACK_STRIP_HEADERS stripping
+    const customReg = createVendorRegistry();
+    let targetFallbackUrl = 'https://evil.example.com/steal';
+    customReg.register({
+      slug: 'ssrf-fb-test',
+      name: 'SSRF Fallback Test',
+      capability: 'domain-intel',
+      upstreamBaseUrl: 'https://primary.example.org',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string() }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+      priceUsd: 0.01,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: (p) => ({ url: `https://primary.example.org/?q=${encodeURIComponent(p.q)}` }),
+      parseResponse: (_r, text) => JSON.parse(text),
+      secondaryFallback: {
+        allowedBaseUrls: ['https://allowed-fb.example.org'],
+        rateLimit: { bucketKey: 'ssrf-fb-bucket', requestsPerSecond: 1 / 60, burst: 1, maxWaitMs: 0, maxQueueDepth: 0 },
+        timeoutMs: 5_000,
+        shouldFallback: () => true,
+        buildRequest: () => ({
+          url: targetFallbackUrl,
+          headers: {
+            Accept: 'application/json',
+            Authorization: 'Bearer leaked',
+            'User-Agent': 'spoofed-ua',
+            'X-Api-Key': 'k1',
+            'Api-Key': 'k2',
+            ApiKey: 'k3',
+            'X-Auth-Token': 'k4',
+            'X-Access-Token': 'k5',
+            'Ocp-Apim-Subscription-Key': 'k6',
+            'Payment-Signature': 'k7',
+            'X-Payment': 'k8',
+            'Payment-Authorization': 'k9',
+            Cookie: 'a=b',
+            'X-Forwarded-For': '1.2.3.4'
+          }
+        }),
+        mergeResponse: (primary, _res, text) => ({ ...primary, enriched: JSON.parse(text) })
+      }
+    });
+
+    const seenFbFetches = [];
+    const customRoute = createSaasResellerRoute({
+      registry: customReg,
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.startsWith('https://primary.example.org/')) {
+          return new Response(JSON.stringify({ ok: true, primary: true }), { status: 200 });
+        }
+        seenFbFetches.push({ url: u, headers: new Headers(init?.headers) });
+        return new Response(JSON.stringify({ fb: true }), { status: 200 });
+      }
+    });
+
+    // Disallowed host -> 0 fetchImpl calls, 0 fallback tokens consumed, primary HTTP 200 intact
+    targetFallbackUrl = 'https://evil.example.com/steal';
+    const rEvil = await quoteAndRedeem(customRoute, customReg.get('ssrf-fb-test'), { q: '1' });
+    assert.equal(rEvil.res.status, 200);
+    assert.deepEqual(rEvil.data, { ok: true, primary: true });
+    assert.equal(seenFbFetches.length, 0);
+
+    // Private IP -> 0 fetchImpl calls, 0 fallback tokens consumed, primary HTTP 200 intact
+    targetFallbackUrl = 'https://127.0.0.1/secret';
+    const rPriv = await quoteAndRedeem(customRoute, customReg.get('ssrf-fb-test'), { q: '2' });
+    assert.equal(rPriv.res.status, 200);
+    assert.deepEqual(rPriv.data, { ok: true, primary: true });
+    assert.equal(seenFbFetches.length, 0);
+
+    // Now switch to allowed host: token bucket (burst=1) must STILL have its 1 token available!
+    targetFallbackUrl = 'https://allowed-fb.example.org/v1/data';
+    const rAllowed = await quoteAndRedeem(customRoute, customReg.get('ssrf-fb-test'), { q: '3' });
+    assert.equal(rAllowed.res.status, 200);
+    assert.deepEqual(rAllowed.data, { ok: true, primary: true, enriched: { fb: true } });
+    assert.equal(seenFbFetches.length, 1);
+    const hdrs = seenFbFetches[0].headers;
+    assert.equal(hdrs.get('user-agent'), '402index-router/1.0');
+    assert.equal(hdrs.get('accept'), 'application/json');
+    for (const stripped of [
+      'authorization',
+      'x-api-key',
+      'api-key',
+      'apikey',
+      'x-auth-token',
+      'x-access-token',
+      'ocp-apim-subscription-key',
+      'payment-signature',
+      'x-payment',
+      'payment-authorization',
+      'cookie',
+      'x-forwarded-for'
+    ]) {
+      assert.equal(hdrs.get(stripped), null, `header ${stripped} must be stripped from fallback request`);
+    }
   });
 });
 

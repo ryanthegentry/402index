@@ -2346,8 +2346,8 @@ describe('7. Issue #658: doc-parse page defaults, mistral-ocr table/markdown ded
 // 8. Issue #662: DataForSEO SERP Projection/URLs & X @username Expansion
 // =========================================================================
 
-describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG repricing + @username expansion', () => {
-  test('dataforseo-serp sends resolve_goto_urls: true without raw, sets timeoutMs: 60_000, projects compact items + ai_overview_text by default, supports raw: true, and updates dataforseo-keywords description', async () => {
+describe('8. Issue #662 & #684: DataForSEO SERP resolve_goto_urls/local unwrap/pricing & X canonical url + @username expansion', () => {
+  test('dataforseo-serp defaults resolve_goto_urls=false without raw, sets timeoutMs: 120_000, updates pricing/descriptions, projects compact items + ai_overview_text, and isolates cache by resolve_goto_urls and raw', async () => {
     const reg = createVendorRegistry();
     registerPaidGreenWrappers(reg, {
       vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
@@ -2356,8 +2356,19 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
     const serpSpec = reg.get('dataforseo-serp');
     const kwSpec = reg.get('dataforseo-keywords');
     assert.ok(serpSpec && kwSpec);
-    assert.equal(serpSpec.timeoutMs, 60_000);
-    assert.match(kwSpec.description, /\$0\.06/);
+    assert.equal(serpSpec.priceUsd, 0.006);
+    assert.equal(serpSpec.cogsUsd, 0.004);
+    assert.equal(serpSpec.timeoutMs, 120_000);
+    assert.doesNotMatch(serpSpec.description, /with resolved URLs/i);
+    assert.match(serpSpec.description, /\/url/i);
+    assert.match(serpSpec.description, /resolve_goto_urls/i);
+    assert.equal(serpSpec.inputSchema.properties.resolve_goto_urls?.type, 'boolean');
+    assert.equal(serpSpec.inputSchema.properties.resolve_goto_urls?.default, false);
+    assert.match(serpSpec.inputSchema.properties.resolve_goto_urls?.description ?? '', /30.?60s/i);
+
+    assert.equal(kwSpec.priceUsd, 0.11);
+    assert.equal(kwSpec.cogsUsd, 0.09);
+    assert.match(kwSpec.description, /\$0\.11/);
     assert.match(kwSpec.description, /20/);
     assert.match(kwSpec.description, /search_volume.*null|null.*search_volume/i);
 
@@ -2429,9 +2440,9 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
       resolveDns: PUBLIC_DNS
     });
 
-    // 1. Default compact mode
+    // 1. Default compact mode omits resolve_goto_urls and raw
     const compact = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin l402' });
-    assert.equal(seenBodies[0][0].resolve_goto_urls, true);
+    assert.equal('resolve_goto_urls' in seenBodies[0][0], false, 'resolve_goto_urls must be omitted by default');
     assert.equal('raw' in seenBodies[0][0], false, 'raw must never be forwarded in DataForSEO POST body');
     assert.equal(compact.data.items.length, 3, 'non-plain-object items must be ignored in compact projection');
     assert.deepEqual(compact.data.items[0], {
@@ -2448,16 +2459,251 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
     assert.equal(compact.data.items[1].ai_overview_text, 'Direct markdown overview');
     assert.equal(compact.data.items[2].ai_overview_text, 'Part 1 markdown\n\nPart 2 text');
 
-    // 2. Opt-in raw: true returns raw items and does not collide with compact cache
-    const rawOut = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin l402', raw: true });
-    assert.equal(seenBodies.length, 2, 'raw: true must not return compact cached entry');
+    // 2. Explicit resolve_goto_urls: false shares cache with omitted default (no extra upstream fetch)
+    const explicitFalse = await quoteAndRedeem(route, serpSpec, {
+      keyword: 'bitcoin l402',
+      resolve_goto_urls: false
+    });
+    assert.equal(seenBodies.length, 1, 'explicit resolve_goto_urls: false must share cache with default omitted');
+    assert.equal(explicitFalse.res.headers.get('x-402index-cache'), 'HIT');
+
+    // 3. Explicit resolve_goto_urls: true bypasses default cache and sends resolve_goto_urls: true upstream
+    const optIn = await quoteAndRedeem(route, serpSpec, {
+      keyword: 'bitcoin l402',
+      resolve_goto_urls: true
+    });
+    assert.equal(seenBodies.length, 2, 'resolve_goto_urls: true must use a separate cache entry from default/false');
+    assert.equal(optIn.res.headers.get('x-402index-cache'), 'MISS');
     assert.equal(seenBodies[1][0].resolve_goto_urls, true);
     assert.equal('raw' in seenBodies[1][0], false);
+
+    // 4. Opt-in raw: true returns raw items and does not collide with compact cache
+    const rawOut = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin l402', raw: true });
+    assert.equal(seenBodies.length, 3, 'raw: true must not return compact cached entry');
+    assert.equal('resolve_goto_urls' in seenBodies[2][0], false);
+    assert.equal('raw' in seenBodies[2][0], false);
     assert.deepEqual(rawOut.data.items[0].rectangle, { x: 0, y: 0, width: 800, height: 120 });
     assert.equal(rawOut.data.items[0].extended_snippet, 'extra bloat');
   });
 
-  test('x-search-recent and x-post-lookup enforce PAYG repricing, max_results=10 cap, author_id expansion, and Map-safe enrichment', async () => {
+  test('dataforseo-serp locally unwraps valid Google redirect URLs at 0ms and safely preserves unsafe/opaque/malformed URLs and raw: true items', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
+    });
+    const serpSpec = reg.get('dataforseo-serp');
+
+    const testItems = [
+      // 0: standard google.com/url?q=
+      {
+        rank_group: 1,
+        rank_absolute: 1,
+        type: 'organic',
+        title: 'Standard q',
+        url: 'https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Farticle',
+        domain: 'www.google.com'
+      },
+      // 1: empty q= falling back to url= with :8443 port (domain must strip port)
+      {
+        rank_group: 2,
+        rank_absolute: 2,
+        type: 'organic',
+        title: 'Fallback url with port',
+        url: 'https://www.google.com/url?sa=t&rct=j&q=&esrc=s&url=https%3A%2F%2Fexample.org%3A8443%2Fdocs',
+        domain: 'www.google.com'
+      },
+      // 2: regional Google ccTLD
+      {
+        rank_group: 3,
+        rank_absolute: 3,
+        type: 'organic',
+        title: 'Regional UK',
+        url: 'https://www.google.co.uk/url?q=https%3A%2F%2Fbbc.co.uk%2Fnews',
+        domain: 'www.google.co.uk'
+      },
+      // 3: mobile regional Google host
+      {
+        rank_group: 4,
+        rank_absolute: 4,
+        type: 'organic',
+        title: 'Mobile DE',
+        url: 'https://m.google.de/url?url=https%3A%2F%2Fheise.de%2Ftech',
+        domain: 'm.google.de'
+      },
+      // 4: /goto with explicit url query param
+      {
+        rank_group: 5,
+        rank_absolute: 5,
+        type: 'organic',
+        title: 'Goto with query param',
+        url: 'https://google.com/goto?url=https%3A%2F%2Fgoto.example.net%2Fpage',
+        domain: 'google.com'
+      },
+      // 5: double-wrapped Google /url redirect (<=2 hops)
+      {
+        rank_group: 6,
+        rank_absolute: 6,
+        type: 'organic',
+        title: 'Double wrapped',
+        url: 'https://www.google.com/url?q=https%3A%2F%2Fm.google.de%2Furl%3Furl%3Dhttps%253A%252F%252Ffinal.example.net%252Fdeep',
+        domain: 'www.google.com'
+      },
+      // 6: spoofed host (evilgoogle.com) -> untouched
+      {
+        rank_group: 7,
+        rank_absolute: 7,
+        type: 'organic',
+        title: 'Spoofed host',
+        url: 'https://evilgoogle.com/url?q=https://target.test',
+        domain: 'evilgoogle.com'
+      },
+      // 7: opaque /goto/<token> -> untouched
+      {
+        rank_group: 8,
+        rank_absolute: 8,
+        type: 'organic',
+        title: 'Opaque goto',
+        url: 'https://www.google.com/goto/opaque-token',
+        domain: 'www.google.com'
+      },
+      // 8: javascript: target -> untouched
+      {
+        rank_group: 9,
+        rank_absolute: 9,
+        type: 'organic',
+        title: 'Javascript target',
+        url: 'https://www.google.com/url?q=javascript%3Aalert(1)',
+        domain: 'www.google.com'
+      },
+      // 9: data: target -> untouched
+      {
+        rank_group: 10,
+        rank_absolute: 10,
+        type: 'organic',
+        title: 'Data target',
+        url: 'https://www.google.com/url?q=data%3Atext%2Fhtml%2Chi',
+        domain: 'www.google.com'
+      },
+      // 10: file: target -> untouched
+      {
+        rank_group: 11,
+        rank_absolute: 11,
+        type: 'organic',
+        title: 'File target',
+        url: 'https://www.google.com/url?q=file%3A%2F%2F%2Fetc%2Fpasswd',
+        domain: 'www.google.com'
+      },
+      // 11: userinfo target -> untouched
+      {
+        rank_group: 12,
+        rank_absolute: 12,
+        type: 'organic',
+        title: 'Userinfo target',
+        url: 'https://www.google.com/url?q=https%3A%2F%2Fuser%3Apass%40example.com',
+        domain: 'www.google.com'
+      },
+      // 12: relative target -> untouched
+      {
+        rank_group: 13,
+        rank_absolute: 13,
+        type: 'organic',
+        title: 'Relative target',
+        url: 'https://www.google.com/url?q=%2Fsearch%3Fq%3Dfoo',
+        domain: 'www.google.com'
+      },
+      // 13: control char in outer URL -> untouched
+      {
+        rank_group: 14,
+        rank_absolute: 14,
+        type: 'organic',
+        title: 'Outer control char',
+        url: 'https://www.google.com/url?q=https%3A%2F%2Fexample.com\n',
+        domain: 'www.google.com'
+      },
+      // 14: control char in target URL (trailing and interior) -> untouched
+      {
+        rank_group: 15,
+        rank_absolute: 15,
+        type: 'organic',
+        title: 'Target control char trailing',
+        url: 'https://www.google.com/url?q=https%3A%2F%2Fexample.com%2F%0a',
+        domain: 'www.google.com'
+      },
+      {
+        rank_group: 16,
+        rank_absolute: 16,
+        type: 'organic',
+        title: 'Target control char interior',
+        url: 'https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Ffoo%0abar',
+        domain: 'www.google.com'
+      },
+      // 16: malformed outer URL -> untouched without throwing
+      {
+        rank_group: 17,
+        rank_absolute: 17,
+        type: 'organic',
+        title: 'Malformed outer',
+        url: 'not a url',
+        domain: 'orig.domain'
+      }
+    ];
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            status_code: 20000,
+            status_message: 'Ok.',
+            tasks: [
+              {
+                status_code: 20000,
+                status_message: 'Ok.',
+                result: [{ keyword: 'unwrap test', se_results_count: 16, items: testItems }]
+              }
+            ]
+          }),
+          { status: 200 }
+        ),
+      resolveDns: PUBLIC_DNS
+    });
+
+    const compact = await quoteAndRedeem(route, serpSpec, { keyword: 'unwrap test', depth: 20 });
+    const items = compact.data.items;
+    assert.equal(items.length, testItems.length);
+
+    assert.equal(items[0].url, 'https://example.com/article');
+    assert.equal(items[0].domain, 'example.com');
+
+    assert.equal(items[1].url, 'https://example.org:8443/docs');
+    assert.equal(items[1].domain, 'example.org');
+
+    assert.equal(items[2].url, 'https://bbc.co.uk/news');
+    assert.equal(items[2].domain, 'bbc.co.uk');
+
+    assert.equal(items[3].url, 'https://heise.de/tech');
+    assert.equal(items[3].domain, 'heise.de');
+
+    assert.equal(items[4].url, 'https://goto.example.net/page');
+    assert.equal(items[4].domain, 'goto.example.net');
+
+    assert.equal(items[5].url, 'https://final.example.net/deep');
+    assert.equal(items[5].domain, 'final.example.net');
+
+    // All rejected/unsafe/malformed cases preserve original url and domain untouched
+    for (let i = 6; i < testItems.length; i += 1) {
+      assert.equal(items[i].url, testItems[i].url, `item[${i}] (${testItems[i].title}) url must remain untouched`);
+      assert.equal(items[i].domain, testItems[i].domain, `item[${i}] (${testItems[i].title}) domain must remain untouched`);
+    }
+
+    // raw: true leaves wrapped URLs completely unmodified
+    const rawOut = await quoteAndRedeem(route, serpSpec, { keyword: 'unwrap test', depth: 20, raw: true });
+    assert.equal(rawOut.data.items[0].url, testItems[0].url);
+    assert.equal(rawOut.data.items[0].domain, 'www.google.com');
+  });
+
+  test('x-search-recent and x-post-lookup enforce PAYG repricing, max_results=10 cap, author_id expansion, Map-safe enrichment, and canonical url on 64-bit snowflakes', async () => {
     const reg = createVendorRegistry();
     registerPaidGreenWrappers(reg, {
       vendorKeys: { VENDOR_KEY_X_READ: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_X_READ }
@@ -2465,6 +2711,7 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
 
     const searchSpec = reg.get('x-search-recent');
     const postSpec = reg.get('x-post-lookup');
+    const userSpec = reg.get('x-user-lookup');
     assert.equal(searchSpec.priceUsd, 0.18);
     assert.equal(searchSpec.cogsUsd, 0.15);
     assert.equal(postSpec.priceUsd, 0.02);
@@ -2509,11 +2756,61 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
               { status: 200 }
             );
           }
+          if (responseMode === 'url-edge') {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  {
+                    id: '2139250708939788543',
+                    text: 'snowflake with valid handle',
+                    author_id: '42',
+                    url: 'https://evil.example/spoofed'
+                  },
+                  {
+                    id: '2139250708939788544',
+                    text: 'snowflake with invalid handle',
+                    author_id: '77'
+                  },
+                  {
+                    id: '',
+                    text: 'empty id with valid author',
+                    author_id: '42',
+                    url: 'https://evil.example/empty-id'
+                  },
+                  {
+                    id: '../admin',
+                    text: 'traversal id with valid author',
+                    author_id: '42',
+                    url: 'https://evil.example/traversal-id'
+                  },
+                  {
+                    id: 12345,
+                    text: 'numeric id with valid author',
+                    author_id: '42',
+                    url: 'https://evil.example/numeric-id'
+                  },
+                  {
+                    text: 'missing id with valid author',
+                    author_id: '42',
+                    url: 'https://evil.example/missing-id'
+                  }
+                ],
+                includes: {
+                  users: [
+                    { id: '42', username: 'satoshi', name: 'Satoshi Nakamoto' },
+                    { id: '77', username: 'bad/handle', name: 'Bad Handle' }
+                  ]
+                },
+                meta: { result_count: 6 }
+              }),
+              { status: 200 }
+            );
+          }
           return new Response(
             JSON.stringify({
               data: [
-                { id: '101', text: 'hello bitcoin', author_id: '42' },
-                { id: '102', text: 'unknown author', author_id: '99999' }
+                { id: '2139250708939788543', text: 'hello bitcoin', author_id: '42' },
+                { id: '2139250708939788549', text: 'unknown author', author_id: '99999' }
               ],
               includes: {
                 users: [
@@ -2532,10 +2829,10 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
             { status: 200 }
           );
         }
-        if (u.includes('/2/tweets/555')) {
+        if (u.includes('/2/tweets/2139250708939788543')) {
           return new Response(
             JSON.stringify({
-              data: { id: '555', text: 'single post', author_id: '42' },
+              data: { id: '2139250708939788543', text: 'single post', author_id: '42' },
               includes: {
                 users: [
                   {
@@ -2556,7 +2853,7 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
       resolveDns: PUBLIC_DNS
     });
 
-    // Reject max_results: 11
+    // Reject max_results: 11, >20-digit tweet_id, and >15-char username (input validation regexes unchanged)
     await assert.rejects(
       () =>
         route.quote(
@@ -2566,16 +2863,40 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
         ),
       (err) => err.code === 'VALIDATION_ERROR'
     );
+    await assert.rejects(
+      () =>
+        route.quote(
+          makeCandidate(postSpec),
+          { url: postSpec.upstreamBaseUrl, method: 'GET', params: { tweet_id: '123456789012345678901' } },
+          {}
+        ),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    await assert.rejects(
+      () =>
+        route.quote(
+          makeCandidate(userSpec),
+          { url: userSpec.upstreamBaseUrl, method: 'GET', params: { username: 'abcdefghijklmnop' } },
+          {}
+        ),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
 
-    // 1. x-search-recent full enrichment
+    // 1. x-search-recent full enrichment + canonical url preserving exact 64-bit snowflake digits
     const sOut = await quoteAndRedeem(route, searchSpec, { query: 'btc', max_results: 10 });
     const sUrl = new URL(seenUrls[0]);
     assert.equal(sUrl.searchParams.get('expansions'), 'author_id');
     assert.equal(sUrl.searchParams.get('user.fields'), 'username,name,verified,public_metrics');
+    assert.equal(sOut.data.data[0].id, '2139250708939788543');
+    assert.equal(sOut.data.data[0].author_id, '42');
     assert.equal(sOut.data.data[0].author_username, 'satoshi');
     assert.equal(sOut.data.data[0].author_name, 'Satoshi Nakamoto');
+    assert.equal(sOut.data.data[0].url, 'https://x.com/satoshi/status/2139250708939788543');
+    assert.equal(sOut.data.data[1].id, '2139250708939788549');
+    assert.equal(sOut.data.data[1].author_id, '99999');
     assert.equal(sOut.data.data[1].author_username, null);
     assert.equal(sOut.data.data[1].author_name, null);
+    assert.equal(sOut.data.data[1].url, 'https://x.com/i/status/2139250708939788549');
     assert.deepEqual(sOut.data.users['42'], {
       id: '42',
       username: 'satoshi',
@@ -2584,13 +2905,16 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
       public_metrics: { followers_count: 1000 }
     });
 
-    // 2. x-post-lookup full enrichment
-    const pOut = await quoteAndRedeem(route, postSpec, { tweet_id: '555' });
+    // 2. x-post-lookup full enrichment + canonical url
+    const pOut = await quoteAndRedeem(route, postSpec, { tweet_id: '2139250708939788543' });
     const pUrl = new URL(seenUrls[1]);
     assert.equal(pUrl.searchParams.get('expansions'), 'author_id');
     assert.equal(pUrl.searchParams.get('user.fields'), 'username,name,verified,public_metrics');
+    assert.equal(pOut.data.data.id, '2139250708939788543');
+    assert.equal(pOut.data.data.author_id, '42');
     assert.equal(pOut.data.data.author_username, 'satoshi');
     assert.equal(pOut.data.data.author_name, 'Satoshi Nakamoto');
+    assert.equal(pOut.data.data.url, 'https://x.com/satoshi/status/2139250708939788543');
     assert.equal(pOut.data.users['42'].username, 'satoshi');
 
     // 3. Edge cases: missing includes, missing author_id, non-object items, __proto__/constructor resistance
@@ -2598,6 +2922,7 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
     const noIncOut = await quoteAndRedeem(route, searchSpec, { query: 'orphan' });
     assert.equal(noIncOut.data.data[0].author_username, null);
     assert.equal(noIncOut.data.data[0].author_name, null);
+    assert.equal(noIncOut.data.data[0].url, 'https://x.com/i/status/10');
     assert.deepEqual(noIncOut.data.users, {});
 
     responseMode = 'edge';
@@ -2606,7 +2931,20 @@ describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG r
     for (const tw of edgeOut.data.data) {
       assert.equal(tw.author_username, null);
       assert.equal(tw.author_name, null);
+      assert.equal(tw.url, `https://x.com/i/status/${tw.id}`);
     }
     assert.deepEqual(Object.keys(edgeOut.data.users), ['999']);
+
+    // 4. URL edge cases: invalid username fallback, invalid/missing/non-string tweet.id -> null & overwrites upstream url
+    responseMode = 'url-edge';
+    const urlEdgeOut = await quoteAndRedeem(route, searchSpec, { query: 'url-edge' });
+    assert.equal(urlEdgeOut.data.data[0].url, 'https://x.com/satoshi/status/2139250708939788543');
+    assert.equal(urlEdgeOut.data.data[1].url, 'https://x.com/i/status/2139250708939788544');
+    assert.equal(urlEdgeOut.data.data[2].url, null);
+    assert.equal(urlEdgeOut.data.data[3].url, null);
+    assert.equal(urlEdgeOut.data.data[4].url, null);
+    assert.equal(urlEdgeOut.data.data[5].url, null);
+    assert.equal(urlEdgeOut.data.data[2].author_username, 'satoshi');
+    assert.equal(urlEdgeOut.data.data[3].author_username, 'satoshi');
   });
 });

@@ -198,6 +198,27 @@ export interface CallerUrlPreflightConfig {
   allowCrossOriginRedirects?: boolean;
 }
 
+export interface SecondaryFallbackRequest {
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export interface SecondaryFallbackConfig<TParams = unknown, TCached = unknown> {
+  allowedBaseUrls: readonly string[];
+  rateLimit: WrapperRateLimitConfig;
+  timeoutMs?: number;
+  maxBytes?: number;
+  degradedCacheTtlMs?: number;
+  shouldFallback: (primary: TCached, params?: TParams) => boolean;
+  buildRequest: (params?: TParams, primary?: TCached) => SecondaryFallbackRequest;
+  mergeResponse: (
+    primary: TCached,
+    response: ParsedUpstreamResponseMeta,
+    bodyText: string,
+    params?: TParams
+  ) => TCached;
+}
+
 export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> {
   slug: string;
   name: string;
@@ -237,6 +258,7 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   shouldCache?: (cached: TCached) => boolean;
   postProcess?: (cached: TCached, params: TParams) => TResult;
   datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
+  secondaryFallback?: SecondaryFallbackConfig<TParams, TCached>;
 }
 
 export type ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> =
@@ -256,6 +278,59 @@ export interface VendorRegistry {
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function validateRateLimitConfig(slug: string, fieldName: string, raw: unknown): void {
+  if (!isPlainObject(raw)) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${slug}": ${fieldName} must be an object`);
+  }
+  const rl = raw as Record<string, unknown>;
+  if (
+    typeof rl.requestsPerSecond !== 'number' ||
+    !Number.isFinite(rl.requestsPerSecond) ||
+    rl.requestsPerSecond <= 0
+  ) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${slug}": ${fieldName}.requestsPerSecond must be a positive finite number`
+    );
+  }
+  if (rl.burst !== undefined && (typeof rl.burst !== 'number' || !Number.isFinite(rl.burst) || rl.burst <= 0)) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${slug}": ${fieldName}.burst must be positive`);
+  }
+  if (
+    rl.minIntervalMs !== undefined &&
+    (typeof rl.minIntervalMs !== 'number' || !Number.isFinite(rl.minIntervalMs) || rl.minIntervalMs < 0)
+  ) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${slug}": ${fieldName}.minIntervalMs must be >= 0`);
+  }
+  if (
+    rl.maxWaitMs !== undefined &&
+    (typeof rl.maxWaitMs !== 'number' || !Number.isFinite(rl.maxWaitMs) || rl.maxWaitMs < 0)
+  ) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${slug}": ${fieldName}.maxWaitMs must be >= 0`);
+  }
+  if (
+    rl.maxQueueDepth !== undefined &&
+    (typeof rl.maxQueueDepth !== 'number' || !Number.isInteger(rl.maxQueueDepth) || rl.maxQueueDepth < 0)
+  ) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${slug}": ${fieldName}.maxQueueDepth must be a non-negative integer`
+    );
+  }
+  if (
+    rl.maxConcurrency !== undefined &&
+    (typeof rl.maxConcurrency !== 'number' || !Number.isInteger(rl.maxConcurrency) || rl.maxConcurrency < 1)
+  ) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${slug}": ${fieldName}.maxConcurrency must be a positive integer`
+    );
+  }
+  if (rl.bucketKey !== undefined && (typeof rl.bucketKey !== 'string' || rl.bucketKey.trim().length === 0)) {
+    throw new VendorError('VALIDATION_ERROR', `Wrapper "${slug}": ${fieldName}.bucketKey must be a non-empty string`);
+  }
 }
 
 function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
@@ -617,48 +692,92 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
     }
   }
 
-  if (!isPlainObject(s.rateLimit)) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit must be an object`);
-  }
-  const rl = s.rateLimit as Record<string, unknown>;
-  if (
-    typeof rl.requestsPerSecond !== 'number' ||
-    !Number.isFinite(rl.requestsPerSecond) ||
-    rl.requestsPerSecond <= 0
-  ) {
-    throw new VendorError(
-      'VALIDATION_ERROR',
-      `Wrapper "${s.slug}": rateLimit.requestsPerSecond must be a positive finite number`
-    );
-  }
-  if (rl.burst !== undefined && (typeof rl.burst !== 'number' || !Number.isFinite(rl.burst) || rl.burst <= 0)) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.burst must be positive`);
-  }
-  if (
-    rl.minIntervalMs !== undefined &&
-    (typeof rl.minIntervalMs !== 'number' || !Number.isFinite(rl.minIntervalMs) || rl.minIntervalMs < 0)
-  ) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.minIntervalMs must be >= 0`);
-  }
-  if (
-    rl.maxWaitMs !== undefined &&
-    (typeof rl.maxWaitMs !== 'number' || !Number.isFinite(rl.maxWaitMs) || rl.maxWaitMs < 0)
-  ) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxWaitMs must be >= 0`);
-  }
-  if (rl.maxQueueDepth !== undefined &&
-    (typeof rl.maxQueueDepth !== 'number' || !Number.isInteger(rl.maxQueueDepth) || rl.maxQueueDepth < 0)
-  ) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxQueueDepth must be a non-negative integer`);
-  }
-  if (
-    rl.maxConcurrency !== undefined &&
-    (typeof rl.maxConcurrency !== 'number' || !Number.isInteger(rl.maxConcurrency) || rl.maxConcurrency < 1)
-  ) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.maxConcurrency must be a positive integer`);
-  }
-  if (rl.bucketKey !== undefined && (typeof rl.bucketKey !== 'string' || rl.bucketKey.trim().length === 0)) {
-    throw new VendorError('VALIDATION_ERROR', `Wrapper "${s.slug}": rateLimit.bucketKey must be a non-empty string`);
+  validateRateLimitConfig(s.slug, 'rateLimit', s.rateLimit);
+
+  if (s.secondaryFallback !== undefined) {
+    if (!isPlainObject(s.secondaryFallback)) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback must be a plain object`
+      );
+    }
+    const fb = s.secondaryFallback as Record<string, unknown>;
+    if (!Array.isArray(fb.allowedBaseUrls) || fb.allowedBaseUrls.length === 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback.allowedBaseUrls must be a non-empty array of strings`
+      );
+    }
+    for (const entry of fb.allowedBaseUrls) {
+      if (typeof entry !== 'string' || entry.trim().length === 0) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": every secondaryFallback.allowedBaseUrls entry must be a non-empty string`
+        );
+      }
+      validateBaseUrl(entry);
+    }
+    if (fb.allowPrivateBaseUrl !== undefined && fb.allowPrivateBaseUrl !== false) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback.allowPrivateBaseUrl must be false or undefined`
+      );
+    }
+    if (fb.maxRedirects !== undefined && fb.maxRedirects !== 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback.maxRedirects must be 0 or undefined`
+      );
+    }
+    if (fb.allowCrossOriginRedirects !== undefined && fb.allowCrossOriginRedirects !== false) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback.allowCrossOriginRedirects must be false or undefined`
+      );
+    }
+    validateRateLimitConfig(s.slug, 'secondaryFallback.rateLimit', fb.rateLimit);
+    if (
+      fb.timeoutMs !== undefined &&
+      (typeof fb.timeoutMs !== 'number' ||
+        !Number.isFinite(fb.timeoutMs) ||
+        fb.timeoutMs <= 0 ||
+        fb.timeoutMs > 10_000)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback.timeoutMs must be a positive finite number <= 10000`
+      );
+    }
+    if (
+      fb.maxBytes !== undefined &&
+      (typeof fb.maxBytes !== 'number' || !Number.isFinite(fb.maxBytes) || fb.maxBytes <= 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback.maxBytes must be a positive finite number`
+      );
+    }
+    if (
+      fb.degradedCacheTtlMs !== undefined &&
+      (typeof fb.degradedCacheTtlMs !== 'number' ||
+        !Number.isFinite(fb.degradedCacheTtlMs) ||
+        fb.degradedCacheTtlMs < 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback.degradedCacheTtlMs must be a non-negative finite number`
+      );
+    }
+    if (
+      typeof fb.shouldFallback !== 'function' ||
+      typeof fb.buildRequest !== 'function' ||
+      typeof fb.mergeResponse !== 'function'
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": secondaryFallback requires shouldFallback, buildRequest, and mergeResponse functions`
+      );
+    }
   }
 
   if (s.privacyTier !== undefined && (typeof s.privacyTier !== 'string' || !PRIVACY_TIER_SET.has(s.privacyTier))) {
