@@ -897,6 +897,8 @@ describe('4. SSP fee pass-through, pricing, failover, caps, and real-SQLite migr
     const exp1Cogs = satsToMicrosCeil(4, 100_000);
     assert.equal(q1.cogsUsd, exp1Cogs / 1e6);
     assert.equal(q1.quotedMicros, computeSpreadPriceMicros(exp1Cogs, 500));
+    assert.equal(q1.quotedSats, 1);
+    assert.equal(q1.quotedFeeSats, 3);
 
     // 2. 10-sat invoice + 4-sat fee -> reflects 14 sats
     activeInv = inv10;
@@ -912,6 +914,8 @@ describe('4. SSP fee pass-through, pricing, failover, caps, and real-SQLite migr
     const exp10Cogs = satsToMicrosCeil(14, 100_000);
     assert.equal(q10.cogsUsd, exp10Cogs / 1e6);
     assert.equal(q10.quotedMicros, computeSpreadPriceMicros(exp10Cogs, 500));
+    assert.equal(q10.quotedSats, 10);
+    assert.equal(q10.quotedFeeSats, 4);
 
     // 3. Quote-to-pay fee drift: adapter.pay maxSats is bounded to quotedSats + quotedFeeSats (10 + 4 = 14 < 50)
     const driftRes = await executeDirectLedgerCall(deps, {
@@ -1104,6 +1108,9 @@ describe('4. SSP fee pass-through, pricing, failover, caps, and real-SQLite migr
     });
     assert.equal(res.ok, true, JSON.stringify(res));
     assert.equal(res.serviceId, 'svc-fallback');
+    assert.equal(res.feeSats, 2);
+    assert.equal(res.candidatesConsidered, 2);
+    assert.equal(typeof res.stageTimings.failover_quote_ms, 'number');
     assert.deepEqual(payMaxSeen, [13, 7], 'primary capped at 10+3=13, fallback capped at 5+2=7');
 
     const rows = db.prepare('SELECT service_id, sats, settled_sats, fee_sats, loss_sats, delivered FROM spend_ledger ORDER BY id ASC').all();
@@ -1121,6 +1128,92 @@ describe('4. SSP fee pass-through, pricing, failover, caps, and real-SQLite migr
     assert.equal(rows[1].fee_sats, 2);
     assert.equal(rows[1].sats, 7);
     assert.equal(rows[1].delivered, 1);
+
+    // Non-L402 rail (x402) omits quotedSats, quotedFeeSats, and feeSats
+    const x402Challenge = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: 'exact',
+            network: 'eip155:8453',
+            asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+            amount: '10000',
+            payTo: '0x1111111111111111111111111111111111111111',
+            maxTimeoutSeconds: 60
+          }
+        ]
+      }),
+      'utf8'
+    ).toString('base64');
+    const x402Registry = createAdapterRegistry();
+    x402Registry.register({
+      name: 'mock-x402',
+      rails: ['x402'],
+      networks: ['*'],
+      minSats: 0,
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      pay: async (req) => ({
+        proof: 'x402-proof',
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1
+      }),
+      payInvoice: async () => { throw new Error('unused'); }
+    });
+    const x402Cand = {
+      id: 'svc-x402-no-fee',
+      name: 'x402 Ping',
+      url: 'https://x402-ping.example/v1',
+      priceSats: 0,
+      priceUsd: 0.01,
+      latencyMs: 20,
+      httpMethod: 'GET',
+      score: 1,
+      fallback: false,
+      degradedRoutes: [],
+      belowCatalogFloor: false,
+      protocol: 'x402',
+      rails: ['x402'],
+      capabilities: ['ping'],
+      supplyTier: 'tier1_curated',
+      privacyTier: 'green'
+    };
+    const x402Deps = {
+      ...deps,
+      registry: x402Registry,
+      routes: [createDirectX402Route({ resolveDns: PUBLIC_DNS })],
+      fetchImpl: async (_url, init = {}) => {
+        const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+        if (paidSig) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('pay', { status: 402, headers: { 'payment-required': x402Challenge } });
+      }
+    };
+    const qX402 = await quoteDirectCandidates(x402Deps, {
+      capability: 'ping',
+      input: 'hello',
+      maxPriceUsd: 1.0,
+      auth,
+      candidatesOverride: [x402Cand]
+    });
+    assert.equal(qX402.ok, true, JSON.stringify(qX402));
+    assert.equal('quotedSats' in qX402, false);
+    assert.equal('quotedFeeSats' in qX402, false);
+
+    const execX402 = await executeDirectLedgerCall(x402Deps, {
+      capability: 'ping',
+      input: 'hello',
+      maxPriceUsd: 1.0,
+      auth,
+      candidatesOverride: [x402Cand]
+    });
+    assert.equal(execX402.ok, true, JSON.stringify(execX402));
+    assert.equal('feeSats' in execX402, false);
   });
 
   test('migrates legacy pending_jobs lacking quoted_fee_sats and round-trips quotedFeeSats through consent-retry and spend_ledger', async (t) => {

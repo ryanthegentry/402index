@@ -1,5 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -12,8 +13,12 @@ import { verifyReceiptProof } from '../dist/receipts.js';
 import { createAdapterRegistry } from '../dist/settlement/index.js';
 import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
 import { createVendorRegistry } from '../dist/vendors/registry.js';
-import { CANONICAL_ROUTE_CATALOG } from '../dist/routes/canonical-routes.js';
-import { openRouterDb } from '../dist/db.js';
+import {
+  CANONICAL_ROUTE_CATALOG,
+  computeCatalogBuyerPriceUsd,
+  itemNeedsBtcUsd
+} from '../dist/routes/canonical-routes.js';
+import { openRouterDb, recordDegradedCandidate } from '../dist/db.js';
 import { createGuards } from '../dist/guards.js';
 import { createLedger } from '../dist/ledger.js';
 import { createCredentials } from '../dist/credentials.js';
@@ -601,7 +606,7 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
         return new Response(
           JSON.stringify({
             service_id: 'svc-exa-fail',
-            fallbacks: [{ id: 'svc-parallel-ok', name: 'Parallel Search', url: 'https://parallel-ok.example/search', health_status: 'healthy', hops: 1 }]
+            fallbacks: [{ id: 'svc-parallel-ok', name: 'Parallel Search', url: 'https://exa-fail.example/search', health_status: 'healthy', fallback_source: 'exact_url', hops: 1 }]
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
         );
@@ -1596,7 +1601,7 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     const healthyFallback = {
       id: 'svc-healthy-fb',
       name: 'Healthy Fallback',
-      url: 'https://healthy-fb.example/search',
+      url: 'https://healthy-primary.example/search',
       protocol: 'x402',
       rails: ['x402'],
       http_method: 'POST',
@@ -1605,6 +1610,7 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       verified: true,
       health_status: 'healthy',
       price_usd: 0.02,
+      fallback_source: 'exact_url',
       hops: 1,
       priority: 1
     };
@@ -3021,13 +3027,14 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
               {
                 id: 'svc-dir-post-fb',
                 name: 'Dir Post Fallback',
-                url: 'https://dir-post-fb.example/run',
+                url: 'https://dir-post.example/run',
                 protocol: 'x402',
                 rails: ['x402'],
                 capabilities: ['data-api'],
                 supply_tier: 'tier1_curated',
                 health_status: 'healthy',
                 price_usd: 0.04,
+                fallback_source: 'exact_url',
                 hops: 1
               }
             ]
@@ -3996,5 +4003,1167 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
         { ledger_id: id2, receipt_seq: 1, buyer_vk_id: tenant.vkId }
       ]
     );
+  });
+
+  test('Issue #681: explicit service_id failover & Mode B fallback_chain enforce 1-hop same-URL exact_url; Mode B local emits fallback_chain: []; candidates_considered & failover_quote_ms are accurate', async (t) => {
+    const probedUrls = [];
+    let primaryShould502 = true;
+    let exactSameUrlPaidHits = 0;
+
+    const makeBolt11Invoice = (amountSats, preimageHex) => {
+      const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+      const polymod = (vals) => {
+        const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        let chk = 1;
+        for (const v of vals) {
+          const b = chk >> 25;
+          chk = ((chk & 0x1ffffff) << 5) ^ v;
+          for (let i = 0; i < 5; i++) if ((b >> i) & 1) chk ^= GEN[i];
+        }
+        return chk;
+      };
+      const hrpExpand = (h) => {
+        const r = [];
+        for (let i = 0; i < h.length; i++) r.push(h.charCodeAt(i) >> 5);
+        r.push(0);
+        for (let i = 0; i < h.length; i++) r.push(h.charCodeAt(i) & 31);
+        return r;
+      };
+      const toWords5 = (bytes) => {
+        const out = [];
+        let acc = 0;
+        let bits = 0;
+        for (const b of bytes) {
+          acc = (acc << 8) | b;
+          bits += 8;
+          while (bits >= 5) {
+            bits -= 5;
+            out.push((acc >> bits) & 31);
+          }
+        }
+        if (bits > 0) out.push((acc << (5 - bits)) & 31);
+        return out;
+      };
+      const int5 = (val, count) => {
+        const out = [];
+        for (let i = count - 1; i >= 0; i--) out.push(Number((BigInt(val) >> BigInt(i * 5)) & 31n));
+        return out;
+      };
+      const hrp = `lnbc${amountSats * 10}n`;
+      const hash = createHash('sha256').update(Buffer.from(preimageHex, 'hex')).digest();
+      const ts = Math.floor(Date.now() / 1000) - 30;
+      const data = [
+        ...int5(ts, 7),
+        1, 1, 20, ...toWords5(hash),
+        6, 0, 4, ...int5(3600, 4),
+        ...new Array(104).fill(0)
+      ];
+      const pm = polymod([...hrpExpand(hrp), ...data, 0, 0, 0, 0, 0, 0]) ^ 1;
+      const checksum = [];
+      for (let i = 0; i < 6; i++) checksum.push((pm >> (5 * (5 - i))) & 31);
+      return `${hrp}1${[...data, ...checksum].map((w) => CHARSET[w]).join('')}`;
+    };
+
+    const preimageFb = 'ab'.repeat(32);
+    const invFb = makeBolt11Invoice(5, preimageFb);
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => { throw new Error('not l402'); },
+      pay: async (req) => ({
+        proof: Buffer.from(JSON.stringify({ x402Version: 2, payload: { sig: '0xabc' } }), 'utf8').toString('base64'),
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 2,
+        txHash: '0x' + 'ab'.repeat(32)
+      })
+    });
+    registry.register({
+      name: 'breez-spark',
+      minSats: 1,
+      rails: ['l402'],
+      networks: ['lightning'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'l402' && req.network === 'lightning' && req.amountSats !== null,
+      quoteFeeSats: async () => 2,
+      payInvoice: async () => { throw new Error('unused'); },
+      pay: async (req) => ({
+        proof: preimageFb,
+        proofKind: 'preimage',
+        preimage: preimageFb,
+        paidSats: req.amountSats,
+        paidAmount: String(req.amountSats),
+        feeSats: 2,
+        durationMs: 2
+      })
+    });
+
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/services/svc-exact-primary/fallbacks')) {
+        return new Response(
+          JSON.stringify({
+            service_id: 'svc-exact-primary',
+            fallbacks: [
+              {
+                id: 'fb-cap-diff-url',
+                name: 'Unrelated Capability Fallback',
+                url: 'https://unrelated-cap.example/v1/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'capability',
+                hops: 1,
+                priority: 1
+              },
+              {
+                id: 'fb-2hop-exact-diff-url',
+                name: '2-Hop Propagated exact_url Different URL',
+                url: 'https://unrelated-2hop.example/v1/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 2,
+                priority: 2
+              },
+              {
+                id: 'fb-2hop-exact-same-url',
+                name: '2-Hop Same URL',
+                url: 'https://api.exact-test.example/v1/run?k=1',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 2,
+                priority: 3
+              },
+              {
+                id: 'fb-1hop-exact-diff-url',
+                name: '1-Hop exact_url Different URL',
+                url: 'https://diff-host.example/v1/run?k=1',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 1,
+                priority: 4
+              },
+              {
+                id: 'fb-1hop-exact-same-url-l402',
+                name: 'Exact Same-URL L402 Sibling',
+                url: 'http://api.exact-test.example/v1/run?k=1',
+                protocol: 'L402',
+                rails: ['L402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_sats: 10,
+                price_usd: 0.01,
+                fallback_source: 'EXACT_URL',
+                hops: 1,
+                priority: 5
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-exact-primary')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-exact-primary',
+            name: 'Exact Primary x402',
+            url: 'https://API.Exact-Test.example:443/v1/run/?k=1#frag',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-api'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-no-exact-primary/fallbacks')) {
+        return new Response(
+          JSON.stringify({
+            service_id: 'svc-no-exact-primary',
+            fallbacks: [
+              {
+                id: 'fb-only-cap',
+                name: 'Unrelated Cap',
+                url: 'https://unrelated-cap2.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'capability',
+                hops: 1
+              },
+              {
+                id: 'fb-only-2hop',
+                name: '2-Hop Diff URL',
+                url: 'https://unrelated-2hop2.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 2
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-no-exact-primary')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-no-exact-primary',
+            name: 'No Exact Fallback Primary',
+            url: 'https://no-exact.example/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-api'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+
+      probedUrls.push(u);
+      if (u.includes('unrelated-')) {
+        throw new Error(`Unrelated fallback URL MUST NOT be probed: ${u}`);
+      }
+      const paidX402 = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+      const authHdr = init.headers?.Authorization || init.headers?.authorization;
+      if (u.includes('no-exact.example')) {
+        if (!paidX402) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response('Primary 502', { status: 502 });
+      }
+      if (u.includes('exact-test.example')) {
+        if (authHdr && String(authHdr).startsWith('L402 ')) {
+          exactSameUrlPaidHits += 1;
+          return new Response(JSON.stringify({ via: 'l402-exact-sibling' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        if (paidX402) {
+          if (primaryShould502) {
+            return new Response('Primary x402 failed', { status: 502 });
+          }
+          return new Response(JSON.stringify({ via: 'x402-primary' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        // Unpaid probe: return x402 for primary https://...:443/v1/run/, L402 for sibling http://.../v1/run
+        if (u.startsWith('http://')) {
+          return new Response('pay l402', {
+            status: 402,
+            headers: { 'www-authenticate': `L402 macaroon="MAC_FB=", invoice="${invFb}"` }
+          });
+        }
+        return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'b1'.repeat(16) });
+
+    // 1. Mode B directory describe_and_quote only lists the 1-hop same-URL exact_url sibling
+    const dqExact = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-exact-primary' },
+      { token: user.token }
+    );
+    assert.equal(dqExact.status, 200);
+    assert.ok(!dqExact.body.result.isError, JSON.stringify(dqExact.body));
+    const exactChain = dqExact.body.result.structuredContent.fallback_chain;
+    assert.deepEqual(
+      exactChain.map((f) => f.id),
+      ['fb-1hop-exact-same-url-l402'],
+      'Mode B must ONLY include 1-hop same-URL exact_url siblings'
+    );
+    assert.equal(exactChain[0].fallback_source, 'EXACT_URL');
+
+    // 2. Mode B directory with only non-exact_url / 2-hop fallbacks returns fallback_chain: []
+    const dqNone = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-no-exact-primary' },
+      { token: user.token }
+    );
+    assert.equal(dqNone.status, 200);
+    assert.deepEqual(dqNone.body.result.structuredContent.fallback_chain, []);
+
+    // 3. Mode B local wrapper emits fallback_chain: []
+    const dqLocal = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'sec-edgar-submissions' },
+      { token: user.token }
+    );
+    assert.equal(dqLocal.status, 200);
+    assert.deepEqual(dqLocal.body.result.structuredContent.fallback_chain, []);
+
+    // 4. invoke explicit service_id with no exact_url sibling fails without probing unrelated URLs
+    const invNoExact = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-no-exact-primary', params: { q: 'hi' } },
+      { token: user.token }
+    );
+    assert.equal(invNoExact.status, 200);
+    assert.equal(invNoExact.body.result.isError, true);
+    assert.equal(probedUrls.some((u) => u.includes('unrelated-')), false);
+
+    // 5. Primary win omits failover_quote_ms and reports candidates_considered === 1
+    primaryShould502 = false;
+    const invPrimaryWin = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-exact-primary', params: { q: 'hi' } },
+      { token: user.token }
+    );
+    assert.equal(invPrimaryWin.status, 200);
+    assert.ok(!invPrimaryWin.body.result.isError, JSON.stringify(invPrimaryWin.body));
+    const primSc = invPrimaryWin.body.result.structuredContent;
+    assert.equal(primSc.service_id, 'svc-exact-primary');
+    assert.equal(primSc.candidates_considered, 1);
+    assert.equal('failover_quote_ms' in primSc.stage_timings, false);
+
+    // 6. invoke explicit service_id failover succeeds on 1-hop same-URL exact_url sibling, reports candidates_considered=2 and failover_quote_ms
+    primaryShould502 = true;
+    const invFbWin = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-exact-primary', params: { q: 'hi' } },
+      { token: user.token }
+    );
+    assert.equal(invFbWin.status, 200);
+    assert.ok(!invFbWin.body.result.isError, JSON.stringify(invFbWin.body));
+    const fbSc = invFbWin.body.result.structuredContent;
+    assert.equal(fbSc.service_id, 'fb-1hop-exact-same-url-l402');
+    assert.equal(fbSc.candidates_considered, 2);
+    assert.equal(typeof fbSc.stage_timings.failover_quote_ms, 'number');
+    assert.ok(fbSc.stage_timings.failover_quote_ms >= 0);
+    const expectedSum = Object.entries(fbSc.stage_timings)
+      .filter(([k]) => k !== 'consent_wait_ms' && k !== 'total_ms')
+      .reduce((s, [, v]) => s + v, 0);
+    assert.equal(fbSc.stage_timings.total_ms, expectedSum);
+    assert.equal(exactSameUrlPaidHits, 1);
+  });
+
+  test('Issue #681: canonical-route failover avoids double-counting candidates_considered and times failed intermediate probes in failover_quote_ms', async (t) => {
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v2/discover') || u.includes('/api/v1/capabilities/web-search/routes')) {
+        const rows = [
+          {
+            id: 'svc-exa-1',
+            name: 'Exa Primary',
+            url: 'https://exa-1.example/search',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['web-search'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          },
+          {
+            id: 'svc-exa-2-slow-fail',
+            name: 'Exa Slow Fail Probe',
+            url: 'https://exa-2-slow.example/search',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['web-search'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          },
+          {
+            id: 'svc-parallel-3-ok',
+            name: 'Parallel Search',
+            url: 'https://parallel-3.example/search',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['web-search'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }
+        ];
+        return new Response(
+          JSON.stringify(u.includes('/routes') ? { routes: rows } : { candidates: rows }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+      if (u.includes('exa-1.example')) {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response('Primary 502', { status: 502 });
+      }
+      if (u.includes('exa-2-slow.example')) {
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response('Quote probe failed', { status: 500 });
+      }
+      if (u.includes('parallel-3.example')) {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response(
+          JSON.stringify({ results: [{ title: 'Winner', url: 'https://winner.example', excerpt: 'ok' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'b2'.repeat(16) });
+
+    const res = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { route: 'web-search', params: { query: 'bitcoin' } },
+      { token: user.token }
+    );
+    assert.equal(res.status, 200);
+    assert.ok(!res.body.result.isError, JSON.stringify(res.body));
+    const sc = res.body.result.structuredContent;
+    assert.equal(sc.service_id, 'svc-parallel-3-ok');
+    assert.equal(sc.candidates_considered, 3, 'canonical-route siblings must not be double-counted');
+    assert.ok(
+      typeof sc.stage_timings.failover_quote_ms === 'number' && sc.stage_timings.failover_quote_ms >= 20,
+      `failover_quote_ms must time failed intermediate probe: ${JSON.stringify(sc.stage_timings)}`
+    );
+    const expectedSum = Object.entries(sc.stage_timings)
+      .filter(([k]) => k !== 'consent_wait_ms' && k !== 'total_ms')
+      .reduce((s, [, v]) => s + v, 0);
+    assert.equal(sc.stage_timings.total_ms, expectedSum);
+  });
+
+  test('Issue #681: describe_and_quote exposes degraded: true, quote_error, and sanitized quote_error_detail across Modes A, B (local & directory incl. POST without params), and C, while keeping schema-only VALIDATION_ERROR clean', async (t) => {
+    const LEAK_SECRET = 'test-secret-do-not-leak-681';
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes') || (u.includes('/api/v2/discover') && u.includes('web-search'))) {
+        const rows = [
+          {
+            id: 'svc-deg-mode-a',
+            name: 'Exa Degraded',
+            url: 'https://exa-deg.example/search',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['web-search'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }
+        ];
+        return new Response(
+          JSON.stringify(u.includes('/routes') ? { routes: rows } : { candidates: rows }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/all-degraded-cap/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-cap-deg-1',
+                name: 'Degraded Cap Service',
+                url: 'https://cap-deg.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['all-degraded-cap'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/post-healthy-cap/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-post-healthy',
+                name: 'Healthy POST Service',
+                url: 'https://post-healthy.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['post-healthy-cap'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.02
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-post-dir/fallbacks') || u.includes('/api/v1/services/svc-get-dir/fallbacks')) {
+        return new Response(JSON.stringify({ fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services/svc-post-dir')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-post-dir',
+            name: 'POST Directory Service',
+            url: 'https://post-dir.example/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-api'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.02
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-get-dir')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-get-dir',
+            name: 'GET Directory Service',
+            url: 'https://get-dir.example/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-api'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'GET',
+            price_usd: 0.02
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('get-dir.example')) {
+        return new Response(`upstream exploded secret=${LEAK_SECRET}`, { status: 500 });
+      }
+      return new Response(JSON.stringify({ candidates: [], routes: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        ROUTER_ADMIN_SECRET: LEAK_SECRET
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'b3'.repeat(16) });
+    const nowMs = Date.now();
+
+    // 1. Mode B local without params when healthy -> clean params_required, degraded: false, no quote_error
+    const localClean = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'sec-edgar-submissions' },
+      { token: user.token }
+    );
+    assert.equal(localClean.status, 200);
+    const localCleanSc = localClean.body.result.structuredContent;
+    assert.equal(localCleanSc.degraded, false);
+    assert.equal(localCleanSc.quote.firm, false);
+    assert.equal(localCleanSc.quote.quote_reason, 'params_required');
+    assert.equal(localCleanSc.quote.quote_error, undefined);
+
+    // 2. Mode B local WITH invalid explicit params -> surfaces VALIDATION_ERROR + quote_error_detail
+    const localBadParams = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'sec-edgar-submissions', params: { cik: '' } },
+      { token: user.token }
+    );
+    assert.equal(localBadParams.status, 200);
+    const localBadSc = localBadParams.body.result.structuredContent;
+    assert.equal(localBadSc.degraded, false);
+    assert.equal(localBadSc.quote.quote_error, 'VALIDATION_ERROR');
+    assert.equal(typeof localBadSc.quote.quote_error_detail, 'string');
+    assert.ok(localBadSc.quote.quote_error_detail.length > 0);
+
+    // 3. Mode B local degraded (even without params) -> degraded: true, quote_error: CANDIDATE_DEGRADED
+    recordDegradedCandidate(router.routerDb, {
+      serviceId: 'sec-edgar-submissions',
+      route: 'saas-reseller',
+      reason: 'upstream 503',
+      nowMs
+    });
+    const localDeg = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'sec-edgar-submissions' },
+      { token: user.token }
+    );
+    assert.equal(localDeg.status, 200);
+    const localDegSc = localDeg.body.result.structuredContent;
+    assert.equal(localDegSc.degraded, true);
+    assert.equal(localDegSc.quote.quote_error, 'CANDIDATE_DEGRADED');
+    assert.equal(typeof localDegSc.quote.quote_error_detail, 'string');
+
+    // 4. Mode B directory POST without params when healthy -> quote_reason: 'params_required', degraded: false
+    const dirPostHealthy = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-post-dir' },
+      { token: user.token }
+    );
+    assert.equal(dirPostHealthy.status, 200);
+    const dirPostHealthySc = dirPostHealthy.body.result.structuredContent;
+    assert.equal(dirPostHealthySc.degraded, false);
+    assert.equal(dirPostHealthySc.quote.quote_reason, 'params_required');
+    assert.equal(dirPostHealthySc.quote.quote_error, undefined);
+
+    // 5. Mode B directory POST without params when degraded -> degraded: true, quote_error: CANDIDATE_DEGRADED
+    recordDegradedCandidate(router.routerDb, {
+      serviceId: 'svc-post-dir',
+      route: 'direct-x402',
+      reason: '502 cooldown',
+      nowMs
+    });
+    const dirPostDeg = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-post-dir' },
+      { token: user.token }
+    );
+    assert.equal(dirPostDeg.status, 200);
+    const dirPostDegSc = dirPostDeg.body.result.structuredContent;
+    assert.equal(dirPostDegSc.degraded, true);
+    assert.equal(dirPostDegSc.quote.quote_error, 'CANDIDATE_DEGRADED');
+    assert.equal(typeof dirPostDegSc.quote.quote_error_detail, 'string');
+
+    // 6. Mode B directory GET failure sanitizes secret in quote_error_detail
+    const dirGetFail = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-get-dir' },
+      { token: user.token }
+    );
+    assert.equal(dirGetFail.status, 200);
+    const dirGetFailSc = dirGetFail.body.result.structuredContent;
+    assert.equal(dirGetFailSc.quote.quote_error, 'ALL_CANDIDATES_FAILED');
+    assert.equal(typeof dirGetFailSc.quote.quote_error_detail, 'string');
+    assert.equal(dirGetFailSc.quote.quote_error_detail.includes(LEAK_SECRET), false);
+
+    // 7. Mode A canonical routes (both directory web-search and local compliance-check) when all candidates are degraded -> degraded: true, quote_error: CANDIDATE_DEGRADED
+    recordDegradedCandidate(router.routerDb, {
+      serviceId: 'svc-deg-mode-a',
+      route: 'direct-x402',
+      reason: 'cooldown',
+      nowMs
+    });
+    const modeADeg = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'web-search', params: { query: 'test' } },
+      { token: user.token }
+    );
+    assert.equal(modeADeg.status, 200);
+    const modeADegSc = modeADeg.body.result.structuredContent;
+    assert.equal(modeADegSc.degraded, true);
+    assert.equal(modeADegSc.quote.quote_error, 'CANDIDATE_DEGRADED');
+    assert.equal(typeof modeADegSc.quote.quote_error_detail, 'string');
+
+    recordDegradedCandidate(router.routerDb, {
+      serviceId: 'ofac-sdn-screen',
+      route: 'saas-reseller',
+      reason: 'cooldown',
+      nowMs
+    });
+    const modeALocalDeg = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'compliance-check', params: { entity_name_or_vat: 'Acme Corp' } },
+      { token: user.token }
+    );
+    assert.equal(modeALocalDeg.status, 200);
+    const modeALocalDegSc = modeALocalDeg.body.result.structuredContent;
+    assert.equal(modeALocalDegSc.degraded, true);
+    assert.equal(modeALocalDegSc.quote.quote_error, 'CANDIDATE_DEGRADED');
+    assert.equal(typeof modeALocalDegSc.quote.quote_error_detail, 'string');
+
+    // 8. Mode C capability when all directory rows are degraded -> degraded: true, quote_error: CANDIDATE_DEGRADED
+    recordDegradedCandidate(router.routerDb, {
+      serviceId: 'svc-cap-deg-1',
+      route: 'direct-x402',
+      reason: 'cooldown',
+      nowMs
+    });
+    const modeCDeg = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { capability: 'all-degraded-cap' },
+      { token: user.token }
+    );
+    assert.equal(modeCDeg.status, 200);
+    const modeCDegSc = modeCDeg.body.result.structuredContent;
+    assert.equal(modeCDegSc.degraded, true);
+    assert.equal(modeCDegSc.quote.quote_error, 'CANDIDATE_DEGRADED');
+    assert.equal(typeof modeCDegSc.quote.quote_error_detail, 'string');
+
+    // 9. Mode C capability when healthy POST without params -> quote_reason: 'params_required', degraded: false
+    const modeCPost = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { capability: 'post-healthy-cap' },
+      { token: user.token }
+    );
+    assert.equal(modeCPost.status, 200);
+    const modeCPostSc = modeCPost.body.result.structuredContent;
+    assert.equal(modeCPostSc.degraded, false);
+    assert.equal(modeCPostSc.quote.quote_reason, 'params_required');
+  });
+
+  test('Issue #681: live L402 sat pricing overrides stale price_usd in computeCatalogBuyerPriceUsd & MCP discover; L402 quotes/receipts expose quoted_sats, quoted_fee_sats, and fee_sats', async (t) => {
+    // 1. Unit assertions on itemNeedsBtcUsd & computeCatalogBuyerPriceUsd
+    assert.equal(itemNeedsBtcUsd({ protocol: 'L402', price_sats: 100, price_usd: 0.005 }), true);
+    assert.equal(itemNeedsBtcUsd({ protocol: 'L402', price_sats: 0, price_usd: 0.005 }), false);
+    assert.equal(itemNeedsBtcUsd({ protocol: 'L402', price_sats: null, price_usd: 0.005 }), false);
+    assert.equal(itemNeedsBtcUsd({ protocol: 'x402', price_sats: 100, price_usd: 0.02 }), false);
+    // 100 sats @ $100,000 BTC = $0.10 -> +5% spread = $0.105 (overrides stale price_usd: 0.005)
+    assert.equal(
+      computeCatalogBuyerPriceUsd(
+        { protocol: 'L402', price_sats: 100, price_usd: 0.005 },
+        { btcUsd: 100_000, spreadBps: 500 }
+      ),
+      0.105
+    );
+    // Fallback to rawUsd when btcUsd is 0
+    assert.equal(
+      computeCatalogBuyerPriceUsd(
+        { protocol: 'L402', price_sats: 100, price_usd: 0.005 },
+        { btcUsd: 0, spreadBps: 500 }
+      ),
+      0.00525
+    );
+
+    const makeBolt11 = (amountSats, preimageHex) => {
+      const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+      const polymod = (vals) => {
+        const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        let chk = 1;
+        for (const v of vals) {
+          const b = chk >> 25;
+          chk = ((chk & 0x1ffffff) << 5) ^ v;
+          for (let i = 0; i < 5; i++) if ((b >> i) & 1) chk ^= GEN[i];
+        }
+        return chk;
+      };
+      const hrpExpand = (h) => {
+        const r = [];
+        for (let i = 0; i < h.length; i++) r.push(h.charCodeAt(i) >> 5);
+        r.push(0);
+        for (let i = 0; i < h.length; i++) r.push(h.charCodeAt(i) & 31);
+        return r;
+      };
+      const toWords5 = (bytes) => {
+        const out = [];
+        let acc = 0;
+        let bits = 0;
+        for (const b of bytes) {
+          acc = (acc << 8) | b;
+          bits += 8;
+          while (bits >= 5) {
+            bits -= 5;
+            out.push((acc >> bits) & 31);
+          }
+        }
+        if (bits > 0) out.push((acc << (5 - bits)) & 31);
+        return out;
+      };
+      const int5 = (val, count) => {
+        const out = [];
+        for (let i = count - 1; i >= 0; i--) out.push(Number((BigInt(val) >> BigInt(i * 5)) & 31n));
+        return out;
+      };
+      const hrp = `lnbc${amountSats * 10}n`;
+      const hash = createHash('sha256').update(Buffer.from(preimageHex, 'hex')).digest();
+      const ts = Math.floor(Date.now() / 1000) - 30;
+      const data = [
+        ...int5(ts, 7),
+        1, 1, 20, ...toWords5(hash),
+        6, 0, 4, ...int5(3600, 4),
+        ...new Array(104).fill(0)
+      ];
+      const pm = polymod([...hrpExpand(hrp), ...data, 0, 0, 0, 0, 0, 0]) ^ 1;
+      const checksum = [];
+      for (let i = 0; i < 6; i++) checksum.push((pm >> (5 * (5 - i))) & 31);
+      return `${hrp}1${[...data, ...checksum].map((w) => CHARSET[w]).join('')}`;
+    };
+
+    const preimage = 'cc'.repeat(32);
+    const inv100 = makeBolt11(100, preimage);
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => { throw new Error('not l402'); },
+      pay: async (req) => ({
+        proof: Buffer.from(JSON.stringify({ x402Version: 2, payload: { sig: '0xabc' } }), 'utf8').toString('base64'),
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 2,
+        txHash: '0x' + 'ab'.repeat(32)
+      })
+    });
+    registry.register({
+      name: 'breez-spark',
+      minSats: 1,
+      rails: ['l402'],
+      networks: ['lightning'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'l402' && req.network === 'lightning' && req.amountSats !== null,
+      quoteFeeSats: async () => 4,
+      payInvoice: async () => { throw new Error('unused'); },
+      pay: async (req) => ({
+        proof: preimage,
+        proofKind: 'preimage',
+        preimage,
+        paidSats: req.amountSats,
+        paidAmount: String(req.amountSats),
+        feeSats: 4,
+        durationMs: 2
+      })
+    });
+
+    const l402Row = {
+      id: 'svc-l402-live',
+      name: 'L402 Live Sats API',
+      url: 'https://l402-live.example/data',
+      protocol: 'L402',
+      rails: ['L402'],
+      capabilities: ['sat-pricing'],
+      supply_tier: 'tier1_curated',
+      privacy_tier: 'green',
+      verified: true,
+      health_status: 'healthy',
+      http_method: 'GET',
+      price_sats: 100,
+      price_usd: 0.005
+    };
+    const x402Row = {
+      id: 'svc-x402-live',
+      name: 'x402 Live API',
+      url: 'https://x402-live.example/data',
+      protocol: 'x402',
+      rails: ['x402'],
+      capabilities: ['sat-pricing'],
+      supply_tier: 'tier1_curated',
+      privacy_tier: 'green',
+      verified: true,
+      health_status: 'healthy',
+      http_method: 'GET',
+      price_usd: 0.02
+    };
+
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/sat-pricing/routes')) {
+        return new Response(JSON.stringify({ routes: [l402Row, x402Row] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v2/discover')) {
+        return new Response(JSON.stringify({ candidates: [l402Row, x402Row] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services/svc-l402-live/fallbacks') || u.includes('/api/v1/services/svc-x402-live/fallbacks')) {
+        return new Response(JSON.stringify({ fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services/svc-l402-live')) {
+        return new Response(JSON.stringify(l402Row), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('/api/v1/services/svc-x402-live')) {
+        return new Response(JSON.stringify(x402Row), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const authHdr = init.headers?.Authorization || init.headers?.authorization;
+      const paidX402 = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+      if (u.includes('l402-live.example')) {
+        if (authHdr && String(authHdr).startsWith('L402 ')) {
+          return new Response(JSON.stringify({ paid: 'l402' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response('pay l402', {
+          status: 402,
+          headers: { 'www-authenticate': `L402 macaroon="MAC_LIVE=", invoice="${inv100}"` }
+        });
+      }
+      if (u.includes('x402-live.example')) {
+        if (paidX402) {
+          return new Response(JSON.stringify({ paid: 'x402' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(20_000) } });
+      }
+      return new Response(JSON.stringify({ routes: [], candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    let btcFail = false;
+    let btcCalls = 0;
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: {
+        fetchImpl,
+        registry,
+        btcUsd: async () => {
+          btcCalls += 1;
+          if (btcFail) throw new Error('CoinGecko down');
+          return 100_000;
+        }
+      }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'b4'.repeat(16) });
+
+    // 2. discover surfaces price_sats & live buyer price_usd (0.105) and applies max_price_usd against live buyer price
+    const discAll = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { capability: 'sat-pricing', limit: 20 },
+      { token: user.token }
+    );
+    assert.equal(discAll.status, 200);
+    assert.ok(!discAll.body.result.isError, JSON.stringify(discAll.body));
+    assert.equal(btcCalls, 1, 'discover must resolve btcUsd in a single call');
+    const byId = Object.fromEntries(discAll.body.result.structuredContent.services.map((s) => [s.id, s]));
+    assert.equal(byId['svc-l402-live'].price_sats, 100);
+    assert.equal(byId['svc-l402-live'].price_usd, 0.105);
+    assert.equal(byId['svc-x402-live'].price_sats, null);
+    assert.equal(byId['svc-x402-live'].price_usd, 0.021);
+
+    // Local wrapper has price_sats: null
+    const discLocal = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { protocol: 'reseller', limit: 5 },
+      { token: user.token }
+    );
+    assert.equal(discLocal.status, 200);
+    assert.ok(discLocal.body.result.structuredContent.services.length > 0);
+    assert.equal(discLocal.body.result.structuredContent.services[0].price_sats, null);
+
+    // max_price_usd: 0.05 filters out svc-l402-live ($0.105) even though stale price_usd was $0.005
+    const discBudget = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { capability: 'sat-pricing', max_price_usd: 0.05, limit: 20 },
+      { token: user.token }
+    );
+    assert.equal(discBudget.status, 200);
+    const budgetIds = discBudget.body.result.structuredContent.services.map((s) => s.id);
+    assert.deepEqual(budgetIds, ['svc-x402-live']);
+
+    // btcUsd failure falls back to rawUsd without failing discover
+    btcFail = true;
+    const discBtcFail = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { capability: 'sat-pricing', max_price_usd: 0.5, limit: 20 },
+      { token: user.token }
+    );
+    assert.equal(discBtcFail.status, 200);
+    assert.ok(!discBtcFail.body.result.isError);
+    assert.equal(discBtcFail.body.result.structuredContent.degraded, false);
+    const failById = Object.fromEntries(discBtcFail.body.result.structuredContent.services.map((s) => [s.id, s]));
+    assert.equal(failById['svc-l402-live'].price_usd, 0.00525);
+    btcFail = false;
+
+    // 3. L402 describe_and_quote exposes quoted_sats & quoted_fee_sats; x402 omits both
+    const dqL402 = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-l402-live' },
+      { token: user.token }
+    );
+    assert.equal(dqL402.status, 200);
+    const qL402 = dqL402.body.result.structuredContent.quote;
+    assert.equal(qL402.firm, true);
+    assert.equal(qL402.quoted_sats, 100);
+    assert.equal(qL402.quoted_fee_sats, 4);
+
+    const dqX402 = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-x402-live' },
+      { token: user.token }
+    );
+    assert.equal(dqX402.status, 200);
+    const qX402 = dqX402.body.result.structuredContent.quote;
+    assert.equal(qX402.firm, true);
+    assert.equal('quoted_sats' in qX402, false);
+    assert.equal('quoted_fee_sats' in qX402, false);
+
+    // 4. L402 invoke exposes fee_sats (validated by receiptSchema outputSchema); x402 omits fee_sats
+    const invL402 = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-l402-live' },
+      { token: user.token }
+    );
+    assert.equal(invL402.status, 200);
+    assert.ok(!invL402.body.result.isError, JSON.stringify(invL402.body));
+    assert.equal(invL402.body.result.structuredContent.fee_sats, 4);
+    assert.equal(invL402.body.result._meta['io.402index/receipt'].fee_sats, 4);
+
+    const invX402 = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-x402-live' },
+      { token: user.token }
+    );
+    assert.equal(invX402.status, 200);
+    assert.ok(!invX402.body.result.isError, JSON.stringify(invX402.body));
+    assert.equal('fee_sats' in invX402.body.result.structuredContent, false);
+    assert.equal('fee_sats' in invX402.body.result._meta['io.402index/receipt'], false);
+  });
+
+  test('Issue #681: MCP tools/list emits non-empty inputSchema property descriptions on all 4 tools and lowercase protocols in discover description', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_AUTH_MODE: 'off' }
+    });
+    const listRes = await mcp2026ListTools(router.baseUrl);
+    assert.equal(listRes.status, 200);
+    const tools = listRes.body.result.tools;
+    const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+    for (const toolName of ['discover', 'describe_and_quote', 'invoke', 'account_status']) {
+      const tool = byName[toolName];
+      assert.ok(tool, `missing tool ${toolName}`);
+      const props = tool.inputSchema?.properties ?? {};
+      const keys = Object.keys(props);
+      assert.ok(keys.length > 0, `${toolName} must declare inputSchema properties`);
+      for (const field of keys) {
+        assert.equal(
+          typeof props[field].description,
+          'string',
+          `${toolName}.inputSchema.properties.${field} must have a string description`
+        );
+        assert.ok(
+          props[field].description.trim().length > 0,
+          `${toolName}.inputSchema.properties.${field} description must be non-empty`
+        );
+      }
+    }
+    assert.match(byName.discover.description, /l402, x402, mpp, and reseller/);
+    assert.doesNotMatch(byName.discover.description, /L402, x402, MPP/);
   });
 });
