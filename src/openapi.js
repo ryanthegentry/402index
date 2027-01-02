@@ -1986,6 +1986,9 @@ export const openapiSpec = {
                 filed_at: { type: ['string', 'null'] },
                 accession_number: { type: ['string', 'null'] },
                 description: { type: ['string', 'null'] },
+                primary_document: { type: ['string', 'null'] },
+                document_url: { type: ['string', 'null'] },
+                index_url: { type: ['string', 'null'] },
                 entity_name: { type: ['string', 'null'] },
               },
             },
@@ -2001,6 +2004,19 @@ export const openapiSpec = {
           matched: { type: 'boolean' },
           valid: { type: ['boolean', 'null'] },
           matches: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: ['string', 'null'] },
+                name: { type: ['string', 'null'] },
+                category: { type: ['string', 'null'] },
+                status: { type: ['string', 'null'] },
+                details: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+          potential_matches: {
             type: 'array',
             items: {
               type: 'object',
