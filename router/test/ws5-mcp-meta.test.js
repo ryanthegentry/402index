@@ -11,6 +11,7 @@ import { issueToken, issueVerificationKey, revokeVerificationKey } from '../dist
 import { verifyReceiptProof } from '../dist/receipts.js';
 import { createAdapterRegistry } from '../dist/settlement/index.js';
 import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
+import { createVendorRegistry } from '../dist/vendors/registry.js';
 import { CANONICAL_ROUTE_CATALOG } from '../dist/routes/canonical-routes.js';
 import { openRouterDb } from '../dist/db.js';
 import { createGuards } from '../dist/guards.js';
@@ -1737,5 +1738,257 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       assert.equal(modeB.body.result.structuredContent.fallback_chain.some((f) => f.id === badId), false);
       assert.equal(scC.fallback_chain.some((f) => f.id === badId), false);
     }
+  });
+
+  test('MCP invoke returns CANDIDATE_DEGRADED for exact and wildcard degraded_candidates rows', async (t) => {
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register({
+      slug: 'mcp-degraded-local',
+      name: 'MCP Degraded Local',
+      provider: 'Local',
+      description: 'Degraded test wrapper',
+      capability: 'data-api',
+      upstreamBaseUrl: 'https://local.degraded.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://local.degraded.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+    const router = await startTestRouter(t, {
+      overrides: {
+        vendorRegistry,
+        fetchImpl: async () => new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+    });
+
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'd1'.repeat(16) });
+    const futureExp = '2099-01-01 00:00:00';
+
+    // Exact route 'saas-reseller' degraded
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('mcp-degraded-local', 'saas-reseller', 'upstream 502', futureExp);
+
+    const exactRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'mcp-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(exactRes.body.result.isError, true);
+    assert.match(exactRes.body.result.content[0].text, /^CANDIDATE_DEGRADED:/);
+    assert.match(exactRes.body.result.content[0].text, /mcp-degraded-local/);
+    assert.match(exactRes.body.result.content[0].text, /saas-reseller/);
+
+    // Wildcard '*' route degraded
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('mcp-degraded-local', '*', 'wildcard cooldown', futureExp);
+
+    const wildRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'mcp-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(wildRes.body.result.isError, true);
+    assert.match(wildRes.body.result.content[0].text, /^CANDIDATE_DEGRADED:/);
+    assert.match(wildRes.body.result.content[0].text, /mcp-degraded-local/);
+    assert.match(wildRes.body.result.content[0].text, /\*/);
+  });
+
+  test('MCP capability invoke skips >4 schema-incompatible directory and local rows, falls back to local wrapper #6, returns VALIDATION_ERROR on total mismatch, and preserves VALIDATION_ERROR for zero-PII when only yellow local exists', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/financial-filings/routes')) {
+        // 5 incompatible directory candidates: 4 non-reseller JSON schema + 1 reseller Zod schema
+        return new Response(
+          JSON.stringify({
+            capability: 'financial-filings',
+            routes: [
+              ...Array.from({ length: 4 }, (_, i) => ({
+                id: `dir-x402-incompat-${i + 1}`,
+                name: `Dir X402 Incompat ${i + 1}`,
+                url: `https://incompat-${i + 1}.example/v1/run`,
+                protocol: 'x402',
+                rails: ['x402'],
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green',
+                input_schema: {
+                  type: 'object',
+                  properties: { required_dir_key: { type: 'string' } },
+                  required: ['required_dir_key']
+                }
+              })),
+              {
+                id: 'dir-reseller-incompat',
+                name: 'Dir Reseller Incompat',
+                url: 'https://local-incompat-1.example/v1/run',
+                protocol: 'reseller',
+                rails: ['reseller'],
+                health_status: 'healthy',
+                http_method: 'GET',
+                price_usd: 0.005,
+                resale_tier: 'zero_cogs_public',
+                wrapper_slug: 'local-cap-incompat-1',
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/fact-verification/routes')) {
+        return new Response(
+          JSON.stringify({
+            capability: 'fact-verification',
+            routes: [{
+              id: 'dir-green-incompat',
+              name: 'Dir Green Incompat',
+              url: 'https://green-incompat.example/v1/run',
+              protocol: 'x402',
+              rails: ['x402'],
+              health_status: 'healthy',
+              http_method: 'POST',
+              price_usd: 0.01,
+              capabilities: ['fact-verification'],
+              privacy_tier: 'green',
+              input_schema: {
+                type: 'object',
+                properties: { strictly_required: { type: 'string' } },
+                required: ['strictly_required']
+              }
+            }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://local-match-6.example/')) {
+        return new Response(JSON.stringify({ matched: 'wrapper-6', ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const vendorRegistry = createVendorRegistry();
+    // Register 5 incompatible local wrappers + 1 matching wrapper (#6) under financial-filings
+    for (let i = 1; i <= 5; i++) {
+      vendorRegistry.register({
+        slug: `local-cap-incompat-${i}`,
+        name: `Local Incompat ${i}`,
+        provider: 'Local',
+        description: 'Requires other param',
+        capability: 'financial-filings',
+        upstreamBaseUrl: `https://local-incompat-${i}.example`,
+        httpMethod: 'GET',
+        paramsSchema: z.object({ other_param: z.string().min(1) }),
+        inputSchema: { type: 'object', properties: { other_param: { type: 'string' } }, required: ['other_param'] },
+        priceUsd: 0.005,
+        cogsUsd: 0,
+        resaleTier: 'zero_cogs_public',
+        privacyTier: 'green',
+        rateLimit: { requestsPerSecond: 10, burst: 10 },
+        buildRequest: ({ other_param }) => ({ url: `https://local-incompat-${i}.example/q?o=${encodeURIComponent(other_param)}` }),
+        parseResponse: (_m, txt) => JSON.parse(txt)
+      });
+    }
+    vendorRegistry.register({
+      slug: 'local-cap-match-6',
+      name: 'Local Match 6',
+      provider: 'Local',
+      description: 'Accepts target_slug',
+      capability: 'financial-filings',
+      upstreamBaseUrl: 'https://local-match-6.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ target_slug: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { target_slug: { type: 'string' } }, required: ['target_slug'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ target_slug }) => ({ url: `https://local-match-6.example/q?t=${encodeURIComponent(target_slug)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+
+    // Register a yellow-only local wrapper under fact-verification
+    vendorRegistry.register({
+      slug: 'local-yellow-wrapper',
+      name: 'Local Yellow Wrapper',
+      provider: 'Local',
+      description: 'Yellow privacy tier local wrapper',
+      capability: 'fact-verification',
+      upstreamBaseUrl: 'https://local-yellow.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'yellow',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://local-yellow.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+
+    const router = await startTestRouter(t, {
+      overrides: { fetchImpl: mockFetch, registry: makeTestRegistry(), vendorRegistry }
+    });
+
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'd2'.repeat(16) });
+    const zeroPiiUser = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'd3'.repeat(16),
+      stripeCustomerId: null
+    });
+
+    // 1. Falls back past 5 incompatible directory rows + 5 incompatible local wrappers -> reaches wrapper #6
+    const okRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'financial-filings', params: { target_slug: 'hello' }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.ok(!okRes.body.result.isError, JSON.stringify(okRes.body));
+    assert.equal(okRes.body.result.structuredContent.service_id, 'local-cap-match-6');
+
+    // 2. When no directory or local wrapper matches params -> returns VALIDATION_ERROR
+    const badRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'financial-filings', params: { totally_unknown: 123 }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(badRes.body.result.isError, true);
+    assert.match(badRes.body.result.content[0].text, /^VALIDATION_ERROR:/);
+
+    // 3. Zero-PII caller preserves VALIDATION_ERROR when only local wrapper is yellow
+    const zeroPiiRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'fact-verification', params: { q: 'anything' }, max_price_usd: 0.1 },
+      { token: zeroPiiUser.token }
+    );
+    assert.equal(zeroPiiRes.body.result.isError, true);
+    assert.match(
+      zeroPiiRes.body.result.content[0].text,
+      /^VALIDATION_ERROR:/,
+      'zero-PII caller must not have directory VALIDATION_ERROR overwritten by yellow local PRIVACY_TIER_DENIED'
+    );
   });
 });

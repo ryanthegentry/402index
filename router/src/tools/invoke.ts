@@ -36,7 +36,7 @@ import { extractX402SettlementTxHash, X402ParseError } from '../challenge-x402.j
 import { ChallengeError, extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
-import { clearDegradedCandidate, formatSqliteUtc, recordDegradedCandidate } from '../db.js';
+import { clearDegradedCandidate, loadActiveDegradedRoutes, recordDegradedCandidate } from '../db.js';
 import { secretEnvFromConfig } from '../backup.js';
 import {
   clearRequestTelemetryError,
@@ -147,6 +147,7 @@ export interface DirectQuoteSuccess {
 export type DirectQuoteResult = DirectQuoteSuccess | DirectLedgerFailure;
 
 const MAX_DEAD_CANDIDATES = 3;
+const MAX_SCANNED_CANDIDATES = 30;
 const MAX_FAILOVER_HOPS = 2; // up to 2 fallback hops => at most 3 total attempts
 const MAX_STORED_FAILOVER_CANDIDATES = 5;
 const DEFAULT_REDEEM_TIMEOUT_MS = 300_000; // an impatient redeem burns the credit (see NOTES.md)
@@ -686,17 +687,8 @@ function parseStoredFailoverChain(raw: string | null | undefined): FailoverCandi
   }
 }
 
-function loadActiveDegradedRoutesForService(db: Database, serviceId: string, nowMs: number): Set<string> {
-  const nowUtc = formatSqliteUtc(nowMs);
-  const rows = db
-    .prepare(
-      `SELECT route FROM degraded_candidates
-       WHERE service_id = ?
-         AND ((expires_at IS NOT NULL AND expires_at > ?)
-           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
-    )
-    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
-  return new Set(rows.map((r) => r.route));
+function isRouteDegradedForCandidate(candidate: Candidate, routeName: string): boolean {
+  return candidate.degradedRoutes.includes('*') || candidate.degradedRoutes.includes(routeName);
 }
 
 function shouldDegradeOnQuoteError(err: unknown): boolean {
@@ -1047,15 +1039,39 @@ async function prepareJob(
     }
   }
 
-  const failures: string[] = [];
+  const nonValidationFailures: string[] = [];
+  const validationFailures: string[] = [];
+  const allFailures: string[] = [];
   const trialPolicyRejections: string[] = [];
   const betaPriceCapRejections: string[] = [];
   let selfRoutingBlockedReason: string | null = null;
   const isStructuredParamsMode = args.input === undefined;
-  const routableCandidates = candidates.filter((candidate) =>
-    effectiveRoutes.some((r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name))
-  );
+  const routableCandidates: Candidate[] = [];
+  const degradedMatches: { serviceId: string; routes: string[] }[] = [];
+  for (const candidate of candidates) {
+    const supporting = effectiveRoutes.filter((r) => r.supports(candidate));
+    if (supporting.length === 0) continue;
+    const activeSupporting = supporting.filter((r) => !isRouteDegradedForCandidate(candidate, r.name));
+    if (activeSupporting.length > 0) {
+      routableCandidates.push(candidate);
+    } else {
+      const routes = candidate.degradedRoutes.includes('*')
+        ? ['*', ...supporting.map((r) => r.name)]
+        : supporting.map((r) => r.name);
+      degradedMatches.push({ serviceId: candidate.id, routes });
+    }
+  }
   if (routableCandidates.length === 0) {
+    if (degradedMatches.length > 0) {
+      const summary = degradedMatches
+        .slice(0, 5)
+        .map((m) => `${m.serviceId} (${m.routes.join(', ')})`)
+        .join('; ');
+      return {
+        ok: false,
+        error: `CANDIDATE_DEGRADED: all matching routes are currently in degraded cooldown: ${summary}`
+      };
+    }
     return {
       ok: false,
       error: `ALL_CANDIDATES_FAILED after 0: no configured route supports any matching candidate`
@@ -1145,18 +1161,25 @@ async function prepareJob(
     }
   }
 
-  const candidateScanLimit = overrides?.candidatesOverride
-    ? Math.max(MAX_DEAD_CANDIDATES, Math.min(orderedCandidates.length, 4))
-    : MAX_DEAD_CANDIDATES;
+  let scannedCandidates = 0;
+  let deadCandidateCount = 0;
 
-  for (const candidate of orderedCandidates.slice(0, candidateScanLimit)) {
+  for (const candidate of orderedCandidates) {
+    if (scannedCandidates >= MAX_SCANNED_CANDIDATES || deadCandidateCount >= MAX_DEAD_CANDIDATES) {
+      break;
+    }
+    scannedCandidates += 1;
+    let candidateHadNonValidationFailure = false;
     recordRequestTelemetry({ routeOrService: candidate.id });
     let upstream: UpstreamRequest;
     const isReseller = isResellerCandidate(candidate);
     if (overrides?.resolveCandidateRequest) {
       const resolved = await overrides.resolveCandidateRequest(candidate);
       if (!resolved) {
-        failures.push(`${candidate.url}: INCOMPATIBLE_INPUT: candidate does not accept supplied input shape`);
+        const msg = `${candidate.url}: INCOMPATIBLE_INPUT: candidate does not accept supplied input shape`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        deadCandidateCount += 1;
         continue;
       }
       upstream = resolved;
@@ -1180,9 +1203,14 @@ async function prepareJob(
         );
       } catch (err) {
         if (err instanceof RequestBuildError) {
-          failures.push(
-            `${stripUrlQueryAndFragment(candidate.url)}: ${err.code}: ${sanitizePrivacyErrorText(err.message, secretEnv)}`
-          );
+          const msg = `${stripUrlQueryAndFragment(candidate.url)}: ${err.code}: ${sanitizePrivacyErrorText(err.message, secretEnv)}`;
+          allFailures.push(msg);
+          if (err.code === 'VALIDATION_ERROR') {
+            validationFailures.push(msg);
+          } else {
+            nonValidationFailures.push(msg);
+            deadCandidateCount += 1;
+          }
           continue;
         }
         throw err;
@@ -1192,6 +1220,7 @@ async function prepareJob(
       if (!selfRoutingBlockedReason) {
         selfRoutingBlockedReason = `upstream host matches excluded_host "${betaPolicy.excludedHost}"`;
       }
+      deadCandidateCount += 1;
       continue;
     }
     // Single-probe memoization per (candidate, upstream) so dual-protocol direct
@@ -1208,7 +1237,7 @@ async function prepareJob(
       return directProbePromise;
     };
     for (const route of effectiveRoutes.filter(
-      (r) => r.supports(candidate) && !candidate.degradedRoutes.includes(r.name)
+      (r) => r.supports(candidate) && !isRouteDegradedForCandidate(candidate, r.name)
     )) {
       recordRequestTelemetry({
         routeOrService: candidate.id,
@@ -1227,6 +1256,7 @@ async function prepareJob(
         const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
         if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
           if (!selfRoutingBlockedReason) selfRoutingBlockedReason = safeMsg;
+          candidateHadNonValidationFailure = true;
           break;
         }
         if (overrides?.skipDegrade !== true && shouldDegradeOnQuoteError(err)) {
@@ -1237,7 +1267,14 @@ async function prepareJob(
             nowMs: currentNowMs(deps)
           });
         }
-        failures.push(`${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: ${safeMsg}`);
+        const failMsg = `${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: ${safeMsg}`;
+        allFailures.push(failMsg);
+        if (err instanceof VendorError && err.code === 'VALIDATION_ERROR') {
+          validationFailures.push(failMsg);
+        } else {
+          nonValidationFailures.push(failMsg);
+          candidateHadNonValidationFailure = true;
+        }
         continue; // a dead or drifted route is stale data, not a bug — next route
       }
       stages.quote_ms = (stages.quote_ms ?? 0) + (Date.now() - t);
@@ -1246,21 +1283,27 @@ async function prepareJob(
         if (!selfRoutingBlockedReason) {
           selfRoutingBlockedReason = `redeemUrl host matches excluded_host "${betaPolicy.excludedHost}"`;
         }
+        candidateHadNonValidationFailure = true;
         break;
       }
 
       const pr = quote.paymentRequest;
       const adapter = deps.registry.select(pr);
       if (!adapter) {
-        failures.push(
+        const msg =
           pr.amountSats !== null
             ? `${candidate.url} via ${route.name}: firm quote ${pr.amountSats} sats is under the settlement floor (no adapter can settle it)`
-            : `${candidate.url} via ${route.name}: no funded settlement adapter configured for rail ${pr.rail}`
-        );
+            : `${candidate.url} via ${route.name}: no funded settlement adapter configured for rail ${pr.rail}`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
       }
       if (!adapter.movesRealFunds && pr.rail !== 'reseller' && adapter.name !== 'mock') {
-        failures.push(`${candidate.url} via ${route.name}: rail ${pr.rail} is designed but unfunded`);
+        const msg = `${candidate.url} via ${route.name}: rail ${pr.rail} is designed but unfunded`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
       }
       let priced: PricedQuote;
@@ -1273,14 +1316,18 @@ async function prepareJob(
           zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
         });
       } catch (err) {
-        failures.push(`${candidate.url} via ${route.name}: pricing failed (${(err as Error).message})`);
+        const msg = `${candidate.url} via ${route.name}: pricing failed (${(err as Error).message})`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
       }
       const effectiveMaxPriceMicros = usdToMicros(effectiveMaxPriceUsd);
       if (priced.buyerPriceMicros > effectiveMaxPriceMicros) {
-        failures.push(
-          `${candidate.url} via ${route.name}: firm quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds budget ${formatChargedUsd(effectiveMaxPriceMicros)}`
-        );
+        const msg = `${candidate.url} via ${route.name}: firm quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds budget ${formatChargedUsd(effectiveMaxPriceMicros)}`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
       }
       const chargedMicros = priced.buyerPriceMicros;
@@ -1312,6 +1359,7 @@ async function prepareJob(
           trialPolicyRejections.push(
             `${candidate.url} via ${route.name}: ${paidTrialCheck.reason ?? 'endpoint not allowed on paid trial'}`
           );
+          candidateHadNonValidationFailure = true;
           continue;
         }
       }
@@ -1328,6 +1376,7 @@ async function prepareJob(
         betaPriceCapRejections.push(
           `${candidate.url} via ${route.name}: quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds closed-beta per-call cap ${formatChargedUsd(betaMaxPriceMicros!)}`
         );
+        candidateHadNonValidationFailure = true;
         continue;
       }
       try {
@@ -1402,6 +1451,9 @@ async function prepareJob(
         }
       };
     }
+    if (candidateHadNonValidationFailure) {
+      deadCandidateCount += 1;
+    }
   }
   if (selfRoutingBlockedReason) {
     return {
@@ -1429,7 +1481,12 @@ async function prepareJob(
       }
     };
   }
-  if (hasPaidTrialOnly && failures.length === 0 && trialPolicyRejections.length > 0) {
+  if (
+    hasPaidTrialOnly &&
+    nonValidationFailures.length === 0 &&
+    validationFailures.length === 0 &&
+    trialPolicyRejections.length > 0
+  ) {
     const reason = trialPolicyRejections[0];
     return {
       ok: false,
@@ -1442,7 +1499,18 @@ async function prepareJob(
       }
     };
   }
-  return { ok: false, error: `ALL_CANDIDATES_FAILED after ${failures.length}: ${failures.join(' | ')}` };
+  if (
+    validationFailures.length > 0 &&
+    nonValidationFailures.length === 0 &&
+    trialPolicyRejections.length === 0 &&
+    betaPriceCapRejections.length === 0
+  ) {
+    return {
+      ok: false,
+      error: `VALIDATION_ERROR: no matching candidate accepts the supplied parameters (${validationFailures.slice(0, 5).join(' | ')})`
+    };
+  }
+  return { ok: false, error: `ALL_CANDIDATES_FAILED after ${allFailures.length}: ${allFailures.join(' | ')}` };
 }
 
 async function handleColdCall(
@@ -1968,6 +2036,7 @@ interface HopRedeemOutcome {
   degradeCandidate: boolean;
   isCallerInputError: boolean;
   selfRoutingBlocked: boolean;
+  preBillingResellerError: boolean;
   postRedeemProof: string | null;
   redeemMs: number;
 }
@@ -1987,13 +2056,16 @@ async function redeemAndValidateHop(
   let degradeCandidate = true;
   let isCallerInputError = false;
   let selfRoutingBlocked = false;
+  let preBillingResellerError = false;
   let postRedeemProof: string | null = null;
   const t = Date.now();
 
   if (!route) {
     failure = `route "${hop.route}" is not configured`;
+    preBillingResellerError = hop.rail === 'reseller';
   } else if (timeoutMs <= 0) {
     failure = 'upstream_timeout';
+    preBillingResellerError = hop.rail === 'reseller';
   } else {
     try {
       const upstreamRes = await route.redeem(
@@ -2022,6 +2094,9 @@ async function redeemAndValidateHop(
       }
       if (!upstreamRes.ok) {
         failure = `upstream returned ${upstreamRes.status}`;
+        if (hop.rail === 'reseller' && upstreamRes.status >= 400 && upstreamRes.status < 500) {
+          preBillingResellerError = true;
+        }
         if (
           upstreamRes.status >= 400 &&
           upstreamRes.status < 500 &&
@@ -2050,8 +2125,27 @@ async function redeemAndValidateHop(
         selfRoutingBlocked = true;
         isCallerInputError = true;
         degradeCandidate = false;
+        preBillingResellerError = hop.rail === 'reseller';
         failure = sanitizePrivacyErrorText(err.message, secretEnv);
       } else {
+        if (hop.rail === 'reseller') {
+          if (err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR') {
+            preBillingResellerError = true;
+          } else if (err instanceof VendorError) {
+            if (
+              err.code === 'VALIDATION_ERROR' ||
+              err.code === 'UNKNOWN_WRAPPER' ||
+              err.code === 'SSRF_BLOCKED' ||
+              err.code === 'RATE_LIMITED' ||
+              (err.code === 'UPSTREAM_HTTP_ERROR' &&
+                typeof err.status === 'number' &&
+                err.status >= 400 &&
+                err.status < 500)
+            ) {
+              preBillingResellerError = true;
+            }
+          }
+        }
         isCallerInputError = isCallerInputRedeemError(err);
         degradeCandidate = !isCallerInputError && shouldDegradeOnRedeemError(err);
         const rawMsg = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
@@ -2067,6 +2161,7 @@ async function redeemAndValidateHop(
     degradeCandidate,
     isCallerInputError,
     selfRoutingBlocked,
+    preBillingResellerError,
     postRedeemProof,
     redeemMs: Date.now() - t
   };
@@ -2392,6 +2487,7 @@ async function executeJob(
           ok: false;
           uncertain?: boolean;
           lostCogsUsd: number;
+          countsTowardRefundAbuse: boolean;
           failure: string;
           degradeCandidate: boolean;
           isCallerInputError: boolean;
@@ -2499,6 +2595,7 @@ async function executeJob(
             ok: false,
             uncertain: true,
             lostCogsUsd: uncertainCogsUsd,
+            countsTowardRefundAbuse: hop.rail !== 'reseller' || uncertainCogsUsd > 0,
             failure: safeDetail,
             degradeCandidate: true,
             isCallerInputError: false,
@@ -2614,8 +2711,15 @@ async function executeJob(
       }
 
       const safeFailure = redeemOut.failure ?? 'unknown';
-      if ((m.usedPaidTrial || m.usedBetaPaid) && hopCogsUsd > 0) {
-        const hopCogsMicros = usdToMicros(hopCogsUsd, { allowZero: true });
+      const realizedLostCogsUsd =
+        hop.rail === 'reseller'
+          ? hopCogsUsd <= 0 || redeemOut.preBillingResellerError
+            ? 0
+            : hopCogsUsd
+          : hopCogsUsd;
+      const countsTowardRefundAbuse = hop.rail !== 'reseller' || realizedLostCogsUsd > 0;
+      if ((m.usedPaidTrial || m.usedBetaPaid) && realizedLostCogsUsd > 0) {
+        const hopCogsMicros = usdToMicros(realizedLostCogsUsd, { allowZero: true });
         if (hopCogsMicros > 0) {
           deps.billingLedger.recordPaidTrialCogsLoss({
             refId: m.runId,
@@ -2650,7 +2754,8 @@ async function executeJob(
       return {
         settled: true,
         ok: false,
-        lostCogsUsd: hopCogsUsd,
+        lostCogsUsd: realizedLostCogsUsd,
+        countsTowardRefundAbuse,
         failure: safeFailure,
         degradeCandidate: redeemOut.degradeCandidate,
         isCallerInputError: redeemOut.isCallerInputError,
@@ -2708,6 +2813,7 @@ async function executeJob(
 
     let maxAttemptedChargedUsd = 0;
     let absorbedLossMicros = 0;
+    let hadRealCogsOrIrreversibleSettlement = false;
 
     const primaryRes = await executeSingleSettledHop(primaryHop, primaryPr, primaryAdapter, effectiveMaxPriceUsd);
     if (!primaryRes.settled) {
@@ -2728,6 +2834,8 @@ async function executeJob(
     }
 
     absorbedLossMicros += usdToMicros(primaryRes.lostCogsUsd, { allowZero: true });
+    hadRealCogsOrIrreversibleSettlement =
+      hadRealCogsOrIrreversibleSettlement || primaryRes.countsTowardRefundAbuse;
 
     // Primary paid hop failed: record absorbed loss and attempt bounded LadybugDB failover
     const visitedServiceIds = new Set<string>([m.serviceId]);
@@ -2799,7 +2907,7 @@ async function executeJob(
           if (!fbStaticAllowed.allowed) continue;
         }
 
-        const activeDegraded = loadActiveDegradedRoutesForService(deps.routerDb, fb.id, currentNowMs(deps));
+        const activeDegraded = new Set(loadActiveDegradedRoutes(deps.routerDb, fb.id, currentNowMs(deps)));
         if (activeDegraded.has('*')) continue;
 
         const fbCandidate: Candidate = {
@@ -3100,6 +3208,8 @@ async function executeJob(
         }
 
         absorbedLossMicros += usdToMicros(fbRes.lostCogsUsd, { allowZero: true });
+        hadRealCogsOrIrreversibleSettlement =
+          hadRealCogsOrIrreversibleSettlement || fbRes.countsTowardRefundAbuse;
         lastFailure = fbRes.failure;
         lastFailedReceiptSummary = fbRes.failedReceiptSummary;
         lastDegradeCandidate = fbRes.degradeCandidate;
@@ -3116,8 +3226,8 @@ async function executeJob(
     billingFinalized = true;
     await deps.spendCapStore.release({
       runId: m.runId,
-      refundReason: lastFailure || 'upstream_failed',
-      refundedUsd: Math.min(reservedCeilingUsd, maxAttemptedChargedUsd),
+      refundReason: hadRealCogsOrIrreversibleSettlement ? (lastFailure || 'upstream_failed') : null,
+      refundedUsd: hadRealCogsOrIrreversibleSettlement ? Math.min(reservedCeilingUsd, maxAttemptedChargedUsd) : 0,
       nowMs: currentNowMs(deps)
     });
     reservationFinalized = true;
@@ -3191,6 +3301,7 @@ function parseErrorCodeAndStatus(rawError: string): { code: string; status: numb
       return { code, status: 429 };
     case 'NO_CANDIDATES':
     case 'NO_ADAPTER':
+    case 'CANDIDATE_DEGRADED':
       return { code, status: 503 };
     default:
       return { code, status: 502 };

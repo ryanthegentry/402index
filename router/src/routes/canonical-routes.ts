@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
 import { computeSpreadPriceMicros, satsToMicrosCeil } from '../billing/pricing.js';
-import { formatSqliteUtc } from '../db.js';
+import { loadActiveDegradedRoutes } from '../db.js';
 import { fetchCandidates, isLocusProxyHost, QuoteError, type Candidate } from '../quote.js';
 import { filterSettleableRouteNames } from '../settlement/index.js';
 import { usdToMicros } from '../spend-caps.js';
@@ -408,19 +408,6 @@ function parseJsonSafe(rawText: string): unknown {
   } catch {
     return null;
   }
-}
-
-function loadDegradedRoutesForService(db: Database, serviceId: string, nowMs: number): string[] {
-  const nowUtc = formatSqliteUtc(nowMs);
-  const rows = db
-    .prepare(
-      `SELECT route FROM degraded_candidates
-       WHERE service_id = ?
-         AND ((expires_at IS NOT NULL AND expires_at > ?)
-           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
-    )
-    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
-  return rows.map((r) => r.route);
 }
 
 export function buildZeroCogsCandidate(
@@ -1228,7 +1215,7 @@ export async function planCanonicalRoute(
           continue;
         }
       }
-      const degraded = loadDegradedRoutesForService(ctx.deps.routerDb, spec.slug, ctx.nowMs);
+      const degraded = loadActiveDegradedRoutes(ctx.deps.routerDb, spec.slug, ctx.nowMs);
       if (degraded.includes('*') || degraded.includes('saas-reseller')) continue;
       candidates.push(buildZeroCogsCandidate(spec, degraded));
       const specMicros =

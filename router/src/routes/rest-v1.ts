@@ -9,6 +9,7 @@ import { AccountsError, type AccountsService } from '../accounts.js';
 import type { ReceiptStore } from '../receipts.js';
 import { canonicalJson } from '../receipts.js';
 import { authContext, resolveToken, type AuthPrincipal } from '../auth.js';
+import { loadActiveDegradedRoutes } from '../db.js';
 import { recordRequestTelemetry } from '../access-log.js';
 import { secretEnvFromConfig } from '../backup.js';
 import { PRIVACY_TIER_RANK, parseStrictPrivacyTier, type PrivacyTier } from '../macaroon.js';
@@ -32,7 +33,7 @@ import {
   type VendorRegistry
 } from '../vendors/registry.js';
 import { serializeZeroCogsCatalog } from '../vendors/zero-cogs/index.js';
-import { serializeWholesaleCatalog } from '../vendors/paid-green/index.js';
+import { isWholesaleSpecConfigured, serializeWholesaleCatalog } from '../vendors/paid-green/index.js';
 import { createSaasResellerRoute } from './saas-reseller.js';
 import type { Route } from './index.js';
 import {
@@ -1080,7 +1081,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           }
           // Direct wrapper slug lookup on in-process registry, else live discovery
           const directSpec = vendorRegistry.get(capability);
-          const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+          const candidatesOverride = directSpec
+            ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(db, directSpec.slug, currentNowMs()))]
+            : undefined;
 
           const res1 = await executeDirectLedgerCall(invokeDeps, {
             capability,
@@ -1094,24 +1097,38 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           });
           if (
             !res1.ok &&
-            (res1.code === 'NO_CANDIDATES' || res1.code === 'PRIVACY_TIER_FORBIDDEN') &&
+            (res1.code === 'NO_CANDIDATES' ||
+              res1.code === 'PRIVACY_TIER_FORBIDDEN' ||
+              res1.code === 'VALIDATION_ERROR') &&
             !candidatesOverride
           ) {
-            const localSpecs = vendorRegistry.findByCapability(capability);
-            const fallbackSpecs =
-              res1.code === 'PRIVACY_TIER_FORBIDDEN'
-                ? localSpecs.filter(
-                    (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
-                  )
-                : localSpecs;
+            const localSpecs = vendorRegistry
+              .findByCapability(capability)
+              .filter((s) => isWholesaleSpecConfigured(s, config.vendorKeys));
+            let fallbackSpecs = localSpecs;
+            if (res1.code === 'PRIVACY_TIER_FORBIDDEN') {
+              fallbackSpecs = localSpecs.filter(
+                (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+              );
+            } else if (res1.code === 'VALIDATION_ERROR') {
+              const zeroPii = isZeroPiiAccount(db, ctx.auth.principal);
+              fallbackSpecs = localSpecs.filter(
+                (s) =>
+                  checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok &&
+                  isPrivacyTierAllowed(zeroPii, s.privacyTier)
+              );
+            }
             if (fallbackSpecs.length > 0) {
+              const fallbackNowMs = currentNowMs();
               return executeDirectLedgerCall(invokeDeps, {
                 capability,
                 ...(inputVal !== undefined ? { input: inputVal } : {}),
                 ...(paramsVal !== undefined ? { params: paramsVal } : {}),
                 maxPriceUsd,
                 auth: ctx.auth,
-                candidatesOverride: fallbackSpecs.map((s) => buildZeroCogsCandidate(s)),
+                candidatesOverride: fallbackSpecs.map((s) =>
+                  buildZeroCogsCandidate(s, loadActiveDegradedRoutes(db, s.slug, fallbackNowMs))
+                ),
                 extraRoutes,
                 attribution: ctx.attribution
               });
@@ -1801,7 +1818,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         if (directSpec) {
           recordRequestTelemetry({ routeOrService: directSpec.slug }, res);
         }
-        const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
+        const candidatesOverride = directSpec
+          ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(db, directSpec.slug, currentNowMs()))]
+          : undefined;
         quoteRes = await authContext.run(ctx.auth, async () => {
           const q1 = await quoteDirectCandidates(invokeDeps, {
             capability,
@@ -1814,24 +1833,38 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           });
           if (
             !q1.ok &&
-            (q1.code === 'NO_CANDIDATES' || q1.code === 'PRIVACY_TIER_FORBIDDEN') &&
+            (q1.code === 'NO_CANDIDATES' ||
+              q1.code === 'PRIVACY_TIER_FORBIDDEN' ||
+              q1.code === 'VALIDATION_ERROR') &&
             !candidatesOverride
           ) {
-            const localSpecs = vendorRegistry.findByCapability(capability);
-            const fallbackSpecs =
-              q1.code === 'PRIVACY_TIER_FORBIDDEN'
-                ? localSpecs.filter(
-                    (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
-                  )
-                : localSpecs;
+            const localSpecs = vendorRegistry
+              .findByCapability(capability)
+              .filter((s) => isWholesaleSpecConfigured(s, config.vendorKeys));
+            let fallbackSpecs = localSpecs;
+            if (q1.code === 'PRIVACY_TIER_FORBIDDEN') {
+              fallbackSpecs = localSpecs.filter(
+                (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+              );
+            } else if (q1.code === 'VALIDATION_ERROR') {
+              const zeroPii = isZeroPiiAccount(db, ctx.auth.principal);
+              fallbackSpecs = localSpecs.filter(
+                (s) =>
+                  checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok &&
+                  isPrivacyTierAllowed(zeroPii, s.privacyTier)
+              );
+            }
             if (fallbackSpecs.length > 0) {
+              const fallbackNowMs = currentNowMs();
               return quoteDirectCandidates(invokeDeps, {
                 capability,
                 ...(inputVal !== undefined ? { input: inputVal } : {}),
                 ...(paramsVal !== undefined ? { params: paramsVal } : {}),
                 maxPriceUsd,
                 auth: ctx.auth,
-                candidatesOverride: fallbackSpecs.map((s) => buildZeroCogsCandidate(s)),
+                candidatesOverride: fallbackSpecs.map((s) =>
+                  buildZeroCogsCandidate(s, loadActiveDegradedRoutes(db, s.slug, fallbackNowMs))
+                ),
                 extraRoutes
               });
             }

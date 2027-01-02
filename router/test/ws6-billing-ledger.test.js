@@ -1380,9 +1380,9 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     assertReconciled(routerDb, direct.accountId);
   });
 
-  test('upstream 502 releases 100% AND records #439 refund_events triggering REFUND_ABUSE_CAP_EXCEEDED', async (t) => {
+  test('upstream 502 on COGS-bearing commercial_wholesale releases 100% AND records #439 refund_events triggering REFUND_ABUSE_CAP_EXCEEDED', async (t) => {
     const vendorRegistry = createVendorRegistry();
-    vendorRegistry.register(makeZeroCogsSpec({ priceUsd: 0.002 }));
+    vendorRegistry.register(makeWholesaleSpec({ slug: 'wh-fail-502', priceUsd: 0.012, cogsUsd: 0.01 }));
 
     const fetchImpl = async (url) => {
       const u = String(url);
@@ -1390,16 +1390,16 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
         return new Response(JSON.stringify({
           capability: 'web-search',
           routes: [{
-            id: 'svc-zero-fail',
-            name: 'Zero Search Fail',
-            url: 'https://public.zero.example/search',
-            protocol: 'x402',
-            rails: ['x402'],
+            id: 'svc-wh-fail',
+            name: 'Wholesale Search Fail',
+            url: 'https://wholesale.acme.example/search',
+            protocol: 'reseller',
+            rails: ['reseller'],
             health_status: 'healthy',
             http_method: 'GET',
-            price_usd: 0.002,
-            resale_tier: 'zero_cogs_public',
-            wrapper_slug: 'zero-search',
+            price_usd: 0.012,
+            resale_tier: 'commercial_wholesale',
+            wrapper_slug: 'wh-fail-502',
             capabilities: ['web-search']
           }]
         }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -1409,7 +1409,11 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
 
     const { baseUrl, routerDb, billingLedger } = await startLedgerApp(
       t,
-      { STRIPE_SECRET_KEY: '', ROUTER_MAX_DAILY_REFUND_COUNT: '2' },
+      {
+        STRIPE_SECRET_KEY: '',
+        ROUTER_MAX_DAILY_REFUND_COUNT: '2',
+        VENDOR_KEY_WHOLESALE_SEARCH: 'test-key-wh-502'
+      },
       { vendorRegistry, fetchImpl }
     );
 
@@ -1418,7 +1422,7 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
       accountId: refundAcct.accountId,
       kind: 'credit_pack',
       bucket: 'paid',
-      amountMicros: 20_000,
+      amountMicros: 50_000,
       refId: 'pack-ref'
     });
 
@@ -1427,12 +1431,12 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
       routerDb.prepare('DELETE FROM degraded_candidates').run();
       const res = await mcpInvoke(
         baseUrl,
-        { capability: 'web-search', params: { q: `fail-${i}` }, max_price_usd: 0.01 },
+        { capability: 'web-search', params: { q: `fail-${i}` }, max_price_usd: 0.05 },
         { authHeader: refundAcct.authHeader }
       );
       assert.equal(res.result.isError, true);
       assert.match(res.result.content[0].text, /UPSTREAM_FAILED/);
-      assert.equal(billingLedger.getBalance(refundAcct.accountId).paidMicros, 20_000);
+      assert.equal(billingLedger.getBalance(refundAcct.accountId).paidMicros, 50_000);
     }
 
     const refundCount = routerDb
@@ -1444,12 +1448,460 @@ describe('4. End-to-end /mcp invoke on cardless ledger accounts (no STRIPE_SECRE
     routerDb.prepare('DELETE FROM degraded_candidates').run();
     const blocked = await mcpInvoke(
       baseUrl,
-      { capability: 'web-search', params: { q: 'blocked' }, max_price_usd: 0.01 },
+      { capability: 'web-search', params: { q: 'blocked' }, max_price_usd: 0.05 },
       { authHeader: refundAcct.authHeader }
     );
     assert.equal(blocked.result.isError, true);
     assert.match(blocked.result.content[0].text, /REFUND_ABUSE_CAP_EXCEEDED/);
     assertReconciled(routerDb, refundAcct.accountId);
+  });
+
+  test('zero_cogs_public failures (502, 403, SSRF_BLOCKED) release reservations cleanly with 0 refund_events and never lock out', async (t) => {
+    let mode = '502';
+    let dnsCallCount = 0;
+    const resolveDns = async () => {
+      dnsCallCount += 1;
+      if (mode === 'ssrf' && dnsCallCount % 2 === 0) {
+        return [{ address: '127.0.0.1', family: 4 }];
+      }
+      return [{ address: '93.184.216.34', family: 4 }];
+    };
+
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register(makeZeroCogsSpec({ slug: 'zero-err-test', priceUsd: 0.002 }));
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(JSON.stringify({
+          capability: 'web-search',
+          routes: [{
+            id: 'svc-zero-err',
+            name: 'Zero Search Err',
+            url: 'https://public.zero.example/search',
+            protocol: 'reseller',
+            rails: ['reseller'],
+            health_status: 'healthy',
+            http_method: 'GET',
+            price_usd: 0.002,
+            resale_tier: 'zero_cogs_public',
+            wrapper_slug: 'zero-err-test',
+            capabilities: ['web-search']
+          }]
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (mode === '403') return new Response('forbidden', { status: 403 });
+      return new Response('bad gateway', { status: 502 });
+    };
+
+    const { baseUrl, routerDb, billingLedger } = await startLedgerApp(
+      t,
+      { STRIPE_SECRET_KEY: '', ROUTER_MAX_DAILY_REFUND_COUNT: '2' },
+      { vendorRegistry, fetchImpl, resolveDns }
+    );
+
+    const acct = createLedgerAccountKey(routerDb, '34');
+    billingLedger.creditAccount({
+      accountId: acct.accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 20_000,
+      refId: 'pack-zero-err'
+    });
+
+    for (const nextMode of ['502', '403', 'ssrf', '502']) {
+      mode = nextMode;
+      dnsCallCount = 0;
+      routerDb.prepare('DELETE FROM degraded_candidates').run();
+      const res = await mcpInvoke(
+        baseUrl,
+        { capability: 'web-search', params: { q: `zero-${nextMode}` }, max_price_usd: 0.01 },
+        { authHeader: acct.authHeader }
+      );
+      assert.equal(res.result.isError, true);
+      assert.match(res.result.content[0].text, /UPSTREAM_FAILED/);
+      assert.doesNotMatch(res.result.content[0].text, /REFUND_ABUSE_CAP_EXCEEDED/);
+      assert.equal(billingLedger.getBalance(acct.accountId).paidMicros, 20_000);
+    }
+
+    const refundCount = routerDb
+      .prepare('SELECT COUNT(*) AS cnt FROM refund_events WHERE principal = ?')
+      .get(acct.accountId).cnt;
+    assert.equal(refundCount, 0, 'zero_cogs_public errors must write 0 refund_events');
+
+    const reservations = routerDb
+      .prepare('SELECT status, refund_reason FROM spend_reservations WHERE principal = ?')
+      .all(acct.accountId);
+    assert.equal(reservations.length, 4);
+    for (const row of reservations) {
+      assert.equal(row.status, 'released');
+      assert.equal(row.refund_reason, null);
+    }
+    assertReconciled(routerDb, acct.accountId);
+  });
+
+  test('commercial_wholesale pre-billing rejections (401, 402, 403, SSRF_BLOCKED, RATE_LIMITED) write 0 refund_events and preserve trialDailyCogsCapMicros', async (t) => {
+    let mode = '401';
+    let dnsCallCount = 0;
+    const resolveDns = async () => {
+      dnsCallCount += 1;
+      if (mode === 'ssrf' && dnsCallCount % 2 === 0) {
+        return [{ address: '10.0.0.1', family: 4 }];
+      }
+      return [{ address: '93.184.216.34', family: 4 }];
+    };
+
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register(
+      makeWholesaleSpec({
+        slug: 'wh-prebilling',
+        priceUsd: 0.012,
+        cogsUsd: 0.01,
+        rateLimit: { requestsPerSecond: 0.001, burst: 1 }
+      })
+    );
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(JSON.stringify({
+          capability: 'web-search',
+          routes: [{
+            id: 'svc-wh-prebilling',
+            name: 'WH Prebilling',
+            url: 'https://wholesale.acme.example/search',
+            protocol: 'reseller',
+            rails: ['reseller'],
+            health_status: 'healthy',
+            http_method: 'GET',
+            price_usd: 0.012,
+            resale_tier: 'commercial_wholesale',
+            wrapper_slug: 'wh-prebilling',
+            capabilities: ['web-search']
+          }]
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (mode === '401') return new Response('unauthorized', { status: 401 });
+      if (mode === '402') return new Response('payment required', { status: 402 });
+      if (mode === '403') return new Response('forbidden', { status: 403 });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    let now = 1_750_000_000_000;
+    const { baseUrl, routerDb, billingLedger } = await startLedgerApp(
+      t,
+      {
+        STRIPE_SECRET_KEY: '',
+        ROUTER_MAX_DAILY_REFUND_COUNT: '2',
+        ROUTER_TRIAL_DAILY_COGS_CAP_USD: '0.015',
+        VENDOR_KEY_WHOLESALE_SEARCH: 'test-key-wh-pre'
+      },
+      { vendorRegistry, fetchImpl, resolveDns, nowMs: () => now }
+    );
+
+    const acct = createLedgerAccountKey(routerDb, '35');
+    billingLedger.creditAccount({
+      accountId: acct.accountId,
+      kind: 'beta_grant',
+      bucket: 'beta_paid',
+      amountMicros: 100_000,
+      refId: 'beta-prebilling',
+      nowMs: now
+    });
+
+    // 401, 402, 403 (advancing clock between them so rate limiter refills), then RATE_LIMITED (same tick), then SSRF_BLOCKED
+    const steps = [
+      { m: '401', advance: 0 },
+      { m: '402', advance: 2_000_000 },
+      { m: '403', advance: 2_000_000 },
+      { m: 'rate-limit', advance: 0 },
+      { m: 'ssrf', advance: 2_000_000 }
+    ];
+    for (const step of steps) {
+      now += step.advance;
+      mode = step.m;
+      dnsCallCount = 0;
+      routerDb.prepare('DELETE FROM degraded_candidates').run();
+      const res = await mcpInvoke(
+        baseUrl,
+        { capability: 'web-search', params: { q: `pre-${step.m}` }, max_price_usd: 0.05 },
+        { authHeader: acct.authHeader }
+      );
+      assert.equal(res.result.isError, true, `step ${step.m} should fail`);
+      assert.match(res.result.content[0].text, /UPSTREAM_FAILED/);
+      assert.doesNotMatch(res.result.content[0].text, /REFUND_ABUSE_CAP_EXCEEDED|TRIAL_DAILY_COGS_CAP_REACHED/);
+      assert.equal(billingLedger.getBalance(acct.accountId, { nowMs: now }).betaPaidMicros, 100_000);
+    }
+
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS cnt FROM refund_events WHERE principal = ?').get(acct.accountId).cnt,
+      0,
+      'pre-billing wholesale rejections must write 0 refund_events'
+    );
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS cnt FROM trial_paid_cogs_losses WHERE account_id = ?').get(acct.accountId).cnt,
+      0,
+      'pre-billing wholesale rejections must not erode trialDailyCogsCapMicros'
+    );
+
+    // Confirm a valid call still succeeds immediately (neither refund cap nor trial COGS cap tripped)
+    now += 2_000_000;
+    mode = 'ok';
+    dnsCallCount = 0;
+    routerDb.prepare('DELETE FROM degraded_candidates').run();
+    const okRes = await mcpInvoke(
+      baseUrl,
+      { capability: 'web-search', params: { q: 'after-prebilling' }, max_price_usd: 0.05 },
+      { authHeader: acct.authHeader }
+    );
+    assert.ok(!okRes.result.isError, JSON.stringify(okRes));
+  });
+
+  test('commercial_wholesale UPSTREAM_TIMEOUT, HTTP 502, and post-200 PARSE_ERROR record refund_events and trigger REFUND_ABUSE_CAP_EXCEEDED', async (t) => {
+    let mode = 'timeout';
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register(
+      makeWholesaleSpec({
+        slug: 'wh-postbilling',
+        priceUsd: 0.012,
+        cogsUsd: 0.01,
+        timeoutMs: 50
+      })
+    );
+
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(JSON.stringify({
+          capability: 'web-search',
+          routes: [{
+            id: 'svc-wh-postbilling',
+            name: 'WH Postbilling',
+            url: 'https://wholesale.acme.example/search',
+            protocol: 'reseller',
+            rails: ['reseller'],
+            health_status: 'healthy',
+            http_method: 'GET',
+            price_usd: 0.012,
+            resale_tier: 'commercial_wholesale',
+            wrapper_slug: 'wh-postbilling',
+            capabilities: ['web-search']
+          }]
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (mode === 'timeout') {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (mode === '502') {
+        return new Response('bad gateway', { status: 502 });
+      }
+      // post-200 PARSE_ERROR (invalid JSON)
+      return new Response('not-valid-json{{{', {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const { baseUrl, routerDb, billingLedger } = await startLedgerApp(
+      t,
+      {
+        STRIPE_SECRET_KEY: '',
+        ROUTER_MAX_DAILY_REFUND_COUNT: '3',
+        VENDOR_KEY_WHOLESALE_SEARCH: 'test-key-wh-post'
+      },
+      { vendorRegistry, fetchImpl }
+    );
+
+    const acct = createLedgerAccountKey(routerDb, '36');
+    billingLedger.creditAccount({
+      accountId: acct.accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000,
+      refId: 'pack-wh-post'
+    });
+
+    for (const nextMode of ['timeout', '502', 'parse']) {
+      mode = nextMode;
+      routerDb.prepare('DELETE FROM degraded_candidates').run();
+      const res = await mcpInvoke(
+        baseUrl,
+        { capability: 'web-search', params: { q: `post-${nextMode}` }, max_price_usd: 0.05 },
+        { authHeader: acct.authHeader }
+      );
+      assert.equal(res.result.isError, true);
+      assert.match(res.result.content[0].text, /UPSTREAM_FAILED/);
+    }
+
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS cnt FROM refund_events WHERE principal = ?').get(acct.accountId).cnt,
+      3,
+      'timeout, 502, and post-200 PARSE_ERROR on commercial_wholesale must each record a refund_event'
+    );
+
+    routerDb.prepare('DELETE FROM degraded_candidates').run();
+    const blocked = await mcpInvoke(
+      baseUrl,
+      { capability: 'web-search', params: { q: 'blocked-4th' }, max_price_usd: 0.05 },
+      { authHeader: acct.authHeader }
+    );
+    assert.equal(blocked.result.isError, true);
+    assert.match(blocked.result.content[0].text, /REFUND_ABUSE_CAP_EXCEEDED/);
+    assertReconciled(routerDb, acct.accountId);
+  });
+
+  test('multi-hop failover records refund_events when primary is zero_cogs_public (403) and settled failover hop incurs real COGS (wholesale 502 or l402 502)', async (t) => {
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register(makeZeroCogsSpec({ slug: 'zero-primary-403', priceUsd: 0.02 }));
+    vendorRegistry.register(makeWholesaleSpec({ slug: 'wh-fb-502', priceUsd: 0.012, cogsUsd: 0.01 }));
+
+    const l402Macaroon = 'test-macaroon-failover';
+    const l402Invoice = fxSettlement.pingInvoice1sat;
+
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/zero-to-wh/routes')) {
+        return new Response(JSON.stringify({
+          capability: 'zero-to-wh',
+          routes: [{
+            id: 'svc-zero-p1',
+            name: 'Zero Primary 403',
+            url: 'https://public.zero.example/search',
+            protocol: 'reseller',
+            rails: ['reseller'],
+            health_status: 'healthy',
+            http_method: 'GET',
+            price_usd: 0.02,
+            resale_tier: 'zero_cogs_public',
+            wrapper_slug: 'zero-primary-403',
+            capabilities: ['zero-to-wh'],
+            fallbacks: [{
+              id: 'svc-wh-fb1',
+              name: 'WH Failover 502',
+              url: 'https://wholesale.acme.example/search',
+              protocol: 'reseller',
+              rails: ['reseller'],
+              health_status: 'healthy',
+              http_method: 'GET',
+              price_usd: 0.012,
+              resale_tier: 'commercial_wholesale',
+              wrapper_slug: 'wh-fb-502',
+              capabilities: ['zero-to-wh'],
+              hops: 1,
+              priority: 1
+            }]
+          }]
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('/api/v1/capabilities/zero-to-l402/routes')) {
+        return new Response(JSON.stringify({
+          capability: 'zero-to-l402',
+          routes: [{
+            id: 'svc-zero-p2',
+            name: 'Zero Primary 403 L402',
+            url: 'https://public.zero.example/search',
+            protocol: 'reseller',
+            rails: ['reseller'],
+            health_status: 'healthy',
+            http_method: 'GET',
+            price_usd: 0.02,
+            resale_tier: 'zero_cogs_public',
+            wrapper_slug: 'zero-primary-403',
+            capabilities: ['zero-to-l402'],
+            fallbacks: [{
+              id: 'svc-l402-fb1',
+              name: 'L402 Failover 502',
+              url: 'https://l402-fb.example/search',
+              protocol: 'L402',
+              rails: ['L402'],
+              health_status: 'healthy',
+              http_method: 'GET',
+              price_sats: 10,
+              lnget_compatible: true,
+              capabilities: ['zero-to-l402'],
+              hops: 1,
+              priority: 1
+            }]
+          }]
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.startsWith('https://public.zero.example/search')) {
+        return new Response('forbidden', { status: 403 });
+      }
+      if (u.startsWith('https://wholesale.acme.example/search')) {
+        return new Response('wholesale bad gateway', { status: 502 });
+      }
+      if (u.startsWith('https://l402-fb.example/search')) {
+        const auth = new Headers(init.headers).get('authorization') ?? '';
+        if (!auth.startsWith('L402 ')) {
+          return new Response('pay up', {
+            status: 402,
+            headers: {
+              'www-authenticate': `L402 macaroon="${l402Macaroon}", invoice="${l402Invoice}"`
+            }
+          });
+        }
+        return new Response('l402 bad gateway', { status: 502 });
+      }
+      throw new Error(`Unexpected fetch URL: ${u}`);
+    };
+
+    const { baseUrl, routerDb, billingLedger } = await startLedgerApp(
+      t,
+      {
+        STRIPE_SECRET_KEY: '',
+        ROUTER_MAX_DAILY_REFUND_COUNT: '5',
+        VENDOR_KEY_WHOLESALE_SEARCH: 'test-key-wh-fb'
+      },
+      { vendorRegistry, fetchImpl }
+    );
+
+    const acct1 = createLedgerAccountKey(routerDb, '37');
+    billingLedger.creditAccount({
+      accountId: acct1.accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000,
+      refId: 'pack-fo-wh'
+    });
+    const res1 = await mcpInvoke(
+      baseUrl,
+      { capability: 'zero-to-wh', params: { q: 'test-wh' }, max_price_usd: 0.05 },
+      { authHeader: acct1.authHeader }
+    );
+    assert.equal(res1.result.isError, true);
+    assert.match(res1.result.content[0].text, /UPSTREAM_FAILED/);
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS cnt FROM refund_events WHERE principal = ?').get(acct1.accountId).cnt,
+      1,
+      'failover to commercial_wholesale 502 must record 1 refund_event'
+    );
+
+    const acct2 = createLedgerAccountKey(routerDb, '38');
+    billingLedger.creditAccount({
+      accountId: acct2.accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000,
+      refId: 'pack-fo-l402'
+    });
+    const res2 = await mcpInvoke(
+      baseUrl,
+      { capability: 'zero-to-l402', params: { q: 'test-l402' }, max_price_usd: 0.05 },
+      { authHeader: acct2.authHeader }
+    );
+    assert.equal(res2.result.isError, true);
+    assert.match(res2.result.content[0].text, /UPSTREAM_FAILED/);
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS cnt FROM refund_events WHERE principal = ?').get(acct2.accountId).cnt,
+      1,
+      'failover to irreversible l402 502 must record 1 refund_event'
+    );
   });
 
   test('failover: paid primary refunds exact unused delta; zero_cogs_trial primary skips real-COGS fallbacks', async (t) => {
