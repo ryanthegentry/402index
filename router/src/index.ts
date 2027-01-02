@@ -94,6 +94,11 @@ import {
 } from './spend-caps.js';
 import { startRecoverySchedule } from './recovery.js';
 import {
+  createAccessLogMiddleware,
+  recordRequestTelemetry,
+  reenterRequestTelemetryMiddleware
+} from './access-log.js';
+import {
   EMPTY_PUBLIC_BACKUP_STATUS,
   constantTimeSecretEqual,
   createBackupController,
@@ -135,6 +140,8 @@ export interface RouterOverrides {
   resolveDns?: ResolveDnsFn;
   signerProvider?: SignerProvider;
   tempoClient?: TempoClientInput;
+  accessLogEnabled?: boolean;
+  accessLogSink?: (line: string) => void;
 }
 
 function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {
@@ -356,6 +363,7 @@ export function createRouterApp(
   // Outer Express app mounts /webhooks/stripe (raw body) and /internal/* ahead of
   // createMcpExpressApp's express.json() and hostHeaderValidation middleware.
   const app = express();
+  const effectiveAccessLogEnabled = overrides.accessLogEnabled ?? config.accessLogEnabled;
 
   app.use(
     createStripeWebhooksRouter({
@@ -367,6 +375,16 @@ export function createRouterApp(
       nowMs: overrides.nowMs
     })
   );
+
+  if (effectiveAccessLogEnabled) {
+    app.use(
+      createAccessLogMiddleware({
+        config,
+        sink: overrides.accessLogSink,
+        nowMs: overrides.nowMs
+      })
+    );
+  }
 
   app.use(
     '/webhooks/zaprite',
@@ -1319,6 +1337,9 @@ export function createRouterApp(
   // /.well-known/* can serve explicit CORS preflights and headers cleanly.
   const mcpApp = express();
   mcpApp.use(express.json());
+  if (effectiveAccessLogEnabled) {
+    mcpApp.use(reenterRequestTelemetryMiddleware);
+  }
   const isLoopbackBind = ['127.0.0.1', 'localhost', '::1'].includes(config.bindHost);
   if (config.allowedHosts.length > 0) {
     mcpApp.use(hostHeaderValidation(config.allowedHosts));
@@ -1505,11 +1526,13 @@ export function createRouterApp(
     if (!hasBearerShape) {
       const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
       if (!unauthRl.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
       }
       if (config.authMode === 'required') {
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
         res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
         return;
@@ -1520,6 +1543,7 @@ export function createRouterApp(
 
     const authPeek = mcpAuthIpLimiter.peek(clientIp, nowMs);
     if (!authPeek.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -1530,10 +1554,12 @@ export function createRouterApp(
     if (rawBearerToken.startsWith('402a_')) {
       const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
       if (!unauthRl.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
       }
+      recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
       res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
       res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
       return;
@@ -1552,11 +1578,13 @@ export function createRouterApp(
     if (!auth) {
       const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
       if (!unauthRl.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
       }
       if (config.authMode === 'required') {
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
         res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
         return;
@@ -1567,6 +1595,7 @@ export function createRouterApp(
 
     const authIpRl = mcpAuthIpLimiter.check(clientIp, nowMs);
     if (!authIpRl.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authIpRl.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -1576,18 +1605,21 @@ export function createRouterApp(
       | { frozen_at_ms: number | null }
       | undefined;
     if (accountRow && accountRow.frozen_at_ms !== null) {
+      recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
       res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
       return;
     }
     const keyBucketId = auth.vkId ?? auth.tokenHash ?? auth.principal;
     const keyRl = mcpKeyLimiter.check(keyBucketId, nowMs);
     if (!keyRl.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(keyRl.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
     }
     const acctRl = mcpAccountLimiter.check(auth.principal, nowMs);
     if (!acctRl.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(acctRl.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -1932,14 +1964,17 @@ export function createRouterApp(
     res.setHeader('Cache-Control', 'no-store');
     const e = err as { type?: string; status?: number; message?: string };
     if (e?.type === 'entity.too.large' || e?.status === 413) {
+      recordRequestTelemetry({ errorCode: 'PAYLOAD_TOO_LARGE' }, res);
       res.status(413).json({ ok: false, error: 'Request body too large' });
       return;
     }
     if (err instanceof SyntaxError || e?.type === 'entity.parse.failed' || e?.status === 400) {
+      recordRequestTelemetry({ errorCode: 'INVALID_JSON' }, res);
       res.status(400).json({ ok: false, error: 'Invalid JSON body' });
       return;
     }
     const msg = sanitizeBackupText(e?.message || String(err), backupSecretEnv);
+    recordRequestTelemetry({ errorCode: 'INTERNAL_ERROR', errorSummary: msg }, res);
     res.status(500).json({ ok: false, error: msg });
   });
 

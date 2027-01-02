@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { Database } from 'better-sqlite3';
 import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js';
+import { clearRequestTelemetryError, recordRequestTelemetry } from './access-log.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import { formatChargedUsd } from './billing/pricing.js';
 import { loadActiveDegradedRoutes } from './db.js';
@@ -1155,6 +1156,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
       // Mode A: Canonical route
       if (args.route !== undefined) {
+        recordRequestTelemetry({ routeOrService: args.route });
         const entry = CANONICAL_ROUTE_CATALOG.find((e) => e.slug === args.route) as CanonicalRouteCatalogEntry;
         const caveat = checkCandidateCaveats(auth, entry.capabilities, entry.supply_tier, entry.privacy_tier);
         if (!caveat.ok) return errResult(`${caveat.code}: ${caveat.message}`);
@@ -1261,6 +1263,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             } else if (qRes.code === 'PRIVACY_TIER_FORBIDDEN') {
               return errResult(`${qRes.code}: ${qRes.error}`);
             } else {
+              recordRequestTelemetry({
+                isInvokeError: true,
+                errorCode: qRes.code,
+                errorSummary: qRes.error
+              });
               quote = {
                 firm: false,
                 min_price_usd: entry.min_price_usd,
@@ -1301,6 +1308,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         const validId = validateServiceId(args.service_id);
         if (!validId.ok) return errResult(validId.error);
         const serviceId = validId.value;
+        recordRequestTelemetry({ routeOrService: serviceId });
 
         const localSpec = vendorRegistry.get(serviceId);
         if (localSpec) {
@@ -1328,6 +1336,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             localSpec.resaleTier === 'commercial_wholesale'
               ? computeWholesaleBuyerPriceMicros(localSpec, deps.config.spreadBps)
               : usdToMicros(localSpec.priceUsd, { allowZero: true }) || deps.config.zeroCogsFeeMicros;
+          if (!qRes.ok) {
+            clearRequestTelemetryError();
+          }
           const quote = qRes.ok
             ? {
                 firm: true,
@@ -1437,6 +1448,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           } else if (qRes.code === 'PRIVACY_TIER_FORBIDDEN') {
             return errResult(`${qRes.code}: ${qRes.error}`);
           } else {
+            recordRequestTelemetry({
+              isInvokeError: true,
+              errorCode: qRes.code,
+              errorSummary: qRes.error
+            });
             quote = {
               ...quote,
               quote_error: qRes.code
@@ -1589,6 +1605,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         !topCandidate && eligibleLocal.length > 0
           ? eligibleLocal.map((s) => buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs)))
           : undefined;
+      if (topCandidate) {
+        recordRequestTelemetry({ routeOrService: topCandidate.id });
+      } else if (eligibleLocal.length > 0) {
+        recordRequestTelemetry({ routeOrService: eligibleLocal[0].slug });
+      }
       const shouldLiveQuote =
         args.params !== undefined ||
         args.input !== undefined ||
@@ -1621,6 +1642,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           };
         } else if (qRes.code === 'PRIVACY_TIER_FORBIDDEN') {
           return errResult(`${qRes.code}: ${qRes.error}`);
+        } else {
+          clearRequestTelemetryError();
         }
       }
 
@@ -1711,6 +1734,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
       // Path 1: Canonical route execution
       if (canonicalSlug !== null) {
+        recordRequestTelemetry({ routeOrService: canonicalSlug });
         const guardErr = await enforceCommonAccessGuards(auth, mcpReq);
         if (guardErr) return guardErr;
 
@@ -1811,6 +1835,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         const validId = validateServiceId(args.service_id);
         if (!validId.ok) return errResult(validId.error);
         const serviceId = validId.value;
+        recordRequestTelemetry({ routeOrService: serviceId });
 
         const guardErr = await enforceCommonAccessGuards(auth, mcpReq);
         if (guardErr) return guardErr;
@@ -1929,6 +1954,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
         const nowMs = currentNowMs();
         const directSpec = vendorRegistry.get(rawCapability);
+        if (directSpec) {
+          recordRequestTelemetry({ routeOrService: directSpec.slug });
+        }
         const candidatesOverride = directSpec
           ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(deps.routerDb, directSpec.slug, nowMs))]
           : undefined;
