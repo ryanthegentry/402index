@@ -1991,4 +1991,275 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       'zero-PII caller must not have directory VALIDATION_ERROR overwritten by yellow local PRIVACY_TIER_DENIED'
     );
   });
+
+  test('account_status supports receipts_limit up to 100, consistent before_seq pagination across inverted sl.id/mr.seq, and fail-closed receipt_seq Ed25519 proof retrieval', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_AUTH_MODE: 'required' }
+    });
+
+    const tenantA = seedAccountAndKey(router, {
+      accountId: 'acct_' + '71'.repeat(16),
+      paidMicros: 5_000_000
+    });
+    const tenantARotated = issueVerificationKey(router.routerDb, tenantA.accountId, {
+      encryptionKeyHex: router.cfg.stateKeyHex
+    });
+    const tenantB = seedAccountAndKey(router, {
+      accountId: 'acct_' + '72'.repeat(16),
+      paidMicros: 5_000_000
+    });
+
+    const ledger = createLedger(router.routerDb, { receiptStore: router.receiptStore });
+
+    const seedReceipt = (principal, vkId, serviceId, delivered = true) => {
+      const lid = ledger.recordSettlement({
+        principal,
+        vkId,
+        serviceId,
+        upstream: `https://${serviceId}.example/v1/run`,
+        rail: 'x402',
+        network: 'eip155:8453',
+        route: 'direct-x402',
+        adapter: 'mock-x402',
+        quotedSats: 0,
+        settledSats: 0,
+        feeSats: 0,
+        chargedUsd: 0.01,
+        cogsUsd: 0.009,
+        btcUsd: null,
+        paymentIntent: `ledger:${serviceId}`,
+        jobNonce: null
+      });
+      const summary = ledger.recordDelivery(lid, {
+        delivered,
+        latencyMs: 40,
+        failureReason: delivered ? undefined : 'upstream returned 502'
+      });
+      return { ledgerId: lid, seq: summary.receipt_seq, summary };
+    };
+
+    const tenantASeqs = [];
+
+    // Seed first receipt under Tenant A's original key (which will later be revoked)
+    const firstRevokedKeyReceipt = seedReceipt(tenantA.accountId, tenantA.vkId, 'svc-a-01');
+    tenantASeqs.push(firstRevokedKeyReceipt.seq);
+
+    // Interleave Tenant B receipt
+    const tenantBReceipt = seedReceipt(tenantB.accountId, tenantB.vkId, 'svc-b-01');
+
+    // Seed a legacy receipt with buyer_vk_id = null on Tenant A's principal
+    const legacyNullVkReceipt = seedReceipt(tenantA.accountId, null, 'svc-a-legacy-null-vk');
+    tenantASeqs.push(legacyNullVkReceipt.seq);
+
+    // Seed 22 more normal Tenant A receipts + 1 more Tenant B receipt
+    for (let i = 2; i <= 23; i++) {
+      const r = seedReceipt(tenantA.accountId, tenantARotated.vkId, `svc-a-${String(i).padStart(2, '0')}`);
+      tenantASeqs.push(r.seq);
+      if (i === 12) {
+        seedReceipt(tenantB.accountId, tenantB.vkId, 'svc-b-02');
+      }
+    }
+
+    // Explicitly seed an out-of-order pair for Tenant A where sl.id and mr.seq are inverted:
+    // sl_early.id < sl_late.id while mr_early.seq > mr_late.seq
+    const lidEarly = ledger.recordSettlement({
+      principal: tenantA.accountId,
+      vkId: tenantARotated.vkId,
+      serviceId: 'svc-a-inverted-early-settled',
+      upstream: 'https://inverted-early.example/v1/run',
+      rail: 'x402',
+      network: 'eip155:8453',
+      route: 'direct-x402',
+      adapter: 'mock-x402',
+      quotedSats: 0,
+      settledSats: 0,
+      feeSats: 0,
+      chargedUsd: 0.01,
+      cogsUsd: 0.009,
+      btcUsd: null,
+      paymentIntent: 'ledger:inv-early',
+      jobNonce: null
+    });
+    const lidLate = ledger.recordSettlement({
+      principal: tenantA.accountId,
+      vkId: tenantARotated.vkId,
+      serviceId: 'svc-a-inverted-late-settled',
+      upstream: 'https://inverted-late.example/v1/run',
+      rail: 'x402',
+      network: 'eip155:8453',
+      route: 'direct-x402',
+      adapter: 'mock-x402',
+      quotedSats: 0,
+      settledSats: 0,
+      feeSats: 0,
+      chargedUsd: 0.01,
+      cogsUsd: 0.009,
+      btcUsd: null,
+      paymentIntent: 'ledger:inv-late',
+      jobNonce: null
+    });
+    assert.ok(lidEarly < lidLate, 'expected sl_early.id < sl_late.id');
+    const mrLate = ledger.recordDelivery(lidLate, { delivered: true, latencyMs: 30 });
+    const mrEarly = ledger.recordDelivery(lidEarly, { delivered: true, latencyMs: 80 });
+    assert.ok(mrEarly.receipt_seq > mrLate.receipt_seq, 'expected mr_early.seq > mr_late.seq');
+    tenantASeqs.push(mrLate.receipt_seq, mrEarly.receipt_seq);
+
+    // Seed 2 more Tenant A receipts after the inverted pair (total = 28 Tenant A receipts)
+    tenantASeqs.push(seedReceipt(tenantA.accountId, tenantARotated.vkId, 'svc-a-26').seq);
+    tenantASeqs.push(seedReceipt(tenantA.accountId, tenantARotated.vkId, 'svc-a-27').seq);
+    const expectedDescSeqs = [...tenantASeqs].sort((a, b) => b - a);
+    assert.ok(expectedDescSeqs.length >= 25, `expected >= 25 Tenant A receipts, got ${expectedDescSeqs.length}`);
+
+    // Revoke Tenant A's original key so we verify rotated key access to receipts created under revoked key
+    assert.equal(revokeVerificationKey(router.routerDb, tenantA.vkId), true);
+
+    // 1. receipts_limit: 25 returns 25 rows, omits receipt_proof from structuredContent and content[0].text
+    const lim25 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 25 },
+      { token: tenantARotated.token }
+    );
+    assert.equal(lim25.status, 200);
+    assert.ok(!lim25.body.result.isError, JSON.stringify(lim25.body));
+    const sc25 = lim25.body.result.structuredContent;
+    const text25 = JSON.parse(lim25.body.result.content[0].text);
+    assert.equal(sc25.recent_receipts.length, 25);
+    assert.equal(Object.hasOwn(sc25, 'receipt_proof'), false, 'omitting receipt_seq must omit receipt_proof in structuredContent');
+    assert.equal(Object.hasOwn(text25, 'receipt_proof'), false, 'omitting receipt_seq must omit receipt_proof in content[0].text');
+    assert.deepEqual(
+      sc25.recent_receipts.map((r) => r.receipt_seq),
+      expectedDescSeqs.slice(0, 25)
+    );
+
+    // 2. receipts_limit: 100 succeeds and returns all Tenant A receipts in strict mr.seq DESC order
+    const lim100 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 100 },
+      { token: tenantARotated.token }
+    );
+    assert.equal(lim100.status, 200);
+    assert.ok(!lim100.body.result.isError, JSON.stringify(lim100.body));
+    assert.deepEqual(
+      lim100.body.result.structuredContent.recent_receipts.map((r) => r.receipt_seq),
+      expectedDescSeqs
+    );
+
+    // 3. receipts_limit: 101 fails schema validation
+    const lim101 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 101 },
+      { token: tenantARotated.token }
+    );
+    assert.ok(
+      Boolean(lim101.body.error) || lim101.body.result?.isError === true,
+      `receipts_limit=101 must fail validation, got: ${JSON.stringify(lim101.body)}`
+    );
+
+    // 4. Paginate with before_seq using page size 3 (explicitly straddling the inverted sl.id/mr.seq pair)
+    const walkedSeqs = [];
+    let cursor = undefined;
+    for (let page = 0; page < 20; page++) {
+      const args = cursor === undefined ? { receipts_limit: 3 } : { receipts_limit: 3, before_seq: cursor };
+      const res = await mcp2026CallTool(router.baseUrl, 'account_status', args, { token: tenantARotated.token });
+      assert.equal(res.status, 200);
+      assert.ok(!res.body.result.isError, JSON.stringify(res.body));
+      const rows = res.body.result.structuredContent.recent_receipts;
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        walkedSeqs.push(r.receipt_seq);
+      }
+      cursor = rows[rows.length - 1].receipt_seq;
+    }
+    assert.deepEqual(
+      walkedSeqs,
+      expectedDescSeqs,
+      'before_seq pagination must walk every Tenant A receipt in strict descending mr.seq order with zero skips/dups/leakage'
+    );
+    assert.equal(walkedSeqs.includes(tenantBReceipt.seq), false, 'Tenant B receipt must never leak into Tenant A pages');
+
+    // 5. account_status({ receipt_seq, receipts_limit: 0 }) returns full verifiable ReceiptProofResponse
+    //    for an earlier receipt (tree_size > seq, proof.length >= 1), including under a revoked same-account key!
+    const proofRes = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: firstRevokedKeyReceipt.seq, receipts_limit: 0 },
+      { token: tenantARotated.token }
+    );
+    assert.equal(proofRes.status, 200);
+    assert.ok(!proofRes.body.result.isError, JSON.stringify(proofRes.body));
+    const proofSc = proofRes.body.result.structuredContent;
+    const proofText = JSON.parse(proofRes.body.result.content[0].text);
+    assert.equal(proofSc.recent_receipts.length, 0);
+    assert.ok(proofSc.receipt_proof, 'structuredContent must include receipt_proof');
+    assert.ok(proofText.receipt_proof, 'content[0].text must include receipt_proof');
+    assert.deepEqual(proofSc.receipt_proof, proofText.receipt_proof);
+    assert.equal(proofSc.receipt_proof.seq, firstRevokedKeyReceipt.seq);
+    assert.ok(proofSc.receipt_proof.tree_size > proofSc.receipt_proof.seq, 'tree_size must exceed seq on multi-receipt tree');
+    assert.ok(Array.isArray(proofSc.receipt_proof.proof) && proofSc.receipt_proof.proof.length >= 1);
+    assert.equal(verifyReceiptProof(proofSc.receipt_proof).valid, true);
+    assert.equal(verifyReceiptProof(proofText.receipt_proof).valid, true);
+
+    // 6. Fail-closed identical NOT_FOUND for foreign receipt, nonexistent seq, and legacy buyer_vk_id = null receipt
+    for (const [label, targetSeq] of [
+      ['foreign Tenant B receipt', tenantBReceipt.seq],
+      ['nonexistent receipt seq', 999_999],
+      ['legacy buyer_vk_id=null receipt', legacyNullVkReceipt.seq]
+    ]) {
+      const denied = await mcp2026CallTool(
+        router.baseUrl,
+        'account_status',
+        { receipt_seq: targetSeq },
+        { token: tenantARotated.token }
+      );
+      assert.equal(denied.status, 200);
+      assert.equal(denied.body.result.isError, true, `${label} must return isError: true`);
+      assert.equal(denied.body.result.structuredContent, undefined, `${label} must omit structuredContent`);
+      assert.equal(denied.body.result.content[0].text, 'NOT_FOUND: Receipt not found', `${label} must return identical NOT_FOUND text`);
+    }
+
+    // 7. Unexpected getProof() exception returns sanitized INTERNAL_ERROR with zero secret leakage
+    router.routerDb
+      .prepare('UPDATE merkle_receipts SET public_key_id = ? WHERE seq = (SELECT MAX(seq) FROM merkle_receipts)')
+      .run(`missing-key-${MESH_SECRET}`);
+    const errRes = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: firstRevokedKeyReceipt.seq },
+      { token: tenantARotated.token }
+    );
+    assert.equal(errRes.status, 200);
+    assert.equal(errRes.body.result.isError, true);
+    assert.equal(errRes.body.result.structuredContent, undefined);
+    assert.match(errRes.body.result.content[0].text, /^INTERNAL_ERROR:/);
+    assert.equal(
+      errRes.body.result.content[0].text.includes(MESH_SECRET),
+      false,
+      'INTERNAL_ERROR must sanitize configured secrets'
+    );
+
+    // 8. ROUTER_RECEIPTS_ENABLED=false (receiptStore === null) returns SERVICE_UNAVAILABLE
+    const disabledRouter = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_RECEIPTS_ENABLED: 'false'
+      }
+    });
+    const disabledUser = seedAccountAndKey(disabledRouter, {
+      accountId: 'acct_' + '73'.repeat(16),
+      paidMicros: 1_000_000
+    });
+    const unavailRes = await mcp2026CallTool(
+      disabledRouter.baseUrl,
+      'account_status',
+      { receipt_seq: 1 },
+      { token: disabledUser.token }
+    );
+    assert.equal(unavailRes.status, 200);
+    assert.equal(unavailRes.body.result.isError, true);
+    assert.equal(unavailRes.body.result.structuredContent, undefined);
+    assert.equal(unavailRes.body.result.content[0].text, 'SERVICE_UNAVAILABLE: Merkle receipts are disabled');
+  });
 });

@@ -16,6 +16,7 @@ import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
 import { buildRoutes } from '../dist/routes/index.js';
 import { issueToken, issueVerificationKey } from '../dist/auth.js';
 import { createRouterApp } from '../dist/index.js';
+import { createAdapterRegistry } from '../dist/settlement/index.js';
 import { fakeBilling, UPSTREAM_TEXT } from './helpers/invoke-harness.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -834,8 +835,10 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     const aliceAcct = 'acct_' + 'a1'.repeat(16);
     const nowMs = Date.now();
     routerDb
-      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
-      .run(aliceAcct, nowMs, nowMs);
+      .prepare(
+        'INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?, ?)'
+      )
+      .run(aliceAcct, 'cus_failover_test', nowMs, nowMs);
     billingLedger.creditAccount({
       accountId: aliceAcct,
       kind: 'credit_pack',
@@ -897,6 +900,12 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.equal(failRes.body.result.structuredContent, undefined, 'failed invoke MUST omit structuredContent');
     assert.ok(failRes.body.result._meta?.['io.402index/receipt']?.receipt, 'failed invoke attaches receipt in _meta');
     assert.equal(failRes.body.result._meta['io.402index/receipt'].receipt.receipt_seq, 3);
+    const failedReceipt = failRes.body.result._meta['io.402index/receipt'].receipt;
+    assert.match(failRes.body.result.content[0].text, /^UPSTREAM_FAILED\b/);
+    assert.ok(
+      failRes.body.result.content[0].text.includes(`(receipt #3, leaf ${failedReceipt.leaf_hash})`),
+      `expected failed invoke text to include receipt reference, got: ${failRes.body.result.content[0].text}`
+    );
 
     // Root public GET /receipts/:seq/proof is removed (404); verify all 3 receipts via receiptStore
     // and check zero raw preimage/principal/prompt leakage
@@ -913,6 +922,218 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
       assert.equal(serialized.includes('bob-legacy'), false, 'principal must NEVER appear');
       assert.equal(serialized.includes('hello secret prompt'), false, 'buyer input must NEVER appear');
     }
+  });
+
+  test('failover preserves primary non-null failedReceiptSummary when secondary hop fails without recording a receipt', async (t) => {
+    const kp = makeEd25519Keypair();
+    const rawPreimage = 'cd'.repeat(32);
+    const x402Challenge = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: 'exact',
+            network: 'eip155:8453',
+            asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+            amount: '10000',
+            payTo: '0x1111111111111111111111111111111111111111',
+            maxTimeoutSeconds: 60
+          }
+        ]
+      }),
+      'utf8'
+    ).toString('base64');
+
+    const registry = createAdapterRegistry();
+    registry.register({
+      name: 'fake-golem-real',
+      minSats: 333,
+      rails: ['l402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'l402',
+      payInvoice: async () => ({
+        proof: rawPreimage,
+        proofKind: 'preimage',
+        preimage: rawPreimage,
+        paidSats: 580,
+        paidAmount: '580',
+        feeSats: 2,
+        durationMs: 5
+      }),
+      pay: async () => ({
+        proof: rawPreimage,
+        proofKind: 'preimage',
+        preimage: rawPreimage,
+        paidSats: 580,
+        paidAmount: '580',
+        feeSats: 2,
+        durationMs: 5
+      })
+    });
+    registry.register({
+      name: 'mock',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: false,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => {
+        throw new Error('not l402');
+      },
+      pay: async (req) => ({
+        proof: Buffer.from(JSON.stringify({ x402Version: 2, payload: { sig: '0xmock' } }), 'utf8').toString('base64'),
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 2
+      })
+    });
+
+    const primaryRoute = {
+      ...makeV2Route({
+        id: 'svc-primary-real-fail',
+        name: 'Primary Real L402',
+        url: 'https://primary-l402.example/v1/chat/completions',
+        protocol: 'L402',
+        rails: ['L402'],
+        price_sats: 580
+      }),
+      privacy_tier: 'green',
+      fallbacks: [
+        {
+          id: 'svc-fallback-mock-fail',
+          name: 'Fallback Mock X402',
+          url: 'https://fallback-x402.example/v1/chat/completions',
+          protocol: 'x402',
+          rails: ['x402'],
+          http_method: 'POST',
+          capabilities: ['ai-llm', 'chat'],
+          supply_tier: 'verified',
+          privacy_tier: 'green',
+          health_status: 'healthy',
+          price_usd: 0.01,
+          hops: 1,
+          priority: 1
+        }
+      ]
+    };
+
+    let fallbackProbeCount = 0;
+    let fallbackRedeemCount = 0;
+    const failoverFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/') && u.includes('/routes')) {
+        return new Response(JSON.stringify({ routes: [primaryRoute] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v2/discover')) {
+        return new Response(JSON.stringify({ candidates: [primaryRoute] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services')) {
+        return new Response(JSON.stringify({ services: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://primary-l402.example/v1/chat/completions') {
+        const hdrs = new Headers(init.headers);
+        if (!hdrs.get('authorization')) {
+          return new Response(JSON.stringify(fx402.body), {
+            status: 402,
+            headers: { 'www-authenticate': fx402.wwwAuthenticate, 'content-type': 'application/json' }
+          });
+        }
+        return new Response('primary upstream exploded', { status: 502 });
+      }
+      if (u === 'https://fallback-x402.example/v1/chat/completions') {
+        const hdrs = new Headers(init.headers);
+        if (!hdrs.get('payment-signature')) {
+          fallbackProbeCount += 1;
+          return new Response(JSON.stringify({ error: 'payment required' }), {
+            status: 402,
+            headers: { 'payment-required': x402Challenge, 'content-type': 'application/json' }
+          });
+        }
+        fallbackRedeemCount += 1;
+        return new Response('fallback upstream exploded', { status: 503 });
+      }
+      throw new Error(`failoverFetch: unexpected URL ${u}`);
+    };
+
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-failover-'));
+    const config = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_ROUTE_ORDER: 'direct-l402,direct-x402',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
+    });
+
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(config, {
+      fetchImpl: failoverFetch,
+      resolveDns: PUBLIC_DNS,
+      registry,
+      btcUsd: async () => 50000
+    });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const aliceAcct = 'acct_' + 'b2'.repeat(16);
+    const nowMs = Date.now();
+    routerDb
+      .prepare(
+        'INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?, ?)'
+      )
+      .run(aliceAcct, 'cus_failover_test', nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId: aliceAcct,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:alice-failover'
+    });
+    const { token: vkToken } = issueVerificationKey(routerDb, aliceAcct, {
+      encryptionKeyHex: STATE_KEY
+    });
+
+    const failRes = await callMcp(
+      baseUrl,
+      { capability: 'ai-llm', input: 'hello failover test', max_price_usd: 1.0 },
+      { token: vkToken }
+    );
+
+    assert.equal(fallbackProbeCount, 1, 'secondary fallback hop must be probed');
+    assert.equal(fallbackRedeemCount, 1, 'secondary fallback hop must settle and fail on redeem');
+    const dbReceipts = routerDb.prepare('SELECT seq, service_id, leaf_hash FROM merkle_receipts ORDER BY seq ASC').all();
+    assert.equal(dbReceipts.length, 1, 'only primary real-funds hop should record a merkle receipt');
+    assert.equal(dbReceipts[0].service_id, 'svc-primary-real-fail');
+
+    assert.equal(failRes.body.result.isError, true);
+    assert.equal(failRes.body.result.structuredContent, undefined);
+    const preservedReceipt = failRes.body.result._meta?.['io.402index/receipt']?.receipt;
+    assert.ok(preservedReceipt, 'primary failed receipt summary must not be clobbered by null secondary hop');
+    assert.equal(preservedReceipt.receipt_seq, 1);
+    assert.equal(preservedReceipt.leaf_hash, dbReceipts[0].leaf_hash);
+    assert.match(failRes.body.result.content[0].text, /^UPSTREAM_FAILED\b/);
+    assert.ok(
+      failRes.body.result.content[0].text.includes(`(receipt #1, leaf ${dbReceipts[0].leaf_hash})`),
+      `expected failed failover text to preserve primary receipt reference, got: ${failRes.body.result.content[0].text}`
+    );
   });
 });
 
