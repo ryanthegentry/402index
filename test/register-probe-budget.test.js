@@ -2,6 +2,8 @@ import { describe, it, before, after, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'node:dns'
 import http from 'node:http'
+import https from 'node:https'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import db from '../src/db.js'
 import { startServer, stopServer } from './helpers/server.js'
@@ -309,13 +311,29 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
 
     // Seed an active webhook that would receive any emitted service.new event
     const webhookHits = []
+    const httpsReqMock = mock.method(https, 'request', (opts, cb) => {
+      const target = `https://${opts.hostname}${opts.path}`
+      if (target.includes('webhook-sink.example.test')) {
+        webhookHits.push(target)
+      }
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.headers = {}
+        res.destroy = () => {}
+        process.nextTick(() => {
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
+      }
+      return req
+    })
     globalThis.fetch = async (url, opts) => {
       const u = String(url)
       if (u.startsWith(BASE)) return originalFetch(url, opts)
-      if (u.includes('webhook-sink.example.test')) {
-        webhookHits.push(u)
-        return new Response('ok', { status: 200 })
-      }
       return new Response('', {
         status: 402,
         headers: { 'payment-required': VALID_X402_HEADER },
@@ -347,6 +365,7 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
       assert.equal(webhookHits.length, 0, 'rolled-back registration transaction must not emit service.new')
       assert.equal(db.prepare('SELECT COUNT(*) AS c FROM services WHERE url = ?').get(targetUrl).c, 0)
     } finally {
+      httpsReqMock.mock.restore()
       db.exec('DROP TRIGGER IF EXISTS test_reg558_rollback')
       db.prepare("DELETE FROM webhooks WHERE id = 'wh-reg558-test'").run()
     }

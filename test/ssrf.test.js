@@ -2,6 +2,9 @@ import { describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import dns from 'dns'
+import http from 'node:http'
+import https from 'node:https'
+import { EventEmitter } from 'node:events'
 import { isPrivateIp, resolveAndCheck } from '../src/health/checker.js'
 
 describe('isPrivateIp', () => {
@@ -321,6 +324,696 @@ describe('src/util/ssrf.js direct module and isBlockedHostname (#633)', () => {
       '[2606:4700:4700::1111]',
     ]) {
       assert.equal(isBlockedHostname(host), false, `expected ${JSON.stringify(host)} to be allowed`)
+    }
+  })
+})
+
+// ─── Issue #677: resolveAndPin & pinnedRequest ───────────────────────────────
+
+function createFakeHttpsRequest(statusCode = 200, headers = {}) {
+  const seen = []
+  const reqMock = mock.method(https, 'request', (opts, cb) => {
+    seen.push(opts)
+    const req = new EventEmitter()
+    req.write = () => true
+    req.destroy = () => {}
+    req.end = () => {
+      const res = new EventEmitter()
+      res.statusCode = statusCode
+      res.headers = headers
+      res.destroy = () => { res.destroyed = true }
+      process.nextTick(() => {
+        if (typeof cb === 'function') cb(res)
+        else req.emit('response', res)
+      })
+    }
+    return req
+  })
+  return { seen, restore: () => reqMock.mock.restore() }
+}
+
+function wrapHttpRequestRemap(remapIps, onRequest) {
+  const origRequest = http.request
+  const seenPinnedIps = []
+  const seenOpts = []
+  const reqMock = mock.method(http, 'request', (opts, cb) => {
+    seenOpts.push(opts)
+    if (onRequest) onRequest(opts)
+    const origLookup = opts.lookup
+    assert.equal(typeof origLookup, 'function', 'pinnedRequest must supply a custom lookup function')
+    const wrappedOpts = {
+      ...opts,
+      lookup: (host, lOpts, lCb) => {
+        const cbFn = typeof lOpts === 'function' ? lOpts : lCb
+        const optsArg = typeof lOpts === 'function' ? {} : lOpts
+        origLookup(host, optsArg, (err, addrOrList, family) => {
+          if (err) return cbFn(err)
+          if (Array.isArray(addrOrList)) {
+            for (const rec of addrOrList) seenPinnedIps.push(rec.address)
+            const mapped = addrOrList.map((rec) =>
+              remapIps.has(rec.address) ? { address: remapIps.get(rec.address), family: 4 } : rec
+            )
+            return cbFn(null, mapped)
+          }
+          seenPinnedIps.push(addrOrList)
+          if (remapIps.has(addrOrList)) {
+            return cbFn(null, remapIps.get(addrOrList), 4)
+          }
+          return cbFn(null, addrOrList, family)
+        })
+      },
+    }
+    return origRequest.call(http, wrappedOpts, cb)
+  })
+  return { seenPinnedIps, seenOpts, restore: () => reqMock.mock.restore() }
+}
+
+describe('resolveAndPin (#677)', () => {
+  it('normalizes records with missing family, whitespace/brackets, and public IPv6 literals', async () => {
+    const { resolveAndPin } = await import('../src/util/ssrf.js')
+    assert.equal(typeof resolveAndPin, 'function')
+
+    const res = await resolveAndPin('https://norm.example.com/path', {
+      lookup: async () => [
+        { address: ' 203.0.113.10 ' },
+        ' [2606:4700:4700::1111] ',
+      ],
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.hostname, 'norm.example.com')
+    assert.deepEqual(res.addresses, [
+      { address: '203.0.113.10', family: 4 },
+      { address: '2606:4700:4700::1111', family: 6 },
+    ])
+
+    const v6Lit = await resolveAndPin('https://[2606:4700:4700::1111]/v6')
+    assert.equal(v6Lit.ok, true)
+    assert.equal(v6Lit.hostname, '2606:4700:4700::1111')
+    assert.deepEqual(v6Lit.addresses, [{ address: '2606:4700:4700::1111', family: 6 }])
+  })
+
+  it('rejects private/dual-homed records, non-IP addresses, and disallowed schemes with SSRF_BLOCKED', async () => {
+    const { resolveAndPin } = await import('../src/util/ssrf.js')
+
+    const dualHomed = await resolveAndPin('https://dual.example.com/', {
+      lookup: async () => [
+        { address: '203.0.113.10', family: 4 },
+        { address: '10.0.0.1', family: 4 },
+      ],
+    })
+    assert.equal(dualHomed.ok, false)
+    assert.equal(dualHomed.code, 'SSRF_BLOCKED')
+    assert.match(dualHomed.reason, /^blocked:/)
+
+    const malformedIp = await resolveAndPin('https://bad-ip.example.com/', {
+      lookup: async () => [{ address: 'not-an-ip', family: 4 }],
+    })
+    assert.equal(malformedIp.ok, false)
+    assert.equal(malformedIp.code, 'SSRF_BLOCKED')
+
+    const fileScheme = await resolveAndPin('file:///etc/passwd')
+    assert.equal(fileScheme.ok, false)
+    assert.equal(fileScheme.code, 'SSRF_BLOCKED')
+
+    const httpBlocked = await resolveAndPin('http://203.0.113.10/', { allowedSchemes: ['https:'] })
+    assert.equal(httpBlocked.ok, false)
+    assert.equal(httpBlocked.code, 'SSRF_BLOCKED')
+  })
+
+  it('returns ABORT_ERR on abort and ETIMEDOUT on DNS timeout', async () => {
+    const { resolveAndPin } = await import('../src/util/ssrf.js')
+
+    const ac = new AbortController()
+    ac.abort()
+    const aborted = await resolveAndPin('https://example.com/', { signal: ac.signal })
+    assert.equal(aborted.ok, false)
+    assert.equal(aborted.code, 'ABORT_ERR')
+
+    const keepAlive = setInterval(() => {}, 25)
+    try {
+      const timedOut = await resolveAndPin('https://slow.example.com/', {
+        timeoutMs: 25,
+        lookup: () => new Promise(() => {}),
+      })
+      assert.equal(timedOut.ok, false)
+      assert.equal(timedOut.code, 'ETIMEDOUT')
+      assert.match(timedOut.reason, /ETIMEDOUT/)
+    } finally {
+      clearInterval(keepAlive)
+    }
+  })
+})
+
+describe('pinnedRequest (#677)', () => {
+  it('makes exactly one DNS lookup under TTL=0 rebinding (203.0.113.10 -> 10.0.0.1) and pins only the validated public IP on a real socket', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    let serverHits = 0
+    const server = http.createServer((_req, res) => {
+      serverHits++
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('ok')
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    let dnsCalls = 0
+    const rebindLookup = async () => {
+      dnsCalls++
+      if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+      return [{ address: '10.0.0.1', family: 4 }]
+    }
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    try {
+      const res = await pinnedRequest(`http://rebind.example.test:${port}/check`, {
+        method: 'GET',
+        lookup: rebindLookup,
+      })
+      assert.equal(res.status, 200)
+      assert.equal(res.ok, true)
+      assert.equal(res.redirectCount, 0)
+      assert.equal(dnsCalls, 1, 'must perform exactly one DNS lookup')
+      assert.equal(serverHits, 1, 'real local server must be reached via remapped pinned IP')
+      assert.ok(wrapped.seenPinnedIps.length >= 1)
+      assert.ok(wrapped.seenPinnedIps.every((ip) => ip === '203.0.113.10'), `expected only 203.0.113.10, saw ${JSON.stringify(wrapped.seenPinnedIps)}`)
+      assert.equal(wrapped.seenOpts[0].agent, false, 'must pass agent: false')
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('uses async process.nextTick lookup supporting (host, cb), family filtering, and { all: true } fresh copies', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const fake = createFakeHttpsRequest(200)
+    try {
+      await pinnedRequest('https://dualstack.example.com/', {
+        lookup: async () => [
+          { address: '203.0.113.10', family: 4 },
+          { address: '2606:4700:4700::1111', family: 6 },
+        ],
+      })
+      const pinnedLookup = fake.seen[0].lookup
+      assert.equal(typeof pinnedLookup, 'function')
+
+      // 1. Must be asynchronous (never synchronous)
+      let syncCalled = false
+      await new Promise((resolve, reject) => {
+        pinnedLookup('dualstack.example.com', (err, addr, fam) => {
+          syncCalled = true
+          if (err) return reject(err)
+          assert.equal(addr, '203.0.113.10')
+          assert.equal(fam, 4)
+          resolve()
+        })
+        assert.equal(syncCalled, false, 'pinned lookup callback must be invoked asynchronously via process.nextTick')
+      })
+
+      // 2. Supports { all: true } and returns fresh shallow copies
+      const all1 = await new Promise((resolve, reject) => {
+        pinnedLookup('dualstack.example.com', { all: true }, (err, list) => {
+          if (err) return reject(err)
+          resolve(list)
+        })
+      })
+      assert.deepEqual(all1, [
+        { address: '203.0.113.10', family: 4 },
+        { address: '2606:4700:4700::1111', family: 6 },
+      ])
+      all1[0].address = '127.0.0.1'
+      const all2 = await new Promise((resolve, reject) => {
+        pinnedLookup('dualstack.example.com', { all: true }, (err, list) => {
+          if (err) return reject(err)
+          resolve(list)
+        })
+      })
+      assert.equal(all2[0].address, '203.0.113.10', 'must return fresh shallow copies on every lookup call')
+
+      // 3. Family filtering (6 works, missing family returns ENOTFOUND via nextTick)
+      const v6 = await new Promise((resolve, reject) => {
+        pinnedLookup('dualstack.example.com', { family: 6 }, (err, addr, fam) => {
+          if (err) return reject(err)
+          resolve({ addr, fam })
+        })
+      })
+      assert.deepEqual(v6, { addr: '2606:4700:4700::1111', fam: 6 })
+    } finally {
+      fake.restore()
+    }
+
+    // V4-only host queried with family: 6 must return ENOTFOUND asynchronously
+    const fakeV4 = createFakeHttpsRequest(200)
+    try {
+      await pinnedRequest('https://v4only.example.com/', {
+        lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+      })
+      const v4Lookup = fakeV4.seen[0].lookup
+      let syncErr = false
+      const err = await new Promise((resolve) => {
+        v4Lookup('v4only.example.com', { family: 6 }, (e) => {
+          syncErr = true
+          resolve(e)
+        })
+        assert.equal(syncErr, false, 'ENOTFOUND callback must be asynchronous')
+      })
+      assert.equal(err?.code, 'ENOTFOUND')
+    } finally {
+      fakeV4.restore()
+    }
+  })
+
+  it('sets TLS servername only for HTTPS domains (never for IPv4 or unbracketed IPv6 literals) and uses agent: false', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const fake = createFakeHttpsRequest(200)
+    try {
+      await pinnedRequest('https://sni.example.com/v1', {
+        lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+      })
+      await pinnedRequest('https://[2606:4700:4700::1111]/v6')
+      await pinnedRequest('https://203.0.113.10/v4')
+
+      assert.equal(fake.seen[0].hostname, 'sni.example.com')
+      assert.equal(fake.seen[0].servername, 'sni.example.com')
+      assert.equal(fake.seen[0].agent, false)
+      assert.equal(fake.seen[0].rejectUnauthorized, undefined)
+
+      assert.equal(fake.seen[1].hostname, '2606:4700:4700::1111')
+      assert.equal(fake.seen[1].servername, undefined, 'IPv6 literal must not set TLS servername')
+      assert.equal(fake.seen[1].agent, false)
+
+      assert.equal(fake.seen[2].hostname, '203.0.113.10')
+      assert.equal(fake.seen[2].servername, undefined, 'IPv4 literal must not set TLS servername')
+    } finally {
+      fake.restore()
+    }
+  })
+
+  it('computes exact UTF-8 byte-length Content-Length (replacing case variants) and omits Content-Length for bodyless HEAD/GET', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const received = []
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        received.push({
+          method: req.method,
+          contentLength: req.headers['content-length'],
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        res.writeHead(200)
+        res.end('ok')
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    const lookup = async () => [{ address: '203.0.113.10', family: 4 }]
+    try {
+      const payload = JSON.stringify({ text: 'café 🚀 日本語' })
+      const expectedBytes = Buffer.byteLength(payload, 'utf8')
+      assert.ok(expectedBytes > payload.length)
+
+      await pinnedRequest(`http://utf8.example.test:${port}/post`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'content-length': '999999' },
+        body: payload,
+        lookup,
+      })
+
+      await pinnedRequest(`http://utf8.example.test:${port}/head`, {
+        method: 'HEAD',
+        lookup,
+      })
+
+      assert.equal(received[0].method, 'POST')
+      assert.equal(received[0].contentLength, String(expectedBytes))
+      assert.equal(received[0].body, payload)
+
+      assert.equal(received[1].method, 'HEAD')
+      assert.equal(received[1].contentLength, undefined, 'HEAD without body must not send Content-Length')
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('destroys unread large response bodies without emitting uncaught ECONNRESET', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+      const chunk = Buffer.alloc(65536, 'A')
+      res.write(chunk)
+      const timer = setTimeout(() => {
+        if (!res.destroyed) {
+          res.write(chunk)
+          res.end()
+        }
+      }, 30)
+      timer.unref?.()
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    try {
+      const res = await pinnedRequest(`http://stream.example.test:${port}/big`, {
+        method: 'GET',
+        lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+      })
+      assert.equal(res.status, 200)
+      assert.equal(res.ok, true)
+      await new Promise((r) => setTimeout(r, 50))
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('enforces redirect limits, cross-origin header stripping, relative /@alice redirects, and credential/scheme/location blocks on real sockets', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const seenRequests = []
+    const serverA = http.createServer((req, res) => {
+      seenRequests.push({ host: 'A', url: req.url, method: req.method, headers: req.headers })
+      if (req.url === '/cross-origin') {
+        res.writeHead(302, { Location: `http://origin-b.example.test:${portB}/dest` })
+        res.end()
+        return
+      }
+      if (req.url === '/rel-at') {
+        res.writeHead(302, { Location: '/@alice/verify' })
+        res.end()
+        return
+      }
+      if (req.url === '/@alice/verify') {
+        res.writeHead(200)
+        res.end('ok')
+        return
+      }
+      if (req.url === '/cred-redirect') {
+        res.writeHead(302, { Location: 'https://@evil.example/' })
+        res.end()
+        return
+      }
+      if (req.url === '/proto-rel-cred') {
+        res.writeHead(302, { Location: '//@evil.example/' })
+        res.end()
+        return
+      }
+      if (req.url === '/missing-loc') {
+        res.writeHead(302)
+        res.end()
+        return
+      }
+      if (req.url === '/loop') {
+        res.writeHead(302, { Location: '/loop' })
+        res.end()
+        return
+      }
+      if (req.url === '/not-modified') {
+        res.writeHead(304)
+        res.end()
+        return
+      }
+      res.writeHead(200)
+      res.end('ok')
+    })
+    const serverB = http.createServer((req, res) => {
+      seenRequests.push({ host: 'B', url: req.url, method: req.method, headers: req.headers })
+      res.writeHead(200)
+      res.end('b-ok')
+    })
+    await new Promise((resolve) => serverA.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => serverB.listen(0, '127.0.0.1', resolve))
+    const portA = serverA.address().port
+    const portB = serverB.address().port
+
+    const lookup = async (host) => {
+      if (host === 'origin-a.example.test') return [{ address: '203.0.113.10', family: 4 }]
+      if (host === 'origin-b.example.test') return [{ address: '203.0.113.20', family: 4 }]
+      return [{ address: '203.0.113.30', family: 4 }]
+    }
+    const wrapped = wrapHttpRequestRemap(new Map([
+      ['203.0.113.10', '127.0.0.1'],
+      ['203.0.113.20', '127.0.0.1'],
+    ]))
+
+    try {
+      // 1. maxRedirects: 0 returns 302 without following
+      const noFollow = await pinnedRequest(`http://origin-a.example.test:${portA}/cross-origin`, {
+        method: 'GET',
+        maxRedirects: 0,
+        lookup,
+      })
+      assert.equal(noFollow.status, 302)
+      assert.equal(noFollow.ok, false)
+      assert.equal(noFollow.redirectCount, 0)
+
+      // 2. Cross-origin redirect strips Authorization, Cookie, Proxy-Authorization, and Host
+      seenRequests.length = 0
+      const cross = await pinnedRequest(`http://origin-a.example.test:${portA}/cross-origin`, {
+        method: 'HEAD',
+        maxRedirects: 2,
+        headers: {
+          Authorization: 'Bearer test-token',
+          Cookie: 'sid=test-session',
+          'Proxy-Authorization': 'Basic dGVzdDp0ZXN0',
+          Host: `origin-a.example.test:${portA}`,
+          'X-Keep': 'yes',
+        },
+        lookup,
+      })
+      assert.equal(cross.status, 200)
+      assert.equal(cross.redirectCount, 1)
+      const bReq = seenRequests.find((r) => r.host === 'B')
+      assert.ok(bReq)
+      assert.equal(bReq.method, 'HEAD', 'HEAD must be preserved across 302')
+      assert.equal(bReq.headers.authorization, undefined)
+      assert.equal(bReq.headers.cookie, undefined)
+      assert.equal(bReq.headers['proxy-authorization'], undefined)
+      assert.equal(bReq.headers['x-keep'], 'yes')
+      assert.equal(bReq.headers.host, `origin-b.example.test:${portB}`)
+
+      // 3. Relative /@alice/verify redirect is allowed
+      const relAt = await pinnedRequest(`http://origin-a.example.test:${portA}/rel-at`, {
+        method: 'HEAD',
+        maxRedirects: 2,
+        lookup,
+      })
+      assert.equal(relAt.status, 200)
+      assert.equal(relAt.url, `http://origin-a.example.test:${portA}/@alice/verify`)
+
+      // 4. 304 non-redirect 3xx is returned unchanged
+      const res304 = await pinnedRequest(`http://origin-a.example.test:${portA}/not-modified`, {
+        method: 'HEAD',
+        maxRedirects: 3,
+        lookup,
+      })
+      assert.equal(res304.status, 304)
+      assert.equal(res304.redirectCount, 0)
+
+      // 5. Credentialed redirects, missing Location, and redirect loop fail closed with SSRF_BLOCKED
+      for (const path of ['/cred-redirect', '/proto-rel-cred', '/missing-loc', '/loop']) {
+        await assert.rejects(
+          () => pinnedRequest(`http://origin-a.example.test:${portA}${path}`, {
+            method: 'HEAD',
+            maxRedirects: 2,
+            lookup,
+          }),
+          (err) => err?.code === 'SSRF_BLOCKED',
+          `expected SSRF_BLOCKED for ${path}`
+        )
+      }
+
+      // 6. Initial credentialed URLs fail closed with SSRF_BLOCKED
+      await assert.rejects(
+        () => pinnedRequest('https://@evil.example/hook', { lookup }),
+        (err) => err?.code === 'SSRF_BLOCKED'
+      )
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => serverA.close(resolve))
+      await new Promise((resolve) => serverB.close(resolve))
+    }
+  })
+
+  it('allocates zero timers when timeoutMs is null with signal, and honors pre-aborted & mid-flight AbortSignal without calling lookup', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+
+    // 1. Pre-aborted signal must not invoke lookup or open socket
+    let lookupCalls = 0
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await assert.rejects(
+      () => pinnedRequest('https://never.example.com/', {
+        signal: preAborted.signal,
+        timeoutMs: null,
+        lookup: async () => {
+          lookupCalls++
+          return [{ address: '203.0.113.10', family: 4 }]
+        },
+      }),
+      (err) => err?.code === 'ABORT_ERR'
+    )
+    assert.equal(lookupCalls, 0, 'pre-aborted signal must not call lookup')
+
+    // 2. timeoutMs: null + signal allocates zero timers and aborts mid-flight cleanly
+    const server = http.createServer((_req, _res) => {
+      // Intentionally hang response until client aborts
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    const origSetTimeout = globalThis.setTimeout
+    let createdTimers = 0
+    const controller = new AbortController()
+    const abortTimer = origSetTimeout(() => controller.abort(), 40)
+
+    try {
+      globalThis.setTimeout = (...args) => {
+        createdTimers++
+        return origSetTimeout(...args)
+      }
+
+      await assert.rejects(
+        () => pinnedRequest(`http://hang.example.test:${port}/slow`, {
+          method: 'GET',
+          signal: controller.signal,
+          timeoutMs: null,
+          lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+        }),
+        (err) => err?.code === 'ABORT_ERR'
+      )
+      assert.equal(createdTimers, 0, 'pinnedRequest must allocate zero timers when timeoutMs is null and signal is provided')
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+      clearTimeout(abortTimer)
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('converts POST on 301/302 and PUT on 303 to GET (dropping body/headers), preserves HEAD on 303 and POST on 307/308, and enforces a single overall timeoutMs budget across hops', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const seen = []
+    const server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        seen.push({
+          url: req.url,
+          method: req.method,
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        if (req.url === '/r302') {
+          res.writeHead(302, { Location: '/final' })
+          res.end()
+          return
+        }
+        if (req.url === '/r303') {
+          res.writeHead(303, { Location: '/final' })
+          res.end()
+          return
+        }
+        if (req.url === '/r307') {
+          res.writeHead(307, { Location: '/final' })
+          res.end()
+          return
+        }
+        if (req.url === '/slow-hop-1') {
+          const t = setTimeout(() => {
+            if (!res.destroyed) {
+              res.writeHead(302, { Location: '/slow-hop-2' })
+              res.end()
+            }
+          }, 50)
+          t.unref?.()
+          return
+        }
+        if (req.url === '/slow-hop-2') {
+          const t = setTimeout(() => {
+            if (!res.destroyed) {
+              res.writeHead(200)
+              res.end('too-late')
+            }
+          }, 120)
+          t.unref?.()
+          return
+        }
+        res.writeHead(200)
+        res.end('ok')
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    const lookup = async () => [{ address: '203.0.113.10', family: 4 }]
+
+    try {
+      // 1. POST on 302 -> GET, drops body, Content-Length, Content-Type
+      seen.length = 0
+      await pinnedRequest(`http://redir.example.test:${port}/r302`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"hello":"world"}',
+        maxRedirects: 2,
+        lookup,
+      })
+      assert.equal(seen[1].method, 'GET')
+      assert.equal(seen[1].body, '')
+      assert.equal(seen[1].headers['content-length'], undefined)
+      assert.equal(seen[1].headers['content-type'], undefined)
+
+      // 2. PUT on 303 -> GET (drops body/headers); HEAD on 303 -> HEAD
+      seen.length = 0
+      await pinnedRequest(`http://redir.example.test:${port}/r303`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'text/plain' },
+        body: 'payload',
+        maxRedirects: 2,
+        lookup,
+      })
+      assert.equal(seen[1].method, 'GET')
+      assert.equal(seen[1].body, '')
+      assert.equal(seen[1].headers['content-type'], undefined)
+
+      seen.length = 0
+      await pinnedRequest(`http://redir.example.test:${port}/r303`, {
+        method: 'HEAD',
+        maxRedirects: 2,
+        lookup,
+      })
+      assert.equal(seen[1].method, 'HEAD')
+
+      // 3. POST on 307 preserves POST + body + Content-Type
+      seen.length = 0
+      await pinnedRequest(`http://redir.example.test:${port}/r307`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"keep":true}',
+        maxRedirects: 2,
+        lookup,
+      })
+      assert.equal(seen[1].method, 'POST')
+      assert.equal(seen[1].body, '{"keep":true}')
+      assert.equal(seen[1].headers['content-type'], 'application/json')
+
+      // 4. Single wall-clock timeoutMs budget across hops throws ETIMEDOUT
+      await assert.rejects(
+        () => pinnedRequest(`http://redir.example.test:${port}/slow-hop-1`, {
+          method: 'GET',
+          maxRedirects: 2,
+          timeoutMs: 90,
+          lookup,
+        }),
+        (err) => err?.code === 'ETIMEDOUT'
+      )
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
     }
   })
 })

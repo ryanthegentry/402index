@@ -2,6 +2,8 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'crypto'
 import dns from 'dns'
+import https from 'node:https'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import express from 'express'
 import Database from 'better-sqlite3'
@@ -552,36 +554,46 @@ describe('webhook payload sanitization & delivery hardening (#631)', () => {
       events: 'service.new',
     })
 
-    const origFetch = globalThis.fetch
     const origSetTimeout = globalThis.setTimeout
     const origClearTimeout = globalThis.clearTimeout
     const lookupMock = mock.method(dns.promises, 'lookup', async () => [
       { address: '93.184.216.34', family: 4 },
     ])
+    let httpsMock = null
 
     try {
-      // 1. Delivery with full service row sends sanitized JSON and cancels unread response body
+      // 1. Delivery with full service row sends sanitized JSON and destroys unread response stream
       const deliveries = []
-      let cancelCalls = 0
-      globalThis.fetch = async (url, init) => {
-        deliveries.push({ url, body: JSON.parse(init.body) })
-        return {
-          ok: true,
-          status: 200,
-          body: {
-            cancel: () => {
-              cancelCalls++
-              return Promise.resolve()
-            },
-          },
+      let destroyCalls = 0
+      httpsMock = mock.method(https, 'request', (opts, cb) => {
+        const chunks = []
+        const req = new EventEmitter()
+        req.write = (c) => {
+          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c, 'utf8'))
+          return true
         }
-      }
+        req.destroy = () => {}
+        req.end = (c) => {
+          if (c) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c, 'utf8'))
+          const url = `https://${opts.hostname}${opts.path}`
+          deliveries.push({ url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+          const res = new EventEmitter()
+          res.statusCode = 200
+          res.headers = {}
+          res.destroy = () => { destroyCalls++ }
+          process.nextTick(() => {
+            if (typeof cb === 'function') cb(res)
+            else req.emit('response', res)
+          })
+        }
+        return req
+      })
 
       const fullRow = makeFullServiceRow()
       await deliverWebhooks(db, 'service.new', fullRow)
 
       assert.equal(deliveries.length, 2)
-      assert.equal(cancelCalls, 2, 'unread response bodies must be cancelled')
+      assert.equal(destroyCalls, 2, 'unread response bodies must be destroyed')
       for (const d of deliveries) {
         assert.equal(d.body.event, 'service.new')
         assert.equal(d.body.service.id, fullRow.id)
@@ -603,7 +615,7 @@ describe('webhook payload sanitization & delivery hardening (#631)', () => {
       assert.equal(deliveries[0].url, 'https://hooks.example.com/all')
       assert.equal(deliveries[0].body.service, null)
 
-      // 3. Rejecting fetch() clears abort timer cleanly in finally
+      // 3. Failing https.request clears abort timer cleanly in finally
       const createdTimers = []
       const clearedTimers = []
       globalThis.setTimeout = (...args) => {
@@ -615,20 +627,27 @@ describe('webhook payload sanitization & delivery hardening (#631)', () => {
         clearedTimers.push(id)
         return origClearTimeout(id)
       }
-      globalThis.fetch = async () => {
-        throw new Error('simulated network failure')
-      }
+      httpsMock.mock.restore()
+      httpsMock = mock.method(https, 'request', () => {
+        const req = new EventEmitter()
+        req.write = () => true
+        req.destroy = () => {}
+        req.end = () => {
+          process.nextTick(() => req.emit('error', new Error('simulated network failure')))
+        }
+        return req
+      })
 
       await deliverWebhooks(db, 'service.new', fullRow)
       assert.equal(createdTimers.length, 2, 'should create one abort timer per matching webhook')
       for (const timerId of createdTimers) {
-        assert.ok(clearedTimers.includes(timerId), 'abort timer must be cleared in finally when fetch rejects')
+        assert.ok(clearedTimers.includes(timerId), 'abort timer must be cleared in finally when delivery rejects')
       }
       const rows = db.prepare('SELECT failure_count FROM webhooks').all()
       assert.deepEqual(rows.map(r => r.failure_count), [1, 1])
     } finally {
+      httpsMock?.mock.restore()
       lookupMock.mock.restore()
-      globalThis.fetch = origFetch
       globalThis.setTimeout = origSetTimeout
       globalThis.clearTimeout = origClearTimeout
       db.close()
@@ -844,26 +863,26 @@ describe('POST /webhooks SSRF and error-handling router tests (#633)', () => {
 
 describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening (#633)', () => {
   let db
-  let origFetch
   let origSetTimeout
   let origClearTimeout
   let origConsoleError
   let origConsoleWarn
   let lookupMock
+  let httpsReqMock
 
   beforeEach(() => {
     db = createTestDb()
-    origFetch = globalThis.fetch
     origSetTimeout = globalThis.setTimeout
     origClearTimeout = globalThis.clearTimeout
     origConsoleError = console.error
     origConsoleWarn = console.warn
     lookupMock = null
+    httpsReqMock = null
   })
 
   afterEach(() => {
+    httpsReqMock?.mock.restore()
     lookupMock?.mock.restore()
-    globalThis.fetch = origFetch
     globalThis.setTimeout = origSetTimeout
     globalThis.clearTimeout = origClearTimeout
     console.error = origConsoleError
@@ -871,7 +890,7 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
     db?.close()
   })
 
-  it('skips fetch(), clears abort timer, and redacts raw URL/credentials for pre-existing internal rows', async () => {
+  it('skips outbound requests, clears abort timer, and redacts raw URL/credentials for pre-existing internal rows', async () => {
     // Insert legacy rows directly into SQLite (bypassing registerWebhook)
     db.prepare(`
       INSERT INTO webhooks (id, url, secret, events, is_active, failure_count)
@@ -882,11 +901,15 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
       VALUES (?, ?, ?, 'service.new', 1, 0)
     `).run('legacy-cred-2', 'https://admin:test-legacy-cred@hooks.example.com/hook', 'test-secret-2')
 
-    let fetchCalls = 0
-    globalThis.fetch = async () => {
-      fetchCalls++
-      return { ok: true, status: 200, body: { cancel: () => Promise.resolve() } }
-    }
+    let requestCalls = 0
+    httpsReqMock = mock.method(https, 'request', () => {
+      requestCalls++
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {}
+      return req
+    })
 
     const createdTimers = []
     const clearedTimers = []
@@ -905,7 +928,7 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
 
     await deliverWebhooks(db, 'service.new', { id: 'svc-1', name: 'Test', protocol: 'L402' })
 
-    assert.equal(fetchCalls, 0, 'fetch() must never be called for blocked legacy rows')
+    assert.equal(requestCalls, 0, 'https.request must never be called for blocked legacy rows')
     assert.equal(createdTimers.length, 2, 'should create one abort timer per matching webhook')
     for (const timerId of createdTimers) {
       assert.ok(clearedTimers.includes(timerId), 'abort timer must be cleared when validation rejects')
@@ -926,7 +949,7 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
     assert.equal(combinedLogs.includes('hooks.example.com'), false, 'log must not include raw webhook URL')
   })
 
-  it('skips fetch() and clears abort timer on delivery-time DNS rebinding to a private IP', async () => {
+  it('skips outbound requests and clears abort timer on delivery-time DNS rebinding to a private IP', async () => {
     registerWebhook(db, {
       url: 'https://rebind.example.com/hook',
       secret: 'test-secret',
@@ -937,11 +960,15 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
       { address: '10.0.0.42', family: 4 },
     ])
 
-    let fetchCalls = 0
-    globalThis.fetch = async () => {
-      fetchCalls++
-      return { ok: true, status: 200, body: { cancel: () => Promise.resolve() } }
-    }
+    let requestCalls = 0
+    httpsReqMock = mock.method(https, 'request', () => {
+      requestCalls++
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {}
+      return req
+    })
 
     const createdTimers = []
     const clearedTimers = []
@@ -960,8 +987,8 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
 
     await deliverWebhooks(db, 'service.new', { id: 'svc-1', name: 'Test', protocol: 'L402' })
 
-    assert.equal(fetchCalls, 0, 'fetch() must not be called when DNS rebinds to private IP')
-    assert.equal(createdTimers.length, 1, 'should allocate exactly one timer (resolveAndCheck must not add a second)')
+    assert.equal(requestCalls, 0, 'https.request must not be called when DNS rebinds to private IP')
+    assert.equal(createdTimers.length, 1, 'should allocate exactly one timer (pinnedRequest must not add a second)')
     assert.ok(clearedTimers.includes(createdTimers[0]), 'abort timer must be cleared')
 
     const row = db.prepare('SELECT failure_count FROM webhooks').get()
@@ -972,7 +999,7 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
     assert.equal(combinedLogs.includes('rebind.example.com'), false, 'log must not leak raw webhook URL')
   })
 
-  it('passes redirect: manual to fetch() and treats 307/308 responses as failures while cancelling unread bodies', async () => {
+  it('does not follow 307/308 redirects, treats them as failures, and destroys unread response streams', async () => {
     const { id } = registerWebhook(db, {
       url: 'https://redirect.example.com/hook',
       secret: 'test-secret',
@@ -984,33 +1011,34 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
     ])
 
     const seenOpts = []
-    let cancelCalls = 0
+    let destroyCalls = 0
     const statuses = [307, 308]
     let idx = 0
 
-    globalThis.fetch = async (_url, init) => {
-      seenOpts.push(init)
+    httpsReqMock = mock.method(https, 'request', (opts, cb) => {
+      seenOpts.push(opts)
       const status = statuses[idx++]
-      return {
-        ok: false,
-        status,
-        headers: new Headers({ location: 'http://router.railway.internal:8080/internal' }),
-        body: {
-          cancel: () => {
-            cancelCalls++
-            return Promise.resolve()
-          },
-        },
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {
+        const res = new EventEmitter()
+        res.statusCode = status
+        res.headers = { location: 'http://router.railway.internal:8080/internal' }
+        res.destroy = () => { destroyCalls++ }
+        process.nextTick(() => {
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
       }
-    }
+      return req
+    })
 
     await deliverWebhooks(db, 'service.new', { id: 'svc-1', name: 'Test', protocol: 'L402' })
     await deliverWebhooks(db, 'service.new', { id: 'svc-2', name: 'Test', protocol: 'L402' })
 
-    assert.equal(seenOpts.length, 2)
-    assert.equal(seenOpts[0].redirect, 'manual', 'fetch must use redirect: manual')
-    assert.equal(seenOpts[1].redirect, 'manual', 'fetch must use redirect: manual')
-    assert.equal(cancelCalls, 2, 'unread 3xx response bodies must be cancelled')
+    assert.equal(seenOpts.length, 2, 'must not follow 307/308 redirects')
+    assert.equal(destroyCalls, 2, 'unread 3xx response streams must be destroyed')
 
     const row = db.prepare('SELECT failure_count, is_active FROM webhooks WHERE id = ?').get(id)
     assert.equal(row.failure_count, 2, 'both 307 and 308 must count as failures')
@@ -1028,17 +1056,29 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
       { address: '93.184.216.34', family: 4 },
     ])
 
-    // All 10 concurrent deliveries read failure_count = 0 before any fetch resolves
-    let releaseFetches
-    const gate = new Promise((resolve) => { releaseFetches = resolve })
+    // All 10 concurrent deliveries read failure_count = 0 before any request resolves
+    let releaseRequests
+    const gate = new Promise((resolve) => { releaseRequests = resolve })
     let inFlight = 0
 
-    globalThis.fetch = async () => {
-      inFlight++
-      if (inFlight === 10) releaseFetches()
-      await gate
-      return { ok: false, status: 500, body: { cancel: () => Promise.resolve() } }
-    }
+    httpsReqMock = mock.method(https, 'request', (_opts, cb) => {
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {
+        inFlight++
+        if (inFlight === 10) releaseRequests()
+        gate.then(() => {
+          const res = new EventEmitter()
+          res.statusCode = 500
+          res.headers = {}
+          res.destroy = () => {}
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
+      }
+      return req
+    })
 
     const warnLogs = []
     console.warn = (...args) => { warnLogs.push(args.join(' ')) }
@@ -1054,5 +1094,190 @@ describe('deliverWebhooks SSRF, redirect, logging, and atomic failure hardening 
     assert.equal(row.is_active, 0, 'webhook must be deactivated at 10 consecutive failures')
     assert.equal(warnLogs.length, 1, 'deactivation warning should be logged exactly once')
     assert.ok(warnLogs[0].includes(id), 'deactivation warning should reference webhook id')
+  })
+})
+
+describe('deliverWebhooks IP-pinned transport, UTF-8 HMAC, and log redaction (#677)', () => {
+  let db
+  let origConsoleError
+  let lookupMock
+  let httpsReqMock
+
+  beforeEach(() => {
+    db = createTestDb()
+    origConsoleError = console.error
+    lookupMock = null
+    httpsReqMock = null
+  })
+
+  afterEach(() => {
+    httpsReqMock?.mock.restore()
+    lookupMock?.mock.restore()
+    console.error = origConsoleError
+    db?.close()
+  })
+
+  it('performs only one DNS lookup under TTL=0 rebinding (203.0.113.10 -> 10.0.0.1) and pins only 203.0.113.10', async () => {
+    registerWebhook(db, {
+      url: 'https://rebind-pin.example.com/hook',
+      secret: 'test-webhook-secret',
+      events: 'service.new',
+    })
+
+    let dnsCalls = 0
+    lookupMock = mock.method(dns.promises, 'lookup', async () => {
+      dnsCalls++
+      if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+      return [{ address: '10.0.0.1', family: 4 }]
+    })
+
+    const resolvedIps = []
+    let seenOpts = null
+    httpsReqMock = mock.method(https, 'request', (opts, cb) => {
+      seenOpts = opts
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {
+        opts.lookup(opts.hostname, { all: true }, (_err, list) => {
+          for (const rec of list || []) resolvedIps.push(rec.address)
+          const res = new EventEmitter()
+          res.statusCode = 200
+          res.headers = {}
+          res.destroy = () => {}
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
+      }
+      return req
+    })
+
+    await deliverWebhooks(db, 'service.new', { id: 'svc-rebind', name: 'Test', protocol: 'L402' })
+
+    assert.equal(dnsCalls, 1, 'must make exactly one DNS lookup')
+    assert.ok(seenOpts, 'must deliver via https.request')
+    assert.equal(seenOpts.agent, false)
+    assert.equal(seenOpts.servername, 'rebind-pin.example.com')
+    assert.deepEqual(resolvedIps, ['203.0.113.10'], 'pinned lookup must resolve only to 203.0.113.10')
+  })
+
+  it('sends exact UTF-8 byte-length Content-Length and matching HMAC on multi-byte payloads', async () => {
+    const secret = 'test-utf8-hmac-secret'
+    registerWebhook(db, {
+      url: 'https://utf8-hook.example.com/hook',
+      secret,
+      events: 'service.new',
+    })
+
+    lookupMock = mock.method(dns.promises, 'lookup', async () => [
+      { address: '203.0.113.10', family: 4 },
+    ])
+
+    let capturedHeaders = null
+    const chunks = []
+    httpsReqMock = mock.method(https, 'request', (opts, cb) => {
+      capturedHeaders = opts.headers
+      const req = new EventEmitter()
+      req.write = (chunk) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'))
+        return true
+      }
+      req.destroy = () => {}
+      req.end = (chunk) => {
+        if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'))
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.headers = {}
+        res.destroy = () => {}
+        process.nextTick(() => {
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
+      }
+      return req
+    })
+
+    await deliverWebhooks(db, 'service.new', {
+      id: 'svc-utf8',
+      name: 'Café 🚀 日本語 API',
+      protocol: 'L402',
+    })
+
+    assert.ok(capturedHeaders, 'must capture headers from https.request')
+    const rawBuf = Buffer.concat(chunks)
+    const bodyStr = rawBuf.toString('utf8')
+    assert.ok(rawBuf.byteLength > bodyStr.length, 'payload must contain multi-byte UTF-8 characters')
+    assert.equal(capturedHeaders['Content-Length'], String(rawBuf.byteLength))
+    const expectedSig = `sha256=${crypto.createHmac('sha256', secret).update(bodyStr).digest('hex')}`
+    assert.equal(capturedHeaders['X-402Index-Signature'], expectedSig)
+  })
+
+  it('redacts raw err.message, hostnames, and IPs on ECONNREFUSED, ERR_TLS_CERT_ALTNAME_INVALID, SSRF_BLOCKED, and ABORT_ERR', async () => {
+    const { id } = registerWebhook(db, {
+      url: 'https://secret-hook.example.com/hook',
+      secret: 'test-redact-secret',
+      events: 'service.new',
+    })
+
+    const errorLogs = []
+    console.error = (...args) => { errorLogs.push(args.join(' ')) }
+
+    const cases = [
+      {
+        label: 'ECONNREFUSED',
+        dns: async () => [{ address: '203.0.113.10', family: 4 }],
+        reqErr: Object.assign(new Error('connect ECONNREFUSED 203.0.113.10:443'), { code: 'ECONNREFUSED' }),
+        expectedToken: 'ECONNREFUSED',
+      },
+      {
+        label: 'ERR_TLS_CERT_ALTNAME_INVALID',
+        dns: async () => [{ address: '203.0.113.10', family: 4 }],
+        reqErr: Object.assign(
+          new Error("Hostname/IP does not match certificate's altnames: Host: secret-hook.example.com. is not in cert"),
+          { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }
+        ),
+        expectedToken: 'ERR_TLS_CERT_ALTNAME_INVALID',
+      },
+      {
+        label: 'SSRF_BLOCKED',
+        dns: async () => [{ address: '10.0.0.55', family: 4 }],
+        reqErr: null,
+        expectedToken: 'Webhook URL target is not allowed',
+      },
+      {
+        label: 'ABORT_ERR',
+        dns: async () => [{ address: '203.0.113.10', family: 4 }],
+        reqErr: Object.assign(new Error('aborted request to https://secret-hook.example.com/hook'), { code: 'ABORT_ERR', name: 'AbortError' }),
+        expectedToken: 'timeout',
+      },
+    ]
+
+    for (const tc of cases) {
+      errorLogs.length = 0
+      httpsReqMock?.mock.restore()
+      lookupMock?.mock.restore()
+      lookupMock = mock.method(dns.promises, 'lookup', tc.dns)
+      httpsReqMock = mock.method(https, 'request', () => {
+        const req = new EventEmitter()
+        req.write = () => true
+        req.destroy = () => {}
+        req.end = () => {
+          if (tc.reqErr) {
+            process.nextTick(() => req.emit('error', tc.reqErr))
+          }
+        }
+        return req
+      })
+
+      await deliverWebhooks(db, 'service.new', { id: 'svc-err', name: 'Test', protocol: 'L402' })
+
+      assert.equal(errorLogs.length, 1, `${tc.label}: expected 1 error log`)
+      assert.ok(errorLogs[0].includes(id), `${tc.label}: log must include webhook id`)
+      assert.ok(errorLogs[0].includes(tc.expectedToken), `${tc.label}: expected ${tc.expectedToken}, got ${errorLogs[0]}`)
+      assert.equal(errorLogs[0].includes('203.0.113.10'), false, `${tc.label}: must not leak resolved IP`)
+      assert.equal(errorLogs[0].includes('10.0.0.55'), false, `${tc.label}: must not leak private IP`)
+      assert.equal(errorLogs[0].includes('secret-hook.example.com'), false, `${tc.label}: must not leak hostname`)
+      assert.equal(errorLogs[0].includes('altnames'), false, `${tc.label}: must not leak raw TLS error message`)
+    }
   })
 })
