@@ -4,12 +4,14 @@ import net from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { z } from 'zod';
 import { createRouterApp } from '../dist/index.js';
 import { loadConfig } from '../dist/config.js';
 import { issueToken, issueVerificationKey } from '../dist/auth.js';
 import { verifyReceiptProof } from '../dist/receipts.js';
 import { createAdapterRegistry } from '../dist/settlement/index.js';
 import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
+import { createVendorRegistry } from '../dist/vendors/registry.js';
 import { sanitizeRefererHeader, sanitizeTitleHeader } from '../dist/routes/rest-v1.js';
 import { openapiSpec } from '../../src/openapi.js';
 
@@ -826,6 +828,8 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(inFlightRows.length, 0, 'Failed $0-charged call must release idempotency key');
 
     // 2. Retry with same Idempotency-Key now succeeds in single round-trip (no inputRequired, no mandate!)
+    // Clear degraded cooldown from step 1's 502 so step 2 exercises idempotency-key reuse after recovery
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
     shouldFailMempool = false;
     const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
     const ok1 = await fetch(`${router.baseUrl}/v1/invoke`, {
@@ -1384,5 +1388,291 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     );
     assert.ok(ids.includes('svc-forex-api'), 'healthy semantic upstream rows remain after strong matches');
     assert.ok(ids.includes('svc-index-api'), 'healthy semantic upstream rows remain after strong matches');
+  });
+
+  test('REST POST /v1/invoke and POST /v1/quote return 503 CANDIDATE_DEGRADED for exact and wildcard degraded_candidates rows', async (t) => {
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register({
+      slug: 'rest-degraded-local',
+      name: 'REST Degraded Local',
+      provider: 'Local',
+      description: 'Degraded test wrapper',
+      capability: 'data-api',
+      upstreamBaseUrl: 'https://rest.degraded.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://rest.degraded.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+    const router = await startTestRouter(t, {
+      overrides: {
+        vendorRegistry,
+        fetchImpl: async () => new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+    });
+
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'e1'.repeat(16) });
+    const futureExp = '2099-01-01 00:00:00';
+
+    // Exact route 'saas-reseller' degraded
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('rest-degraded-local', 'saas-reseller', 'upstream 502', futureExp);
+
+    for (const endpoint of ['/v1/invoke', '/v1/quote']) {
+      const res = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'rest-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 })
+      });
+      assert.equal(res.status, 503, `${endpoint} should return 503 for exact degraded route`);
+      const body = await res.json();
+      assert.equal(body.error, 'CANDIDATE_DEGRADED');
+      assert.match(body.detail, /rest-degraded-local/);
+      assert.match(body.detail, /saas-reseller/);
+    }
+
+    // Wildcard '*' route degraded
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('rest-degraded-local', '*', 'wildcard cooldown', futureExp);
+
+    for (const endpoint of ['/v1/invoke', '/v1/quote']) {
+      const res = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'rest-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 })
+      });
+      assert.equal(res.status, 503, `${endpoint} should return 503 for wildcard degraded route`);
+      const body = await res.json();
+      assert.equal(body.error, 'CANDIDATE_DEGRADED');
+      assert.match(body.detail, /rest-degraded-local/);
+      assert.match(body.detail, /\*/);
+    }
+  });
+
+  test('REST POST /v1/invoke and POST /v1/quote skip >4 schema-incompatible directory and local rows, reach wrapper #6, return 400 VALIDATION_ERROR on total mismatch, and preserve 400 VALIDATION_ERROR for zero-PII when only yellow local exists', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/financial-filings/routes')) {
+        return new Response(
+          JSON.stringify({
+            capability: 'financial-filings',
+            routes: [
+              ...Array.from({ length: 4 }, (_, i) => ({
+                id: `rest-dir-incompat-${i + 1}`,
+                name: `Rest Dir Incompat ${i + 1}`,
+                url: `https://rest-incompat-${i + 1}.example/v1/run`,
+                protocol: 'x402',
+                rails: ['x402'],
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green',
+                input_schema: {
+                  type: 'object',
+                  properties: { required_dir_field: { type: 'string' } },
+                  required: ['required_dir_field']
+                }
+              })),
+              {
+                id: 'rest-dir-reseller-incompat',
+                name: 'Rest Dir Reseller Incompat',
+                url: 'https://rest-local-incompat-1.example/v1/run',
+                protocol: 'reseller',
+                rails: ['reseller'],
+                health_status: 'healthy',
+                http_method: 'GET',
+                price_usd: 0.005,
+                resale_tier: 'zero_cogs_public',
+                wrapper_slug: 'rest-local-incompat-1',
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/fact-verification/routes')) {
+        return new Response(
+          JSON.stringify({
+            capability: 'fact-verification',
+            routes: [{
+              id: 'rest-dir-green-incompat',
+              name: 'Rest Dir Green Incompat',
+              url: 'https://rest-green-incompat.example/v1/run',
+              protocol: 'x402',
+              rails: ['x402'],
+              health_status: 'healthy',
+              http_method: 'POST',
+              price_usd: 0.01,
+              capabilities: ['fact-verification'],
+              privacy_tier: 'green',
+              input_schema: {
+                type: 'object',
+                properties: { strictly_required: { type: 'string' } },
+                required: ['strictly_required']
+              }
+            }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://rest-local-match-6.example/')) {
+        return new Response(JSON.stringify({ matched: 'rest-wrapper-6', ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => {
+        throw new Error('not l402');
+      },
+      pay: async (req) => ({
+        proof: 'x402-proof',
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1,
+        txHash: '0x' + 'cd'.repeat(32)
+      })
+    });
+
+    const vendorRegistry = createVendorRegistry();
+    for (let i = 1; i <= 5; i++) {
+      vendorRegistry.register({
+        slug: `rest-local-incompat-${i}`,
+        name: `REST Local Incompat ${i}`,
+        provider: 'Local',
+        description: 'Requires other param',
+        capability: 'financial-filings',
+        upstreamBaseUrl: `https://rest-local-incompat-${i}.example`,
+        httpMethod: 'GET',
+        paramsSchema: z.object({ other_param: z.string().min(1) }),
+        inputSchema: { type: 'object', properties: { other_param: { type: 'string' } }, required: ['other_param'] },
+        priceUsd: 0.005,
+        cogsUsd: 0,
+        resaleTier: 'zero_cogs_public',
+        privacyTier: 'green',
+        rateLimit: { requestsPerSecond: 10, burst: 10 },
+        buildRequest: ({ other_param }) => ({ url: `https://rest-local-incompat-${i}.example/q?o=${encodeURIComponent(other_param)}` }),
+        parseResponse: (_m, txt) => JSON.parse(txt)
+      });
+    }
+    vendorRegistry.register({
+      slug: 'rest-local-match-6',
+      name: 'REST Local Match 6',
+      provider: 'Local',
+      description: 'Accepts target_slug',
+      capability: 'financial-filings',
+      upstreamBaseUrl: 'https://rest-local-match-6.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ target_slug: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { target_slug: { type: 'string' } }, required: ['target_slug'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ target_slug }) => ({ url: `https://rest-local-match-6.example/q?t=${encodeURIComponent(target_slug)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+    vendorRegistry.register({
+      slug: 'rest-local-yellow',
+      name: 'REST Local Yellow',
+      provider: 'Local',
+      description: 'Yellow privacy local wrapper',
+      capability: 'fact-verification',
+      upstreamBaseUrl: 'https://rest-local-yellow.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'yellow',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://rest-local-yellow.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+
+    const router = await startTestRouter(t, {
+      overrides: { fetchImpl: mockFetch, registry, vendorRegistry }
+    });
+
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'e2'.repeat(16) });
+    const zeroPiiAcct = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'e3'.repeat(16),
+      stripeCustomerId: null
+    });
+
+    // 1. /v1/quote falls back past >4 directory + >4 local wrappers and quotes wrapper #6
+    const qOk = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capability: 'financial-filings', params: { target_slug: 'abc' }, max_price_usd: 0.1 })
+    });
+    assert.equal(qOk.status, 200);
+    const qOkBody = await qOk.json();
+    assert.equal(qOkBody.service_id, 'rest-local-match-6');
+
+    // 2. /v1/invoke falls back past >4 directory + >4 local wrappers and delivers wrapper #6
+    const invOk = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capability: 'financial-filings', params: { target_slug: 'abc' }, max_price_usd: 0.1 })
+    });
+    assert.equal(invOk.status, 200);
+    const invOkBody = await invOk.json();
+    assert.equal(invOkBody.provider.service_id, 'rest-local-match-6');
+    assert.equal(invOkBody.data.matched, 'rest-wrapper-6');
+
+    // 3. Total schema mismatch returns 400 VALIDATION_ERROR on both /v1/quote and /v1/invoke
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      const bad = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'financial-filings', params: { nope: true }, max_price_usd: 0.1 })
+      });
+      assert.equal(bad.status, 400, `${endpoint} must return 400 VALIDATION_ERROR when no candidate matches params`);
+      const badBody = await bad.json();
+      assert.equal(badBody.error, 'VALIDATION_ERROR');
+    }
+
+    // 4. Zero-PII caller preserves 400 VALIDATION_ERROR when only local wrapper is yellow
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      const zp = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${zeroPiiAcct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'fact-verification', params: { q: 'hello' }, max_price_usd: 0.1 })
+      });
+      assert.equal(zp.status, 400, `${endpoint} must preserve 400 VALIDATION_ERROR for zero-PII caller`);
+      const zpBody = await zp.json();
+      assert.equal(zpBody.error, 'VALIDATION_ERROR');
+    }
   });
 });

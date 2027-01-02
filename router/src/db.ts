@@ -209,6 +209,23 @@ export function clearDegradedCandidate(db: Database.Database, serviceId: string,
   db.prepare("DELETE FROM degraded_candidates WHERE service_id = ? AND route IN (?, '*')").run(serviceId, route);
 }
 
+export function loadActiveDegradedRoutes(
+  db: Database.Database,
+  serviceId: string,
+  nowMs: number
+): string[] {
+  const nowUtc = formatSqliteUtc(nowMs);
+  const rows = db
+    .prepare(
+      `SELECT route FROM degraded_candidates
+       WHERE service_id = ?
+         AND ((expires_at IS NOT NULL AND expires_at > ?)
+           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
+    )
+    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
+  return rows.map((r) => r.route);
+}
+
 // Degradation moved from a service-keyed to a (service_id, route)-keyed table
 // (D5): failures are per endpoint AND per route, and one shared row blinded
 // the router to a working direct route. SQLite cannot alter a primary key, so

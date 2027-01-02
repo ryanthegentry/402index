@@ -4,7 +4,7 @@ import type { Database } from 'better-sqlite3';
 import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import { formatChargedUsd } from './billing/pricing.js';
-import { formatSqliteUtc } from './db.js';
+import { loadActiveDegradedRoutes } from './db.js';
 import {
   isExcludedCatalogRow,
   isHealthyEligibleCatalogRow,
@@ -242,19 +242,6 @@ function validateServiceId(raw: string): { ok: true; value: string } | { ok: fal
     };
   }
   return { ok: true, value: trimmed };
-}
-
-function loadActiveDegradedRoutes(db: Database, serviceId: string, nowMs: number): string[] {
-  const nowUtc = formatSqliteUtc(nowMs);
-  const rows = db
-    .prepare(
-      `SELECT route FROM degraded_candidates
-       WHERE service_id = ?
-         AND ((expires_at IS NOT NULL AND expires_at > ?)
-           OR (expires_at IS NULL AND datetime(degraded_at, '+5 minutes') > ?))`
-    )
-    .all(serviceId, nowUtc, nowUtc) as { route: string }[];
-  return rows.map((r) => r.route);
 }
 
 async function fetchBoundedJson(
@@ -1959,16 +1946,27 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         });
         if (
           !execResult.ok &&
-          (execResult.code === 'NO_CANDIDATES' || execResult.code === 'PRIVACY_TIER_FORBIDDEN') &&
+          (execResult.code === 'NO_CANDIDATES' ||
+            execResult.code === 'PRIVACY_TIER_FORBIDDEN' ||
+            execResult.code === 'VALIDATION_ERROR') &&
           !candidatesOverride
         ) {
-          const localSpecs = vendorRegistry.findByCapability(rawCapability);
-          const fallbackSpecs =
-            execResult.code === 'PRIVACY_TIER_FORBIDDEN'
-              ? localSpecs.filter(
-                  (s) => checkCandidateCaveats(authCheck.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
-                )
-              : localSpecs;
+          const localSpecs = vendorRegistry
+            .findByCapability(rawCapability)
+            .filter((s) => isWholesaleSpecConfigured(s, deps.config.vendorKeys));
+          let fallbackSpecs = localSpecs;
+          if (execResult.code === 'PRIVACY_TIER_FORBIDDEN') {
+            fallbackSpecs = localSpecs.filter(
+              (s) => checkCandidateCaveats(authCheck.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+            );
+          } else if (execResult.code === 'VALIDATION_ERROR') {
+            const zeroPii = isZeroPiiAccount(deps.routerDb, authCheck.auth.principal);
+            fallbackSpecs = localSpecs.filter(
+              (s) =>
+                checkCandidateCaveats(authCheck.auth, [s.capability], 'tier1_curated', s.privacyTier).ok &&
+                isPrivacyTierAllowed(zeroPii, s.privacyTier)
+            );
+          }
           if (fallbackSpecs.length > 0) {
             execResult = await executeDirectLedgerCall(effectiveDeps, {
               capability: rawCapability,

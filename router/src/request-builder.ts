@@ -322,14 +322,11 @@ function encodeCatchAllPathParam(name: string, rawVal: unknown): string {
 }
 
 /**
- * Fail-closed SSRF guard for upstream URLs. Allows only http:/https: on public
- * non-private hosts, rejecting userinfo, blocked hostnames, private/reserved IPs,
- * and failed/empty/private DNS answers.
+ * Synchronous static URL validation (zero DNS lookups). Allows only http:/https:
+ * schemes, rejects empty/unparseable URLs, userinfo, blocked hostnames, and
+ * private/reserved IP literals.
  */
-export async function assertSafeUpstreamUrl(
-  rawUrl: string,
-  opts?: { resolveDns?: ResolveDnsFn }
-): Promise<URL> {
+export function parseAndValidateStaticUpstreamUrl(rawUrl: string): URL {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new RequestBuildError('SSRF_BLOCKED', 'Upstream URL must be a non-empty string');
   }
@@ -354,6 +351,24 @@ export async function assertSafeUpstreamUrl(
     if (isPrivateIp(host)) {
       throw new RequestBuildError('SSRF_BLOCKED', 'Upstream URL targets a private or reserved IP');
     }
+  }
+
+  return parsed;
+}
+
+/**
+ * Fail-closed SSRF guard for upstream URLs. Allows only http:/https: on public
+ * non-private hosts, rejecting userinfo, blocked hostnames, private/reserved IPs,
+ * and failed/empty/private DNS answers.
+ */
+export async function assertSafeUpstreamUrl(
+  rawUrl: string,
+  opts?: { resolveDns?: ResolveDnsFn }
+): Promise<URL> {
+  const parsed = parseAndValidateStaticUpstreamUrl(rawUrl);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+
+  if (isIPv4(host) || isIPv6(host) || host.includes(':')) {
     return parsed;
   }
 
@@ -394,11 +409,11 @@ export async function buildUpstreamRequest(
     throw new RequestBuildError('VALIDATION_ERROR', `Unsupported HTTP method "${method}"`);
   }
 
-  const originalUrl = await assertSafeUpstreamUrl(endpoint.url, { resolveDns: opts?.resolveDns });
   const generateIdempotencyKey = opts?.generateIdempotencyKey ?? randomUUID;
 
   // Legacy input: string compatibility path
   if (input.params === undefined && typeof input.input === 'string') {
+    const originalUrl = await assertSafeUpstreamUrl(endpoint.url, { resolveDns: opts?.resolveDns });
     if (method === 'PUT') {
       throw new RequestBuildError('VALIDATION_ERROR', 'PUT endpoints require structured params');
     }
@@ -424,7 +439,10 @@ export async function buildUpstreamRequest(
     };
   }
 
-  // Structured params path
+  // Structured params path: run static URL validation + schema/path/header/query/body
+  // validation synchronously before awaiting DNS resolution.
+  const originalUrl = parseAndValidateStaticUpstreamUrl(endpoint.url);
+
   const rawParams = input.params ?? {};
   if (!isPlainObject(rawParams)) {
     throw new RequestBuildError('VALIDATION_ERROR', 'params must be a plain object');
@@ -586,6 +604,12 @@ export async function buildUpstreamRequest(
       bodyObj[key] = rawParams[key];
     }
     body = JSON.stringify(bodyObj);
+  }
+
+  // Async DNS + SSRF verification runs only after static URL & structured request validation pass
+  await assertSafeUpstreamUrl(endpoint.url, { resolveDns: opts?.resolveDns });
+
+  if (method === 'POST' || method === 'PUT') {
     idempotencyKey = generateIdempotencyKey();
   }
 
