@@ -125,6 +125,7 @@ export interface RouterOverrides {
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
   catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  receiptKeysRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   x402TopupRateLimit?: X402TopupRateLimitConfig;
@@ -247,8 +248,12 @@ export function createRouterApp(
   ) {
     billingLedger.reapExpiredReservations(currentNowMs());
   }
+  const consoleOrigin = new URL(config.consolePublicUrl).origin;
   const receiptStore: ReceiptStore | null = config.receiptsEnabled
-    ? createReceiptStore(routerDb, { signingKey: config.receiptSigningKey })
+    ? createReceiptStore(routerDb, {
+        signingKey: config.receiptSigningKey,
+        keysUrl: `${consoleOrigin}/.well-known/402index-receipt-keys.json`
+      })
     : null;
   const spendCapStoreConfig = {
     maxDailyRefundCount: config.maxDailyRefundCount,
@@ -1364,7 +1369,6 @@ export function createRouterApp(
       localOriginGuard(req, res, next);
     });
   }
-  const consoleOrigin = new URL(config.consolePublicUrl).origin;
   const mcpWwwAuthenticate = `Bearer resource_metadata="${consoleOrigin}/.well-known/oauth-protected-resource"`;
 
   const applyApiCorsHeaders = (req: Request, res: Response): void => {
@@ -1407,6 +1411,45 @@ export function createRouterApp(
   mcpApp.use('/mcp', apiCorsMiddleware);
   mcpApp.use('/v1', apiCorsMiddleware);
 
+  const createFixedWindowRateLimiter = (opts: { maxRequests: number; windowMs: number; maxBuckets?: number }) => {
+    const maxBuckets = opts.maxBuckets ?? 10_000;
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (req: Request, res: Response): boolean => {
+      const now = currentNowMs();
+      const clientIp = extractProofClientIp(req);
+      let bucket = buckets.get(clientIp);
+      if (!bucket || now >= bucket.resetAt) {
+        if (!bucket && buckets.size >= maxBuckets) {
+          for (const [k, b] of buckets) {
+            if (now >= b.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
+        }
+        bucket = { count: 1, resetAt: now + opts.windowMs };
+        buckets.set(clientIp, bucket);
+        return true;
+      }
+      if (bucket.count >= opts.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(429).json({ ok: false, error: 'Too many requests' });
+        return false;
+      }
+      bucket.count += 1;
+      return true;
+    };
+  };
+
+  const checkReceiptKeysRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.receiptKeysRateLimit?.maxRequests ?? 120,
+    windowMs: overrides.receiptKeysRateLimit?.windowMs ?? 60_000,
+    maxBuckets: overrides.receiptKeysRateLimit?.maxBuckets ?? 10_000
+  });
+
   // Express 5-safe RFC 9728 /.well-known metadata + compact JSON 404 sub-router
   const wellKnownRouter = express.Router();
   const prmMetadata = {
@@ -1433,6 +1476,38 @@ export function createRouterApp(
       res.status(200).json(prmMetadata);
     });
   }
+  wellKnownRouter.all('/402index-receipt-keys.json', (req: Request, res: Response, next: NextFunction): void => {
+    if (req.path !== '/402index-receipt-keys.json' || req.baseUrl !== '/.well-known') {
+      next();
+      return;
+    }
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('Allow', 'GET, HEAD, OPTIONS');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(405).json({ ok: false, error: 'Method Not Allowed' });
+      return;
+    }
+    if (!checkReceiptKeysRateLimit(req, res)) return;
+    try {
+      const doc = receiptStore ? receiptStore.getKeysDocument() : { keys: [], latest_sth: null };
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      res.status(200).json(doc);
+    } catch (err) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(500).json({
+        ok: false,
+        error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv)
+      });
+    }
+  });
   wellKnownRouter.use((_req: Request, res: Response): void => {
     res.setHeader('Cache-Control', 'no-store');
     res.status(404).json({ error: 'Not found' });
@@ -1813,39 +1888,6 @@ export function createRouterApp(
     }
   });
 
-  const createFixedWindowRateLimiter = (opts: { maxRequests: number; windowMs: number; maxBuckets?: number }) => {
-    const maxBuckets = opts.maxBuckets ?? 10_000;
-    const buckets = new Map<string, { count: number; resetAt: number }>();
-    return (req: Request, res: Response): boolean => {
-      const now = currentNowMs();
-      const clientIp = extractProofClientIp(req);
-      let bucket = buckets.get(clientIp);
-      if (!bucket || now >= bucket.resetAt) {
-        if (!bucket && buckets.size >= maxBuckets) {
-          for (const [k, b] of buckets) {
-            if (now >= b.resetAt) buckets.delete(k);
-          }
-          if (buckets.size >= maxBuckets) {
-            const oldest = buckets.keys().next().value;
-            if (oldest !== undefined) buckets.delete(oldest);
-          }
-        }
-        bucket = { count: 1, resetAt: now + opts.windowMs };
-        buckets.set(clientIp, bucket);
-        return true;
-      }
-      if (bucket.count >= opts.maxRequests) {
-        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-        res.setHeader('Retry-After', String(retryAfterSec));
-        res.setHeader('Cache-Control', 'no-store');
-        res.status(429).json({ ok: false, error: 'Too many requests' });
-        return false;
-      }
-      bucket.count += 1;
-      return true;
-    };
-  };
-
   const checkDeviceStartRateLimit = createFixedWindowRateLimiter({
     maxRequests: overrides.deviceStartRateLimit?.maxRequests ?? 20,
     windowMs: overrides.deviceStartRateLimit?.windowMs ?? 15 * 60_000,
@@ -2003,7 +2045,8 @@ export function createRouterApp(
       req.path === '/mcp' ||
       req.path.startsWith('/mcp/') ||
       req.path === '/health' ||
-      req.path === '/zero-cogs/catalog';
+      req.path === '/zero-cogs/catalog' ||
+      req.path === '/.well-known/402index-receipt-keys.json';
 
     const isRailwayHealthcheckProbe =
       isPrivateClient &&

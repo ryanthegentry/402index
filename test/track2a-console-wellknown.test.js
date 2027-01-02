@@ -632,4 +632,208 @@ describe('Track 2A: 402index /.well-known RFC 9728, device CORS, /console auth h
       resetNotifyState()
     }
   })
+
+  it('proxies exact /.well-known/402index-receipt-keys.json to real createRouterApp under ROUTER_ALLOWED_HOSTS and enforces 405/404/header-stripping/rate-limit/fail-closed', async (t) => {
+    const { existsSync, mkdtempSync, rmSync } = await import('node:fs')
+    const { dirname, join } = await import('node:path')
+    const { tmpdir } = await import('node:os')
+    const { fileURLToPath, pathToFileURL } = await import('node:url')
+    const { generateKeyPairSync } = await import('node:crypto')
+    const express = (await import('express')).default
+    const { createReceiptKeysProxy } = await import('../src/routes/router-proxy.js')
+
+    // 1. Missing ROUTER_INTERNAL_URL -> 503 with Cache-Control: no-store + CORS + CORP
+    delete process.env.ROUTER_INTERNAL_URL
+    const unconf = await fetch(`${baseUrl}/.well-known/402index-receipt-keys.json`)
+    assert.equal(unconf.status, 503)
+    assert.equal(unconf.headers.get('cache-control'), 'no-store')
+    assert.equal(unconf.headers.get('access-control-allow-origin'), '*')
+    assert.equal(unconf.headers.get('cross-origin-resource-policy'), 'cross-origin')
+
+    // 2. Method rejection (POST -> 405) & non-exact path rejection (trailing slash / casing / subpath -> 404)
+    const postRes = await fetch(`${baseUrl}/.well-known/402index-receipt-keys.json`, { method: 'POST' })
+    assert.equal(postRes.status, 405)
+    assert.equal(postRes.headers.get('allow'), 'GET, HEAD, OPTIONS')
+    assert.equal(postRes.headers.get('cache-control'), 'no-store')
+    assert.equal(postRes.headers.get('access-control-allow-origin'), '*')
+    assert.equal(postRes.headers.get('cross-origin-resource-policy'), 'cross-origin')
+    assert.deepEqual(await postRes.json(), { ok: false, error: 'Method Not Allowed' })
+
+    for (const badPath of [
+      '/.well-known/402index-receipt-keys.json/',
+      '/.well-known/402INDEX-RECEIPT-KEYS.JSON',
+      '/.well-known/402index-receipt-keys.json/extra',
+    ]) {
+      const r404 = await fetch(`${baseUrl}${badPath}`)
+      assert.equal(r404.status, 404, `expected 404 for ${badPath}`)
+      assert.equal(r404.headers.get('cache-control'), 'no-store')
+      assert.deepEqual(await r404.json(), { error: 'Not found' })
+    }
+
+    // 3. Header stripping + Bearer does NOT promote rate limit + upstream 502 & 504 fail closed (no-store)
+    const observedHeaders = []
+    const observedPaths = []
+    let hangUpstream = false
+    const mockUpstream = http.createServer((req, res) => {
+      observedHeaders.push(req.headers)
+      observedPaths.push(req.url)
+      if (hangUpstream) return // let proxy timeout
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'cache-control': 'public, max-age=60, stale-while-revalidate=300',
+        'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+      })
+      res.end(JSON.stringify({ keys: [], latest_sth: null }))
+    })
+    await new Promise((resolve) => mockUpstream.listen(0, '127.0.0.1', resolve))
+    const mockPort = mockUpstream.address().port
+    t.after(() => new Promise((resolve) => {
+      mockUpstream.closeAllConnections?.()
+      mockUpstream.close(resolve)
+    }))
+
+    const isoApp = express()
+    const isoProxy = createReceiptKeysProxy({
+      rateLimit: { maxRequests: 2, windowMs: 60_000 },
+      timeoutMs: 120,
+      env: {
+        ROUTER_INTERNAL_URL: `http://127.0.0.1:${mockPort}`,
+        ROUTER_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+      },
+    })
+    isoApp.all('/.well-known/402index-receipt-keys.json', isoProxy)
+    const isoSrv = await new Promise((resolve) => {
+      const s = isoApp.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const isoBase = `http://127.0.0.1:${isoSrv.address().port}`
+    t.after(() => new Promise((resolve) => isoSrv.close(resolve)))
+
+    // Send sensitive headers + query string + Bearer token; verify stripped and rate limit not promoted
+    const r1 = await fetch(`${isoBase}/.well-known/402index-receipt-keys.json?foo=bar`, {
+      headers: {
+        Authorization: 'Bearer 402a_secret_should_strip',
+        'Payment-Signature': 'sig_should_strip',
+        Cookie: 'c402_session=should_strip',
+        'User-Agent': 'zero-trust-test/1.0',
+      },
+    })
+    assert.equal(r1.status, 200)
+    assert.equal(observedPaths[0], '/.well-known/402index-receipt-keys.json', 'query string must be dropped')
+    assert.equal(observedHeaders[0].authorization, undefined, 'Authorization must be stripped')
+    assert.equal(observedHeaders[0]['payment-signature'], undefined, 'Payment-Signature must be stripped')
+    assert.equal(observedHeaders[0].cookie, undefined, 'Cookie must be stripped')
+    assert.equal(observedHeaders[0]['x-402-internal-proxy-secret'], TEST_INTERNAL_SECRET)
+    assert.equal(observedHeaders[0]['user-agent'], 'zero-trust-test/1.0')
+
+    // 2nd request with Bearer succeeds, 3rd with Bearer MUST hit 429 (Bearer never promotes tier!)
+    const r2 = await fetch(`${isoBase}/.well-known/402index-receipt-keys.json`, {
+      headers: { Authorization: 'Bearer 402a_secret_should_strip' },
+    })
+    assert.equal(r2.status, 200)
+    const r3 = await fetch(`${isoBase}/.well-known/402index-receipt-keys.json`, {
+      headers: { Authorization: 'Bearer 402a_secret_should_strip' },
+    })
+    assert.equal(r3.status, 429)
+    assert.equal(r3.headers.get('cache-control'), 'no-store')
+    assert.ok(Number(r3.headers.get('retry-after')) >= 1)
+
+    // Upstream timeout -> 504 with Cache-Control: no-store
+    isoProxy.resetRateLimits()
+    hangUpstream = true
+    const rTimeout = await fetch(`${isoBase}/.well-known/402index-receipt-keys.json`)
+    assert.equal(rTimeout.status, 504)
+    assert.equal(rTimeout.headers.get('cache-control'), 'no-store')
+    assert.equal(rTimeout.headers.get('access-control-allow-origin'), '*')
+    assert.equal(rTimeout.headers.get('cross-origin-resource-policy'), 'cross-origin')
+
+    // Upstream unreachable -> 502 with Cache-Control: no-store
+    const closedSrv = http.createServer()
+    await new Promise((resolve) => closedSrv.listen(0, '127.0.0.1', resolve))
+    const deadPort = closedSrv.address().port
+    await new Promise((resolve) => closedSrv.close(resolve))
+    process.env.ROUTER_INTERNAL_URL = `http://127.0.0.1:${deadPort}`
+    process.env.ROUTER_INTERNAL_SECRET = TEST_INTERNAL_SECRET
+    const r502 = await fetch(`${baseUrl}/.well-known/402index-receipt-keys.json`)
+    assert.equal(r502.status, 502)
+    assert.equal(r502.headers.get('cache-control'), 'no-store')
+    assert.equal(r502.headers.get('access-control-allow-origin'), '*')
+    assert.equal(r502.headers.get('cross-origin-resource-policy'), 'cross-origin')
+
+    // 4. End-to-end real 402index app -> real createRouterApp with ROUTER_ALLOWED_HOSTS set
+    const testDir = dirname(fileURLToPath(import.meta.url))
+    const routerDistIndex = join(testDir, '..', 'router', 'dist', 'index.js')
+    if (!existsSync(routerDistIndex)) {
+      return
+    }
+    const { createRouterApp } = await import(pathToFileURL(routerDistIndex).href)
+    const { loadConfig } = await import(pathToFileURL(join(testDir, '..', 'router', 'dist', 'config.js')).href)
+    const { privateKey } = generateKeyPairSync('ed25519')
+    const signingKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const dataDir = mkdtempSync(join(tmpdir(), 'wellknown-keys-e2e-'))
+    const cfg = loadConfig({
+      ROUTER_STATE_KEY: 'cd'.repeat(32),
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+      ROUTER_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: signingKeyPem,
+      SETTLEMENT_ADAPTER: 'mock',
+    })
+    const realRouter = createRouterApp(cfg)
+    realRouter.receiptStore.append({
+      buyer_vk_id: 'vk_e2e_wellknown',
+      charged_usd: 0.01,
+      delivered: true,
+      latency_ms: 25,
+      ledger_id: 1,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:00:00',
+      service_id: 'svc-wk-e2e',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://e2e.example.com/api',
+      upstream_payment_proof: 'bb'.repeat(32),
+    })
+    const realRouterSrv = await new Promise((resolve) => {
+      const s = realRouter.app.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    try {
+      process.env.ROUTER_INTERNAL_URL = `http://127.0.0.1:${realRouterSrv.address().port}`
+      process.env.ROUTER_INTERNAL_SECRET = TEST_INTERNAL_SECRET
+
+      const getRes = await fetch(`${baseUrl}/.well-known/402index-receipt-keys.json`)
+      assert.equal(getRes.status, 200)
+      assert.equal(getRes.headers.get('access-control-allow-origin'), '*')
+      assert.equal(getRes.headers.get('cross-origin-resource-policy'), 'cross-origin')
+      assert.equal(getRes.headers.get('cache-control'), 'public, max-age=60, stale-while-revalidate=300')
+      const body = await getRes.json()
+      assert.equal(body.keys.length, 1)
+      assert.equal(body.keys[0].public_key_id, realRouter.receiptStore.publicKeyId)
+      assert.equal(body.keys[0].algorithm, 'Ed25519')
+      assert.equal(body.keys[0].status, 'active')
+      assert.equal(body.latest_sth.tree_size, 1)
+      assert.equal(body.latest_sth.public_key_id, realRouter.receiptStore.publicKeyId)
+
+      const headRes = await fetch(`${baseUrl}/.well-known/402index-receipt-keys.json`, { method: 'HEAD' })
+      assert.equal(headRes.status, 200)
+      assert.equal(headRes.headers.get('access-control-allow-origin'), '*')
+      assert.equal(headRes.headers.get('cross-origin-resource-policy'), 'cross-origin')
+      assert.equal(headRes.headers.get('cache-control'), 'public, max-age=60, stale-while-revalidate=300')
+      assert.equal(await headRes.text(), '')
+
+      const optRes = await fetch(`${baseUrl}/.well-known/402index-receipt-keys.json`, { method: 'OPTIONS' })
+      assert.equal(optRes.status, 204)
+      assert.equal(optRes.headers.get('access-control-allow-origin'), '*')
+      assert.equal(optRes.headers.get('cross-origin-resource-policy'), 'cross-origin')
+      assert.equal(optRes.headers.get('access-control-allow-methods'), 'GET, HEAD, OPTIONS')
+      assert.equal(optRes.headers.get('access-control-max-age'), '86400')
+      assert.equal(optRes.headers.get('cache-control'), 'no-store')
+    } finally {
+      await new Promise((resolve) => realRouterSrv.close(resolve))
+      await realRouter.shutdown()
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  })
 })

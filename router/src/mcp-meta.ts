@@ -2194,22 +2194,22 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         if (!deps.receiptStore) {
           return errResult('SERVICE_UNAVAILABLE: Merkle receipts are disabled');
         }
-        let proof: ReceiptProofResponse | null;
+        let result: { proof: ReceiptProofResponse; buyerVkId: string | null } | null;
         try {
-          proof = deps.receiptStore.getProof(args.receipt_seq);
+          result = deps.receiptStore.getProofWithOwner(args.receipt_seq);
         } catch (err) {
           return errResult(
             `INTERNAL_ERROR: ${sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)}`
           );
         }
-        if (!proof || !proof.payload.buyer_vk_id) {
+        if (!result || !result.buyerVkId) {
           return errResult('NOT_FOUND: Receipt not found');
         }
-        const ownerRow = stmtGetVkOwner.get(proof.payload.buyer_vk_id) as { principal: string } | undefined;
+        const ownerRow = stmtGetVkOwner.get(result.buyerVkId) as { principal: string } | undefined;
         if (!ownerRow || ownerRow.principal !== verifiedAuth.principal) {
           return errResult('NOT_FOUND: Receipt not found');
         }
-        receiptProof = proof;
+        receiptProof = result.proof;
       }
 
       const nowMs = currentNowMs();

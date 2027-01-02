@@ -25,6 +25,7 @@ import { getScoreboardData, getLatencyData, getCategoryGapData } from '../servic
 import { LISTED, NOT_QUARANTINED, isHostQuarantined } from '../services/visibility.js'
 import { createStatsCache, ttlFromEnv } from '../services/stats-cache.js'
 import { categoriesCache, flattenCategoryTree } from './api/health.js'
+import { createReceiptKeysProxy } from './router-proxy.js'
 
 const router = Router()
 
@@ -73,6 +74,8 @@ for (const metaPath of ['/oauth-protected-resource', '/oauth-protected-resource/
     })
   })
 }
+const receiptKeysProxy = createReceiptKeysProxy()
+wellKnownRouter.all('/402index-receipt-keys.json', receiptKeysProxy)
 wellKnownRouter.use((_req, res) => {
   res.set('Cache-Control', 'no-store')
   return res.status(404).json({ error: 'Not found' })

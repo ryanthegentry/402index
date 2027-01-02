@@ -890,6 +890,13 @@ describe('OpenAPI runtime schema parity', () => {
       const proofBody = await proofRes.json()
       const proofSchema = spec.paths['/v1/receipts/{seq}/proof'].get.responses['200'].content['application/json'].schema
       assert.deepEqual(sortedKeys(proofBody), sortedKeys(proofSchema.properties))
+      assert.ok(proofBody.verification && typeof proofBody.verification === 'object', 'proofBody must include verification object')
+      assert.ok(proofSchema.properties.verification, 'OpenAPI /v1/receipts/{seq}/proof schema must declare verification')
+      assert.deepEqual(
+        sortedKeys(proofBody.verification),
+        sortedKeys(proofSchema.properties.verification.properties),
+        '/v1/receipts/{seq}/proof verification keys drifted from OpenAPI schema',
+      )
     } finally {
       if (prevUrl === undefined) delete process.env.ROUTER_INTERNAL_URL
       else process.env.ROUTER_INTERNAL_URL = prevUrl

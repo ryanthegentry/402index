@@ -2505,4 +2505,128 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     assert.equal(dqNone.body.result.structuredContent.quote.min_price_usd, 0.005);
     assert.deepEqual(dqNone.body.result.structuredContent.fallback_chain, []);
   });
+
+  test('account_status({ receipt_seq }) enforces mixed v1 + v2 tenant ownership and never leaks raw buyer_vk_id in v2 receipt_proof', async (t) => {
+    const { createPrivateKey, generateKeyPairSync, sign } = await import('node:crypto');
+    const { canonicalJson, hashLeaf } = await import('../dist/receipts.js');
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const signingKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_RECEIPTS_ENABLED: 'true',
+        ROUTER_RECEIPT_SIGNING_KEY: signingKeyPem
+      }
+    });
+    const tenantA = seedAccountAndKey(router, { accountId: 'acct_' + '79'.repeat(16), paidMicros: 1_000_000 });
+    const tenantB = seedAccountAndKey(router, { accountId: 'acct_' + '80'.repeat(16), paidMicros: 1_000_000 });
+
+    // Seed legacy v1 row (seq=1) owned by tenantA.vkId
+    const v1Payload = {
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.01,
+      delivered: true,
+      latency_ms: 40,
+      ledger_id: 701,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-01 00:00:00',
+      service_id: 'svc-mcp-v1-legacy',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://v1.example.com/mcp',
+      upstream_payment_proof: 'bb'.repeat(32)
+    };
+    const v1Json = canonicalJson(v1Payload);
+    const v1Leaf = hashLeaf(v1Json).toString('hex');
+    const v1Sth = canonicalJson({
+      public_key_id: router.receiptStore.publicKeyId,
+      tree_root: v1Leaf,
+      tree_size: 1
+    });
+    const v1Sig = sign(null, Buffer.from(v1Sth, 'utf8'), createPrivateKey(signingKeyPem)).toString('base64');
+    router.routerDb.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (0, 0, ?)').run(v1Leaf);
+    router.routerDb.prepare(`
+      INSERT INTO merkle_receipts
+        (seq, ledger_id, buyer_vk_id, service_id, leaf_hash, tree_root, signature, public_key_id, payload_json, created_at)
+      VALUES (1, 701, ?, 'svc-mcp-v1-legacy', ?, ?, ?, ?, ?, '2026-12-01 00:00:00')
+    `).run(tenantA.vkId, v1Leaf, v1Leaf, v1Sig, router.receiptStore.publicKeyId, v1Json);
+
+    // Append keyed v2 (seq=2) and non-keyed v2 (seq=3)
+    const v2Keyed = router.receiptStore.append({
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.02,
+      delivered: true,
+      latency_ms: 45,
+      ledger_id: 702,
+      loss_sats: 0,
+      rail: 'x402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:00:00',
+      service_id: 'svc-mcp-v2-keyed',
+      tool_schema_hash: 'cc'.repeat(32),
+      upstream: 'https://v2.example.com/mcp',
+      upstream_payment_proof: 'dd'.repeat(32)
+    });
+    const v2Null = router.receiptStore.append({
+      buyer_vk_id: null,
+      charged_usd: 0.03,
+      delivered: true,
+      latency_ms: 50,
+      ledger_id: 703,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:01:00',
+      service_id: 'svc-mcp-v2-null',
+      tool_schema_hash: 'ee'.repeat(32),
+      upstream: 'https://v2.example.com/mcp-null',
+      upstream_payment_proof: 'ff'.repeat(32)
+    });
+
+    // Owner succeeds for both v1 and v2
+    const v1Res = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: 1, receipts_limit: 0 },
+      { token: tenantA.token }
+    );
+    assert.equal(v1Res.status, 200);
+    assert.ok(!v1Res.body.result.isError);
+    const v1Proof = v1Res.body.result.structuredContent.receipt_proof;
+    assert.equal(v1Proof.verification.spec, '402index-merkle-receipt-v1');
+    assert.equal(verifyReceiptProof(v1Proof).valid, true);
+
+    const v2Res = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: v2Keyed.receipt_seq, receipts_limit: 0 },
+      { token: tenantA.token }
+    );
+    assert.equal(v2Res.status, 200);
+    assert.ok(!v2Res.body.result.isError);
+    const v2Proof = v2Res.body.result.structuredContent.receipt_proof;
+    assert.equal(v2Proof.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(verifyReceiptProof(v2Proof).valid, true);
+    assert.equal(JSON.stringify(v2Proof).includes(tenantA.vkId), false, 'v2 MCP receipt_proof must never leak raw buyer_vk_id');
+
+    // Foreign tenant and non-keyed v2 fail closed with identical NOT_FOUND
+    for (const [token, targetSeq] of [
+      [tenantB.token, 1],
+      [tenantB.token, v2Keyed.receipt_seq],
+      [tenantA.token, v2Null.receipt_seq]
+    ]) {
+      const denied = await mcp2026CallTool(
+        router.baseUrl,
+        'account_status',
+        { receipt_seq: targetSeq, receipts_limit: 0 },
+        { token }
+      );
+      assert.equal(denied.status, 200);
+      assert.equal(denied.body.result.isError, true);
+      assert.equal(denied.body.result.structuredContent, undefined);
+      assert.equal(denied.body.result.content[0].text, 'NOT_FOUND: Receipt not found');
+    }
+  });
 });
