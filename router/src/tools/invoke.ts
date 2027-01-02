@@ -110,6 +110,7 @@ export interface DirectLedgerSuccess {
   rail: string;
   route: string;
   paidSats: number;
+  feeSats?: number;
   chargedUsd: number;
   chargedMicros: number;
   paymentIntent: string;
@@ -142,6 +143,8 @@ export interface DirectQuoteSuccess {
   cogsUsd: number;
   expiresAt: number | null;
   candidatesConsidered: number;
+  quotedSats?: number;
+  quotedFeeSats?: number;
 }
 
 export type DirectQuoteResult = DirectQuoteSuccess | DirectLedgerFailure;
@@ -268,6 +271,7 @@ export const receiptSchema = z.object({
   rail: z.string(),
   route: z.string(),
   paid_sats: z.number(),
+  fee_sats: z.number().int().min(0).optional(),
   charged_usd: z.number(),
   payment_intent: z.string(),
   latency_ms: z.number(),
@@ -329,6 +333,7 @@ interface JobMaterial {
   headers: Record<string, string> | null;
   wrapperParams?: Record<string, unknown> | null;
   candidatesConsidered: number;
+  initialCandidateIds?: string[];
   paymentIntentId: string;
   stageTimings: Record<string, number>;
   candidateCapabilities?: string[];
@@ -690,6 +695,68 @@ function parseStoredFailoverChain(raw: string | null | undefined): FailoverCandi
 
 function isRouteDegradedForCandidate(candidate: Candidate, routeName: string): boolean {
   return candidate.degradedRoutes.includes('*') || candidate.degradedRoutes.includes(routeName);
+}
+
+const SINGLE_PROTOCOL_ROUTE_NAME: Record<string, string> = {
+  mpp: 'direct-mpp',
+  x402: 'direct-x402',
+  l402: 'direct-l402'
+};
+
+export function orderRoutesForCandidate<T extends { name: string }>(
+  routes: readonly T[],
+  candidate: Pick<Candidate, 'protocol' | 'rails'>
+): T[] {
+  const protocol = typeof candidate.protocol === 'string' ? candidate.protocol.trim().toLowerCase() : '';
+  const promotedName = SINGLE_PROTOCOL_ROUTE_NAME[protocol];
+  if (!promotedName) {
+    return [...routes];
+  }
+  const normalizedRails = new Set<string>();
+  if (Array.isArray(candidate.rails)) {
+    for (const r of candidate.rails) {
+      if (typeof r !== 'string') continue;
+      const norm = r.trim().toLowerCase();
+      if (norm.length > 0) normalizedRails.add(norm);
+    }
+  }
+  if (normalizedRails.size > 0 && (normalizedRails.size !== 1 || !normalizedRails.has(protocol))) {
+    return [...routes];
+  }
+  const promoted = routes.find((r) => r.name === promotedName);
+  if (!promoted) {
+    return [...routes];
+  }
+  const out: T[] = [];
+  const reseller = routes.find((r) => r.name === 'saas-reseller');
+  if (reseller) {
+    out.push(reseller);
+  }
+  out.push(promoted);
+  for (const r of routes) {
+    if (r !== reseller && r !== promoted) {
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+const FEE_QUOTE_LOCAL_FAULT_RE =
+  /\b(?:connect\s+(?:timed?\s*out|failed)|disconnected\s+during\s+connect|prepareSendPayment\s+timed?\s*out|no\s+route\s+to\s+host|insufficient\s+(?:balance|funds)|not\s+enough\s+(?:balance|funds))\b/i;
+const FEE_QUOTE_ROUTING_FAULT_RE =
+  /\b(?:no_path_found|no\s+path|no\s+route|route\s+not\s+found|unroutable|unable\s+to\s+find\s+(?:a\s+)?(?:route|path)|path\s+not\s+found)\b/i;
+const FEE_QUOTE_INVOICE_FAULT_RE =
+  /\b(?:invalid_invoice|invalid\s+invoice|invoice\s+(?:is\s+)?expired|bolt11\s+invoice\s+(?:is\s+expired|could\s+not\s+be\s+decoded|missing\s+positive\s+amount|amount\s+must\s+be\s+positive|amount\s+exceeds\s+safe\s+integer\s+range|missing\s+valid\s+64-hex\s+payment\s+hash)|bolt11\s+amount\b.*\bdoes\s+not\s+match|unexpected\s+paymentMethod\s+type)\b/i;
+
+export function shouldDegradeOnFeeQuoteError(err: unknown): boolean {
+  if (err instanceof SettlementError && err.code !== 'PAY_FAILED') {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (FEE_QUOTE_LOCAL_FAULT_RE.test(msg)) {
+    return false;
+  }
+  return FEE_QUOTE_ROUTING_FAULT_RE.test(msg) || FEE_QUOTE_INVOICE_FAULT_RE.test(msg);
 }
 
 function shouldDegradeOnQuoteError(err: unknown): boolean {
@@ -1163,6 +1230,7 @@ async function prepareJob(
 
   let scannedCandidates = 0;
   let deadCandidateCount = 0;
+  let budgetRejectedCandidateCount = 0;
 
   for (const candidate of orderedCandidates) {
     if (scannedCandidates >= MAX_SCANNED_CANDIDATES || deadCandidateCount >= MAX_DEAD_CANDIDATES) {
@@ -1170,6 +1238,7 @@ async function prepareJob(
     }
     scannedCandidates += 1;
     let candidateHadNonValidationFailure = false;
+    let candidateHadBudgetRejection = false;
     recordRequestTelemetry({ routeOrService: candidate.id });
     let upstream: UpstreamRequest;
     const isReseller = isResellerCandidate(candidate);
@@ -1236,8 +1305,11 @@ async function prepareJob(
       }
       return directProbePromise;
     };
-    for (const route of effectiveRoutes.filter(
-      (r) => r.supports(candidate) && !isRouteDegradedForCandidate(candidate, r.name)
+    for (const route of orderRoutesForCandidate(
+      effectiveRoutes.filter(
+        (r) => r.supports(candidate) && !isRouteDegradedForCandidate(candidate, r.name)
+      ),
+      candidate
     )) {
       recordRequestTelemetry({
         routeOrService: candidate.id,
@@ -1312,6 +1384,14 @@ async function prepareJob(
           quotedFeeSats = await adapter.quoteFeeSats(pr, { nowMs: currentNowMs(deps) });
         } catch (err) {
           const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+          if (overrides?.skipDegrade !== true && shouldDegradeOnFeeQuoteError(err)) {
+            recordDegradedCandidate(deps.routerDb, {
+              serviceId: candidate.id,
+              route: route.name,
+              reason: safeMsg,
+              nowMs: currentNowMs(deps)
+            });
+          }
           const msg = `${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: fee quote failed (${safeMsg})`;
           allFailures.push(msg);
           nonValidationFailures.push(msg);
@@ -1342,6 +1422,7 @@ async function prepareJob(
         allFailures.push(msg);
         nonValidationFailures.push(msg);
         candidateHadNonValidationFailure = true;
+        candidateHadBudgetRejection = true;
         continue;
       }
       const chargedMicros = priced.buyerPriceMicros;
@@ -1457,6 +1538,7 @@ async function prepareJob(
           headers: quote.headers ?? null,
           wrapperParams: quote.wrapperParams ?? quote.params ?? null,
           candidatesConsidered: candidates.length,
+          initialCandidateIds: candidates.map((c) => c.id),
           stageTimings: stages,
           candidateCapabilities: candidate.capabilities ?? [],
           candidateSupplyTier: candidate.supplyTier ?? null,
@@ -1465,6 +1547,9 @@ async function prepareJob(
           ...(failoverCandidates.length > 0 ? { failoverCandidates } : {})
         }
       };
+    }
+    if (candidateHadBudgetRejection) {
+      budgetRejectedCandidateCount += 1;
     }
     if (candidateHadNonValidationFailure) {
       deadCandidateCount += 1;
@@ -1525,7 +1610,20 @@ async function prepareJob(
       error: `VALIDATION_ERROR: no matching candidate accepts the supplied parameters (${validationFailures.slice(0, 5).join(' | ')})`
     };
   }
-  return { ok: false, error: `ALL_CANDIDATES_FAILED after ${allFailures.length}: ${allFailures.join(' | ')}` };
+  return {
+    ok: false,
+    error: `ALL_CANDIDATES_FAILED after ${allFailures.length}: ${allFailures.join(' | ')}`,
+    ...(budgetRejectedCandidateCount > 0 && budgetRejectedCandidateCount === scannedCandidates
+      ? {
+          meta: {
+            'io.402index/error': {
+              code: 'ALL_CANDIDATES_FAILED',
+              reason: 'budget_exceeded'
+            }
+          }
+        }
+      : {})
+  };
 }
 
 async function handleColdCall(
@@ -2246,6 +2344,10 @@ async function executeJob(
 
   let billingFinalized = false;
   let reservationFinalized = false;
+  const initialCandidateIdSet = new Set<string>(
+    m.initialCandidateIds && m.initialCandidateIds.length > 0 ? m.initialCandidateIds : [m.serviceId]
+  );
+  const extraConsideredIds = new Set<string>();
 
   const abortBeforeSettlement = async (reasonText: string) => {
     const safeReason = sanitizePrivacyErrorText(reasonText, secretEnv);
@@ -2462,15 +2564,23 @@ async function executeJob(
       }
 
       const totalLatencyMs = Date.now() - overallStartedWall;
+      const l402FeeSats =
+        win.hop.rail === 'l402' &&
+        typeof win.settlement.feeSats === 'number' &&
+        Number.isSafeInteger(win.settlement.feeSats) &&
+        win.settlement.feeSats >= 0
+          ? win.settlement.feeSats
+          : undefined;
       const receiptMeta = {
         upstream: win.hop.upstream,
         rail: win.hop.rail,
         route: win.hop.route,
         paid_sats: win.settlement.paidSats,
+        ...(l402FeeSats !== undefined ? { fee_sats: l402FeeSats } : {}),
         charged_usd: win.hop.chargedUsd,
         payment_intent: m.paymentIntentId,
         latency_ms: totalLatencyMs,
-        candidates_considered: m.candidatesConsidered,
+        candidates_considered: m.candidatesConsidered + extraConsideredIds.size,
         mandated: opts.mandated,
         stage_timings: m.stageTimings,
         ...(receiptSummary ? { receipt: receiptSummary } : {}),
@@ -2971,235 +3081,255 @@ async function executeJob(
         };
 
         const settleableFailoverRoutes = filterSettleableRoutes(deps.routes, deps.registry);
-        const supportingRoutes = settleableFailoverRoutes.filter(
-          (r) => r.supports(fbCandidate) && !activeDegraded.has(r.name)
+        const supportingRoutes = orderRoutesForCandidate(
+          settleableFailoverRoutes.filter(
+            (r) => r.supports(fbCandidate) && !activeDegraded.has(r.name)
+          ),
+          fbCandidate
         );
         if (supportingRoutes.length === 0) continue;
 
-        const fbIsReseller = isResellerCandidate(fbCandidate);
-        let fbUpstream: UpstreamRequest;
-        if (opts.resolveCandidateRequest) {
-          const resolvedFb = await opts.resolveCandidateRequest(fbCandidate);
-          if (!resolvedFb) continue;
-          fbUpstream = resolvedFb;
-        } else if (fbIsReseller) {
-          fbUpstream = {
-            url: fbCandidate.url,
-            method: (fbCandidate.httpMethod || 'GET').toUpperCase(),
-            ...(m.args.input !== undefined ? { rawInput: m.args.input } : {}),
-            ...(m.args.params !== undefined
-              ? { params: m.args.params }
-              : m.args.input === undefined
-                ? { params: {} }
-                : {})
-          };
-        } else {
-          try {
-            fbUpstream = await buildUpstreamRequest(
-              fbCandidate,
-              m.args.input !== undefined ? { input: m.args.input } : { params: m.args.params ?? {} },
-              { resolveDns: deps.resolveDns }
-            );
-          } catch (err) {
-            if (err instanceof RequestBuildError) continue;
-            throw err;
-          }
+        if (!initialCandidateIdSet.has(fb.id)) {
+          extraConsideredIds.add(fb.id);
         }
-
-        if (betaPolicy.excludedHost && isUrlExcluded(fbUpstream.url, betaPolicy.excludedHost)) {
-          hadSelfRoutingBlockedFailover = true;
-          lastFailure = `failover upstream matches excluded_host "${betaPolicy.excludedHost}"`;
-          continue;
-        }
-
-        let fbDirectProbePromise: Promise<DirectProbeResult> | null = null;
-        const fbDirectProbe = (): Promise<DirectProbeResult> => {
-          if (!fbDirectProbePromise) {
-            const rem = deadlineMs - currentNowMs(deps);
-            fbDirectProbePromise = probeDirect402(fbUpstream, {
-              fetchImpl: deps.fetchImpl,
-              resolveDns: deps.resolveDns,
-              timeoutMs: Math.max(1, Math.min(rem, perHopTimeoutMs)),
-              excludedHost: betaPolicy.excludedHost
-            });
-          }
-          return fbDirectProbePromise;
-        };
 
         let quotedHop: {
           hop: HopExecutionTarget;
           pr: PaymentRequest;
           adapter: NonNullable<ReturnType<AdapterRegistry['select']>>;
         } | null = null;
-
-        for (const route of supportingRoutes) {
-          const remForQuote = deadlineMs - currentNowMs(deps);
-          if (remForQuote <= 0) break;
-          let fbQuote: RouteQuote;
-          try {
-            fbQuote = await route.quote(fbCandidate, fbUpstream, {
-              fetchImpl: deps.fetchImpl,
-              directProbe: fbDirectProbe,
-              nowMs: () => currentNowMs(deps),
-              timeoutMs: Math.min(remForQuote, perHopTimeoutMs),
-              excludedHost: betaPolicy.excludedHost
-            });
-          } catch (err) {
-            if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
-              hadSelfRoutingBlockedFailover = true;
-              lastFailure = sanitizePrivacyErrorText(err.message, secretEnv);
-              continue;
+        const fbQuoteStart = Date.now();
+        try {
+          const fbIsReseller = isResellerCandidate(fbCandidate);
+          let fbUpstream: UpstreamRequest;
+          if (opts.resolveCandidateRequest) {
+            const resolvedFb = await opts.resolveCandidateRequest(fbCandidate);
+            if (!resolvedFb) continue;
+            fbUpstream = resolvedFb;
+          } else if (fbIsReseller) {
+            fbUpstream = {
+              url: fbCandidate.url,
+              method: (fbCandidate.httpMethod || 'GET').toUpperCase(),
+              ...(m.args.input !== undefined ? { rawInput: m.args.input } : {}),
+              ...(m.args.params !== undefined
+                ? { params: m.args.params }
+                : m.args.input === undefined
+                  ? { params: {} }
+                  : {})
+            };
+          } else {
+            try {
+              fbUpstream = await buildUpstreamRequest(
+                fbCandidate,
+                m.args.input !== undefined ? { input: m.args.input } : { params: m.args.params ?? {} },
+                { resolveDns: deps.resolveDns }
+              );
+            } catch (err) {
+              if (err instanceof RequestBuildError) continue;
+              throw err;
             }
-            if (shouldDegradeOnQuoteError(err)) {
-              recordDegradedCandidate(deps.routerDb, {
-                serviceId: fbCandidate.id,
-                route: route.name,
-                reason: sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv),
-                nowMs: currentNowMs(deps)
+          }
+
+          if (betaPolicy.excludedHost && isUrlExcluded(fbUpstream.url, betaPolicy.excludedHost)) {
+            hadSelfRoutingBlockedFailover = true;
+            lastFailure = `failover upstream matches excluded_host "${betaPolicy.excludedHost}"`;
+            continue;
+          }
+
+          let fbDirectProbePromise: Promise<DirectProbeResult> | null = null;
+          const fbDirectProbe = (): Promise<DirectProbeResult> => {
+            if (!fbDirectProbePromise) {
+              const rem = deadlineMs - currentNowMs(deps);
+              fbDirectProbePromise = probeDirect402(fbUpstream, {
+                fetchImpl: deps.fetchImpl,
+                resolveDns: deps.resolveDns,
+                timeoutMs: Math.max(1, Math.min(rem, perHopTimeoutMs)),
+                excludedHost: betaPolicy.excludedHost
               });
             }
-            continue;
-          }
+            return fbDirectProbePromise;
+          };
 
-          if (betaPolicy.excludedHost && isUrlExcluded(fbQuote.redeemUrl, betaPolicy.excludedHost)) {
-            hadSelfRoutingBlockedFailover = true;
-            lastFailure = `failover redeemUrl matches excluded_host "${betaPolicy.excludedHost}"`;
-            continue;
-          }
-
-          const fbPr = fbQuote.paymentRequest;
-          const fbAdapter = deps.registry.select(fbPr);
-          if (!fbAdapter) continue;
-          if (!fbAdapter.movesRealFunds && fbPr.rail !== 'reseller' && fbAdapter.name !== 'mock') continue;
-          if (fbPr.rail === 'l402') {
-            const hopBtcUsd = await ensureBtcUsdForL402();
-            if (hopBtcUsd === null) continue;
-          }
-
-          let fbQuotedFeeSats = 0;
-          if (fbPr.rail === 'l402' && typeof fbAdapter.quoteFeeSats === 'function') {
+          for (const route of supportingRoutes) {
+            const remForQuote = deadlineMs - currentNowMs(deps);
+            if (remForQuote <= 0) break;
+            let fbQuote: RouteQuote;
             try {
-              fbQuotedFeeSats = await fbAdapter.quoteFeeSats(fbPr, { nowMs: currentNowMs(deps) });
+              fbQuote = await route.quote(fbCandidate, fbUpstream, {
+                fetchImpl: deps.fetchImpl,
+                directProbe: fbDirectProbe,
+                nowMs: () => currentNowMs(deps),
+                timeoutMs: Math.min(remForQuote, perHopTimeoutMs),
+                excludedHost: betaPolicy.excludedHost
+              });
             } catch (err) {
-              const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
-              lastFailure = `fee quote failed (${safeMsg})`;
+              if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
+                hadSelfRoutingBlockedFailover = true;
+                lastFailure = sanitizePrivacyErrorText(err.message, secretEnv);
+                continue;
+              }
+              if (shouldDegradeOnQuoteError(err)) {
+                recordDegradedCandidate(deps.routerDb, {
+                  serviceId: fbCandidate.id,
+                  route: route.name,
+                  reason: sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv),
+                  nowMs: currentNowMs(deps)
+                });
+              }
               continue;
             }
-          }
 
-          let fbPriced: PricedQuote;
-          try {
-            fbPriced = priceQuoteMicros({
-              paymentRequest: fbPr,
-              cogsUsd: fbQuote.cogsUsd,
-              btcUsd: effectiveBtcUsd,
-              ...(fbPr.rail === 'l402' ? { feeSats: fbQuotedFeeSats } : {}),
-              spreadBps: deps.config.spreadBps,
-              zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
+            if (betaPolicy.excludedHost && isUrlExcluded(fbQuote.redeemUrl, betaPolicy.excludedHost)) {
+              hadSelfRoutingBlockedFailover = true;
+              lastFailure = `failover redeemUrl matches excluded_host "${betaPolicy.excludedHost}"`;
+              continue;
+            }
+
+            const fbPr = fbQuote.paymentRequest;
+            const fbAdapter = deps.registry.select(fbPr);
+            if (!fbAdapter) continue;
+            if (!fbAdapter.movesRealFunds && fbPr.rail !== 'reseller' && fbAdapter.name !== 'mock') continue;
+            if (fbPr.rail === 'l402') {
+              const hopBtcUsd = await ensureBtcUsdForL402();
+              if (hopBtcUsd === null) continue;
+            }
+
+            let fbQuotedFeeSats = 0;
+            if (fbPr.rail === 'l402' && typeof fbAdapter.quoteFeeSats === 'function') {
+              try {
+                fbQuotedFeeSats = await fbAdapter.quoteFeeSats(fbPr, { nowMs: currentNowMs(deps) });
+              } catch (err) {
+                const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+                if (shouldDegradeOnFeeQuoteError(err)) {
+                  recordDegradedCandidate(deps.routerDb, {
+                    serviceId: fbCandidate.id,
+                    route: route.name,
+                    reason: safeMsg,
+                    nowMs: currentNowMs(deps)
+                  });
+                }
+                lastFailure = `fee quote failed (${safeMsg})`;
+                continue;
+              }
+            }
+
+            let fbPriced: PricedQuote;
+            try {
+              fbPriced = priceQuoteMicros({
+                paymentRequest: fbPr,
+                cogsUsd: fbQuote.cogsUsd,
+                btcUsd: effectiveBtcUsd,
+                ...(fbPr.rail === 'l402' ? { feeSats: fbQuotedFeeSats } : {}),
+                spreadBps: deps.config.spreadBps,
+                zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
+              });
+            } catch {
+              continue;
+            }
+            if (
+              m.usedZeroCogsTrial &&
+              (fbPr.rail !== 'reseller' ||
+                fbPr.network !== 'zero-cogs' ||
+                fbPriced.cogsMicros > 0 ||
+                !fbPriced.allowZeroCogsTrial)
+            ) {
+              continue;
+            }
+            if (m.usedPaidTrial) {
+              const fbPaidCheck = evaluatePaidTrialEndpoint({
+                candidate: {
+                  url: fbCandidate.url,
+                  capabilities: fbCandidate.capabilities,
+                  supplyTier: fbCandidate.supplyTier ?? null,
+                  resaleTier: fbCandidate.resaleTier ?? null
+                },
+                paymentRequest: fbPr,
+                buyerPriceMicros: fbPriced.buyerPriceMicros,
+                cogsMicros: fbPriced.cogsMicros
+              });
+              if (!fbPaidCheck.allowed) continue;
+            }
+            if (
+              m.usedBetaPaid &&
+              betaPolicy.maxPriceMicros !== null &&
+              (fbPriced.buyerPriceMicros > betaPolicy.maxPriceMicros ||
+                fbPriced.cogsMicros > betaPolicy.maxPriceMicros)
+            ) {
+              continue;
+            }
+            if (!(fbPriced.buyerPriceMicros <= totalAuthorizedMicros && fbPriced.buyerPriceMicros <= effectiveMaxPriceMicros)) {
+              continue;
+            }
+            const fbChargedMicros = fbPriced.buyerPriceMicros;
+            const fbChargedUsd = microsToUsd(fbChargedMicros);
+            const fbCogsUsd = microsToUsd(fbPriced.cogsMicros);
+
+            const nextHopCogsUsd = computeHopCogsUsd({
+              rail: fbPr.rail,
+              cogsUsd: fbCogsUsd,
+              amountUsd: fbPr.amountUsd ?? null,
+              settledSats: fbPr.amountSats ?? 0,
+              feeSats: fbPr.rail === 'l402' ? fbQuotedFeeSats : 0,
+              btcUsd: effectiveBtcUsd
             });
-          } catch {
-            continue;
-          }
-          if (
-            m.usedZeroCogsTrial &&
-            (fbPr.rail !== 'reseller' ||
-              fbPr.network !== 'zero-cogs' ||
-              fbPriced.cogsMicros > 0 ||
-              !fbPriced.allowZeroCogsTrial)
-          ) {
-            continue;
-          }
-          if (m.usedPaidTrial) {
-            const fbPaidCheck = evaluatePaidTrialEndpoint({
-              candidate: {
-                url: fbCandidate.url,
-                capabilities: fbCandidate.capabilities,
-                supplyTier: fbCandidate.supplyTier ?? null,
-                resaleTier: fbCandidate.resaleTier ?? null
-              },
-              paymentRequest: fbPr,
-              buyerPriceMicros: fbPriced.buyerPriceMicros,
-              cogsMicros: fbPriced.cogsMicros
-            });
-            if (!fbPaidCheck.allowed) continue;
-          }
-          if (
-            m.usedBetaPaid &&
-            betaPolicy.maxPriceMicros !== null &&
-            (fbPriced.buyerPriceMicros > betaPolicy.maxPriceMicros ||
-              fbPriced.cogsMicros > betaPolicy.maxPriceMicros)
-          ) {
-            continue;
-          }
-          if (!(fbPriced.buyerPriceMicros <= totalAuthorizedMicros && fbPriced.buyerPriceMicros <= effectiveMaxPriceMicros)) {
-            continue;
-          }
-          const fbChargedMicros = fbPriced.buyerPriceMicros;
-          const fbChargedUsd = microsToUsd(fbChargedMicros);
-          const fbCogsUsd = microsToUsd(fbPriced.cogsMicros);
+            const nextHopCogsMicros = usdToMicros(nextHopCogsUsd, { allowZero: true });
+            if (absorbedLossMicros + nextHopCogsMicros > maxFailoverLossMicros) {
+              continue;
+            }
 
-          const nextHopCogsUsd = computeHopCogsUsd({
-            rail: fbPr.rail,
-            cogsUsd: fbCogsUsd,
-            amountUsd: fbPr.amountUsd ?? null,
-            settledSats: fbPr.amountSats ?? 0,
-            feeSats: fbPr.rail === 'l402' ? fbQuotedFeeSats : 0,
-            btcUsd: effectiveBtcUsd
-          });
-          const nextHopCogsMicros = usdToMicros(nextHopCogsUsd, { allowZero: true });
-          if (absorbedLossMicros + nextHopCogsMicros > maxFailoverLossMicros) {
-            continue;
-          }
+            try {
+              deps.guards.checkJob((fbPr.amountSats ?? 0) + fbQuotedFeeSats, opts.limits);
+            } catch (err) {
+              if (err instanceof GuardError) continue;
+              throw err;
+            }
 
-          try {
-            deps.guards.checkJob((fbPr.amountSats ?? 0) + fbQuotedFeeSats, opts.limits);
-          } catch (err) {
-            if (err instanceof GuardError) continue;
-            throw err;
-          }
-
-          const fbToolSchemaHash = computeToolSchemaHash({
-            serviceId: fbCandidate.id,
-            upstream: fbCandidate.url,
-            httpMethod: fbQuote.httpMethod,
-            route: fbQuote.route,
-            capabilities: fbCandidate.capabilities ?? [],
-            supplyTier: fbCandidate.supplyTier ?? null,
-            inputSchema: fbQuote.inputSchema ?? fbCandidate.inputSchema ?? null,
-            requestShape: !fbIsReseller && isStructuredParamsMode ? 'schema_params_v1' : undefined
-          });
-
-          quotedHop = {
-            pr: fbPr,
-            adapter: fbAdapter,
-            hop: {
+            const fbToolSchemaHash = computeToolSchemaHash({
               serviceId: fbCandidate.id,
               upstream: fbCandidate.url,
-              route: fbQuote.route,
-              rail: fbPr.rail,
-              network: fbPr.network,
-              asset: fbPr.asset,
-              amount: fbPr.amount,
-              amountSats: fbPr.amountSats,
-              amountUsd: fbPr.amountUsd ?? null,
-              cogsUsd: fbCogsUsd,
-              payTo: fbPr.payTo ?? null,
-              expiresAt: fbPr.expiresAt ?? null,
-              quotedSats: fbPr.amountSats ?? 0,
-              quotedFeeSats: fbQuotedFeeSats,
-              chargedMicros: fbChargedMicros,
-              chargedUsd: fbChargedUsd,
-              invoiceRaw: fbPr.raw,
-              credential: fbPr.credential,
-              redeemUrl: fbQuote.redeemUrl,
               httpMethod: fbQuote.httpMethod,
-              body: fbQuote.body ?? null,
-              headers: fbQuote.headers ?? null,
-              wrapperParams: fbQuote.wrapperParams ?? fbQuote.params ?? null,
-              toolSchemaHash: fbToolSchemaHash
-            }
-          };
-          break;
+              route: fbQuote.route,
+              capabilities: fbCandidate.capabilities ?? [],
+              supplyTier: fbCandidate.supplyTier ?? null,
+              inputSchema: fbQuote.inputSchema ?? fbCandidate.inputSchema ?? null,
+              requestShape: !fbIsReseller && isStructuredParamsMode ? 'schema_params_v1' : undefined
+            });
+
+            quotedHop = {
+              pr: fbPr,
+              adapter: fbAdapter,
+              hop: {
+                serviceId: fbCandidate.id,
+                upstream: fbCandidate.url,
+                route: fbQuote.route,
+                rail: fbPr.rail,
+                network: fbPr.network,
+                asset: fbPr.asset,
+                amount: fbPr.amount,
+                amountSats: fbPr.amountSats,
+                amountUsd: fbPr.amountUsd ?? null,
+                cogsUsd: fbCogsUsd,
+                payTo: fbPr.payTo ?? null,
+                expiresAt: fbPr.expiresAt ?? null,
+                quotedSats: fbPr.amountSats ?? 0,
+                quotedFeeSats: fbQuotedFeeSats,
+                chargedMicros: fbChargedMicros,
+                chargedUsd: fbChargedUsd,
+                invoiceRaw: fbPr.raw,
+                credential: fbPr.credential,
+                redeemUrl: fbQuote.redeemUrl,
+                httpMethod: fbQuote.httpMethod,
+                body: fbQuote.body ?? null,
+                headers: fbQuote.headers ?? null,
+                wrapperParams: fbQuote.wrapperParams ?? fbQuote.params ?? null,
+                toolSchemaHash: fbToolSchemaHash
+              }
+            };
+            break;
+          }
+        } finally {
+          m.stageTimings.failover_quote_ms =
+            (m.stageTimings.failover_quote_ms ?? 0) + (Date.now() - fbQuoteStart);
         }
 
         if (!quotedHop) continue;
@@ -3503,7 +3633,13 @@ async function quoteDirectCandidatesInner(
     quotedMicros: m.chargedMicros,
     cogsUsd: m.cogsUsd,
     expiresAt: m.expiresAt,
-    candidatesConsidered: m.candidatesConsidered
+    candidatesConsidered: m.candidatesConsidered,
+    ...(m.rail === 'l402'
+      ? {
+          quotedSats: m.quotedSats,
+          quotedFeeSats: m.quotedFeeSats
+        }
+      : {})
   };
 }
 
@@ -3854,6 +3990,7 @@ async function executeDirectLedgerCallInner(
     rail: receipt.rail,
     route: receipt.route,
     paidSats: receipt.paid_sats,
+    ...(typeof receipt.fee_sats === 'number' ? { feeSats: receipt.fee_sats } : {}),
     chargedUsd: receipt.charged_usd,
     chargedMicros: winningChargedMicros,
     paymentIntent: receipt.payment_intent,

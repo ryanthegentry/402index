@@ -130,9 +130,9 @@ describe('1. Wave 1C registration, metadata, and safety defaults', () => {
       }
     }
 
-    // Default routeOrder includes all 5 rails (Track 2C)
+    // Default routeOrder includes all 4 direct/reseller rails (l402space removed from default)
     const cfg = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
-    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402']);
 
     // Verify shared bucketKeys and TTLs match spec
     assert.equal(registry.get('open-meteo-forecast').rateLimit.bucketKey, 'open-meteo');

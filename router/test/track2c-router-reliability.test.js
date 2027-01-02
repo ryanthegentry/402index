@@ -240,8 +240,7 @@ describe('Track 2C.1: Default route order & unconfigured-rail settleability gati
       'saas-reseller',
       'direct-x402',
       'direct-mpp',
-      'direct-l402',
-      'l402space'
+      'direct-l402'
     ]);
 
     const probedUrls = [];

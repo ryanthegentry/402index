@@ -529,6 +529,46 @@ export function rankNonLocusFirst(candidates: Candidate[]): Candidate[] {
   return [...candidates].sort((a, b) => Number(isLocusProxyHost(a.url)) - Number(isLocusProxyHost(b.url)));
 }
 
+export function normalizeEndpointUrlForExactMatch(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  parsed.protocol = 'https:';
+  if (parsed.port === '443') parsed.port = '';
+  parsed.hostname = parsed.hostname.toLowerCase();
+  const strippedPath = parsed.pathname.replace(/\/+$/, '');
+  parsed.pathname = strippedPath.length > 0 ? strippedPath : '/';
+  parsed.hash = '';
+  return parsed.toString();
+}
+
+export function isExactUrlFallbackForPrimary(
+  primaryUrl: string,
+  fbRow: Record<string, unknown>
+): boolean {
+  if (!isPlainObject(fbRow)) return false;
+  if (
+    typeof fbRow.fallback_source !== 'string' ||
+    fbRow.fallback_source.trim().toLowerCase() !== 'exact_url'
+  ) {
+    return false;
+  }
+  if (fbRow.hops !== undefined && fbRow.hops !== null && fbRow.hops !== 1) {
+    return false;
+  }
+  if (typeof fbRow.url !== 'string') return false;
+  const normPrimary = normalizeEndpointUrlForExactMatch(primaryUrl);
+  const normFb = normalizeEndpointUrlForExactMatch(fbRow.url);
+  return normPrimary !== null && normFb !== null && normPrimary === normFb;
+}
+
 // =========================================================================
 // Shared Dynamic Canonical Catalog, Enrichment Cache & Buyer Spread Pricing
 // =========================================================================
@@ -725,20 +765,22 @@ export function computeCatalogBuyerPriceUsd(
 
   const rawUsd = rec.price_usd !== undefined ? rec.price_usd : rec.priceUsd;
   const rawSats = rec.price_sats !== undefined ? rec.price_sats : rec.priceSats;
+  const hasPositiveUsd = typeof rawUsd === 'number' && Number.isFinite(rawUsd) && rawUsd > 0;
+  const hasPositiveSats = typeof rawSats === 'number' && Number.isSafeInteger(rawSats) && rawSats > 0;
+  const hasLiveBtcUsd = typeof opts.btcUsd === 'number' && Number.isFinite(opts.btcUsd) && opts.btcUsd > 0;
 
   try {
     let baseMicros = 0;
-    if (typeof rawUsd === 'number' && Number.isFinite(rawUsd) && rawUsd > 0) {
+    if (protocol === 'l402') {
+      if (hasPositiveSats && hasLiveBtcUsd) {
+        baseMicros = satsToMicrosCeil(rawSats, opts.btcUsd!);
+      } else if (hasPositiveUsd) {
+        baseMicros = usdToMicros(rawUsd, { allowZero: true });
+      }
+    } else if (hasPositiveUsd) {
       baseMicros = usdToMicros(rawUsd, { allowZero: true });
-    } else if (
-      typeof rawSats === 'number' &&
-      Number.isSafeInteger(rawSats) &&
-      rawSats > 0 &&
-      typeof opts.btcUsd === 'number' &&
-      Number.isFinite(opts.btcUsd) &&
-      opts.btcUsd > 0
-    ) {
-      baseMicros = satsToMicrosCeil(rawSats, opts.btcUsd);
+    } else if (hasPositiveSats && hasLiveBtcUsd) {
+      baseMicros = satsToMicrosCeil(rawSats, opts.btcUsd!);
     }
     if (baseMicros <= 0) return null;
     return microsToUsd(computeSpreadPriceMicros(baseMicros, opts.spreadBps));
@@ -762,9 +804,9 @@ export function itemNeedsBtcUsd(
   vendorRegistry?: VendorRegistry
 ): boolean {
   const rec = item as Record<string, unknown>;
+  const protocol = asNullableString(rec.protocol)?.toLowerCase() ?? '';
   if (vendorRegistry) {
     const wrapperSlug = asNullableString(rec.wrapperSlug) ?? asNullableString(rec.wrapper_slug);
-    const protocol = asNullableString(rec.protocol)?.toLowerCase() ?? '';
     const id = asNullableString(rec.id);
     if (
       (wrapperSlug && vendorRegistry.get(wrapperSlug)) ||
@@ -773,12 +815,16 @@ export function itemNeedsBtcUsd(
       return false;
     }
   }
+  const rawSats = rec.price_sats !== undefined ? rec.price_sats : rec.priceSats;
+  const hasPositiveSats = typeof rawSats === 'number' && Number.isSafeInteger(rawSats) && rawSats > 0;
+  if (protocol === 'l402') {
+    return hasPositiveSats;
+  }
   const rawUsd = rec.price_usd !== undefined ? rec.price_usd : rec.priceUsd;
   if (typeof rawUsd === 'number' && Number.isFinite(rawUsd) && rawUsd > 0) {
     return false;
   }
-  const rawSats = rec.price_sats !== undefined ? rec.price_sats : rec.priceSats;
-  return typeof rawSats === 'number' && Number.isSafeInteger(rawSats) && rawSats > 0;
+  return hasPositiveSats;
 }
 
 export async function resolveLazyBtcUsd(

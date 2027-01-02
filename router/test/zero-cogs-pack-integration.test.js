@@ -160,7 +160,7 @@ describe('1. Unified zero-cogs pack integrity (77 default / 80 with Open-Meteo c
 
   test('buildRoutes(["saas-reseller"]) without vendorRegistry stays empty and default routeOrder includes all 5 rails', () => {
     const cfg = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
-    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402']);
 
     const [reseller] = buildRoutes(['saas-reseller']);
     assert.equal(

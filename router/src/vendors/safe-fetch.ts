@@ -52,6 +52,7 @@ export interface SafeFetchOptions {
   maxRedirects?: number;
   allowCrossOriginRedirects?: boolean;
   allowPrivateBaseUrl?: boolean;
+  returnRedirectResponse?: boolean;
   fetchImpl?: typeof fetch;
   resolveDns?: ResolveDnsFn;
   signal?: AbortSignal;
@@ -653,6 +654,9 @@ async function readBodyWithCapAndSignal(
  * SSRF-hardened, timeout-bounded, streaming-byte-capped fetch for public API wrappers.
  */
 export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<SafeFetchResponse> {
+  if (opts.returnRedirectResponse === true && opts.maxRedirects !== undefined && opts.maxRedirects !== 0) {
+    throw new VendorError('VALIDATION_ERROR', 'returnRedirectResponse requires maxRedirects === 0');
+  }
   const allowPrivateBaseUrl = opts.allowPrivateBaseUrl === true;
   const baseStr = opts.baseUrl instanceof URL ? opts.baseUrl.toString() : opts.baseUrl;
   const base = allowPrivateBaseUrl ? validateInternalBaseUrl(baseStr) : validateBaseUrl(baseStr);
@@ -730,6 +734,16 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
 
       if (res.status >= 300 && res.status < 400) {
         await cancelBodyQuietly(res);
+        if (opts.returnRedirectResponse === true && maxRedirects === 0) {
+          return {
+            status: res.status,
+            ok: false,
+            headers: res.headers,
+            url: validated.toString(),
+            bodyText: '',
+            byteLength: 0
+          };
+        }
         if (hop >= maxRedirects) {
           throw new VendorError('SSRF_BLOCKED', 'Upstream redirect blocked');
         }

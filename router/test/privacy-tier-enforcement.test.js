@@ -589,7 +589,7 @@ describe('fail-closed privacy_tier enforcement across REST, MCP, failover & 403/
               {
                 id: 'fb-yellow-1',
                 name: 'Yellow Fallback',
-                url: 'https://fb-yellow.example/api',
+                url: 'https://green.example/api',
                 protocol: 'x402',
                 rails: ['x402'],
                 capabilities: ['data-api'],
@@ -597,12 +597,14 @@ describe('fail-closed privacy_tier enforcement across REST, MCP, failover & 403/
                 privacy_tier: 'yellow',
                 health_status: 'healthy',
                 http_method: 'GET',
-                price_usd: 0.01
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 1
               },
               {
                 id: 'fb-green-1',
                 name: 'Green Fallback',
-                url: 'https://fb-green.example/api',
+                url: 'https://green.example/api',
                 protocol: 'x402',
                 rails: ['x402'],
                 capabilities: ['data-api'],
@@ -610,7 +612,9 @@ describe('fail-closed privacy_tier enforcement across REST, MCP, failover & 403/
                 privacy_tier: 'green',
                 health_status: 'healthy',
                 http_method: 'GET',
-                price_usd: 0.01
+                price_usd: 0.01,
+                fallback_source: 'exact_url',
+                hops: 1
               }
             ]
           }),
@@ -1202,6 +1206,9 @@ describe('outbound header anonymization & real node:http echo-server proof (#613
     };
 
     const srv = await startRouter(t, {
+      envOverrides: {
+        ROUTER_ROUTE_ORDER: 'saas-reseller,direct-x402,direct-mpp,direct-l402,l402space'
+      },
       overrides: {
         fetchImpl: bridgeFetch,
         registry: makeMultiRailTestRegistry(),
@@ -1406,6 +1413,9 @@ describe('attribution suppression & zero-query-string scrubbing under privacy_ti
     };
 
     const srv = await startRouter(t, {
+      envOverrides: {
+        ROUTER_ROUTE_ORDER: 'saas-reseller,direct-x402,direct-mpp,direct-l402,l402space'
+      },
       overrides: {
         fetchImpl: mockFetch,
         registry: makeMultiRailTestRegistry()

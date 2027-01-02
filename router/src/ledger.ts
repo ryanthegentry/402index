@@ -107,7 +107,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
   );
   const getResolvedRow = db.prepare(`
     SELECT id, vk_id, service_id, upstream, rail, charged_usd, delivered,
-           loss_sats, failure_reason, latency_ms, resolved_at,
+           loss_sats, fee_sats, failure_reason, latency_ms, resolved_at,
            upstream_payment_proof, tool_schema_hash
     FROM spend_ledger
     WHERE id = ?
@@ -152,6 +152,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
           charged_usd: number | null;
           delivered: number | null;
           loss_sats: number;
+          fee_sats: number | null;
           failure_reason: string | null;
           latency_ms: number | null;
           resolved_at: string | null;
@@ -165,6 +166,7 @@ export function createLedger(db: Database, opts?: { receiptStore?: ReceiptStore 
       buyer_vk_id: row.vk_id ?? null,
       charged_usd: row.charged_usd ?? null,
       delivered: row.delivered === 1,
+      fee_sats: row.rail === 'l402' ? row.fee_sats : undefined,
       latency_ms: row.latency_ms ?? null,
       ledger_id: row.id,
       loss_sats: row.loss_sats ?? 0,

@@ -1,4 +1,5 @@
-import { createClient, getAddress as checksumAddress, http, isAddress, type Client } from 'viem';
+import { createClient, getAddress as checksumAddress, http, isAddress, keccak256, type Client } from 'viem';
+import { Transaction as ViemTempoTransaction } from 'viem/tempo';
 import { tempo as tempoChain } from 'viem/tempo/chains';
 import { Credential as MppxCredential } from 'mppx';
 import { charge as tempoCharge } from 'mppx/tempo/client';
@@ -18,6 +19,26 @@ const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const EVM_ADDRESS_HEX_RE = /^0x[0-9a-fA-F]{40}$/;
 const POSITIVE_INT_RE = /^[0-9]+$/;
 const SAFE_TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const CANONICAL_TEMPO_TX_HEX_RE = /^0x76(?:[0-9a-fA-F]{2})+$/;
+
+export async function deriveCanonicalTempoPullTxHash(signature: unknown): Promise<string | undefined> {
+  if (typeof signature !== 'string') return undefined;
+  const trimmed = signature.trim();
+  if (!CANONICAL_TEMPO_TX_HEX_RE.test(trimmed)) return undefined;
+
+  try {
+    const tx = ViemTempoTransaction.deserialize(trimmed as `0x76${string}`);
+    if (!tx.signature || tx.feePayerSignature === null) return undefined;
+    const canonical = await ViemTempoTransaction.serialize(
+      tx as Parameters<typeof ViemTempoTransaction.serialize>[0]
+    );
+    if (canonical.toLowerCase() !== trimmed.toLowerCase()) return undefined;
+    const candidate = keccak256(canonical);
+    return SAFE_TX_HASH_RE.test(candidate) ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export type TempoClientInput =
   | Client
@@ -301,15 +322,20 @@ export function createMppTempoSettlement(options: MppTempoSettlementOptions): Se
 
     let txHash: string | undefined;
     try {
-      const cred = MppxCredential.deserialize<{ type?: string; hash?: string }>(authorizationHeader);
+      const cred = MppxCredential.deserialize<{ type?: string; hash?: string; signature?: string }>(authorizationHeader);
       if (cred.payload?.type === 'hash' && typeof cred.payload.hash === 'string') {
         const candidate = cred.payload.hash.trim();
         if (SAFE_TX_HASH_RE.test(candidate)) {
           txHash = candidate;
         }
+      } else if (
+        cred.payload?.type === 'transaction' &&
+        !challenge.request?.methodDetails?.feePayer
+      ) {
+        txHash = await deriveCanonicalTempoPullTxHash(cred.payload.signature);
       }
     } catch {
-      // Leave txHash undefined if payload is not a push hash
+      // Leave txHash undefined if payload is not a verifiable push hash or canonical pull tx
     }
 
     return {
