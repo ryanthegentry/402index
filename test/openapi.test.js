@@ -687,4 +687,32 @@ describe('OpenAPI spec — WS5-1 /v1/* execution gateway routes (#535)', async (
     assert.equal(/UK Companies House/i.test(raw), false, 'OpenAPI must not claim UK Companies House')
     assert.equal(/Financial Datasets/i.test(raw), false, 'OpenAPI must not claim Financial Datasets')
   })
+
+  it('Issue #663: /v1/invoke and /v1/quote document service_id, oneOf exclusivity, array params, 404 responses, and keep 200 properties clean of payload_redacted', () => {
+    for (const pathKey of ['/v1/invoke', '/v1/quote']) {
+      const op = openapiSpec.paths[pathKey].post
+      const reqSchema = op.requestBody.content['application/json'].schema
+      assert.equal(reqSchema.required, undefined, `${pathKey} must use oneOf instead of required: ['capability']`)
+      assert.deepEqual(reqSchema.oneOf, [{ required: ['capability'] }, { required: ['service_id'] }])
+      assert.ok(reqSchema.properties.service_id, `${pathKey} must declare service_id property`)
+      assert.deepEqual(reqSchema.properties.params.type, ['object', 'array'])
+      assert.ok(op.responses['404'], `${pathKey} must document 404 response`)
+    }
+    for (const pathKey of [
+      '/v1/invoke',
+      '/v1/route/web-search',
+      '/v1/route/web-scrape',
+      '/v1/route/company-filings',
+      '/v1/route/compliance-check',
+      '/v1/route/crypto-market',
+      '/v1/route/doc-parse',
+    ]) {
+      const props200 = openapiSpec.paths[pathKey].post.responses['200'].content['application/json'].schema.properties
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(props200, 'payload_redacted'),
+        false,
+        `${pathKey} 200 properties must NOT include payload_redacted`
+      )
+    }
+  })
 })

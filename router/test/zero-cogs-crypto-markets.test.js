@@ -1251,14 +1251,12 @@ describe('7. Real-SQLite invoke integration (wrapper_params_json & non-degradati
     const degraded = routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all();
     assert.deepEqual(degraded, [{ service_id: 'mempool-tx', route: 'saas-reseller' }]);
 
-    // 5. Upstream 429 also marks (service_id, route) degraded
+    // 5. Upstream 429 does NOT globally degrade (service_id, route) so other chains/callers remain unaffected
     routerDb.prepare('DELETE FROM degraded_candidates').run();
     const res429 = await runOnce('onchain-data', { txid: 'c'.repeat(64) });
     assert.equal(res429.result.isError, true);
     assert.equal(billingLedger.getBalance('wire-test-agent').paidMicros, 10_000_000);
-    assert.deepEqual(routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all(), [
-      { service_id: 'mempool-tx', route: 'saas-reseller' }
-    ]);
+    assert.deepEqual(routerDb.prepare('SELECT service_id, route FROM degraded_candidates').all(), []);
   });
 });
 

@@ -323,6 +323,7 @@ export async function searchServices({
   query,
   capability,
   protocol,
+  privacyTier,
   maxUsd,
   limit,
   token,
@@ -339,6 +340,7 @@ export async function searchServices({
       q: query,
       capability,
       protocol,
+      privacy_tier: privacyTier,
       max_price_usd: maxUsd,
       limit,
     },
@@ -354,6 +356,7 @@ export async function searchServices({
 export async function quoteCapability({
   baseUrl,
   capability,
+  serviceId,
   params,
   input,
   maxUsd,
@@ -363,17 +366,25 @@ export async function quoteCapability({
   fetchImpl,
   timeoutMs,
 }) {
-  if (!capability || typeof capability !== 'string') {
-    throw new Error('quote requires a capability or slug')
+  const hasCapability = capability !== undefined
+  const hasServiceId = serviceId !== undefined
+  if (hasCapability === hasServiceId) {
+    throw new Error('quote requires either a capability/slug or --service-id, not both')
+  }
+  if (hasCapability && (typeof capability !== 'string' || !capability.trim())) {
+    throw new Error('quote requires a non-empty capability or slug')
+  }
+  if (hasServiceId && (typeof serviceId !== 'string' || !serviceId.trim())) {
+    throw new Error('quote requires a non-empty --service-id')
   }
   if (params !== undefined && input !== undefined) {
     throw new Error('Provide either --params or --input, not both')
   }
-  if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
-    throw new Error('--params must be a JSON object')
+  if (params !== undefined && (params === null || typeof params !== 'object')) {
+    throw new Error('--params must be a JSON object or array')
   }
 
-  const body = { capability }
+  const body = hasServiceId ? { service_id: serviceId.trim() } : { capability: capability.trim() }
   if (params !== undefined) body.params = params
   if (input !== undefined) body.input = input
   if (maxUsd !== undefined) body.max_price_usd = maxUsd
@@ -440,6 +451,7 @@ export async function routeCanonical({
 export async function invokeCapability({
   baseUrl,
   capability,
+  serviceId,
   params,
   input,
   maxUsd,
@@ -450,17 +462,25 @@ export async function invokeCapability({
   fetchImpl,
   timeoutMs,
 }) {
-  if (!capability || typeof capability !== 'string') {
-    throw new Error('invoke requires a capability or slug')
+  const hasCapability = capability !== undefined
+  const hasServiceId = serviceId !== undefined
+  if (hasCapability === hasServiceId) {
+    throw new Error('invoke requires either a capability/slug or --service-id, not both')
+  }
+  if (hasCapability && (typeof capability !== 'string' || !capability.trim())) {
+    throw new Error('invoke requires a non-empty capability or slug')
+  }
+  if (hasServiceId && (typeof serviceId !== 'string' || !serviceId.trim())) {
+    throw new Error('invoke requires a non-empty --service-id')
   }
   if (params !== undefined && input !== undefined) {
     throw new Error('Provide either --params or --input, not both')
   }
-  if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
-    throw new Error('--params must be a JSON object')
+  if (params !== undefined && (params === null || typeof params !== 'object')) {
+    throw new Error('--params must be a JSON object or array')
   }
 
-  const body = { capability }
+  const body = hasServiceId ? { service_id: serviceId.trim() } : { capability: capability.trim() }
   if (params !== undefined) body.params = params
   if (input !== undefined) body.input = input
   if (maxUsd !== undefined) body.max_price_usd = maxUsd

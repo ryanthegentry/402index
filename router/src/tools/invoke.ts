@@ -805,8 +805,7 @@ function shouldDegradeOnRedeemError(err: unknown): boolean {
     err.status < 500 &&
     err.status !== 401 &&
     err.status !== 402 &&
-    err.status !== 403 &&
-    err.status !== 429
+    err.status !== 403
   ) {
     return false;
   }
@@ -3274,7 +3273,7 @@ async function executeJob(
   }
 }
 
-function parseErrorCodeAndStatus(rawError: string): { code: string; status: number } {
+export function parseErrorCodeAndStatus(rawError: string): { code: string; status: number } {
   const match = /^([A-Z0-9_]+)\b/.exec(rawError.trim());
   const code = match ? match[1] : 'UPSTREAM_FAILED';
   switch (code) {
@@ -3302,11 +3301,15 @@ function parseErrorCodeAndStatus(rawError: string): { code: string; status: numb
     case 'MAX_SATS_EXCEEDED':
     case 'PRINCIPAL_CAP_EXCEEDED':
       return { code, status: 403 };
+    case 'SERVICE_NOT_FOUND':
+      return { code, status: 404 };
     case 'REFUND_ABUSE_CAP_EXCEEDED':
       return { code, status: 429 };
     case 'NO_CANDIDATES':
     case 'NO_ADAPTER':
     case 'CANDIDATE_DEGRADED':
+    case 'SERVICE_UNAVAILABLE':
+    case 'SERVICE_UNHEALTHY':
       return { code, status: 503 };
     default:
       return { code, status: 502 };

@@ -1497,4 +1497,86 @@ describe('Issue #657: company-filings filing URLs and compliance-check potential
     assert.equal(kevBody.data.matched, true);
     assert.deepEqual(kevBody.data.potential_matches, []);
   });
+
+  test('Issue #663: HTTP 429 on evm-rpc-address (Polygon) fails over to blockscout-address at $0 failed-hop cost without degrading Base/Ethereum', async (t) => {
+    const VALID_ADDR = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+    let polygonRpcCalls = 0;
+    let baseRpcCalls = 0;
+    let blockscoutCalls = 0;
+
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('polygon-bor-rpc.publicnode.com')) {
+        polygonRpcCalls += 1;
+        return new Response('Too Many Requests', { status: 429 });
+      }
+      if (u.includes('polygon.blockscout.com/api/v2/addresses/')) {
+        blockscoutCalls += 1;
+        return new Response(
+          JSON.stringify({
+            hash: VALID_ADDR,
+            coin_balance: '1234500000000000000',
+            is_contract: false,
+            is_verified: false,
+            name: null,
+            ens_domain_name: null,
+            exchange_rate: '0.5',
+            has_tokens: false,
+            has_token_transfers: false,
+            block_number_balance_updated_at: 50000000
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('mainnet.base.org')) {
+        baseRpcCalls += 1;
+        return new Response(
+          JSON.stringify([
+            { jsonrpc: '2.0', id: 1, result: '0xde0b6b3a7640000' },
+            { jsonrpc: '2.0', id: 2, result: '0x' }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('base.blockscout.com')) {
+        blockscoutCalls += 1;
+        throw new Error('Base call must hit evm-rpc-address first, not Blockscout');
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS } });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '73'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. Polygon HTTP 429 on evm-rpc-address -> fails over to blockscout-address ($0 failed-hop billing)
+    const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    const polyRes = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: VALID_ADDR, metric: 'address', chain: 'polygon' })
+    });
+    assert.equal(polyRes.status, 200);
+    const polyBody = await polyRes.json();
+    assert.equal(polyBody.provider.service_id, 'blockscout-address');
+    assert.equal(polygonRpcCalls, 1);
+    assert.equal(blockscoutCalls, 1);
+    const balAfterPoly = router.billingLedger.getBalance(acct.accountId).paidMicros;
+    assert.equal(balBefore - balAfterPoly, polyBody.billing.charged_micros);
+
+    // degraded_candidates MUST remain empty in SQLite
+    assert.equal(router.routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c, 0);
+
+    // 2. Subsequent Base call still hits evm-rpc-address first with 0 Blockscout calls
+    const baseRes = await fetch(`${router.baseUrl}/v1/route/crypto-market`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ symbol: VALID_ADDR, metric: 'address', chain: 'base' })
+    });
+    assert.equal(baseRes.status, 200);
+    const baseBody = await baseRes.json();
+    assert.equal(baseBody.provider.service_id, 'evm-rpc-address');
+    assert.equal(baseRpcCalls, 1);
+    assert.equal(blockscoutCalls, 1);
+  });
 });
