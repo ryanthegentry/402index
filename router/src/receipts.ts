@@ -54,6 +54,7 @@ export interface BilateralReceiptPayloadV1 extends BilateralReceiptPayloadBase {
 
 export interface BilateralReceiptPayloadV2 extends BilateralReceiptPayloadBase {
   buyer_commitment: string | null;
+  fee_sats?: number;
 }
 
 export type BilateralReceiptPayload = BilateralReceiptPayloadV1 | BilateralReceiptPayloadV2;
@@ -62,6 +63,7 @@ export interface BilateralReceiptPayloadInput {
   buyer_vk_id?: string | null;
   charged_usd?: number | null;
   delivered: boolean;
+  fee_sats?: number | null;
   latency_ms?: number | null;
   ledger_id: number;
   loss_sats?: number | null;
@@ -388,14 +390,25 @@ export function buildBilateralReceiptPayload(input: BilateralReceiptPayloadInput
   const lossSatsRaw = typeof input.loss_sats === 'number' && Number.isFinite(input.loss_sats) ? input.loss_sats : 0;
   const buyerVkId = normalizeOptionalString(input.buyer_vk_id);
   const buyerCommitment = buyerVkId ? computeBuyerCommitment(buyerVkId) : null;
+  const rail = normalizeOptionalString(input.rail);
+  const normalizedFeeSats =
+    rail === 'l402' &&
+    typeof input.fee_sats === 'number' &&
+    Number.isSafeInteger(input.fee_sats) &&
+    input.fee_sats >= 0
+      ? Object.is(input.fee_sats, -0)
+        ? 0
+        : input.fee_sats
+      : undefined;
   return {
     buyer_commitment: buyerCommitment,
     charged_usd: normalizeOptionalFiniteNumber(input.charged_usd),
     delivered,
+    ...(normalizedFeeSats !== undefined ? { fee_sats: normalizedFeeSats } : {}),
     latency_ms: normalizeOptionalFiniteNumber(input.latency_ms),
     ledger_id: input.ledger_id,
     loss_sats: Object.is(lossSatsRaw, -0) ? 0 : lossSatsRaw,
-    rail: normalizeOptionalString(input.rail),
+    rail,
     refund_reason: normalizeRefundReason(delivered, input.refund_reason),
     resolved_at: input.resolved_at.trim(),
     service_id: normalizeOptionalString(input.service_id),
