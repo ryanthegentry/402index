@@ -1083,7 +1083,17 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
 
         // Never cache non-2xx accepted responses (e.g. 404 negative lookups)
         if (res.ok && cacheTtlMs > 0) {
-          cache.set(cacheKey, parsed, cacheTtlMs);
+          let allowCache = true;
+          if (spec.shouldCache) {
+            try {
+              allowCache = spec.shouldCache(parsed) === true;
+            } catch {
+              allowCache = false;
+            }
+          }
+          if (allowCache) {
+            cache.set(cacheKey, parsed, cacheTtlMs);
+          }
         }
 
         let output: unknown = parsed;
