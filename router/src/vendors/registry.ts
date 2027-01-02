@@ -234,6 +234,7 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
     ctx?: PrepareFetchContext
   ) => BuiltUpstreamRequest;
   parseResponse: (response: ParsedUpstreamResponseMeta, bodyText: string, params?: TParams) => TCached;
+  shouldCache?: (cached: TCached) => boolean;
   postProcess?: (cached: TCached, params: TParams) => TResult;
   datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
 }
@@ -763,6 +764,12 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
         `Wrapper "${s.slug}": acceptedStatuses must be an array of integer HTTP statuses in [200, 599]`
       );
     }
+  }
+  if (s.shouldCache !== undefined && typeof s.shouldCache !== 'function') {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Wrapper "${s.slug}": shouldCache must be a function`
+    );
   }
   if (s.postProcess !== undefined && typeof s.postProcess !== 'function') {
     throw new VendorError(

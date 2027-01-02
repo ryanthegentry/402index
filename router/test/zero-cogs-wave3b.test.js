@@ -1534,11 +1534,172 @@ describe('7. Dev, SecOps, Packages, OTS & Wayback wrappers (12)', () => {
     assert.equal((await quoteAndRedeem(route, reg.get('deps-dev'), { system: 'npm', package_name: 'zod' })).data.versions.length, 1);
 
     const crt = await quoteAndRedeem(route, reg.get('crtsh-certs'), { domain: 'example.com' });
-    assert.ok(seen.crtUrl.includes('deduplicate=Y') && seen.crtUrl.includes('exclude=expired'));
+    assert.ok(seen.crtUrl.includes('deduplicate=Y') && !seen.crtUrl.includes('exclude=expired'));
     assert.equal(crt.data.certificates.length, 1);
 
     const wb = await quoteAndRedeem(route, reg.get('wayback-cdx'), { url: 'https://example.com' });
     assert.equal(wb.data.snapshots[0].timestamp, '20260101000000');
+  });
+
+  test('crtsh-certs: full CT query, UTC not_after partitioning, deterministic sort & namespaced dedupe, include_subdomains/include_expired, and empty-result cache bypass (#659)', async () => {
+    const reg = createDefaultZeroCogsRegistry();
+    const spec = reg.get('crtsh-certs');
+    assert.ok(spec);
+    assert.equal(spec.timeoutMs, 25_000);
+    assert.equal(spec.maxBytes, 4 * 1024 * 1024);
+
+    // Parameter validation for strict booleans & domain safety
+    assert.equal(spec.paramsSchema.safeParse({ domain: '%.example.com' }).success, false);
+    assert.equal(spec.paramsSchema.safeParse({ domain: 'example.com', include_subdomains: 'yes' }).success, false);
+    assert.equal(spec.paramsSchema.safeParse({ domain: 'example.com', include_expired: 1 }).success, false);
+    const parsedBoolStrings = spec.paramsSchema.safeParse({
+      domain: 'example.com',
+      include_subdomains: 'true',
+      include_expired: 'true'
+    });
+    assert.equal(parsedBoolStrings.success, true);
+    assert.equal(parsedBoolStrings.data.include_subdomains, true);
+    assert.equal(parsedBoolStrings.data.include_expired, true);
+
+    let fakeNow = 1_700_000_000_000;
+    const seenUrls = [];
+    let upstreamPayload = [];
+    const route = createSaasResellerRoute({
+      registry: reg,
+      resolveDns: PUBLIC_DNS,
+      nowMs: () => fakeNow,
+      fetchImpl: async (url) => {
+        seenUrls.push(String(url));
+        return new Response(JSON.stringify(upstreamPayload), { status: 200 });
+      }
+    });
+
+    // (a) No exclude=expired in upstream URL & q=%.example.com when include_subdomains: true
+    upstreamPayload = [
+      { id: 10, common_name: 'sub.example.com', not_after: '2099-01-01T00:00:00', serial_number: 'aa' }
+    ];
+    const subRes = await quoteAndRedeem(route, spec, { domain: 'example.com', include_subdomains: true });
+    const subUrl = new URL(seenUrls.at(-1));
+    assert.equal(subUrl.searchParams.has('exclude'), false, 'crtsh-certs must not send exclude=expired');
+    assert.equal(subUrl.searchParams.get('q'), '%.example.com');
+    assert.equal(subUrl.searchParams.get('output'), 'json');
+    assert.equal(subUrl.searchParams.get('deduplicate'), 'Y');
+    assert.equal(subRes.data.include_subdomains, true);
+    assert.equal(subRes.data.include_expired, false);
+    assert.equal(subRes.data.active_count, 1);
+    assert.equal(subRes.data.expired_count, 0);
+    assert.equal(subRes.data.total, 1);
+    assert.equal(subRes.data.count, 1);
+    assert.equal('expired_certs' in subRes.data, false);
+    assert.equal('note' in subRes.data, false);
+
+    // (b) Expired-only response returns active_count=0, expired_count>0, expired_certs capped at min(limit, 5), note, and caches HIT
+    fakeNow += 3_000;
+    upstreamPayload = [
+      { id: 1, common_name: 'a.com', not_after: '2020-01-01T00:00:00', serial_number: 's1' },
+      { id: 2, common_name: 'a.com', not_after: '2020-02-01 00:00:00.500', serial_number: 's2' },
+      { id: 3, common_name: 'a.com', not_after: '2020-03-01T00:00:00', serial_number: 's3' },
+      { id: 4, common_name: 'a.com', not_after: '2020-04-01T00:00:00', serial_number: 's4' },
+      { id: 5, common_name: 'a.com', not_after: '2020-05-01T00:00:00', serial_number: 's5' },
+      { id: 6, common_name: 'a.com', not_after: '2020-06-01T00:00:00', serial_number: 's6' }
+    ];
+    const fetchCountBeforeExp = seenUrls.length;
+    const exp1 = await quoteAndRedeem(route, spec, { domain: 'aerodrome.finance' });
+    assert.equal(exp1.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(exp1.data.domain, 'aerodrome.finance');
+    assert.equal(exp1.data.active_count, 0);
+    assert.equal(exp1.data.expired_count, 6);
+    assert.equal(exp1.data.total, 6);
+    assert.equal(exp1.data.count, 0);
+    assert.deepEqual(exp1.data.certificates, []);
+    assert.equal(exp1.data.expired_certs.length, 5, 'expired_certs must be capped at 5');
+    assert.deepEqual(
+      exp1.data.expired_certs.map((c) => c.id),
+      [6, 5, 4, 3, 2],
+      'expired_certs must be sorted newest-first'
+    );
+    assert.equal(typeof exp1.data.note, 'string');
+    assert.match(exp1.data.note, /include_expired/i);
+
+    // Second identical expired-only call hits cache (no re-fetch)
+    const exp2 = await quoteAndRedeem(route, spec, { domain: 'aerodrome.finance' });
+    assert.equal(exp2.res.headers.get('x-402index-cache'), 'HIT');
+    assert.equal(seenUrls.length, fetchCountBeforeExp + 1, 'expired-only result must be cached');
+
+    // limit < 5 caps expired_certs to min(limit, 5)
+    fakeNow += 3_000;
+    const expSmallLimit = await quoteAndRedeem(route, spec, { domain: 'aerodrome.finance', limit: 2 });
+    assert.equal(expSmallLimit.data.expired_certs.length, 2);
+    assert.deepEqual(expSmallLimit.data.expired_certs.map((c) => c.id), [6, 5]);
+
+    // (c) include_expired: true returns expired certs in certificates and does NOT collide with include_expired: false cache entry
+    fakeNow += 3_000;
+    const incExp = await quoteAndRedeem(route, spec, { domain: 'aerodrome.finance', include_expired: true });
+    assert.equal(incExp.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(incExp.data.include_expired, true);
+    assert.equal(incExp.data.total, 6);
+    assert.equal(incExp.data.active_count, 0);
+    assert.equal(incExp.data.expired_count, 6);
+    assert.equal(incExp.data.count, 6);
+    assert.deepEqual(incExp.data.certificates.map((c) => c.id), [6, 5, 4, 3, 2, 1]);
+    assert.equal('expired_certs' in incExp.data, false);
+    assert.equal('note' in incExp.data, false);
+
+    // (d) Timezone-less UTC parsing, newest-first sort before dedupe/slice, case-insensitive serial dedupe,
+    //     non-colliding serial:"1" vs id:1, and null/empty serial_number rows never collapsed
+    fakeNow += 3_000;
+    upstreamPayload = [
+      // Duplicate serial (older) — should be dropped in favor of newer uppercase duplicate
+      { id: 100, common_name: 'old-dup', not_after: '2020-01-01T00:00:00', serial_number: 'ab:cd' },
+      // Newer duplicate serial (different casing) — should win dedupe
+      { id: 200, common_name: 'new-dup', not_after: '2099-06-01 12:00:00.25', serial_number: 'AB:CD' },
+      // serial_number "1" vs id 1 with null serial_number — must NOT collide
+      { id: 1, common_name: 'has-serial-1', not_after: '2099-01-01T00:00:00', serial_number: '1' },
+      { id: 1, common_name: 'null-serial-id-1', not_after: '2099-01-01T00:00:00', serial_number: null },
+      // Two rows with null/empty serial_number AND null id — must NEVER collapse
+      { id: null, common_name: 'anon-1', not_after: '2099-02-01T00:00:00', serial_number: null },
+      { id: null, common_name: 'anon-2', not_after: '2099-02-01T00:00:00', serial_number: '   ' },
+      // Tie-break by id descending on identical not_after, and unparseable/missing not_after sorted null last & treated as active
+      { id: 50, common_name: 'tie-low', not_after: '2099-03-01T00:00:00', serial_number: 't1' },
+      { id: 90, common_name: 'tie-high', not_after: '2099-03-01T00:00:00', serial_number: 't2' },
+      { id: 77, common_name: 'unparseable-date', not_after: 'not-a-date', serial_number: 'u1' }
+    ];
+    const complex = await quoteAndRedeem(route, spec, { domain: 'dedupe.example.org', include_expired: true });
+    assert.equal(complex.data.total, 8, 'only the older case-insensitive duplicate serial should be dropped');
+    assert.equal(complex.data.active_count, 8);
+    assert.equal(complex.data.expired_count, 0);
+    assert.deepEqual(
+      complex.data.certificates.map((c) => c.common_name),
+      [
+        'new-dup',
+        'tie-high',
+        'tie-low',
+        'anon-1',
+        'anon-2',
+        'has-serial-1',
+        'null-serial-id-1',
+        'unparseable-date'
+      ]
+    );
+
+    // (e) Empty [] upstream returns total: 0 and bypasses 1h cache (re-fetches on second call)
+    fakeNow += 3_000;
+    upstreamPayload = [];
+    const fetchCountBeforeEmpty = seenUrls.length;
+    const empty1 = await quoteAndRedeem(route, spec, { domain: 'empty-ct.example.org' });
+    assert.equal(empty1.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(empty1.data.total, 0);
+    assert.equal(empty1.data.active_count, 0);
+    assert.equal(empty1.data.expired_count, 0);
+    assert.equal(empty1.data.count, 0);
+    assert.deepEqual(empty1.data.certificates, []);
+    assert.equal('expired_certs' in empty1.data, false);
+    assert.equal('note' in empty1.data, false);
+
+    fakeNow += 3_000;
+    const empty2 = await quoteAndRedeem(route, spec, { domain: 'empty-ct.example.org' });
+    assert.equal(empty2.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(seenUrls.length, fetchCountBeforeEmpty + 2, 'empty [] upstream must bypass cache and re-fetch');
   });
 });
 

@@ -1,6 +1,6 @@
 slug: coinmarketcap-quotes
 name: CoinMarketCap Latest Quotes
-description: Latest cryptocurrency spot market quotes, volume, dominance, and market cap by ticker symbol via CoinMarketCap x402.
+description: Latest cryptocurrency spot market quotes, volume, dominance, and market cap by CoinMarketCap slug, numeric ID, or ticker symbol via CoinMarketCap x402.
 url: https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest
 protocol: x402
 http_method: GET
@@ -20,8 +20,13 @@ input_schema:
   properties:
     symbol:
       type: string
-  required:
-    - symbol
+      description: Cryptocurrency ticker symbol (e.g. BTC, ETH). Mutually exclusive with slug and id; prefer slug or id for colliding ticker symbols such as AERO.
+    slug:
+      type: string
+      description: CoinMarketCap cryptocurrency URL slug (e.g. bitcoin, aerodrome-finance). Mutually exclusive with symbol and id; preferred over symbol when tickers collide.
+    id:
+      type: string
+      description: CoinMarketCap numeric cryptocurrency ID (e.g. "1" for Bitcoin). Mutually exclusive with symbol and slug; preferred over symbol when tickers collide.
   queryParams:
     symbol: BTC
 fallback_for:

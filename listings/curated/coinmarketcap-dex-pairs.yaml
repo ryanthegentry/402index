@@ -21,8 +21,10 @@ input_schema:
   properties:
     network_slug:
       type: string
+      description: Blockchain network slug on CoinMarketCap (e.g. ethereum, base, solana, bsc).
     contract_address:
       type: string
+      description: Active DEX liquidity pool/pair contract address (not an ERC-20 token contract address).
   required:
     - network_slug
     - contract_address
