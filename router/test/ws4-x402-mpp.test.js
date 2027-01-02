@@ -47,6 +47,7 @@ import {
   mergeRedeemHeaders
 } from '../dist/routes/index.js';
 import { createRouterApp } from '../dist/index.js';
+import { orderRoutesForCandidate } from '../dist/tools/invoke.js';
 import { issueVerificationKey } from '../dist/auth.js';
 import { callInvoke } from './helpers/invoke-harness.js';
 
@@ -772,7 +773,7 @@ describe('3. Config (TEMPO_RPC_URL), Registry rail selection, and SQLite pending
     const baseEnv = { ROUTER_STATE_KEY: 'ab'.repeat(32) };
     const cfg = loadConfig(baseEnv);
     assert.equal(cfg.tempoRpcUrl, 'https://rpc.tempo.xyz');
-    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402']);
 
     const customCfg = loadConfig({ ...baseEnv, TEMPO_RPC_URL: 'https://custom-tempo.example.com/rpc/' });
     assert.equal(customCfg.tempoRpcUrl, 'https://custom-tempo.example.com/rpc');
@@ -1053,7 +1054,7 @@ describe('4. End-to-end invoke (Base x402, Tempo MPP, dual-protocol single-probe
 
   test('Dual-protocol POST 402 probes upstream ONCE, picks by ROUTER_ROUTE_ORDER, falls back without re-probing, and fails closed on 402 during redeem', async (t) => {
     const routesPayload = makeFakeV2RoutesPayload([
-      { id: 'svc-dual', url: 'https://dual.example.com/v1/search', protocol: 'MPP', rails: ['MPP'] }
+      { id: 'svc-dual', url: 'https://dual.example.com/v1/search', protocol: 'both', rails: ['x402', 'MPP'] }
     ]);
 
     function makeDualServer({ redeemReturns402 = false } = {}) {
@@ -1525,6 +1526,283 @@ describe('5. SSRF lockdown, header sanitization, 64 KiB 402 body cap, floors, an
       assert.equal(picksL402Only.every((p) => p.belowCatalogFloor === true), true);
     } finally {
       db.close();
+    }
+  });
+});
+
+// ─── 6. Issue #696: Per-candidate declared protocol route priority ────────────
+
+describe('6. Issue #696: orderRoutesForCandidate & dual-402 declared-protocol priority', () => {
+  test('orderRoutesForCandidate prioritizes single declared protocol, keeps saas-reseller first, preserves multi-rail order, and never mutates input', () => {
+    const defaultRoutes = [
+      { name: 'saas-reseller' },
+      { name: 'direct-x402' },
+      { name: 'direct-mpp' },
+      { name: 'direct-l402' }
+    ];
+    const snapshot = defaultRoutes.map((r) => r.name);
+
+    // Single declared MPP with matching rails -> promotes direct-mpp behind saas-reseller
+    const mppOrdered = orderRoutesForCandidate(defaultRoutes, { protocol: 'MPP', rails: ['MPP'] });
+    assert.deepEqual(
+      mppOrdered.map((r) => r.name),
+      ['saas-reseller', 'direct-mpp', 'direct-x402', 'direct-l402']
+    );
+    assert.deepEqual(
+      defaultRoutes.map((r) => r.name),
+      snapshot,
+      'must never mutate input routes'
+    );
+
+    // Omitted rails -> promotes declared protocol
+    assert.deepEqual(
+      orderRoutesForCandidate(defaultRoutes, { protocol: 'mpp' }).map((r) => r.name),
+      ['saas-reseller', 'direct-mpp', 'direct-x402', 'direct-l402']
+    );
+    assert.deepEqual(
+      orderRoutesForCandidate(defaultRoutes, { protocol: 'L402' }).map((r) => r.name),
+      ['saas-reseller', 'direct-l402', 'direct-x402', 'direct-mpp']
+    );
+    assert.deepEqual(
+      orderRoutesForCandidate(defaultRoutes, { protocol: 'x402' }).map((r) => r.name),
+      ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402']
+    );
+
+    // Mixed-case, whitespace, duplicate, and empty rail entries normalize cleanly
+    assert.deepEqual(
+      orderRoutesForCandidate(defaultRoutes, {
+        protocol: '  MpP ',
+        rails: ['  mpp  ', 'MPP', '', '   ']
+      }).map((r) => r.name),
+      ['saas-reseller', 'direct-mpp', 'direct-x402', 'direct-l402']
+    );
+
+    // saas-reseller stays ahead even when not originally first; works when saas-reseller absent
+    const nonLeadingReseller = [
+      { name: 'direct-x402' },
+      { name: 'saas-reseller' },
+      { name: 'direct-mpp' },
+      { name: 'direct-l402' }
+    ];
+    assert.deepEqual(
+      orderRoutesForCandidate(nonLeadingReseller, { protocol: 'MPP', rails: ['MPP'] }).map((r) => r.name),
+      ['saas-reseller', 'direct-mpp', 'direct-x402', 'direct-l402']
+    );
+    const noReseller = [{ name: 'direct-x402' }, { name: 'direct-mpp' }, { name: 'direct-l402' }];
+    assert.deepEqual(
+      orderRoutesForCandidate(noReseller, { protocol: 'MPP', rails: ['MPP'] }).map((r) => r.name),
+      ['direct-mpp', 'direct-x402', 'direct-l402']
+    );
+
+    // Multi-rail, 'both', conflicting rails, unspecified, or absent promoted route preserve global order
+    for (const candidate of [
+      { protocol: 'both', rails: ['x402', 'MPP'] },
+      { protocol: 'MPP', rails: ['both'] },
+      { protocol: 'MPP', rails: ['x402', 'MPP'] },
+      { protocol: 'MPP', rails: ['x402'] },
+      { protocol: 'reseller', rails: ['reseller'] },
+      { protocol: undefined, rails: ['MPP'] },
+      { protocol: '', rails: [] }
+    ]) {
+      const res = orderRoutesForCandidate(defaultRoutes, candidate);
+      assert.notEqual(res, defaultRoutes, 'must return a new array');
+      assert.deepEqual(
+        res.map((r) => r.name),
+        snapshot,
+        `expected unchanged order for ${JSON.stringify(candidate)}`
+      );
+    }
+
+    // Promoted route not present in routes -> unchanged shallow copy
+    const withoutMpp = [{ name: 'direct-x402' }, { name: 'saas-reseller' }, { name: 'direct-l402' }];
+    assert.deepEqual(
+      orderRoutesForCandidate(withoutMpp, { protocol: 'MPP', rails: ['MPP'] }).map((r) => r.name),
+      ['direct-x402', 'saas-reseller', 'direct-l402']
+    );
+  });
+
+  test('Dual-402 endpoint declaring protocol: MPP routes to direct-mpp first under default routeOrder with 1 probe, falls back to direct-x402 with 1 probe when Tempo is unconfigured, and applies same priority on failover hops', async (t) => {
+    function makeDualCandidateFetch({ routesList }) {
+      const probesByUrl = new Map();
+      const redeemsByUrl = new Map();
+      const fetchImpl = async (url, init = {}) => {
+        const u = String(url);
+        if (u.includes('/capabilities/web-search/routes')) {
+          return new Response(
+            JSON.stringify({
+              capability: 'web-search',
+              total: routesList.length,
+              source: 'sqlite-fallback',
+              routes: routesList
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        const paySig = init.headers?.['PAYMENT-SIGNATURE'] ?? init.headers?.['X-PAYMENT'];
+        const auth = init.headers?.Authorization;
+        if (!paySig && !auth) {
+          probesByUrl.set(u, (probesByUrl.get(u) ?? 0) + 1);
+          if (u === 'https://primary-fail.example.com/v1/search') {
+            return new Response('', {
+              status: 402,
+              headers: { 'payment-required': makeX402V2Header({ amount: '10000' }) }
+            });
+          }
+          // Dual-402 upstream offering BOTH Base x402 ($0.01) and Tempo MPP ($0.00032)
+          return new Response('', {
+            status: 402,
+            headers: {
+              'payment-required': makeX402V2Header({ amount: '10000' }),
+              'www-authenticate': makeMppHeader({ amount: '320' })
+            }
+          });
+        }
+        redeemsByUrl.set(u, (redeemsByUrl.get(u) ?? 0) + 1);
+        if (u === 'https://primary-fail.example.com/v1/search') {
+          return new Response('primary exploded', { status: 502 });
+        }
+        return new Response(JSON.stringify({ ok: true, used: paySig ? 'x402' : 'mpp' }), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            ...(paySig
+              ? { 'payment-response': b64Json({ success: true, transaction: TX_HASH_BASE }) }
+              : {
+                  'payment-receipt': b64Json(
+                    { method: 'tempo', status: 'success', timestamp: FUTURE_ISO, reference: TX_HASH_TEMPO },
+                    { url: true }
+                  )
+                })
+          }
+        });
+      };
+      return { fetchImpl, probesByUrl, redeemsByUrl };
+    }
+
+    const baseCandidateRow = {
+      id: 'svc-dual-mpp-declared',
+      name: 'Outside Hardware Entropy',
+      description: 'Dual-402 MPP-primary service',
+      url: 'https://outside-dual.example.com/v1/search',
+      protocol: 'MPP',
+      rails: ['MPP'],
+      category: 'web-search',
+      capabilities: ['web-search'],
+      provider: 'Outside',
+      source: 'curated',
+      health_status: 'healthy',
+      http_method: 'POST',
+      price_usd: 0.00032,
+      price_sats: null,
+      latency_p50_ms: 80,
+      reliability_score: 99,
+      authority_score: 0.9,
+      delivery_verified: true,
+      delivery_rate: 1.0,
+      outcomes_count: 10,
+      loss_sats: 0,
+      input_schema: {
+        type: 'object',
+        properties: { objective: { type: 'string' } },
+        required: ['objective']
+      },
+      fallbacks: []
+    };
+
+    const args = { capability: 'web-search', params: { objective: 'entropy' }, max_price_usd: 1.0 };
+
+    // A) Default routeOrder (direct-x402 before direct-mpp) + protocol:'MPP', rails:['MPP'] -> settles via direct-mpp with 1 probe
+    {
+      const srv = makeDualCandidateFetch({ routesList: [baseCandidateRow] });
+      const { client: tempoClient } = createOfflineTempoClient();
+      const r = await startWs4Router({
+        signerProvider: createMockSignerProvider({ configuredRails: ['base', 'tempo'] }),
+        tempoClient,
+        fetchImpl: srv.fetchImpl,
+        mandateBudgetUsd: 5.0
+      });
+      t.after(r.close);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
+      assert.ok(!res.result.isError, JSON.stringify(res.result));
+      assert.equal(res.result._meta['io.402index/receipt'].rail, 'mpp');
+      assert.equal(res.result._meta['io.402index/receipt'].route, 'direct-mpp');
+      assert.equal(srv.probesByUrl.get(baseCandidateRow.url), 1, 'must probe dual-402 upstream once');
+    }
+
+    // B) Omitted rails with protocol:'MPP' under default routeOrder -> settles via direct-mpp with 1 probe
+    {
+      const noRailsRow = { ...baseCandidateRow, id: 'svc-dual-mpp-no-rails' };
+      delete noRailsRow.rails;
+      const srv = makeDualCandidateFetch({ routesList: [noRailsRow] });
+      const { client: tempoClient } = createOfflineTempoClient();
+      const r = await startWs4Router({
+        signerProvider: createMockSignerProvider({ configuredRails: ['base', 'tempo'] }),
+        tempoClient,
+        fetchImpl: srv.fetchImpl,
+        mandateBudgetUsd: 5.0
+      });
+      t.after(r.close);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
+      assert.ok(!res.result.isError, JSON.stringify(res.result));
+      assert.equal(res.result._meta['io.402index/receipt'].rail, 'mpp');
+      assert.equal(srv.probesByUrl.get(noRailsRow.url), 1);
+    }
+
+    // C) Tempo unconfigured + Base configured under default routeOrder -> falls back to direct-x402 with 1 probe
+    {
+      const srv = makeDualCandidateFetch({ routesList: [baseCandidateRow] });
+      const r = await startWs4Router({
+        signerProvider: createMockSignerProvider({ configuredRails: ['base'] }),
+        fetchImpl: srv.fetchImpl,
+        mandateBudgetUsd: 5.0
+      });
+      t.after(r.close);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
+      assert.ok(!res.result.isError, JSON.stringify(res.result));
+      assert.equal(res.result._meta['io.402index/receipt'].rail, 'x402');
+      assert.equal(res.result._meta['io.402index/receipt'].route, 'direct-x402');
+      assert.equal(srv.probesByUrl.get(baseCandidateRow.url), 1, 'fallback to x402 must reuse single probe');
+    }
+
+    // D) Failover hop with protocol:'MPP', rails:['MPP'] under default routeOrder -> failover hop settles via direct-mpp with 1 probe
+    {
+      const primaryWithFallback = {
+        ...baseCandidateRow,
+        id: 'svc-primary-fail',
+        name: 'Primary Failing x402',
+        url: 'https://primary-fail.example.com/v1/search',
+        protocol: 'x402',
+        rails: ['x402'],
+        fallbacks: [
+          {
+            id: 'svc-fallback-dual-mpp',
+            name: 'Fallback Dual MPP',
+            url: 'https://fallback-dual.example.com/v1/search',
+            health_status: 'healthy',
+            http_method: 'POST',
+            protocol: 'MPP',
+            rails: ['MPP'],
+            capabilities: ['web-search'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            input_schema: baseCandidateRow.input_schema
+          }
+        ]
+      };
+      const srv = makeDualCandidateFetch({ routesList: [primaryWithFallback] });
+      const { client: tempoClient } = createOfflineTempoClient();
+      const r = await startWs4Router({
+        signerProvider: createMockSignerProvider({ configuredRails: ['base', 'tempo'] }),
+        tempoClient,
+        fetchImpl: srv.fetchImpl,
+        mandateBudgetUsd: 5.0
+      });
+      t.after(r.close);
+      const res = await callInvoke(r.baseUrl, args, { token: r.token });
+      assert.ok(!res.result.isError, JSON.stringify(res.result));
+      assert.equal(res.result._meta['io.402index/receipt'].rail, 'mpp');
+      assert.equal(res.result._meta['io.402index/receipt'].route, 'direct-mpp');
+      assert.equal(srv.probesByUrl.get('https://fallback-dual.example.com/v1/search'), 1);
     }
   });
 });
