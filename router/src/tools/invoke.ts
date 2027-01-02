@@ -25,7 +25,7 @@ import {
   type PaymentRequest,
   type Settlement
 } from '../settlement/index.js';
-import type { Route, RouteQuote, UpstreamRequest } from '../routes/index.js';
+import type { Route, RouteQuote, StructuredParams, UpstreamRequest } from '../routes/index.js';
 import {
   isUrlExcluded,
   normalizeHost,
@@ -90,7 +90,7 @@ export interface PrepareJobOverrides {
 export interface DirectLedgerCallOptions {
   capability: string;
   input?: string;
-  params?: Record<string, unknown>;
+  params?: StructuredParams;
   maxPriceUsd: number;
   auth: AuthPrincipal;
   candidatesOverride?: Candidate[];
@@ -241,7 +241,7 @@ const invokeArgs = z
   .object({
     capability: z.string(),
     input: z.string().optional(),
-    params: z.record(z.string(), z.unknown()).optional(),
+    params: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional(),
     max_price_usd: z.number().positive()
   })
   .strict();

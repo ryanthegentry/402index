@@ -5,7 +5,7 @@ import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js'
 import { clearRequestTelemetryError, recordRequestTelemetry } from './access-log.js';
 import { secretEnvFromConfig } from './backup.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
-import { formatChargedUsd } from './billing/pricing.js';
+import { DEFAULT_ZERO_COGS_FEE_MICROS, formatChargedUsd } from './billing/pricing.js';
 import { loadActiveDegradedRoutes } from './db.js';
 import {
   isExcludedCatalogRow,
@@ -432,17 +432,29 @@ function fallbackDescriptorFromRow(row: Record<string, unknown>, idx: number) {
   };
 }
 
-function fallbackDescriptorFromSpec(spec: VendorWrapperSpec, idx: number, spreadBps?: number) {
-  const buyerPriceUsd =
-    spec.resaleTier === 'commercial_wholesale'
-      ? microsToUsd(computeWholesaleBuyerPriceMicros(spec, spreadBps))
-      : spec.priceUsd;
+function computeWrapperBuyerPriceUsd(
+  spec: VendorWrapperSpec,
+  spreadBps?: number,
+  zeroCogsFeeMicros: number = DEFAULT_ZERO_COGS_FEE_MICROS
+): number {
+  if (spec.resaleTier === 'commercial_wholesale') {
+    return microsToUsd(computeWholesaleBuyerPriceMicros(spec, spreadBps));
+  }
+  return microsToUsd(usdToMicros(spec.priceUsd, { allowZero: true }) || zeroCogsFeeMicros);
+}
+
+function fallbackDescriptorFromSpec(
+  spec: VendorWrapperSpec,
+  idx: number,
+  spreadBps?: number,
+  zeroCogsFeeMicros: number = DEFAULT_ZERO_COGS_FEE_MICROS
+) {
   return {
     id: spec.slug,
     name: spec.name,
     url: spec.upstreamBaseUrl,
     protocol: 'reseller',
-    price_usd: buyerPriceUsd,
+    price_usd: computeWrapperBuyerPriceUsd(spec, spreadBps, zeroCogsFeeMicros),
     hops: idx + 1,
     priority: idx + 1
   };
@@ -484,7 +496,7 @@ const describeAndQuoteInputSchema = z
     capability: z.string().max(128).optional(),
     service_id: z.string().max(128).optional(),
     input: z.string().optional(),
-    params: z.record(z.string(), z.unknown()).optional(),
+    params: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional(),
     max_price_usd: z.number().finite().positive().max(1000).optional()
   })
   .strict();
@@ -497,7 +509,7 @@ const metaInvokeInputSchema = z
     service_id: z.string().max(128).optional(),
     route: z.enum(CANONICAL_ROUTE_SLUGS).optional(),
     input: z.string().optional(),
-    params: z.record(z.string(), z.unknown()).optional(),
+    params: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional(),
     max_price_usd: z.number().finite().positive().max(1000).optional()
   })
   .strict();
@@ -1206,12 +1218,16 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         const entry = CANONICAL_ROUTE_CATALOG.find((e) => e.slug === args.route) as CanonicalRouteCatalogEntry;
         const caveat = checkCandidateCaveats(auth, entry.capabilities, entry.supply_tier, entry.privacy_tier);
         if (!caveat.ok) return errResult(`${caveat.code}: ${caveat.message}`);
+        if (args.params !== undefined && !isPlainObject(args.params)) {
+          return errResult('VALIDATION_ERROR: canonical routes require a JSON object for params, not an array');
+        }
 
         let telemetry = buildTelemetryFromRow(null);
         let fallbackChain: Record<string, unknown>[] = [];
+        let effectiveMinPriceUsd = entry.min_price_usd;
         let quote: Record<string, unknown> = {
           firm: false,
-          min_price_usd: entry.min_price_usd,
+          min_price_usd: effectiveMinPriceUsd,
           protocols: entry.protocols
         };
 
@@ -1259,7 +1275,16 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
                 checkCandidateCaveats(auth, [s!.capability], 'tier1_curated', s!.privacyTier).ok &&
                 isPrivacyTierAllowed(zeroPii, s!.privacyTier)
             );
-          fallbackChain = specs.map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
+          fallbackChain = specs.map((s, idx) =>
+            fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps, deps.config.zeroCogsFeeMicros)
+          );
+          const specPrices = specs
+            .map((s) => computeWrapperBuyerPriceUsd(s, deps.config.spreadBps, deps.config.zeroCogsFeeMicros))
+            .filter((p) => Number.isFinite(p) && p > 0);
+          if (specPrices.length > 0) {
+            effectiveMinPriceUsd = Math.min(...specPrices);
+            quote.min_price_usd = effectiveMinPriceUsd;
+          }
         }
 
         if (args.params !== undefined) {
@@ -1316,7 +1341,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               });
               quote = {
                 firm: false,
-                min_price_usd: entry.min_price_usd,
+                min_price_usd: effectiveMinPriceUsd,
                 protocols: entry.protocols,
                 quote_error: qRes.code
               };
@@ -1415,7 +1440,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
                 isPrivacyTierAllowed(zeroPii, s.privacyTier)
             )
             .slice(0, 5)
-            .map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
+            .map((s, idx) =>
+              fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps, deps.config.zeroCogsFeeMicros)
+            );
 
           const payload = {
             target: {
@@ -1635,13 +1662,16 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         inputSchema = structuredClone(eligibleLocal[0].inputSchema);
         fallbackChain = eligibleLocal
           .slice(1, 6)
-          .map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
+          .map((s, idx) =>
+            fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps, deps.config.zeroCogsFeeMicros)
+          );
         quote = {
           firm: false,
-          price_usd:
-            eligibleLocal[0].resaleTier === 'commercial_wholesale'
-              ? microsToUsd(computeWholesaleBuyerPriceMicros(eligibleLocal[0], deps.config.spreadBps))
-              : eligibleLocal[0].priceUsd,
+          price_usd: computeWrapperBuyerPriceUsd(
+            eligibleLocal[0],
+            deps.config.spreadBps,
+            deps.config.zeroCogsFeeMicros
+          ),
           protocol: 'reseller'
         };
       }
@@ -1755,13 +1785,14 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         canonicalSlug = args.route;
       } else if (typeof rawState !== 'string' && typeof args.capability === 'string') {
         const lowerCap = args.capability.trim().toLowerCase();
+        const objParams = isPlainObject(args.params) ? args.params : null;
         if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
           canonicalSlug = lowerCap;
-        } else if (lowerCap === 'web-search' && typeof args.params?.query === 'string') {
+        } else if (lowerCap === 'web-search' && typeof objParams?.query === 'string') {
           canonicalSlug = 'web-search';
-        } else if (lowerCap === 'web-scrape' && typeof args.params?.url === 'string') {
+        } else if (lowerCap === 'web-scrape' && typeof objParams?.url === 'string') {
           canonicalSlug = 'web-scrape';
-        } else if (lowerCap === 'doc-parse' && typeof args.params?.document_url === 'string') {
+        } else if (lowerCap === 'doc-parse' && typeof objParams?.document_url === 'string') {
           canonicalSlug = 'doc-parse';
         }
       }
@@ -1790,8 +1821,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         if (args.input !== undefined) {
           return errResult('VALIDATION_ERROR: canonical routes require structured params, not raw input');
         }
+        if (args.params !== undefined && !isPlainObject(args.params)) {
+          return errResult('VALIDATION_ERROR: canonical routes require a JSON object for params, not an array');
+        }
 
-        const rawParams = args.params ?? {};
+        const rawParams: Record<string, unknown> = args.params ?? {};
         const paramMax =
           typeof rawParams.max_price_usd === 'number' && Number.isFinite(rawParams.max_price_usd)
             ? rawParams.max_price_usd
