@@ -488,6 +488,18 @@ describe('Curated Group A YAML manifests validation', () => {
         if (m.slug === 'certvera-timestamp') {
           assert.ok(!fileStorageSlugs.has(fb.target), `Timestamp certvera-timestamp must not be wired to file storage ${fb.target}`)
         }
+        if (m.slug === 'raikiri-btc-fee') {
+          assert.ok(
+            !['mycelia-gas-eth', 'alchemy-mpp-rpc', 'alchemy-rpc-base'].includes(fb.target),
+            `Bitcoin fee oracle raikiri-btc-fee must not be wired to cross-chain target ${fb.target}`
+          )
+        }
+        if (m.slug === 'mycelia-gas-eth') {
+          assert.ok(
+            !['raikiri-btc-fee', 'alchemy-mpp-rpc', 'alchemy-rpc-base'].includes(fb.target),
+            `Ethereum gas oracle mycelia-gas-eth must not be wired to unrelated target ${fb.target}`
+          )
+        }
       }
     }
     assert.ok(wave2dProviders.size >= 12, `Expected >= 12 distinct verified Wave 2D L402 providers, got ${wave2dProviders.size}`)
@@ -3336,8 +3348,32 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
         const myceliaGasRoute = onchain.routes.find(r => r.id === myceliaGasEthId)
         const raikiriRoute = onchain.routes.find(r => r.id === raikiriFeeId)
         assert.ok(myceliaGasRoute?.fallbacks.some(f => f.id === alchemyMppRpcId), `[${mode}] mycelia-gas-eth must fall back to Alchemy MPP RPC`)
-        assert.ok(myceliaGasRoute?.fallbacks.some(f => f.id === raikiriFeeId), `[${mode}] mycelia-gas-eth must have cross-host L402 fallback raikiri-btc-fee`)
-        assert.ok(raikiriRoute?.fallbacks.some(f => f.id === myceliaGasEthId), `[${mode}] raikiri-btc-fee must have cross-host L402 fallback mycelia-gas-eth`)
+        const crossChainBtcEthCurated = testDb.prepare(`
+          SELECT COUNT(*) AS cnt FROM fallback_edges
+          WHERE source = 'curated'
+            AND (
+              (from_service_id = ? AND to_service_id = ?)
+              OR (from_service_id = ? AND to_service_id = ?)
+            )
+        `).get(raikiriFeeId, myceliaGasEthId, myceliaGasEthId, raikiriFeeId)
+        assert.equal(crossChainBtcEthCurated.cnt, 0, 'Must have zero curated fallback_edges between raikiri-btc-fee and mycelia-gas-eth')
+        const gasForAlchemyCurated = testDb.prepare(`
+          SELECT COUNT(*) AS cnt FROM fallback_edges
+          WHERE source = 'curated'
+            AND from_service_id IN (?, ?)
+            AND to_service_id = ?
+        `).get(alchemyMppRpcId, alchemyRpcId, myceliaGasEthId)
+        assert.equal(gasForAlchemyCurated.cnt, 0, 'Must have zero curated fallback_edges declaring mycelia-gas-eth as fallback for Alchemy RPC')
+        assert.equal(
+          myceliaGasRoute?.fallbacks.some(f => f.id === raikiriFeeId && f.fallback_source === 'curated'),
+          false,
+          `[${mode}] mycelia-gas-eth must not list raikiri-btc-fee as a curated fallback`
+        )
+        assert.equal(
+          raikiriRoute?.fallbacks.some(f => f.id === myceliaGasEthId && f.fallback_source === 'curated'),
+          false,
+          `[${mode}] raikiri-btc-fee must not list mycelia-gas-eth as a curated fallback`
+        )
 
         const docParse = await getCapabilityRoutes({
           graphStore: graphArg,

@@ -2669,3 +2669,256 @@ describe('Issue #664: healthy-only fallback filtering across SQLite and LadybugD
     }
   })
 })
+
+describe('Issue #680: same-capability trusted 2-hop fallback filtering across SQLite and LadybugDB', () => {
+  function seedTwoHopFixture() {
+    const testDb = createFullTestSqliteDb()
+    testDb.exec('ALTER TABLE services ADD COLUMN privacy_tier TEXT')
+    testDb.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+
+    const insertNode = (overrides) => {
+      const id = insertSvc(testDb, {
+        protocol: 'L402',
+        health_status: 'healthy',
+        ...overrides,
+      })
+      testDb.prepare('UPDATE services SET privacy_tier = ? WHERE id = ?').run(overrides.privacy_tier ?? 'green', id)
+      if (overrides.supply_tier !== undefined) {
+        testDb.prepare('UPDATE services SET supply_tier = ? WHERE id = ?').run(overrides.supply_tier, id)
+      }
+      return id
+    }
+
+    // Primary service in onchain-data
+    insertNode({ id: 'h2-primary', name: 'Primary BTC Fee Oracle', category: 'onchain-data', url: 'https://primary.h2.example/fee' })
+
+    // 1. Cross-capability 2-hop chain: primary (onchain-data) -> mid (onchain-data + finance-pricing) -> fb-cross (finance-pricing)
+    insertNode({ id: 'h2-mid-cross', name: 'Dual-Cap Mid', category: 'onchain-data', url: 'https://mid-cross.h2.example/api' })
+    insertNode({ id: 'h2-fb-cross', name: 'Unrelated GPU Arbitrage', category: 'finance-pricing', url: 'https://fb-cross.h2.example/api' })
+    testDb.prepare(`
+      INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source)
+      VALUES
+        ('h2-mid-cross', 'onchain-data', 1.0, 'explicit'),
+        ('h2-mid-cross', 'finance-pricing', 1.0, 'explicit')
+    `).run()
+
+    // 2. Blank / whitespace / null capability 2-hop chains
+    insertNode({ id: 'h2-mid-blank', name: 'Blank Cap Mid', category: 'iso-mid-blank', url: 'https://mid-blank.h2.example/api' })
+    insertNode({ id: 'h2-fb-blank-empty', name: 'Blank Empty FB', category: 'iso-fb-blank-empty', url: 'https://fb-blank-empty.h2.example/api' })
+    insertNode({ id: 'h2-fb-blank-ws', name: 'Blank Whitespace FB', category: 'iso-fb-blank-ws', url: 'https://fb-blank-ws.h2.example/api' })
+    insertNode({ id: 'h2-fb-blank-null', name: 'Blank Null FB', category: 'iso-fb-blank-null', url: 'https://fb-blank-null.h2.example/api' })
+
+    // 3. Derived and mixed-source 2-hop chains (isolated categories + undeclared edge capabilities so ONLY 2-hop can reach them)
+    insertNode({ id: 'h2-mid-derived-both', name: 'Mid Derived Both', category: 'iso-mid-db', url: 'https://mid-db.h2.example/api' })
+    insertNode({ id: 'h2-fb-derived-both', name: 'FB Derived Both', category: 'iso-fb-db', url: 'https://fb-db.h2.example/api' })
+    insertNode({ id: 'h2-mid-derived-hop1', name: 'Mid Derived Hop1', category: 'iso-mid-dh1', url: 'https://mid-dh1.h2.example/api' })
+    insertNode({ id: 'h2-fb-derived-hop1', name: 'FB Derived Hop1', category: 'iso-fb-dh1', url: 'https://fb-dh1.h2.example/api' })
+    insertNode({ id: 'h2-mid-derived-hop2', name: 'Mid Derived Hop2', category: 'iso-mid-dh2', url: 'https://mid-dh2.h2.example/api' })
+    insertNode({ id: 'h2-fb-derived-hop2', name: 'FB Derived Hop2', category: 'iso-fb-dh2', url: 'https://fb-dh2.h2.example/api' })
+
+    // 4. Valid same-capability trusted 2-hop chains (including via a DOWN intermediate node + green/yellow privacyTier check)
+    insertNode({ id: 'h2-mid-down-cc', name: 'Down Mid Curated', category: 'iso-mid-cc', health_status: 'down', url: 'https://mid-cc.h2.example/api' })
+    insertNode({ id: 'h2-fb-valid-cc', name: 'Valid Curated 2-Hop', category: 'iso-fb-cc', url: 'https://fb-cc.h2.example/api' })
+    insertNode({ id: 'h2-fb-valid-cc-yellow', name: 'Valid Curated Yellow 2-Hop', category: 'iso-fb-cc-y', privacy_tier: 'yellow', url: 'https://fb-cc-y.h2.example/api' })
+
+    insertNode({ id: 'h2-mid-ec', name: 'Mid Explicit-Curated', category: 'iso-mid-ec', url: 'https://mid-ec.h2.example/api' })
+    insertNode({ id: 'h2-fb-valid-ec', name: 'Valid Explicit-Curated 2-Hop', category: 'iso-fb-ec', url: 'https://fb-ec.h2.example/api' })
+
+    insertNode({ id: 'h2-mid-xe', name: 'Mid ExactUrl-Explicit', category: 'iso-mid-xe', url: 'https://mid-xe.h2.example/api' })
+    insertNode({ id: 'h2-fb-valid-xe', name: 'Valid ExactUrl-Explicit 2-Hop', category: 'iso-fb-xe', url: 'https://fb-xe.h2.example/api' })
+
+    // 5. Multi-capability (primary, mid) pair: higher-priority derived on cap A + curated on cap B
+    insertNode({ id: 'h2-mid-multi', name: 'Multi-Cap Mid', category: 'iso-mid-multi', url: 'https://mid-multi.h2.example/api' })
+    insertNode({ id: 'h2-fb-multi-capA', name: 'Multi CapA FB', category: 'iso-fb-multi-a', url: 'https://fb-multi-a.h2.example/api' })
+    insertNode({ id: 'h2-fb-multi-capB', name: 'Multi CapB FB', category: 'iso-fb-multi-b', url: 'https://fb-multi-b.h2.example/api' })
+
+    testDb.prepare(`
+      INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source)
+      VALUES
+        ('h2-primary', 'h2-mid-cross', 'onchain-data', 10, 'curated'),
+        ('h2-mid-cross', 'h2-fb-cross', 'finance-pricing', 15, 'curated'),
+
+        ('h2-primary', 'h2-mid-blank', '', 10, 'explicit'),
+        ('h2-mid-blank', 'h2-fb-blank-empty', '', 15, 'explicit'),
+        ('h2-primary', 'h2-mid-blank', '   ', 10, 'explicit'),
+        ('h2-mid-blank', 'h2-fb-blank-ws', '   ', 15, 'explicit'),
+
+        ('h2-primary', 'h2-mid-derived-both', 'undeclared-derived-both', 5, 'derived'),
+        ('h2-mid-derived-both', 'h2-fb-derived-both', 'undeclared-derived-both', 6, 'derived'),
+        ('h2-primary', 'h2-mid-derived-hop1', 'undeclared-derived-hop1', 5, 'derived'),
+        ('h2-mid-derived-hop1', 'h2-fb-derived-hop1', 'undeclared-derived-hop1', 6, 'curated'),
+        ('h2-primary', 'h2-mid-derived-hop2', 'undeclared-derived-hop2', 5, 'curated'),
+        ('h2-mid-derived-hop2', 'h2-fb-derived-hop2', 'undeclared-derived-hop2', 6, 'derived'),
+
+        ('h2-primary', 'h2-mid-down-cc', 'trusted-cap-cc', 12, 'curated'),
+        ('h2-mid-down-cc', 'h2-fb-valid-cc', 'trusted-cap-cc', 18, 'curated'),
+        ('h2-mid-down-cc', 'h2-fb-valid-cc-yellow', 'trusted-cap-cc', 7, 'curated'),
+        ('h2-primary', 'h2-mid-ec', 'trusted-cap-ec', 15, 'explicit'),
+        ('h2-mid-ec', 'h2-fb-valid-ec', 'trusted-cap-ec', 25, 'curated'),
+        ('h2-primary', 'h2-mid-xe', 'trusted-cap-xe', 10, 'exact_url'),
+        ('h2-mid-xe', 'h2-fb-valid-xe', 'trusted-cap-xe', 22, 'explicit'),
+
+        ('h2-primary', 'h2-mid-multi', 'multi-cap-a', 5, 'derived'),
+        ('h2-primary', 'h2-mid-multi', 'multi-cap-b', 40, 'curated'),
+        ('h2-mid-multi', 'h2-fb-multi-capA', 'multi-cap-a', 10, 'curated'),
+        ('h2-mid-multi', 'h2-fb-multi-capB', 'multi-cap-b', 17, 'curated')
+    `).run()
+
+    return testDb
+  }
+
+  function assertTwoHopSemantics(resAll, resGreen, mode) {
+    const byIdAll = new Map(resAll.fallbacks.map(f => [f.id, f]))
+    const byIdGreen = new Map(resGreen.fallbacks.map(f => [f.id, f]))
+
+    const forbidden = [
+      'h2-fb-cross',
+      'h2-fb-blank-empty',
+      'h2-fb-blank-ws',
+      'h2-fb-blank-null',
+      'h2-fb-derived-both',
+      'h2-fb-derived-hop1',
+      'h2-fb-derived-hop2',
+      'h2-fb-multi-capA',
+      'h2-mid-down-cc',
+    ]
+
+    for (const badId of forbidden) {
+      assert.equal(byIdAll.has(badId), false, `[${mode} unfiltered] must exclude ${badId}`)
+      assert.equal(byIdGreen.has(badId), false, `[${mode} green] must exclude ${badId}`)
+    }
+
+    // Valid same-capability trusted 2-hop chains (including via down mid)
+    for (const [id, expectedPriority] of [
+      ['h2-fb-valid-cc', 30],
+      ['h2-fb-valid-ec', 40],
+      ['h2-fb-valid-xe', 32],
+      ['h2-fb-multi-capB', 57],
+    ]) {
+      const entryAll = byIdAll.get(id)
+      assert.ok(entryAll, `[${mode} unfiltered] must include valid 2-hop ${id}`)
+      assert.equal(entryAll.hops, 2, `[${mode} unfiltered] ${id} must have hops=2`)
+      assert.equal(entryAll.priority, expectedPriority, `[${mode} unfiltered] ${id} must sum priorities to ${expectedPriority}`)
+
+      const entryGreen = byIdGreen.get(id)
+      assert.ok(entryGreen, `[${mode} green] must include valid green 2-hop ${id}`)
+      assert.equal(entryGreen.hops, 2, `[${mode} green] ${id} must have hops=2`)
+      assert.equal(entryGreen.priority, expectedPriority, `[${mode} green] ${id} must sum priorities to ${expectedPriority}`)
+    }
+
+    // Yellow valid 2-hop appears unfiltered, excluded with privacyTier='green'
+    const yellowAll = byIdAll.get('h2-fb-valid-cc-yellow')
+    assert.ok(yellowAll, `[${mode} unfiltered] must include yellow valid 2-hop`)
+    assert.equal(yellowAll.hops, 2)
+    assert.equal(yellowAll.priority, 19)
+    assert.equal(byIdGreen.has('h2-fb-valid-cc-yellow'), false, `[${mode} green] must exclude yellow valid 2-hop`)
+    assert.ok(resGreen.fallbacks.every(f => f.privacy_tier === 'green'), `[${mode} green] every fallback must be green`)
+  }
+
+  it('enforces same-capability non-blank trusted 2-hop traversal and multi-capability join parity in real :memory: SQLite', async () => {
+    const testDb = seedTwoHopFixture()
+    try {
+      const env = { GRAPH_SEARCH_ENABLED: 'false', DISCOVERY_CACHE_TTL_MS: '0' }
+      const resAll = await getServiceFallbacks({ graphStore: null, db: testDb, serviceId: 'h2-primary', limit: 50, env })
+      const resGreen = await getServiceFallbacks({
+        graphStore: null,
+        db: testDb,
+        serviceId: 'h2-primary',
+        privacyTier: 'green',
+        limit: 50,
+        env,
+      })
+      assert.equal(resAll.source, 'sqlite-fallback')
+      assert.equal(resGreen.source, 'sqlite-fallback')
+      assertTwoHopSemantics(resAll, resGreen, 'sqlite-fallback')
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('enforces same-capability non-blank trusted 2-hop traversal and multi-capability join parity in real :memory: LadybugDB', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = seedTwoHopFixture()
+    const store = createGraphStore({ dbPath: ':memory:', env: { GRAPH_ENABLED: 'true' } })
+    try {
+      await store.applySchema()
+      const syncRes = await syncGraphOnce({
+        database: testDb,
+        graphStore: store,
+        forceFull: true,
+        env: { GRAPH_ENABLED: 'true' },
+      })
+      assert.equal(syncRes.ok, true)
+
+      // Inject empty, whitespace, and NULL capability FALLBACK_FOR edges directly into LadybugDB
+      // (syncGraphOnce strips blank slugs during sync, so direct injection tests hop2Query itself)
+      await store.query(`
+        MATCH (mid:Endpoint {id: 'h2-mid-blank'}), (p:Endpoint {id: 'h2-primary'}),
+              (fbEmpty:Endpoint {id: 'h2-fb-blank-empty'}),
+              (fbWs:Endpoint {id: 'h2-fb-blank-ws'}),
+              (fbNull:Endpoint {id: 'h2-fb-blank-null'})
+        CREATE (mid)-[:FALLBACK_FOR {capability: '', priority: 10, source: 'explicit'}]->(p),
+               (fbEmpty)-[:FALLBACK_FOR {capability: '', priority: 15, source: 'explicit'}]->(mid),
+               (mid)-[:FALLBACK_FOR {capability: '   ', priority: 10, source: 'explicit'}]->(p),
+               (fbWs)-[:FALLBACK_FOR {capability: '   ', priority: 15, source: 'explicit'}]->(mid),
+               (mid)-[:FALLBACK_FOR {priority: 10, source: 'explicit'}]->(p),
+               (fbNull)-[:FALLBACK_FOR {priority: 15, source: 'explicit'}]->(mid)
+      `)
+
+      const env = { GRAPH_SEARCH_ENABLED: 'true', DISCOVERY_CACHE_TTL_MS: '0' }
+      const resAll = await getServiceFallbacks({ graphStore: store, db: testDb, serviceId: 'h2-primary', limit: 50, env })
+      const resGreen = await getServiceFallbacks({
+        graphStore: store,
+        db: testDb,
+        serviceId: 'h2-primary',
+        privacyTier: 'green',
+        limit: 50,
+        env,
+      })
+      assert.equal(resAll.source, 'graph')
+      assert.equal(resAll.degraded_reason, null)
+      assert.equal(resGreen.source, 'graph')
+      assert.equal(resGreen.degraded_reason, null)
+      assertTwoHopSemantics(resAll, resGreen, 'graph')
+    } finally {
+      if (!store.closed) await store.close()
+      testDb.close()
+    }
+  })
+
+  it('fails closed (skips 2-hop without throwing) in SQLite when legacy fallback_edges omits capability_slug', async () => {
+    const legacyDb = createMinimalSqliteDb()
+    try {
+      legacyDb.exec(`
+        CREATE TABLE fallback_edges (
+          from_service_id TEXT NOT NULL,
+          to_service_id TEXT NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 100,
+          source TEXT NOT NULL DEFAULT 'explicit'
+        );
+      `)
+      insertSvc(legacyDb, { id: 'legacy-primary', category: 'iso-leg-primary', url: 'https://leg-p.example/api' })
+      insertSvc(legacyDb, { id: 'legacy-mid', category: 'iso-leg-mid', url: 'https://leg-m.example/api' })
+      insertSvc(legacyDb, { id: 'legacy-hop2', category: 'iso-leg-hop2', url: 'https://leg-h2.example/api' })
+      legacyDb.prepare(`
+        INSERT INTO fallback_edges (from_service_id, to_service_id, priority, source)
+        VALUES
+          ('legacy-primary', 'legacy-mid', 10, 'explicit'),
+          ('legacy-mid', 'legacy-hop2', 20, 'explicit')
+      `).run()
+
+      const res = await getServiceFallbacks({
+        graphStore: null,
+        db: legacyDb,
+        serviceId: 'legacy-primary',
+        limit: 20,
+        env: { GRAPH_SEARCH_ENABLED: 'false', DISCOVERY_CACHE_TTL_MS: '0' },
+      })
+      assert.equal(res.source, 'sqlite-fallback')
+      assert.ok(res.fallbacks.some(f => f.id === 'legacy-mid' && f.hops === 1), 'legacy schema must still return 1-hop fallback')
+      assert.equal(res.fallbacks.some(f => f.id === 'legacy-hop2'), false, 'legacy schema without capability_slug must skip 2-hop traversal')
+    } finally {
+      legacyDb.close()
+    }
+  })
+})
