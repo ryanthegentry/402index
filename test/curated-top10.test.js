@@ -27,6 +27,7 @@ import { LADYBUG_AVAILABLE, createGraphStore } from '../src/graph/ladybug.js'
 import { discoverServicesV2, getCapabilityRoutes, getServiceFallbacks } from '../src/queries/graph-search.js'
 import { buildCatalogSnapshotAsync, resetCatalogSnapshotState } from '../src/services/catalog-snapshot.js'
 import { queryServices } from '../src/queries/services.js'
+import { startServer, stopServer } from './helpers/server.js'
 import { runJanitorTick, approveProposal, resetJanitorShutdown } from '../src/ops/janitor.js'
 import { pollMPP } from '../src/aggregators/mpp.js'
 import { pollMppscan } from '../src/aggregators/mppscan.js'
@@ -3576,6 +3577,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       assert.ok(unsettleableCount >= 31, `Expected >= 31 active unsettleable curated rows in public DB, got ${unsettleableCount}`)
 
       // Hydrated via discoverServicesV2, getCapabilityRoutes, and getServiceFallbacks
+      testDb.prepare("UPDATE services SET health_status = 'healthy' WHERE id IN (?, ?)").run(conduitId, alchemyMppId)
       const disc = await discoverServicesV2({ graphStore: null, db: testDb, q: 'Conduit', limit: 20 })
       const conduitDisc = disc.candidates.find(c => c.id === conduitId)
       assert.equal(conduitDisc?.mpp_intent, 'session')
@@ -4047,5 +4049,63 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       "SELECT capability_slug FROM endpoint_capabilities WHERE service_id = ? AND source = 'curated'"
     ).all(oldId)
     assert.equal(oldCaps.length, 0, 'curated endpoint_capabilities for retired v4.1 row must be pruned')
+  })
+
+  it('Issue #664: tags 11 verified zero-PII curated L402 manifests privacy_tier: green, keeps sms4sats-order red, and serves all 11 via protocol=L402&privacy_tier=green', async () => {
+    const GREEN_L402_SLUGS = [
+      'mycelia-btc-usd',
+      'mycelia-oi-btc-usd',
+      'mycelia-gas-eth',
+      'mycelia-peg-usdc',
+      'compute-oracle-h100-trends',
+      'compute-oracle-a100',
+      'satring-analytics',
+      'satspipe-fear-greed',
+      'satspipe-funding-rates',
+      'satspipe-yield-curve',
+      'raikiri-btc-fee',
+    ]
+
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+
+    for (const slug of GREEN_L402_SLUGS) {
+      const m = bySlug.get(slug)
+      assert.ok(m, `expected curated L402 manifest ${slug}`)
+      assert.equal(m.protocol, 'L402', `${slug} must be L402`)
+      assert.equal(m.http_method, 'GET', `${slug} must be GET`)
+      assert.equal(m.privacy_tier, 'green', `${slug} must carry privacy_tier: green`)
+    }
+    assert.equal(bySlug.get('sms4sats-order')?.privacy_tier, 'red', 'sms4sats-order must remain privacy_tier: red')
+
+    // 1. Direct queryServices on isolated :memory: SQLite DB
+    const testDb = createRichTestDb()
+    try {
+      const synced = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+      const res = queryServices(testDb, { protocol: 'L402', privacy_tier: 'green', rawLimit: '200' })
+      const returnedIds = new Set(res.services.map(s => s.id))
+      for (const slug of GREEN_L402_SLUGS) {
+        assert.ok(returnedIds.has(synced.servicesBySlug[slug]), `queryServices(protocol=L402, privacy_tier=green) must include ${slug}`)
+      }
+      assert.equal(returnedIds.has(synced.servicesBySlug['sms4sats-order']), false, 'sms4sats-order must not appear in privacy_tier=green')
+    } finally {
+      testDb.close()
+    }
+
+    // 2. HTTP GET /api/v1/services?protocol=L402&privacy_tier=green
+    const syncedHttp = syncCuratedManifests({ database: db, manifestsDir: CURATED_MANIFESTS_DIR })
+    const apiBase = await startServer()
+    try {
+      const httpRes = await fetch(`${apiBase}/api/v1/services?protocol=L402&privacy_tier=green&limit=200`)
+      assert.equal(httpRes.status, 200)
+      const body = await httpRes.json()
+      const httpIds = new Set(body.services.map(s => s.id))
+      for (const slug of GREEN_L402_SLUGS) {
+        assert.ok(httpIds.has(syncedHttp.servicesBySlug[slug]), `HTTP /api/v1/services?protocol=L402&privacy_tier=green must include ${slug}`)
+      }
+      assert.equal(httpIds.has(syncedHttp.servicesBySlug['sms4sats-order']), false, 'HTTP response must exclude sms4sats-order')
+    } finally {
+      await stopServer()
+    }
   })
 })

@@ -318,7 +318,7 @@ describe('GET /api/v1/services — Edge Cases', () => {
   })
 
   it('large offset within cap → returns empty services array; offset above cap → returns 400', async () => {
-    const withinCap = await api('/services?offset=9999')
+    const withinCap = await api('/services?offset=1999')
     assert.equal(withinCap.status, 200)
     assert.equal(withinCap.body.services.length, 0)
     assert.ok(withinCap.body.total > 0, 'total should still reflect unfiltered count')

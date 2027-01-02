@@ -11,6 +11,7 @@ probe_status: probeable
 price_sats: 500
 payment_asset: BTC
 payment_network: Lightning
+privacy_tier: green
 category: protocol-tooling
 capabilities:
   - protocol-tooling

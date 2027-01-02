@@ -766,3 +766,135 @@ describe('WS6-2 internal private-network Host header & legacy /setup/session rat
     assert.equal(isolated.status, 201);
   });
 });
+
+describe('Issue #664: corrupt verification_keys JSON resilience in listKeys() and fail-closed rotateKeyTxn()', () => {
+  test('listKeys() returns null with non-secret warning on corrupt JSON, rotateKeyTxn() fails closed 400 without revoking, and resolveToken() rejects', async (t) => {
+    const r = await startRouter();
+    t.after(r.close);
+
+    // Create an anonymous account (gives us account_id + account_token for /v1/account/*)
+    const createRes = await fetch(`${r.baseUrl}/v1/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    const accountId = created.account.account_id;
+    const accountToken = created.account_token;
+
+    // Mint a healthy control key
+    const healthyMint = await fetch(`${r.baseUrl}/v1/account/keys`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accountToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        allowed_capabilities: ['web-search'],
+        allowed_tiers: ['tier1_curated']
+      })
+    });
+    assert.equal(healthyMint.status, 201);
+    const healthyKey = await healthyMint.json();
+
+    // Mint corrupt test keys for each bad shape across both columns
+    const corruptCases = [
+      { label: 'malformed-caps', col: 'allowed_capabilities', raw: '{bad-secret-sentinel-1' },
+      { label: 'empty-caps', col: 'allowed_capabilities', raw: '' },
+      { label: 'object-caps', col: 'allowed_capabilities', raw: '{"secret":"sentinel-obj"}' },
+      { label: 'nonstring-caps', col: 'allowed_capabilities', raw: '[123]' },
+      { label: 'malformed-tiers', col: 'allowed_tiers', raw: '{bad-tier-sentinel-2' },
+      { label: 'empty-tiers', col: 'allowed_tiers', raw: '' },
+      { label: 'object-tiers', col: 'allowed_tiers', raw: '{}' },
+      { label: 'nonstring-tiers', col: 'allowed_tiers', raw: '[123]' },
+      { label: 'empty-array-caps-for-rotate', col: 'allowed_capabilities', raw: '[]', expectListNull: false },
+      { label: 'empty-array-tiers-for-rotate', col: 'allowed_tiers', raw: '[]', expectListNull: false }
+    ];
+
+    const seededKeys = [];
+    for (const tc of corruptCases) {
+      const issued = issueVerificationKey(r.routerDb, accountId, {
+        encryptionKeyHex: TEST_STATE_KEY,
+        allowedCapabilities: ['web-search'],
+        allowedTiers: ['tier1_curated']
+      });
+      r.routerDb
+        .prepare(`UPDATE verification_keys SET ${tc.col} = ? WHERE vk_id = ?`)
+        .run(tc.raw, issued.vkId);
+      seededKeys.push({ ...tc, ...issued });
+    }
+
+    // Capture console.warn output during listKeys
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => {
+      warnings.push(args.map((a) => String(a)).join(' '));
+    };
+
+    try {
+      // 1. GET /v1/account/keys succeeds with 200 and returns null for corrupt non-string[] columns
+      const v1ListRes = await fetch(`${r.baseUrl}/v1/account/keys`, {
+        headers: { Authorization: `Bearer ${accountToken}` }
+      });
+      assert.equal(v1ListRes.status, 200, 'GET /v1/account/keys must not crash with 500 on corrupt rows');
+      const v1ListBody = await v1ListRes.json();
+      const byIdV1 = new Map(v1ListBody.keys.map((k) => [k.vk_id, k]));
+
+      assert.deepEqual(byIdV1.get(healthyKey.vk_id)?.allowed_capabilities, ['web-search']);
+      assert.deepEqual(byIdV1.get(healthyKey.vk_id)?.allowed_tiers, ['tier1_curated']);
+
+      for (const sk of seededKeys) {
+        const entry = byIdV1.get(sk.vkId);
+        assert.ok(entry, `missing key ${sk.vkId} (${sk.label}) in /v1/account/keys`);
+        if (sk.expectListNull === false) {
+          assert.deepEqual(entry[sk.col], [], `${sk.label}: valid string[] "[]" renders as [] in display`);
+        } else {
+          assert.equal(entry[sk.col], null, `${sk.label}: corrupt ${sk.col} must fall back to null in listKeys()`);
+        }
+      }
+
+      // 2. GET /internal/accounts/:id/keys also succeeds with 200
+      const intListRes = await fetch(`${r.baseUrl}/internal/accounts/${accountId}/keys`, {
+        headers: internalHeaders()
+      });
+      assert.equal(intListRes.status, 200, 'GET /internal/accounts/:id/keys must not crash with 500 on corrupt rows');
+      const intListBody = await intListRes.json();
+      assert.equal(intListBody.keys.length, seededKeys.length + 1);
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // Verify warnings contain vk_id and column name, NEVER raw values or secrets
+    const warnText = warnings.join('\n');
+    for (const sk of seededKeys.filter((s) => s.expectListNull !== false)) {
+      assert.ok(warnText.includes(sk.vkId), `warning must include vk_id ${sk.vkId}`);
+      assert.ok(warnText.includes(sk.col), `warning must include column ${sk.col}`);
+    }
+    assert.equal(warnText.includes('bad-secret-sentinel-1'), false, 'warning must never log raw column value');
+    assert.equal(warnText.includes('sentinel-obj'), false, 'warning must never log raw column value');
+    assert.equal(warnText.includes('bad-tier-sentinel-2'), false, 'warning must never log raw column value');
+    assert.equal(warnText.includes('enc:v1:'), false, 'warning must never log root_secret');
+    assert.equal(warnText.includes(accountToken), false, 'warning must never log account token');
+
+    // 3. rotateKeyTxn() via POST /v1/account/keys/:vkId/rotate fails closed with HTTP 400 and leaves original key unrevoked
+    for (const sk of seededKeys) {
+      const rotRes = await fetch(`${r.baseUrl}/v1/account/keys/${sk.vkId}/rotate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accountToken}` }
+      });
+      assert.equal(rotRes.status, 400, `${sk.label}: rotateKey must fail closed with HTTP 400, got ${rotRes.status}`);
+
+      const rowAfter = r.routerDb
+        .prepare('SELECT revoked_at FROM verification_keys WHERE vk_id = ?')
+        .get(sk.vkId);
+      assert.equal(rowAfter?.revoked_at, null, `${sk.label}: failed rotateKey must NOT revoke the original key`);
+
+      // 4. resolveToken() continues rejecting the corrupt key (fail-closed)
+      const resolved = resolveToken(r.routerDb, `Bearer ${sk.token}`, {
+        encryptionKeyHex: TEST_STATE_KEY
+      });
+      assert.equal(resolved, null, `${sk.label}: resolveToken must remain fail-closed (return null)`);
+    }
+  });
+});

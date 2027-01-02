@@ -1,6 +1,6 @@
 // OpenAPI 3.1 spec for the 402 Index API — served at GET /api/v1/openapi.json
 
-import { VALID_SOURCE, SORT_COLUMNS } from './queries/service-params.js'
+import { VALID_SOURCE, SORT_COLUMNS, DEFAULT_MAX_SERVICES_OFFSET } from './queries/service-params.js'
 
 export const openapiSpec = {
   openapi: '3.1.0',
@@ -44,7 +44,7 @@ export const openapiSpec = {
           { name: 'l402', in: 'query', schema: { type: 'string', enum: ['require'] }, description: 'Set to "require" to immediately request an L402 payment challenge instead of using the free tier' },
           { name: 'cursor', in: 'query', schema: { type: 'string' }, description: 'Opaque keyset pagination cursor (ordered by id ASC). Pass ?cursor= to start page 1 and follow next_cursor. Cannot be combined with offset > 0, text search (q/search), or explicit sort/order.' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Results per page' },
-          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Pagination offset (max 10000; max 1000 for hybrid ?q=/?search= without explicit ?sort=). For deep catalog traversal, use ?cursor= (following next_cursor) or /api/v1/catalog.jsonl.gz.' },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: DEFAULT_MAX_SERVICES_OFFSET }, description: `Pagination offset (max ${DEFAULT_MAX_SERVICES_OFFSET}; max 1000 for hybrid ?q=/?search= without explicit ?sort=). For deep catalog traversal, use ?cursor= (following next_cursor) or /api/v1/catalog.jsonl.gz.` },
         ],
         responses: {
           '200': {
@@ -75,7 +75,7 @@ export const openapiSpec = {
             } } },
           },
           '400': {
-            description: 'Invalid query parameters — unsupported parameter(s), offset above cap (max 10000; max 1000 for hybrid ?q=/?search=), or invalid/incompatible ?cursor= combination',
+            description: `Invalid query parameters — unsupported parameter(s), offset above cap (max ${DEFAULT_MAX_SERVICES_OFFSET}; max 1000 for hybrid ?q=/?search=), or invalid/incompatible ?cursor= combination`,
             content: { 'application/json': { schema: {
               type: 'object',
               required: ['error'],

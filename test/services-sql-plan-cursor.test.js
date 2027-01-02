@@ -337,7 +337,7 @@ describe('GET /api/v1/services SQL plan, enrichment, cursor pagination, and HTTP
       const beforeLogs = db.prepare('SELECT COUNT(*) AS c FROM query_log').get().c
 
       const cases = [
-        { qs: 'offset=10001', mustMatch: [/\?cursor=/, /\/api\/v1\/catalog\.jsonl\.gz/] },
+        { qs: 'offset=2001', mustMatch: [/\?cursor=/, /\/api\/v1\/catalog\.jsonl\.gz/] },
         { qs: 'q=api&offset=1001', mustMatch: [/\?q=/, /\?sort=/] },
         { qs: 'search=api&offset=1001', mustMatch: [/\?q=/, /\?sort=/] },
         { qs: 'cursor=not+valid/base64=', mustMatch: [/cursor/i] },

@@ -155,7 +155,7 @@ server.tool('search_services', 'Search and filter paid API services in the 402 I
         .number()
         .min(0)
         .optional()
-        .describe('Pagination offset (max 10000; max 1000 for hybrid q search without explicit sort). Use cursor for deep traversal.'),
+        .describe('Pagination offset (max 2000; max 1000 for hybrid q search without explicit sort). Use cursor for deep traversal.'),
     cursor: z
         .string()
         .optional()

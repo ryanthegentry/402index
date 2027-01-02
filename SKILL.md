@@ -79,7 +79,7 @@ search_services({
 })
 ```
 
-**Available filters on `search_services`:** `protocol` (L402, x402, MPP), `category`, `health` (healthy, degraded, down, unknown), `source`, `q` (text search), `max_price_usd`, `sort` (name, price, latency, uptime, reliability, registered_at), `featured`, `verified`, `payment_asset`, `lnget_compatible`, `exclude_templates`, `cursor` (pass `""` for page 1, then follow `next_cursor`; incompatible with `offset > 0`, `q`, `sort`, or `order`), and `offset` (max `10000`; max `1000` for hybrid `q` search without explicit `sort`).
+**Available filters on `search_services`:** `protocol` (L402, x402, MPP), `category`, `health` (healthy, degraded, down, unknown), `source`, `q` (text search), `max_price_usd`, `sort` (name, price, latency, uptime, reliability, registered_at), `featured`, `verified`, `payment_asset`, `lnget_compatible`, `exclude_templates`, `cursor` (pass `""` for page 1, then follow `next_cursor`; incompatible with `offset > 0`, `q`, `sort`, or `order`), and `offset` (max `2000`; max `1000` for hybrid `q` search without explicit `sort`).
 
 Then inspect a specific endpoint by UUID:
 
@@ -97,7 +97,7 @@ Ranked non-template multi-rail discovery (`GET /api/v2/discover`):
 curl -s "https://402index.io/api/v2/discover?q=image+generation&protocol=MPP&max_price_usd=0.05&limit=5" | jq '.candidates[] | {id, name, url, protocol, price_usd, health_status}'
 ```
 
-Filtered directory search (`GET /api/v1/services` — `offset <= 10000`, or `<= 1000` for hybrid `?q=` without explicit `?sort=`; for deep traversal use `?cursor=` keyset pagination following `next_cursor`, or download the free gzipped NDJSON snapshot at `GET /api/v1/catalog.jsonl.gz`):
+Filtered directory search (`GET /api/v1/services` — `offset <= 2000`, or `<= 1000` for hybrid `?q=` without explicit `?sort=`; for deep traversal use `?cursor=` keyset pagination following `next_cursor`, or download the free gzipped NDJSON snapshot at `GET /api/v1/catalog.jsonl.gz`):
 
 ```bash
 curl -s "https://402index.io/api/v1/services?q=image+generation&health=healthy&protocol=MPP&sort=price&limit=5" | jq '.services[] | {id, name, url, protocol, price_usd, health_status}'

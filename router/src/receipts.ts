@@ -672,6 +672,10 @@ export function createReceiptStore(
     VALUES
       (@seq, @ledger_id, @buyer_vk_id, @service_id, @leaf_hash, @tree_root, @signature, @public_key_id, @payload_json, @created_at)
   `);
+  const spendLedgerCols = db.prepare('PRAGMA table_info(spend_ledger)').all() as { name: string }[];
+  const updateSpendLedgerReceiptSeqStmt = spendLedgerCols.some((c) => c.name === 'receipt_seq')
+    ? db.prepare('UPDATE spend_ledger SET receipt_seq = ? WHERE id = ?')
+    : null;
   const getReceiptBySeqStmt = db.prepare(
     'SELECT seq, buyer_vk_id, leaf_hash, payload_json FROM merkle_receipts WHERE seq = ?'
   );
@@ -767,6 +771,9 @@ export function createReceiptStore(
       payload_json: payloadJson,
       created_at: payload.resolved_at
     });
+    if (updateSpendLedgerReceiptSeqStmt) {
+      updateSpendLedgerReceiptSeqStmt.run(seq, payload.ledger_id);
+    }
 
     return {
       receipt_seq: seq,

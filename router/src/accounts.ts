@@ -472,6 +472,45 @@ export function parseStoredDeviceCaveats(rawJson: string): ParsedKeyBounds {
   };
 }
 
+function safeParseKeyStringArrayForDisplay(
+  raw: string | null | undefined,
+  vkId: string,
+  column: 'allowed_capabilities' | 'allowed_tiers'
+): string[] | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+      return parsed;
+    }
+  } catch {
+    // fall through to non-secret warning
+  }
+  console.warn(`[accounts] Ignoring invalid ${column} JSON for verification key ${vkId}`);
+  return null;
+}
+
+function parseStrictStoredStringArray(
+  raw: string | null | undefined,
+  normalizer: (val: unknown) => string[],
+  column: 'allowed_capabilities' | 'allowed_tiers'
+): string[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') {
+    throw new AccountsError('INVALID_INPUT', 400, `Stored key has invalid ${column}`);
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return normalizer(parsed);
+  } catch (err) {
+    throw new AccountsError(
+      'INVALID_INPUT',
+      400,
+      err instanceof Error ? err.message : `Stored key has invalid ${column}`
+    );
+  }
+}
+
 function serializeBalance(bal: AccountBalance | null, accountId: string): SerializedAccountBalance {
   if (!bal) {
     return {
@@ -799,17 +838,21 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       }
     }
 
+    const allowedCapabilities = parseStrictStoredStringArray(
+      existing.allowed_capabilities,
+      normalizeCapabilitiesList,
+      'allowed_capabilities'
+    );
+    const allowedTiers = parseStrictStoredStringArray(
+      existing.allowed_tiers,
+      normalizeTiersList,
+      'allowed_tiers'
+    );
+
     const revoked = revokeVerificationKeyForPrincipal(db, vkId, accountId);
     if (!revoked) {
       throw new AccountsError('NOT_FOUND', 404, 'Verification key not found or already revoked');
     }
-
-    const allowedCapabilities = existing.allowed_capabilities
-      ? (JSON.parse(existing.allowed_capabilities) as string[])
-      : null;
-    const allowedTiers = existing.allowed_tiers
-      ? (JSON.parse(existing.allowed_tiers) as string[])
-      : null;
 
     const issued = issueVerificationKey(db, accountId, {
       maxUsdPerRun: existing.max_usd_per_run,
@@ -1075,8 +1118,16 @@ export function createAccountsService(db: Database, opts: AccountsServiceOptions
       max_usd_per_run: row.max_usd_per_run,
       max_usd_daily: row.max_usd_daily,
       expires_at: row.expires_at,
-      allowed_capabilities: row.allowed_capabilities ? (JSON.parse(row.allowed_capabilities) as string[]) : null,
-      allowed_tiers: row.allowed_tiers ? (JSON.parse(row.allowed_tiers) as string[]) : null,
+      allowed_capabilities: safeParseKeyStringArrayForDisplay(
+        row.allowed_capabilities,
+        row.vk_id,
+        'allowed_capabilities'
+      ),
+      allowed_tiers: safeParseKeyStringArrayForDisplay(
+        row.allowed_tiers,
+        row.vk_id,
+        'allowed_tiers'
+      ),
       privacy_tier:
         row.privacy_tier === 'green' || row.privacy_tier === 'yellow' || row.privacy_tier === 'red'
           ? row.privacy_tier
