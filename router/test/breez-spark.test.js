@@ -26,7 +26,11 @@ import { createL402SpaceRoute } from '../dist/routes/l402space.js';
 import { createDirectX402Route } from '../dist/routes/direct-x402.js';
 import { createDirectMppRoute } from '../dist/routes/direct-mpp.js';
 import { createSaasResellerRoute } from '../dist/routes/saas-reseller.js';
-import { executeDirectLedgerCall, quoteDirectCandidates } from '../dist/tools/invoke.js';
+import {
+  executeDirectLedgerCall,
+  quoteDirectCandidates,
+  shouldDegradeOnFeeQuoteError
+} from '../dist/tools/invoke.js';
 import { createGuards } from '../dist/guards.js';
 import { createLedger } from '../dist/ledger.js';
 import { createCredentials } from '../dist/credentials.js';
@@ -1556,5 +1560,291 @@ describe('5. Admin Lightning routes (/admin/lightning/balance and /admin/lightni
     assert.equal(errBody.ok, false);
     assert.equal(errBody.error.includes(TEST_API_KEY), false);
     assert.equal(errBody.error.includes(TEST_MNEMONIC), false);
+  });
+
+  test('Issue #696: shouldDegradeOnFeeQuoteError classifies destination/invoice faults vs local wallet faults in unit, live invoke, skipDegrade, and failover', async (t) => {
+    // 1. Unit matrix: destination routing & invoice faults -> true
+    for (const err of [
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: NO_PATH_FOUND'),
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: no path to destination'),
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: no route available'),
+      new SettlementError('PAY_FAILED', 'route not found for destination'),
+      new SettlementError('PAY_FAILED', 'destination is unroutable'),
+      new SettlementError('PAY_FAILED', 'unable to find a route to payee'),
+      new SettlementError('PAY_FAILED', 'unable to find path'),
+      new SettlementError('PAY_FAILED', 'path not found'),
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: INVALID_INVOICE'),
+      new SettlementError('PAY_FAILED', 'invalid invoice format'),
+      new SettlementError('PAY_FAILED', 'invoice expired'),
+      new SettlementError('PAY_FAILED', 'bolt11 invoice is expired'),
+      new SettlementError('PAY_FAILED', 'bolt11 invoice could not be decoded'),
+      new SettlementError('PAY_FAILED', 'bolt11 invoice missing positive amount'),
+      new SettlementError('PAY_FAILED', 'bolt11 amount (20 sats) does not match payment request amount (10 sats)'),
+      new SettlementError('PAY_FAILED', 'breez-spark unexpected paymentMethod type: sparkAddress')
+    ]) {
+      assert.equal(
+        shouldDegradeOnFeeQuoteError(err),
+        true,
+        `expected true for: ${err.message}`
+      );
+    }
+
+    // 2. Unit matrix: non-PAY_FAILED SettlementError & router-local/wallet/network faults -> false
+    for (const err of [
+      new SettlementError('OVER_MAX', 'breez-spark lightning fee 99 sats exceeds cap 15 sats'),
+      new SettlementError('BELOW_MIN', 'invoice of 0 sats is under the minimum of 1'),
+      new SettlementError('RAIL_UNAVAILABLE', 'breez-spark unavailable'),
+      new SettlementError('SETTLEMENT_UNCERTAIN', 'timeout after dispatch'),
+      new SettlementError('PREIMAGE_UNAVAILABLE', 'missing preimage'),
+      new SettlementError('PAY_FAILED', 'breez-spark connect timed out after 10000ms'),
+      new SettlementError('PAY_FAILED', 'breez-spark connect failed: ECONNREFUSED'),
+      new SettlementError('PAY_FAILED', 'breez-spark disconnected during connect'),
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment timed out after 10000ms'),
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: No route to host'),
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: insufficient balance'),
+      new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: not enough funds'),
+      new SettlementError('PAY_FAILED', `sdk failed with key=${TEST_API_KEY}`)
+    ]) {
+      assert.equal(
+        shouldDegradeOnFeeQuoteError(err),
+        false,
+        `expected false for: ${err.message}`
+      );
+    }
+
+    // 3. Live invoke, skipDegrade: true, and failover DB integration
+    const dir = mkdtempSync(join(tmpdir(), 'breez-fee-degrade-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const db = openRouterDb(dir);
+    t.after(() => db.close());
+
+    const preimageA = 'aa'.repeat(32);
+    const invA = makeBolt11({ amountSats: 10, preimageHex: preimageA });
+    const preimageB = 'bb'.repeat(32);
+    const invB = makeBolt11({ amountSats: 5, preimageHex: preimageB });
+
+    const cfg = loadConfig({
+      ROUTER_STATE_KEY: STATE_KEY,
+      ROUTER_DATA_DIR: dir,
+      ROUTER_ROUTE_ORDER: 'direct-l402',
+      ROUTER_SPREAD_BPS: '500',
+      ROUTER_MAX_SATS_PER_JOB: '100',
+      ROUTER_MAX_FAILOVER_LOSS_USD: '5',
+      BREEZ_API_KEY: TEST_API_KEY
+    });
+    const billingLedger = createBillingLedger(db, { trialDailyCogsCapMicros: 25_000_000 });
+    billingLedger.creditAccount({
+      accountId: 'acct-fee-deg',
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 10_000_000,
+      refId: 'seed:fee-deg-1'
+    });
+    const tokenHash = 'cc'.repeat(32);
+    db.prepare('INSERT INTO tokens (token_hash, principal) VALUES (?, ?)').run(tokenHash, 'acct-fee-deg');
+    const auth = {
+      principal: 'acct-fee-deg',
+      tokenHash,
+      maxSatsPerJob: 100,
+      maxTotalSats: 5000,
+      vkId: null,
+      maxUsdPerRun: null,
+      maxUsdDaily: null,
+      allowedCapabilities: null,
+      allowedTiers: null,
+      privacyTier: null,
+      expiresAtMs: null
+    };
+
+    let feeQuoteBehavior = () => 2;
+    let primaryPayShouldUncertain = false;
+    const adapter = {
+      name: 'breez-spark',
+      rails: ['l402'],
+      networks: ['lightning'],
+      minSats: 1,
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'l402' && req.network === 'lightning' && req.amountSats !== null,
+      async quoteFeeSats(req) {
+        return feeQuoteBehavior(req);
+      },
+      async pay(req) {
+        if (primaryPayShouldUncertain && req.amountSats === 10) {
+          throw new SettlementError('SETTLEMENT_UNCERTAIN', 'primary timeout');
+        }
+        return {
+          proof: preimageA,
+          proofKind: 'preimage',
+          preimage: preimageA,
+          paidSats: req.amountSats,
+          paidAmount: String(req.amountSats),
+          feeSats: 2,
+          durationMs: 3
+        };
+      },
+      payInvoice: async () => { throw new Error('unused'); }
+    };
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('primary-deg.example')) {
+        return new Response('pay', { status: 402, headers: { 'www-authenticate': `L402 macaroon="M1=", invoice="${invA}"` } });
+      }
+      if (u.includes('fallback-deg.example')) {
+        return new Response('pay', { status: 402, headers: { 'www-authenticate': `L402 macaroon="M2=", invoice="${invB}"` } });
+      }
+      throw new Error(`unexpected url ${u}`);
+    };
+
+    const registry = createAdapterRegistry();
+    registry.register(adapter);
+    const deps = {
+      config: cfg,
+      routerDb: db,
+      guards: createGuards(db, { maxSatsPerJob: cfg.maxSatsPerJob, maxTotalSats: cfg.maxTotalSats }),
+      registry,
+      routes: [createDirectL402Route({ resolveDns: PUBLIC_DNS })],
+      ledger: createLedger(db),
+      credentials: createCredentials(db),
+      fetchImpl,
+      btcUsd: async () => 100_000,
+      nowMs: () => BASE_NOW_MS,
+      billingLedger,
+      resolveDns: PUBLIC_DNS
+    };
+
+    const fallbackCand = {
+      id: 'svc-fallback-fee-deg',
+      name: 'Fallback Fee Deg',
+      url: 'https://fallback-deg.example/v1',
+      priceSats: 5,
+      latencyMs: 50,
+      httpMethod: 'GET',
+      score: 0.9,
+      fallback: true,
+      degradedRoutes: [],
+      belowCatalogFloor: false,
+      protocol: 'L402',
+      rails: ['l402'],
+      capabilities: ['ping'],
+      supplyTier: 'tier1_curated',
+      privacyTier: 'green'
+    };
+    const primaryCand = {
+      id: 'svc-primary-fee-deg',
+      name: 'Primary Fee Deg',
+      url: 'https://primary-deg.example/v1',
+      priceSats: 10,
+      latencyMs: 50,
+      httpMethod: 'GET',
+      score: 1,
+      fallback: false,
+      degradedRoutes: [],
+      belowCatalogFloor: false,
+      protocol: 'L402',
+      rails: ['l402'],
+      capabilities: ['ping'],
+      supplyTier: 'tier1_curated',
+      privacyTier: 'green',
+      fallbacks: [fallbackCand]
+    };
+
+    // 3a. Degrading errors on live invoke record sanitized degraded_candidates, while skipDegrade:true writes 0 rows
+    for (const [label, err] of [
+      ['NO_PATH_FOUND', new SettlementError('PAY_FAILED', `breez-spark prepareSendPayment failed: NO_PATH_FOUND key=${TEST_API_KEY}`)],
+      ['expired invoice', new SettlementError('PAY_FAILED', 'bolt11 invoice is expired')],
+      ['INVALID_INVOICE', new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: INVALID_INVOICE')]
+    ]) {
+      db.prepare('DELETE FROM degraded_candidates').run();
+      feeQuoteBehavior = () => { throw err; };
+
+      // Read-only quote (skipDegrade: true) must NOT degrade
+      const qRes = await quoteDirectCandidates(deps, {
+        capability: 'ping',
+        input: 'hi',
+        maxPriceUsd: 1.0,
+        auth,
+        candidatesOverride: [primaryCand],
+        skipDegrade: true
+      });
+      assert.equal(qRes.ok, false);
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS n FROM degraded_candidates WHERE service_id = ?').get(primaryCand.id).n,
+        0,
+        `${label}: skipDegrade:true must not write degraded_candidates`
+      );
+
+      // Live invoke MUST record degraded_candidates with sanitized reason
+      const invRes = await executeDirectLedgerCall(deps, {
+        capability: 'ping',
+        input: 'hi',
+        maxPriceUsd: 1.0,
+        auth,
+        candidatesOverride: [primaryCand]
+      });
+      assert.equal(invRes.ok, false);
+      const rows = db.prepare('SELECT route, reason FROM degraded_candidates WHERE service_id = ?').all(primaryCand.id);
+      assert.equal(rows.length, 1, `${label}: live invoke must degrade candidate`);
+      assert.equal(rows[0].route, 'direct-l402');
+      assert.equal(rows[0].reason.includes(TEST_API_KEY), false, `${label}: reason must be sanitized`);
+    }
+
+    // 3b. Non-degrading errors on live invoke write 0 degraded_candidates rows
+    for (const [label, err] of [
+      ['connect timeout', new SettlementError('PAY_FAILED', 'breez-spark connect timed out after 10000ms')],
+      ['prepareSendPayment timeout', new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment timed out after 10000ms')],
+      ['No route to host', new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: No route to host')],
+      ['insufficient balance', new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: insufficient balance')],
+      ['OVER_MAX', new SettlementError('OVER_MAX', 'breez-spark lightning fee 50 sats exceeds cap 15 sats')],
+      ['generic SDK error', new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: internal sdk glitch')]
+    ]) {
+      db.prepare('DELETE FROM degraded_candidates').run();
+      feeQuoteBehavior = () => { throw err; };
+      const invRes = await executeDirectLedgerCall(deps, {
+        capability: 'ping',
+        input: 'hi',
+        maxPriceUsd: 1.0,
+        auth,
+        candidatesOverride: [primaryCand]
+      });
+      assert.equal(invRes.ok, false);
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS n FROM degraded_candidates WHERE service_id = ?').get(primaryCand.id).n,
+        0,
+        `${label}: live invoke must NOT degrade candidate`
+      );
+    }
+
+    // 3c. Failover hop: NO_PATH_FOUND degrades fallback with sanitized reason; No route to host / OVER_MAX do NOT degrade fallback
+    primaryPayShouldUncertain = true;
+    for (const [label, err, shouldDegrade] of [
+      ['failover NO_PATH_FOUND', new SettlementError('PAY_FAILED', `NO_PATH_FOUND leak=${TEST_API_KEY}`), true],
+      ['failover No route to host', new SettlementError('PAY_FAILED', 'breez-spark prepareSendPayment failed: No route to host'), false],
+      ['failover OVER_MAX', new SettlementError('OVER_MAX', 'breez-spark lightning fee 50 sats exceeds cap 15 sats'), false]
+    ]) {
+      db.prepare('DELETE FROM degraded_candidates').run();
+      feeQuoteBehavior = (req) => {
+        if (req.amountSats === 5) throw err;
+        return 2;
+      };
+      const invRes = await executeDirectLedgerCall(deps, {
+        capability: 'ping',
+        input: 'hi',
+        maxPriceUsd: 1.0,
+        auth,
+        candidatesOverride: [primaryCand]
+      });
+      assert.equal(invRes.ok, false);
+      const fbRows = db.prepare('SELECT route, reason FROM degraded_candidates WHERE service_id = ?').all(fallbackCand.id);
+      assert.equal(
+        fbRows.length,
+        shouldDegrade ? 1 : 0,
+        `${label}: expected ${shouldDegrade ? 1 : 0} degraded_candidates rows for fallback`
+      );
+      if (shouldDegrade) {
+        assert.equal(fbRows[0].route, 'direct-l402');
+        assert.equal(fbRows[0].reason.includes(TEST_API_KEY), false);
+      }
+    }
   });
 });

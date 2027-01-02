@@ -712,7 +712,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     maxTotalSats,
     stateTtlSeconds: Number(env.ROUTER_STATE_TTL_SECONDS || 90),
     provenFallbacks: (env.ROUTER_PROVEN_FALLBACKS || '').split(',').map((s) => s.trim()).filter(Boolean),
-    routeOrder: (env.ROUTER_ROUTE_ORDER || 'saas-reseller,direct-x402,direct-mpp,direct-l402,l402space').split(',').map((s) => s.trim()).filter(Boolean),
+    routeOrder: (env.ROUTER_ROUTE_ORDER || 'saas-reseller,direct-x402,direct-mpp,direct-l402').split(',').map((s) => s.trim()).filter(Boolean),
     legacyMode: env.ROUTER_LEGACY_MODE === 'stateless' ? 'stateless' : 'reject',
     authMode,
     bindHost,

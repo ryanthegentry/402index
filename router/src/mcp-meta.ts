@@ -446,6 +446,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       sl.route,
       sl.charged_usd,
       sl.delivered,
+      sl.fee_sats,
       sl.loss_sats,
       sl.latency_ms,
       sl.failure_reason,
@@ -1266,7 +1267,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       });
 
       const handleFailedQuote = (
-        qRes: { code: string; error: string },
+        qRes: { code: string; error: string; details?: Record<string, unknown> },
         baseQuote: Record<string, unknown>
       ): { errorRes: ReturnType<typeof errResult> } | { quote: Record<string, unknown> } => {
         if (qRes.code === 'PRIVACY_TIER_FORBIDDEN') {
@@ -1286,7 +1287,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           errorCode: qRes.code,
           errorSummary: qRes.error
         });
-        if (qRes.code === 'CANDIDATE_DEGRADED') {
+        if (
+          qRes.code === 'CANDIDATE_DEGRADED' ||
+          (qRes.code === 'ALL_CANDIDATES_FAILED' &&
+            (qRes.details?.['io.402index/error'] as { reason?: unknown } | undefined)?.reason !==
+              'budget_exceeded')
+        ) {
           degraded = true;
         }
         return {
@@ -2521,6 +2527,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               route: string | null;
               charged_usd: number | null;
               delivered: number | null;
+              fee_sats: number | null;
               loss_sats: number;
               latency_ms: number | null;
               failure_reason: string | null;
@@ -2540,6 +2547,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         route: row.route,
         charged_usd: row.charged_usd,
         delivered: row.delivered === null ? null : row.delivered === 1,
+        ...(row.rail === 'l402' && typeof row.fee_sats === 'number' ? { fee_sats: row.fee_sats } : {}),
         loss_sats: row.loss_sats,
         latency_ms: row.latency_ms,
         failure_reason: row.failure_reason,
