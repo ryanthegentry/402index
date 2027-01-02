@@ -2005,18 +2005,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     try {
-      const proof = receiptStore.getProof(seq);
-      if (!proof) {
+      const result = receiptStore.getProofWithOwner(seq);
+      if (!result || !result.buyerVkId) {
         res.status(404).json({ ok: false, error: 'Receipt not found' });
         return;
       }
 
-      const buyerVkId = proof.payload.buyer_vk_id;
-      if (!buyerVkId) {
-        res.status(404).json({ ok: false, error: 'Receipt not found' });
-        return;
-      }
-      const ownerRow = stmtGetVkOwner.get(buyerVkId) as { principal: string } | undefined;
+      const ownerRow = stmtGetVkOwner.get(result.buyerVkId) as { principal: string } | undefined;
       if (!ownerRow || ownerRow.principal !== ctx.accountId) {
         res.status(404).json({ ok: false, error: 'Receipt not found' });
         return;
@@ -2033,7 +2028,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         nowMs: currentNowMs()
       });
 
-      res.status(200).json(proof);
+      res.status(200).json(result.proof);
     } catch (err) {
       if (res.headersSent || res.writableEnded) return;
       res.status(500).json({

@@ -1167,6 +1167,117 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(badSeq.status, 400);
   });
 
+  test('enforces mixed v1 + v2 tenant ownership on GET /v1/receipts/:seq/proof and never leaks raw buyer_vk_id in v2 proofs', async (t) => {
+    const { createPrivateKey, sign } = await import('node:crypto');
+    const { canonicalJson, hashLeaf } = await import('../dist/receipts.js');
+    const { generateKeyPairSync } = await import('node:crypto');
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const signingKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_RECEIPTS_ENABLED: 'true',
+        ROUTER_RECEIPT_SIGNING_KEY: signingKeyPem
+      }
+    });
+    const tenantA = seedAccountAndKey(router, { accountId: 'acct_' + '62'.repeat(16), email: 'ta-v1v2@example.com' });
+    const tenantB = seedAccountAndKey(router, { accountId: 'acct_' + '63'.repeat(16), email: 'tb-v1v2@example.com' });
+
+    // Seed legacy v1 receipt (seq=1) owned by tenantA.vkId with raw buyer_vk_id in payload_json
+    const v1Payload = {
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.01,
+      delivered: true,
+      latency_ms: 40,
+      ledger_id: 501,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-01 00:00:00',
+      service_id: 'svc-rest-v1-legacy',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://v1.example.com/rest',
+      upstream_payment_proof: 'bb'.repeat(32)
+    };
+    const v1Json = canonicalJson(v1Payload);
+    const v1Leaf = hashLeaf(v1Json).toString('hex');
+    const v1Sth = canonicalJson({
+      public_key_id: router.receiptStore.publicKeyId,
+      tree_root: v1Leaf,
+      tree_size: 1
+    });
+    const v1Sig = sign(null, Buffer.from(v1Sth, 'utf8'), createPrivateKey(signingKeyPem)).toString('base64');
+    router.routerDb.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (0, 0, ?)').run(v1Leaf);
+    router.routerDb.prepare(`
+      INSERT INTO merkle_receipts
+        (seq, ledger_id, buyer_vk_id, service_id, leaf_hash, tree_root, signature, public_key_id, payload_json, created_at)
+      VALUES (1, 501, ?, 'svc-rest-v1-legacy', ?, ?, ?, ?, ?, '2026-12-01 00:00:00')
+    `).run(tenantA.vkId, v1Leaf, v1Leaf, v1Sig, router.receiptStore.publicKeyId, v1Json);
+
+    // Append keyed v2 receipt (seq=2) for tenantA and non-keyed v2 receipt (seq=3)
+    const v2Keyed = router.receiptStore.append({
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.02,
+      delivered: true,
+      latency_ms: 45,
+      ledger_id: 502,
+      loss_sats: 0,
+      rail: 'x402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:00:00',
+      service_id: 'svc-rest-v2-keyed',
+      tool_schema_hash: 'cc'.repeat(32),
+      upstream: 'https://v2.example.com/rest',
+      upstream_payment_proof: 'dd'.repeat(32)
+    });
+    const v2Null = router.receiptStore.append({
+      buyer_vk_id: null,
+      charged_usd: 0.03,
+      delivered: true,
+      latency_ms: 50,
+      ledger_id: 503,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:01:00',
+      service_id: 'svc-rest-v2-null',
+      tool_schema_hash: 'ee'.repeat(32),
+      upstream: 'https://v2.example.com/rest-null',
+      upstream_payment_proof: 'ff'.repeat(32)
+    });
+
+    // Owner succeeds for both v1 and v2
+    const v1Res = await fetch(`${router.baseUrl}/v1/receipts/1/proof`, {
+      headers: { Authorization: `Bearer ${tenantA.token}` }
+    });
+    assert.equal(v1Res.status, 200);
+    const v1Body = await v1Res.json();
+    assert.equal(v1Body.verification.spec, '402index-merkle-receipt-v1');
+    assert.equal(verifyReceiptProof(v1Body).valid, true);
+
+    const v2Res = await fetch(`${router.baseUrl}/v1/receipts/${v2Keyed.receipt_seq}/proof`, {
+      headers: { Authorization: `Bearer ${tenantA.token}` }
+    });
+    assert.equal(v2Res.status, 200);
+    const v2Body = await v2Res.json();
+    assert.equal(v2Body.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(verifyReceiptProof(v2Body).valid, true);
+    assert.equal(JSON.stringify(v2Body).includes(tenantA.vkId), false, 'v2 REST proof must never leak raw buyer_vk_id');
+
+    // Foreign tenant gets 404 on both v1 and v2; non-keyed v2 gets identical 404 even for tenantA
+    for (const [token, targetSeq] of [
+      [tenantB.token, 1],
+      [tenantB.token, v2Keyed.receipt_seq],
+      [tenantA.token, v2Null.receipt_seq]
+    ]) {
+      const denied = await fetch(`${router.baseUrl}/v1/receipts/${targetSeq}/proof`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(denied.status, 404);
+      assert.deepEqual(await denied.json(), { ok: false, error: 'Receipt not found' });
+    }
+  });
+
   test('captures sanitized attribution post-auth only in app_attribution + spend_ledger, emits on /internal/outcomes, and excludes from Ed25519 receipt payload', async (t) => {
     const mockFetch = async (url) => {
       if (String(url).includes('mempool.space/api/v1/fees/recommended')) {
