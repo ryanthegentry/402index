@@ -18,13 +18,3 @@ capabilities:
 input_schema:
   type: object
   properties: {}
-fallback_for:
-  - target: alchemy-mpp-rpc
-    capability: onchain-data
-    priority: 60
-  - target: alchemy-rpc-base
-    capability: onchain-data
-    priority: 40
-  - target: raikiri-btc-fee
-    capability: onchain-data
-    priority: 30
