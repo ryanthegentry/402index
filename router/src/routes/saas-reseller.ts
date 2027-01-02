@@ -62,6 +62,20 @@ const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
 const ASYNC_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_ASYNC_POLLS = 30;
 const DEFAULT_ASYNC_POLL_INTERVAL_MS = 1_500;
+const MAX_SECONDARY_FALLBACK_TIMEOUT_MS = 10_000;
+const FALLBACK_STRIP_HEADERS = new Set([
+  'authorization',
+  'user-agent',
+  'x-api-key',
+  'api-key',
+  'apikey',
+  'x-auth-token',
+  'x-access-token',
+  'ocp-apim-subscription-key',
+  'payment-signature',
+  'x-payment',
+  'payment-authorization'
+]);
 
 function sleepUnref(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -1148,6 +1162,77 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           throw new VendorError('PARSE_ERROR', `Failed to parse upstream response for "${spec.slug}"`);
         }
 
+        let fallbackDegraded = false;
+        if (res.ok && spec.secondaryFallback) {
+          const fb = spec.secondaryFallback;
+          let triggerFallback = false;
+          try {
+            triggerFallback = fb.shouldFallback(parsed, validatedParams) === true;
+          } catch {
+            triggerFallback = false;
+            fallbackDegraded = true;
+          }
+
+          if (triggerFallback) {
+            try {
+              if (redeemDeadlineMs - nowFn() <= 0) {
+                fallbackDegraded = true;
+              } else {
+                const fbReq = fb.buildRequest(validatedParams, parsed);
+                const validatedFbUrl = await validateUpstreamUrl(fbReq.url, fb.allowedBaseUrls, {
+                  resolveDns,
+                  allowPrivateBaseUrl: false
+                });
+                const fbBucketKey = fb.rateLimit.bucketKey ?? validatedFbUrl.hostname.toLowerCase();
+                const releaseFb = await rateLimiter.acquire(fbBucketKey, fb.rateLimit);
+                try {
+                  const fbTimeoutMs = Math.min(
+                    fb.timeoutMs ?? MAX_SECONDARY_FALLBACK_TIMEOUT_MS,
+                    MAX_SECONDARY_FALLBACK_TIMEOUT_MS,
+                    redeemDeadlineMs - nowFn()
+                  );
+                  if (fbTimeoutMs <= 0) {
+                    fallbackDegraded = true;
+                  } else {
+                    const fbHeaders = sanitizeHeaders(fbReq.headers, FALLBACK_STRIP_HEADERS);
+                    const fbRes = await safeFetch(validatedFbUrl.toString(), {
+                      baseUrl: validatedFbUrl.origin,
+                      method: 'GET',
+                      headers: fbHeaders,
+                      timeoutMs: fbTimeoutMs,
+                      maxBytes: fb.maxBytes,
+                      maxRedirects: 0,
+                      allowCrossOriginRedirects: false,
+                      allowPrivateBaseUrl: false,
+                      userAgent: UNIFORM_ROUTER_USER_AGENT,
+                      fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
+                      resolveDns
+                    });
+                    if (!fbRes.ok) {
+                      fallbackDegraded = true;
+                    } else {
+                      parsed = fb.mergeResponse(
+                        parsed,
+                        {
+                          status: fbRes.status,
+                          headers: fbRes.headers,
+                          url: fbRes.url || validatedFbUrl.toString()
+                        },
+                        fbRes.bodyText,
+                        validatedParams
+                      );
+                    }
+                  }
+                } finally {
+                  if (typeof releaseFb === 'function') releaseFb();
+                }
+              }
+            } catch {
+              fallbackDegraded = true;
+            }
+          }
+        }
+
         // Never cache non-2xx accepted responses (e.g. 404 negative lookups)
         if (res.ok && cacheTtlMs > 0) {
           let allowCache = true;
@@ -1159,7 +1244,13 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             }
           }
           if (allowCache) {
-            cache.set(cacheKey, parsed, cacheTtlMs);
+            const effectiveCacheTtlMs =
+              fallbackDegraded && spec.secondaryFallback?.degradedCacheTtlMs !== undefined
+                ? Math.min(cacheTtlMs, spec.secondaryFallback.degradedCacheTtlMs)
+                : cacheTtlMs;
+            if (effectiveCacheTtlMs > 0) {
+              cache.set(cacheKey, parsed, effectiveCacheTtlMs);
+            }
           }
         }
 
