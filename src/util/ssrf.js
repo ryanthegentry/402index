@@ -1,7 +1,14 @@
 import dns from 'dns'
+import http from 'node:http'
+import https from 'node:https'
 import { isIPv4, isIPv6 } from 'net'
 
 const TIMEOUT_MS = 5000
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const SENSITIVE_CROSS_ORIGIN_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization'])
+const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
+const PROTOCOL_RELATIVE_RE = /^[/\\]{2}/
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 
 /**
  * Parse an IPv6 literal into 8 uint16 segments (handling %zone, :: compression,
@@ -179,40 +186,264 @@ export function isBlockedHostname(hostname) {
   return false
 }
 
+function normalizeAddressRecord(rec) {
+  const raw = typeof rec === 'string' ? rec : rec?.address
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.trim().replace(/^\[|\]$/g, '')
+  if (!cleaned) return null
+  if (isIPv4(cleaned)) {
+    if (isPrivateIp(cleaned)) return null
+    return { address: cleaned, family: 4 }
+  }
+  if (isIPv6(cleaned)) {
+    if (isPrivateIp(cleaned)) return null
+    return { address: cleaned, family: 6 }
+  }
+  return null
+}
+
+function abortCodeFor(signal) {
+  const r = signal?.reason
+  if (r && (r.code === 'ETIMEDOUT' || r.name === 'TimeoutError')) return 'ETIMEDOUT'
+  return 'ABORT_ERR'
+}
+
+function createSsrfError(message) {
+  const err = new Error(message)
+  err.code = 'SSRF_BLOCKED'
+  return err
+}
+
+function createAbortError(message = 'Request aborted') {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  err.code = 'ABORT_ERR'
+  return err
+}
+
+function createTimeoutError(timeoutMs) {
+  const err = new Error(`Request timed out after ${timeoutMs}ms`)
+  err.name = 'TimeoutError'
+  err.code = 'ETIMEDOUT'
+  return err
+}
+
+function extractRawAuthority(rawUrl) {
+  if (EXPLICIT_SCHEME_RE.test(rawUrl)) {
+    const rest = rawUrl.slice(rawUrl.indexOf(':') + 1)
+    return rest.replace(/^[/\\]+/, '').split(/[/?#\\]/, 1)[0]
+  }
+  if (PROTOCOL_RELATIVE_RE.test(rawUrl)) {
+    return rawUrl.replace(/^[/\\]+/, '').split(/[/?#\\]/, 1)[0]
+  }
+  return null
+}
+
+function hasEmbeddedCredentials(rawUrl, parsedUrl) {
+  if (parsedUrl.username || parsedUrl.password) return true
+  const rawAuth = extractRawAuthority(rawUrl)
+  if (rawAuth !== null && rawAuth.includes('@')) return true
+  return false
+}
+
+function getHeaderCaseInsensitive(headers, name) {
+  if (!headers || typeof headers !== 'object') return undefined
+  const target = name.toLowerCase()
+  if (Object.prototype.hasOwnProperty.call(headers, target)) return headers[target]
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v
+  }
+  return undefined
+}
+
+function createPinnedLookup(addresses) {
+  return function pinnedLookup(hostname, options, callback) {
+    let opts = options
+    let cb = callback
+    if (typeof opts === 'function') {
+      cb = opts
+      opts = {}
+    } else if (typeof opts === 'number') {
+      opts = { family: opts }
+    } else if (!opts || typeof opts !== 'object') {
+      opts = {}
+    }
+
+    const reqFamily = opts.family === 4 || opts.family === 6 ? opts.family : 0
+    const matching = reqFamily
+      ? addresses.filter((a) => a.family === reqFamily)
+      : addresses
+
+    if (matching.length === 0) {
+      const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`)
+      err.code = 'ENOTFOUND'
+      err.hostname = hostname
+      process.nextTick(() => cb(err))
+      return
+    }
+
+    if (opts.all) {
+      const copies = matching.map((a) => ({ address: a.address, family: a.family }))
+      process.nextTick(() => cb(null, copies))
+      return
+    }
+
+    const first = matching[0]
+    process.nextTick(() => cb(null, first.address, first.family))
+  }
+}
+
+function encodeBody(body) {
+  if (body === null || body === undefined) return null
+  if (Buffer.isBuffer(body)) return body
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+  if (typeof body === 'string') return Buffer.from(body, 'utf8')
+  return Buffer.from(String(body), 'utf8')
+}
+
+function executeHop(transport, reqOptions, bodyBuf, effectiveSignal, getAbortError) {
+  return new Promise((resolve, reject) => {
+    if (effectiveSignal?.aborted) {
+      reject(getAbortError())
+      return
+    }
+
+    let settled = false
+    let responseHandled = false
+    let req = null
+    let onAbort = null
+
+    const cleanup = () => {
+      if (effectiveSignal && onAbort) {
+        effectiveSignal.removeEventListener('abort', onAbort)
+        onAbort = null
+      }
+    }
+
+    const settleResolve = (val) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(val)
+    }
+
+    const settleReject = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+
+    const handleResponse = (res) => {
+      if (responseHandled) return
+      responseHandled = true
+
+      // Persistent error listener on res for its full lifecycle (never removed)
+      res?.on?.('error', () => {})
+
+      const status = res?.statusCode ?? 0
+      const headers = res?.headers || {}
+
+      // Immediately destroy unread response stream (never resume-to-end)
+      res?.destroy?.()
+
+      if (effectiveSignal?.aborted) {
+        settleReject(getAbortError())
+        return
+      }
+
+      settleResolve({ status, headers })
+    }
+
+    try {
+      req = transport.request(reqOptions, handleResponse)
+    } catch (err) {
+      settleReject(err)
+      return
+    }
+
+    // Persistent error listener on req for its full lifecycle (never removed)
+    req?.on?.('error', (err) => {
+      if (effectiveSignal?.aborted) {
+        settleReject(getAbortError())
+      } else {
+        settleReject(err)
+      }
+    })
+
+    req?.on?.('response', handleResponse)
+
+    if (effectiveSignal && !settled) {
+      onAbort = () => {
+        const abortErr = getAbortError()
+        req?.destroy?.()
+        settleReject(abortErr)
+      }
+      effectiveSignal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    if (bodyBuf !== null && bodyBuf.byteLength > 0) {
+      req?.write?.(bodyBuf)
+    }
+    req?.end?.()
+  })
+}
+
 /**
- * Resolve hostname and check if any resolved record points to a private IP (defeats DNS rebinding).
- * @param {string} urlStr - URL whose hostname will be resolved via DNS
- * @param {{ timeoutMs?: number|null, signal?: AbortSignal|null, lookup?: Function|null }} [opts]
- * @returns {Promise<string|null>} Block reason string if private/unreachable/invalid, or null if safe
+ * Resolve hostname, validate scheme/hostname/IPs against SSRF rules, and return normalized
+ * validated IP records suitable for IP-pinned outbound transport.
+ *
+ * @param {string} urlStr
+ * @param {{ timeoutMs?: number|null, signal?: AbortSignal|null, lookup?: Function|null, allowedSchemes?: string[]|null }} [opts]
+ * @returns {Promise<{ ok: true, url: URL, hostname: string, addresses: Array<{ address: string, family: 4|6 }> } | { ok: false, reason: string, code: 'ABORT_ERR'|'ETIMEDOUT'|'SSRF_BLOCKED' }>}
  */
-export async function resolveAndCheck(urlStr, { timeoutMs = TIMEOUT_MS, signal = null, lookup = null } = {}) {
+export async function resolveAndPin(
+  urlStr,
+  { timeoutMs = TIMEOUT_MS, signal = null, lookup = null, allowedSchemes = ['http:', 'https:'] } = {}
+) {
   if (signal?.aborted) {
-    return 'blocked: DNS resolution aborted'
+    const code = abortCodeFor(signal)
+    return {
+      ok: false,
+      reason: code === 'ETIMEDOUT' ? 'blocked: DNS resolution timed out (ETIMEDOUT)' : 'blocked: DNS resolution aborted',
+      code,
+    }
   }
   if (typeof urlStr !== 'string') {
-    return 'blocked: invalid URL'
+    return { ok: false, reason: 'blocked: invalid URL', code: 'SSRF_BLOCKED' }
   }
 
   let parsed
   try {
     parsed = new URL(urlStr)
   } catch {
-    return 'blocked: invalid URL'
+    return { ok: false, reason: 'blocked: invalid URL', code: 'SSRF_BLOCKED' }
   }
 
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, '') // Strip brackets from IPv6
+  if (allowedSchemes !== null) {
+    const schemes = Array.isArray(allowedSchemes) ? allowedSchemes : [allowedSchemes]
+    if (!schemes.includes(parsed.protocol)) {
+      return { ok: false, reason: `blocked: disallowed scheme ${parsed.protocol}`, code: 'SSRF_BLOCKED' }
+    }
+  }
+
+  const hostname = parsed.hostname.trim().replace(/^\[|\]$/g, '')
   if (!hostname) {
-    return 'blocked: invalid URL'
+    return { ok: false, reason: 'blocked: invalid URL', code: 'SSRF_BLOCKED' }
   }
 
-  // If hostname is already an IP literal, check directly
+  // If hostname is already an IP literal, validate and normalize directly
   if (isIPv4(hostname) || isIPv6(hostname)) {
-    return isPrivateIp(hostname) ? 'blocked: private/internal IP' : null
+    const normalized = normalizeAddressRecord(hostname)
+    if (!normalized) {
+      return { ok: false, reason: 'blocked: private/internal IP', code: 'SSRF_BLOCKED' }
+    }
+    return { ok: true, url: parsed, hostname, addresses: [normalized] }
   }
 
   // Block internal/reserved hostnames before invoking DNS
   if (isBlockedHostname(hostname)) {
-    return 'blocked: internal or reserved hostname'
+    return { ok: false, reason: 'blocked: internal or reserved hostname', code: 'SSRF_BLOCKED' }
   }
 
   const useInternalTimer = !(timeoutMs === null && signal != null)
@@ -227,7 +458,8 @@ export async function resolveAndCheck(urlStr, { timeoutMs = TIMEOUT_MS, signal =
   try {
     const resolved = await new Promise((resolve, reject) => {
       if (signal?.aborted) {
-        reject(Object.assign(new Error('DNS lookup aborted'), { code: 'ABORT_ERR' }))
+        const code = abortCodeFor(signal)
+        reject(Object.assign(new Error(code === 'ETIMEDOUT' ? 'DNS lookup timed out' : 'DNS lookup aborted'), { code }))
         return
       }
       if (useInternalTimer) {
@@ -240,30 +472,55 @@ export async function resolveAndCheck(urlStr, { timeoutMs = TIMEOUT_MS, signal =
 
       if (signal) {
         onAbort = () => {
-          reject(Object.assign(new Error('DNS lookup aborted'), { code: 'ABORT_ERR' }))
+          const code = abortCodeFor(signal)
+          reject(Object.assign(new Error(code === 'ETIMEDOUT' ? 'DNS lookup timed out' : 'DNS lookup aborted'), { code }))
         }
         signal.addEventListener('abort', onAbort, { once: true })
       }
 
       lookupPromise.then(resolve, reject)
     })
+
+    if (signal?.aborted) {
+      const code = abortCodeFor(signal)
+      return {
+        ok: false,
+        reason: code === 'ETIMEDOUT' ? 'blocked: DNS resolution timed out (ETIMEDOUT)' : 'blocked: DNS resolution aborted',
+        code,
+      }
+    }
+
     const records = Array.isArray(resolved)
       ? resolved
       : (resolved && typeof resolved === 'object' && typeof resolved.address === 'string')
         ? [resolved]
         : (typeof resolved === 'string' ? [resolved] : [])
     if (records.length === 0) {
-      return `blocked: DNS resolution returned no records for ${hostname}`
+      return { ok: false, reason: `blocked: DNS resolution returned no records for ${hostname}`, code: 'SSRF_BLOCKED' }
     }
+
+    const addresses = []
     for (const rec of records) {
-      const address = typeof rec === 'string' ? rec : rec?.address
-      if (!address || isPrivateIp(address)) {
-        return `blocked: ${hostname} resolves to private IP ${address}`
+      const rawAddress = typeof rec === 'string' ? rec : rec?.address
+      const normalized = normalizeAddressRecord(rec)
+      if (!normalized) {
+        return { ok: false, reason: `blocked: ${hostname} resolves to private IP ${rawAddress}`, code: 'SSRF_BLOCKED' }
       }
+      addresses.push(normalized)
     }
-    return null
+
+    return { ok: true, url: parsed, hostname, addresses }
   } catch (err) {
-    return `blocked: DNS resolution failed for ${hostname}: ${err.code || err.message}`
+    const code = err?.code === 'ABORT_ERR' || err?.name === 'AbortError'
+      ? 'ABORT_ERR'
+      : err?.code === 'ETIMEDOUT' || err?.name === 'TimeoutError'
+        ? 'ETIMEDOUT'
+        : 'SSRF_BLOCKED'
+    return {
+      ok: false,
+      reason: `blocked: DNS resolution failed for ${hostname}: ${err?.code || err?.message}`,
+      code,
+    }
   } finally {
     if (timer !== null) {
       clearTimeout(timer)
@@ -271,6 +528,242 @@ export async function resolveAndCheck(urlStr, { timeoutMs = TIMEOUT_MS, signal =
     }
     if (signal && onAbort) {
       signal.removeEventListener('abort', onAbort)
+    }
+  }
+}
+
+/**
+ * Resolve hostname and check if any resolved record points to a private IP (defeats DNS rebinding).
+ * @param {string} urlStr - URL whose hostname will be resolved via DNS
+ * @param {{ timeoutMs?: number|null, signal?: AbortSignal|null, lookup?: Function|null }} [opts]
+ * @returns {Promise<string|null>} Block reason string if private/unreachable/invalid, or null if safe
+ */
+export async function resolveAndCheck(urlStr, { timeoutMs = TIMEOUT_MS, signal = null, lookup = null } = {}) {
+  const res = await resolveAndPin(urlStr, { timeoutMs, signal, lookup, allowedSchemes: null })
+  return res.ok ? null : res.reason
+}
+
+/**
+ * Perform an IP-pinned, SSRF-safe outbound HTTP/HTTPS request using node:http / node:https.
+ * Pins socket connections strictly to validated addresses from resolveAndPin() (defeating DNS
+ * rebinding TOCTOU) and validates every redirect hop manually when maxRedirects > 0.
+ *
+ * @param {string} urlStr
+ * @param {{
+ *   method?: string,
+ *   headers?: Record<string, string>,
+ *   body?: string|Buffer|Uint8Array|null,
+ *   signal?: AbortSignal|null,
+ *   timeoutMs?: number|null,
+ *   maxRedirects?: number,
+ *   allowedSchemes?: string[],
+ *   lookup?: Function|null,
+ * }} [opts]
+ * @returns {Promise<{ status: number, ok: boolean, headers: Record<string, string|string[]|undefined>, url: string, redirectCount: number }>}
+ */
+export async function pinnedRequest(
+  urlStr,
+  {
+    method = 'GET',
+    headers = {},
+    body = null,
+    signal = null,
+    timeoutMs = TIMEOUT_MS,
+    maxRedirects = 0,
+    allowedSchemes = ['http:', 'https:'],
+    lookup = null,
+  } = {}
+) {
+  const useInternalTimer = !(timeoutMs === null && signal != null)
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS
+
+  let timedOut = false
+  let timer = null
+  let onCallerAbort = null
+  let effectiveSignal = signal
+
+  const getAbortError = () => {
+    if (timedOut) return createTimeoutError(effectiveTimeoutMs)
+    const reason = effectiveSignal?.reason
+    if (reason && (reason.code === 'ETIMEDOUT' || reason.name === 'TimeoutError')) {
+      return createTimeoutError(effectiveTimeoutMs)
+    }
+    return createAbortError()
+  }
+
+  // Guard pre-aborted caller signal before allocating any timer or doing DNS/socket work
+  if (signal?.aborted) {
+    throw getAbortError()
+  }
+
+  if (useInternalTimer) {
+    const controller = new AbortController()
+    effectiveSignal = controller.signal
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(createTimeoutError(effectiveTimeoutMs))
+    }, effectiveTimeoutMs)
+    timer.unref?.()
+
+    if (signal) {
+      onCallerAbort = () => {
+        controller.abort(signal.reason || createAbortError())
+      }
+      signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+  }
+
+  try {
+    if (effectiveSignal?.aborted) {
+      throw getAbortError()
+    }
+
+    if (typeof urlStr !== 'string' || !urlStr || CONTROL_CHAR_RE.test(urlStr)) {
+      throw createSsrfError('blocked: invalid URL')
+    }
+
+    let initialParsed
+    try {
+      initialParsed = new URL(urlStr)
+    } catch {
+      throw createSsrfError('blocked: invalid URL')
+    }
+
+    if (hasEmbeddedCredentials(urlStr, initialParsed)) {
+      throw createSsrfError('blocked: URL must not contain credentials')
+    }
+
+    const maxHops = Number.isInteger(maxRedirects) && maxRedirects > 0 ? maxRedirects : 0
+    let currentUrl = urlStr
+    let currentMethod = String(method || 'GET').toUpperCase()
+    let currentHeaders = headers && typeof headers === 'object' ? { ...headers } : {}
+    let currentBody = encodeBody(body)
+    let redirectCount = 0
+
+    while (true) {
+      if (effectiveSignal?.aborted) {
+        throw getAbortError()
+      }
+
+      const pinned = await resolveAndPin(currentUrl, {
+        timeoutMs: null,
+        signal: effectiveSignal,
+        lookup,
+        allowedSchemes,
+      })
+      if (!pinned.ok) {
+        if (pinned.code === 'ETIMEDOUT') throw createTimeoutError(effectiveTimeoutMs)
+        if (pinned.code === 'ABORT_ERR') throw createAbortError(pinned.reason)
+        throw createSsrfError(pinned.reason)
+      }
+
+      if (effectiveSignal?.aborted) {
+        throw getAbortError()
+      }
+
+      const parsedUrl = pinned.url
+      const hostname = pinned.hostname
+      const isHttps = parsedUrl.protocol === 'https:'
+      const transport = isHttps ? https : http
+
+      const hopHeaders = {}
+      for (const [k, v] of Object.entries(currentHeaders)) {
+        if (v === undefined) continue
+        if (currentBody !== null && k.toLowerCase() === 'content-length') continue
+        hopHeaders[k] = v
+      }
+      if (currentBody !== null) {
+        hopHeaders['Content-Length'] = String(currentBody.byteLength)
+      }
+
+      const reqOptions = {
+        protocol: parsedUrl.protocol,
+        hostname,
+        port: parsedUrl.port ? Number(parsedUrl.port) : (isHttps ? 443 : 80),
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: currentMethod,
+        headers: hopHeaders,
+        agent: false,
+        lookup: createPinnedLookup(pinned.addresses),
+      }
+      if (isHttps && !isIPv4(hostname) && !isIPv6(hostname)) {
+        reqOptions.servername = hostname
+      }
+
+      const { status, headers: resHeaders } = await executeHop(
+        transport,
+        reqOptions,
+        currentBody,
+        effectiveSignal,
+        getAbortError
+      )
+
+      if (maxHops === 0 || !REDIRECT_STATUSES.has(status)) {
+        return {
+          status,
+          ok: status >= 200 && status < 300,
+          headers: resHeaders,
+          url: parsedUrl.href,
+          redirectCount,
+        }
+      }
+
+      if (redirectCount >= maxHops) {
+        throw createSsrfError(`blocked: too many redirects (max ${maxHops})`)
+      }
+
+      const rawLocation = getHeaderCaseInsensitive(resHeaders, 'location')
+      if (typeof rawLocation !== 'string' || !rawLocation.trim() || CONTROL_CHAR_RE.test(rawLocation)) {
+        throw createSsrfError('blocked: redirect missing or invalid Location header')
+      }
+      const trimmedLocation = rawLocation.trim()
+
+      const rawLocAuth = extractRawAuthority(trimmedLocation)
+      if (rawLocAuth !== null && rawLocAuth.includes('@')) {
+        throw createSsrfError('blocked: redirect Location must not contain credentials')
+      }
+
+      let nextUrl
+      try {
+        nextUrl = new URL(trimmedLocation, parsedUrl)
+      } catch {
+        throw createSsrfError('blocked: invalid redirect Location URL')
+      }
+
+      if (nextUrl.username || nextUrl.password) {
+        throw createSsrfError('blocked: redirect Location must not contain credentials')
+      }
+
+      const isCrossOrigin = nextUrl.origin !== parsedUrl.origin
+      const dropBodyHeaders = (
+        ((status === 301 || status === 302) && currentMethod === 'POST') ||
+        (status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
+      )
+      if (dropBodyHeaders) {
+        currentMethod = 'GET'
+        currentBody = null
+      }
+
+      const nextHeaders = {}
+      for (const [k, v] of Object.entries(currentHeaders)) {
+        const lower = k.toLowerCase()
+        if (lower === 'host') continue
+        if (isCrossOrigin && SENSITIVE_CROSS_ORIGIN_HEADERS.has(lower)) continue
+        if (dropBodyHeaders && (lower === 'content-length' || lower === 'content-type')) continue
+        nextHeaders[k] = v
+      }
+
+      currentHeaders = nextHeaders
+      currentUrl = nextUrl.href
+      redirectCount++
+    }
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (signal && onCallerAbort) {
+      signal.removeEventListener('abort', onCallerAbort)
     }
   }
 }

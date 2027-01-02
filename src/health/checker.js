@@ -9,7 +9,7 @@ import { probeEndpoint } from '../services/probe-endpoint.js'
 import { LISTED } from '../services/visibility.js'
 import { resolveProbeUrl, resolveProbeBody } from './probe-resolve.js'
 import { recordSchedulerEvent } from '../services/scheduler-events.js'
-import { isPrivateIp, isBlockedScheme, isBlockedHostname, resolveAndCheck } from '../util/ssrf.js'
+import { isPrivateIp, isBlockedScheme, isBlockedHostname, resolveAndCheck, pinnedRequest } from '../util/ssrf.js'
 
 export { resolveProbeUrl, resolveProbeBody, isPrivateIp, isBlockedScheme, isBlockedHostname, resolveAndCheck }
 
@@ -441,7 +441,7 @@ const FACILITATOR_CACHE_TTL_MS = 15 * 60 * 1000
  * @param {{ signal?: AbortSignal|null }} [opts]
  * @returns {Promise<boolean>}
  */
-async function checkFacilitatorReachable(url, { signal = null } = {}) {
+export async function checkFacilitatorReachable(url, { signal = null } = {}) {
   if (signal?.aborted) return false
   const cached = facilitatorCache.get(url)
   if (cached && Date.now() - cached.ts < FACILITATOR_CACHE_TTL_MS) {
@@ -450,21 +450,16 @@ async function checkFacilitatorReachable(url, { signal = null } = {}) {
 
   let reachable = false
   try {
-    const blockReason = await resolveAndCheck(url, { timeoutMs: TIMEOUT_MS, signal })
+    const res = await pinnedRequest(url, {
+      method: 'HEAD',
+      maxRedirects: 3,
+      timeoutMs: TIMEOUT_MS,
+      signal,
+      allowedSchemes: ['http:', 'https:'],
+    })
     if (signal?.aborted) return false
-    if (!blockReason) {
-      const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS)
-      const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
-      const res = await fetch(url, {
-        method: 'HEAD',
-        signal: fetchSignal,
-        redirect: 'follow',
-      })
-      res.body?.cancel?.().catch?.(() => {})
-      if (signal?.aborted) return false
-      // Any non-error response means the facilitator is up
-      reachable = res.status < 500
-    }
+    // Any non-error final response means the facilitator is up
+    reachable = res.status < 500
   } catch {
     if (signal?.aborted) return false
     reachable = false

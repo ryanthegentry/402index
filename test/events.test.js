@@ -1,6 +1,8 @@
 import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
+import https from 'node:https'
+import { EventEmitter } from 'node:events'
 import Database from 'better-sqlite3'
 import { emit } from '../src/services/events.js'
 import { createWebhooksTable, registerWebhook } from '../src/services/webhooks.js'
@@ -75,6 +77,7 @@ describe('emit service.new webhook sanitization vs internal notify (#631)', () =
   let originalNotifyEnabled
   let originalFetch
   let lookupMock
+  let httpsReqMock
 
   beforeEach(() => {
     db = createTestDb()
@@ -86,6 +89,7 @@ describe('emit service.new webhook sanitization vs internal notify (#631)', () =
     lookupMock = mock.method(dns.promises, 'lookup', async () => [
       { address: '93.184.216.34', family: 4 },
     ])
+    httpsReqMock = null
 
     delete process.env.NOSTR_PRIVATE_KEY
     delete process.env.NOSTR_RELAY_URLS
@@ -95,6 +99,7 @@ describe('emit service.new webhook sanitization vs internal notify (#631)', () =
   })
 
   afterEach(() => {
+    httpsReqMock?.mock.restore()
     lookupMock?.mock.restore()
     globalThis.fetch = originalFetch
     resetNotifyState()
@@ -120,12 +125,35 @@ describe('emit service.new webhook sanitization vs internal notify (#631)', () =
     const webhookBodies = []
     const resendBodies = []
 
+    httpsReqMock = mock.method(https, 'request', (opts, cb) => {
+      const target = `https://${opts.hostname}${opts.path}`
+      if (target !== webhookUrl) {
+        throw new Error(`Unexpected https.request URL: ${target}`)
+      }
+      const chunks = []
+      const req = new EventEmitter()
+      req.write = (c) => {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c, 'utf8'))
+        return true
+      }
+      req.destroy = () => {}
+      req.end = (c) => {
+        if (c) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c, 'utf8'))
+        webhookBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.headers = {}
+        res.destroy = () => {}
+        process.nextTick(() => {
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
+      }
+      return req
+    })
+
     globalThis.fetch = async (url, init) => {
       const target = String(url)
-      if (target === webhookUrl) {
-        webhookBodies.push(JSON.parse(init.body))
-        return { ok: true, status: 200, body: { cancel: () => Promise.resolve() } }
-      }
       if (target === 'https://api.resend.com/emails') {
         resendBodies.push(JSON.parse(init.body))
         return { ok: true, status: 200, text: async () => '{}' }

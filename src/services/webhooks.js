@@ -1,6 +1,6 @@
 import crypto from 'crypto'
 import { constantTimeEqual } from '../util/constant-time.js'
-import { isBlockedHostname, resolveAndCheck } from '../util/ssrf.js'
+import { isBlockedHostname, resolveAndCheck, pinnedRequest } from '../util/ssrf.js'
 import { sanitizePublicService } from '../queries/service-params.js'
 
 const VALID_EVENTS = new Set(['service.new', 'service.health_changed', 'service.down'])
@@ -220,9 +220,9 @@ export async function deliverWebhooks(db, event, service) {
 
         let res
         try {
-          await validateWebhookUrl(wh.url, { timeoutMs: null, signal: controller.signal })
+          validateWebhookUrlStatic(wh.url)
           const hmac = crypto.createHmac('sha256', wh.secret).update(body).digest('hex')
-          res = await fetch(wh.url, {
+          res = await pinnedRequest(wh.url, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -230,14 +230,14 @@ export async function deliverWebhooks(db, event, service) {
               'X-402Index-Event': event,
             },
             body,
-            redirect: 'manual',
             signal: controller.signal,
+            timeoutMs: null,
+            maxRedirects: 0,
+            allowedSchemes: ['https:'],
           })
         } finally {
           clearTimeout(timeout)
         }
-
-        res?.body?.cancel?.()?.catch?.(() => {})
 
         if (res.ok && !(res.status >= 300 && res.status < 400)) {
           db.prepare(
@@ -247,13 +247,34 @@ export async function deliverWebhooks(db, event, service) {
           incrementFailure(db, wh)
         }
       } catch (err) {
-        console.error(`[webhooks] Delivery failed for webhook ${wh.id}: ${err.message}`)
+        console.error(`[webhooks] Delivery failed for webhook ${wh.id}: ${formatWebhookDeliveryError(err)}`)
         incrementFailure(db, wh)
       }
     }))
   } catch (err) {
     console.error('[webhooks] deliverWebhooks error:', err.message)
   }
+}
+
+function formatWebhookDeliveryError(err) {
+  if (err instanceof WebhookValidationError) {
+    return err.message
+  }
+  if (err?.code === 'SSRF_BLOCKED') {
+    return 'Webhook URL target is not allowed'
+  }
+  if (
+    err?.code === 'ABORT_ERR' ||
+    err?.code === 'ETIMEDOUT' ||
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError'
+  ) {
+    return 'timeout'
+  }
+  if (typeof err?.code === 'string' && /^[A-Z0-9_]+$/.test(err.code)) {
+    return err.code
+  }
+  return 'delivery_error'
 }
 
 function incrementFailure(db, wh) {
