@@ -132,6 +132,8 @@ export interface RouterConfig {
   internalSecret: string;
   // Base URL for the 402index API (default https://402index.io/api/v1)
   indexApiBase: string;
+  // Upstream timeout in milliseconds for MCP discover directory fetches (default 3500, range 100..5000)
+  mcpDiscoverTimeoutMs: number;
   // Optional Redis URL for multi-replica SpendCapStore (default '' -> SQLite)
   redisUrl: string;
   // Optional commercial Open-Meteo API key (omits Open-Meteo wrappers when empty)
@@ -246,6 +248,9 @@ export const DEFAULT_BETA_MAX_REDEMPTIONS = 50;
 export const MAX_BETA_MAX_REDEMPTIONS = 10_000;
 export const DEFAULT_AUTH_IP_RATE_LIMIT_MAX = 1200;
 export const MAX_AUTH_IP_RATE_LIMIT_MAX = 100_000;
+export const DEFAULT_MCP_DISCOVER_TIMEOUT_MS = 3_500;
+export const MIN_MCP_DISCOVER_TIMEOUT_MS = 100;
+export const MAX_MCP_DISCOVER_TIMEOUT_MS = 5_000;
 
 function parseCorsAllowedOrigins(raw: string | undefined): string[] {
   const trimmed = (raw ?? '').trim();
@@ -688,6 +693,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     adminSecret: env.ROUTER_ADMIN_SECRET || '',
     internalSecret: env.ROUTER_INTERNAL_SECRET || '',
     indexApiBase: parseIndexApiBase(env.ROUTER_INDEX_API_BASE),
+    mcpDiscoverTimeoutMs: parseStrictIntRange(
+      env.ROUTER_MCP_DISCOVER_TIMEOUT_MS,
+      'ROUTER_MCP_DISCOVER_TIMEOUT_MS',
+      DEFAULT_MCP_DISCOVER_TIMEOUT_MS,
+      MIN_MCP_DISCOVER_TIMEOUT_MS,
+      MAX_MCP_DISCOVER_TIMEOUT_MS
+    ),
     redisUrl: parseRedisUrl(env.REDIS_URL),
     openMeteoCommercialApiKey,
     zeroCogsKeys,

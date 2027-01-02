@@ -856,9 +856,13 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     assert.equal(cmRes.status, 200);
     assert.ok(!cmRes.body.result.isError, JSON.stringify(cmRes.body));
     const cmSc = cmRes.body.result.structuredContent;
+    const cmMeta = cmRes.body.result._meta['io.402index/receipt'];
     assert.equal(cmSc.canonical_route, 'crypto-market');
+    assert.equal(Object.hasOwn(cmSc, 'data'), true);
     assert.equal(cmSc.data.price_usd, 95432.5);
-    assert.deepEqual(cmSc, cmRes.body.result._meta['io.402index/receipt']);
+    assert.equal(Object.hasOwn(cmMeta, 'data'), false, 'Path 1 _meta receipt must omit data');
+    const { data: _cmData, ...cmScWithoutData } = cmSc;
+    assert.deepEqual(cmMeta, cmScWithoutData);
     assert.ok(cmSc.receipt && cmSc.receipt.receipt_seq >= 1);
     const cmProof = zeroRouter.receiptStore.getProof(cmSc.receipt.receipt_seq);
     assert.equal(verifyReceiptProof(cmProof).valid, true);
@@ -1378,10 +1382,13 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       assert.equal(p2.status, 200);
       assert.ok(!p2.body.result.isError, `Path 2 ${c.label}: ${JSON.stringify(p2.body)}`);
       const sc2 = p2.body.result.structuredContent;
+      const meta2 = p2.body.result._meta['io.402index/receipt'];
       assert.equal(sc2.service_id, 'svc-data-check');
       assert.equal(Object.hasOwn(sc2, 'data'), true, `Path 2 ${c.label} must include data`);
       assert.deepEqual(sc2.data, c.expected, `Path 2 ${c.label} data mismatch`);
-      assert.deepEqual(sc2, p2.body.result._meta['io.402index/receipt'], `Path 2 ${c.label} _meta parity`);
+      assert.equal(Object.hasOwn(meta2, 'data'), false, `Path 2 ${c.label} _meta must omit data`);
+      const { data: _d2, ...sc2WithoutData } = sc2;
+      assert.deepEqual(meta2, sc2WithoutData, `Path 2 ${c.label} _meta metadata parity`);
       assert.equal(p2.body.result.content[0].text, c.body, `Path 2 ${c.label} content[0].text verbatim`);
 
       // Path 3: account-backed capability
@@ -1394,10 +1401,13 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       assert.equal(p3.status, 200);
       assert.ok(!p3.body.result.isError, `Path 3 ${c.label}: ${JSON.stringify(p3.body)}`);
       const sc3 = p3.body.result.structuredContent;
+      const meta3 = p3.body.result._meta['io.402index/receipt'];
       assert.equal(sc3.service_id, 'svc-data-check');
       assert.equal(Object.hasOwn(sc3, 'data'), true, `Path 3 ${c.label} must include data`);
       assert.deepEqual(sc3.data, c.expected, `Path 3 ${c.label} data mismatch`);
-      assert.deepEqual(sc3, p3.body.result._meta['io.402index/receipt'], `Path 3 ${c.label} _meta parity`);
+      assert.equal(Object.hasOwn(meta3, 'data'), false, `Path 3 ${c.label} _meta must omit data`);
+      const { data: _d3, ...sc3WithoutData } = sc3;
+      assert.deepEqual(meta3, sc3WithoutData, `Path 3 ${c.label} _meta metadata parity`);
       assert.equal(p3.body.result.content[0].text, c.body, `Path 3 ${c.label} content[0].text verbatim`);
     }
   });
@@ -3272,5 +3282,592 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
       ['svc-enrich-fb-ok']
     );
     assert.equal(scCap.fallback_chain[0].price_usd, 0.042);
+  });
+
+  test('ROUTER_MCP_DISCOVER_TIMEOUT_MS config validation, 2000ms default discover success, typed degraded metadata, and synchronous stale-if-error cache (#661)', async (t) => {
+    // 1. Config defaults & validation
+    const {
+      DEFAULT_MCP_DISCOVER_TIMEOUT_MS,
+      MIN_MCP_DISCOVER_TIMEOUT_MS,
+      MAX_MCP_DISCOVER_TIMEOUT_MS
+    } = await import('../dist/config.js');
+    assert.equal(DEFAULT_MCP_DISCOVER_TIMEOUT_MS, 3_500);
+    assert.equal(MIN_MCP_DISCOVER_TIMEOUT_MS, 100);
+    assert.equal(MAX_MCP_DISCOVER_TIMEOUT_MS, 5_000);
+    const cfgDefault = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
+    assert.equal(cfgDefault.mcpDiscoverTimeoutMs, 3_500);
+    assert.equal(
+      loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: '4500' }).mcpDiscoverTimeoutMs,
+      4_500
+    );
+    assert.equal(
+      loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: '5000' }).mcpDiscoverTimeoutMs,
+      5_000
+    );
+    assert.equal(
+      loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: '100' }).mcpDiscoverTimeoutMs,
+      100
+    );
+    for (const bad of ['50', '5001', 'abc', '-100', '3.5']) {
+      assert.throws(
+        () => loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: bad }),
+        /ROUTER_MCP_DISCOVER_TIMEOUT_MS/,
+        `expected ROUTER_MCP_DISCOVER_TIMEOUT_MS=${bad} to throw`
+      );
+    }
+
+    // 2. Simulated 2000ms directory delay succeeds cleanly under default 3500ms timeout
+    const delayedFetch = async (_url, init) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(
+            new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    id: 'svc-slow-ok',
+                    name: 'Slow OK Directory Service',
+                    url: 'https://slow-ok.example/api',
+                    protocol: 'x402',
+                    capabilities: ['data-api'],
+                    supply_tier: 'verified',
+                    verified: true,
+                    price_usd: 0.01,
+                    health_status: 'healthy'
+                  }
+                ]
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            )
+          );
+        }, 2_000);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    const slowRouter = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl: delayedFetch }
+    });
+    const slowUser = seedAccountAndKey(slowRouter, { accountId: 'acct_' + '81'.repeat(16) });
+    const rDelayed = await mcp2026CallTool(
+      slowRouter.baseUrl,
+      'discover',
+      { q: 'Slow OK', limit: 10 },
+      { token: slowUser.token }
+    );
+    assert.equal(rDelayed.status, 200);
+    assert.ok(!rDelayed.body.result.isError, JSON.stringify(rDelayed.body));
+    const scDelayed = rDelayed.body.result.structuredContent;
+    assert.equal(scDelayed.degraded, false);
+    assert.equal(Object.hasOwn(scDelayed, 'stale'), false, 'fresh response must omit stale');
+    assert.equal(Object.hasOwn(scDelayed, 'degraded_reason'), false, 'fresh response must omit degraded_reason');
+    assert.equal(Object.hasOwn(scDelayed, 'retryable'), false, 'fresh response must omit retryable');
+    assert.ok(scDelayed.services.some((s) => s.id === 'svc-slow-ok'));
+
+    // 3. Cold failure classification + synchronous stale-if-error across 1-hop & 2-hop paths
+    let now = 1_750_000_000_000;
+    let mode = 'normal';
+    const seenUrls = [];
+    const resilienceFetch = async (url, init) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (mode === 'timeout') {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }
+      if (mode === '503') {
+        return new Response(JSON.stringify({ error: 'service unavailable' }), { status: 503 });
+      }
+      if (mode === '402') {
+        return new Response(JSON.stringify({ error: 'payment required' }), { status: 402 });
+      }
+      if (mode === 'invalid_json') {
+        return new Response('<html>not valid json</html>', {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-hop2-route',
+                name: 'Hop2 Route Search',
+                url: 'https://hop2-route.example/q',
+                protocol: 'x402',
+                capabilities: ['web-search'],
+                supply_tier: 'verified',
+                verified: true,
+                price_usd: 0.01,
+                health_status: 'healthy'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/image-gen/routes')) {
+        return new Response(JSON.stringify({ routes: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v2/discover') && u.includes('capability=image-gen')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-hop2-fallback',
+                name: 'Hop2 Discover Fallback Image',
+                url: 'https://hop2-fb.example/img',
+                protocol: 'x402',
+                capabilities: ['image-gen'],
+                supply_tier: 'verified',
+                verified: true,
+                price_usd: 0.02,
+                health_status: 'healthy'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v2/discover')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-hop1-cached',
+                name: 'Hop1 Cached API',
+                url: 'https://hop1.example/api',
+                protocol: 'x402',
+                capabilities: ['data-api'],
+                supply_tier: 'verified',
+                verified: true,
+                price_usd: 0.01,
+                health_status: 'healthy'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ candidates: [] }), { status: 200 });
+    };
+
+    const resRouter = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl: resilienceFetch, nowMs: () => now, mcpDiscoverTimeoutMs: 120 }
+    });
+    const resUser = seedAccountAndKey(resRouter, { accountId: 'acct_' + '82'.repeat(16) });
+
+    // Cold failures (no cache): timeout, 503, 402, HTTP 200 invalid JSON
+    mode = 'timeout';
+    const coldTimeout = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-timeout' },
+      { token: resUser.token }
+    );
+    assert.equal(coldTimeout.body.result.structuredContent.degraded, true);
+    assert.equal(coldTimeout.body.result.structuredContent.degraded_reason, 'directory_timeout');
+    assert.equal(coldTimeout.body.result.structuredContent.retryable, true);
+    assert.equal(Object.hasOwn(coldTimeout.body.result.structuredContent, 'stale'), false);
+
+    mode = '503';
+    const cold503 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-503' },
+      { token: resUser.token }
+    );
+    assert.equal(cold503.body.result.structuredContent.degraded, true);
+    assert.equal(cold503.body.result.structuredContent.degraded_reason, 'directory_error');
+    assert.equal(cold503.body.result.structuredContent.retryable, true);
+
+    mode = '402';
+    const cold402 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-402' },
+      { token: resUser.token }
+    );
+    assert.equal(cold402.body.result.structuredContent.degraded, true);
+    assert.equal(cold402.body.result.structuredContent.degraded_reason, 'directory_error');
+    assert.equal(cold402.body.result.structuredContent.retryable, false);
+
+    mode = 'invalid_json';
+    const coldBadJson = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-invalid-json' },
+      { token: resUser.token }
+    );
+    assert.equal(coldBadJson.body.result.structuredContent.degraded, true);
+    assert.equal(coldBadJson.body.result.structuredContent.degraded_reason, 'directory_error');
+    assert.equal(coldBadJson.body.result.structuredContent.retryable, false);
+
+    // Populate caches at t = 0 across (a) q 1-hop, (b) capability 2-hop /routes hit, (c) capability 2-hop /routes=[] -> /v2/discover hit
+    mode = 'normal';
+    const warm1 = await mcp2026CallTool(resRouter.baseUrl, 'discover', { q: 'Hop1' }, { token: resUser.token });
+    assert.equal(warm1.body.result.structuredContent.degraded, false);
+    assert.equal(Object.hasOwn(warm1.body.result.structuredContent, 'stale'), false);
+    assert.ok(warm1.body.result.structuredContent.services.some((s) => s.id === 'svc-hop1-cached'));
+
+    const warm2 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { capability: 'web-search' },
+      { token: resUser.token }
+    );
+    assert.equal(warm2.body.result.structuredContent.degraded, false);
+    assert.ok(warm2.body.result.structuredContent.services.some((s) => s.id === 'svc-hop2-route'));
+
+    const warm3 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { capability: 'image-gen' },
+      { token: resUser.token }
+    );
+    assert.equal(warm3.body.result.structuredContent.degraded, false);
+    assert.ok(warm3.body.result.structuredContent.services.some((s) => s.id === 'svc-hop2-fallback'));
+
+    // Advance clock +45_000ms (past 30s fresh, within 600s stale)
+    now += 45_000;
+
+    // Non-transient failures (402, invalid_json) must NOT fall back to stale cache
+    for (const nonTransient of ['402', 'invalid_json']) {
+      mode = nonTransient;
+      const rNt = await mcp2026CallTool(resRouter.baseUrl, 'discover', { q: 'Hop1' }, { token: resUser.token });
+      assert.equal(rNt.body.result.structuredContent.degraded, true, `${nonTransient} must degrade without stale fallback`);
+      assert.equal(rNt.body.result.structuredContent.degraded_reason, 'directory_error');
+      assert.equal(rNt.body.result.structuredContent.retryable, false);
+      assert.equal(Object.hasOwn(rNt.body.result.structuredContent, 'stale'), false);
+    }
+
+    // Transient failures (timeout and 503) serve stale cache synchronously across all 3 paths
+    for (const transientMode of ['timeout', '503']) {
+      mode = transientMode;
+
+      // (a) 1-hop q
+      const s1 = await mcp2026CallTool(resRouter.baseUrl, 'discover', { q: 'Hop1' }, { token: resUser.token });
+      const sc1 = s1.body.result.structuredContent;
+      assert.equal(sc1.degraded, false, `1-hop ${transientMode} must serve stale with degraded: false`);
+      assert.equal(sc1.stale, true);
+      assert.equal(Object.hasOwn(sc1, 'degraded_reason'), false);
+      assert.equal(Object.hasOwn(sc1, 'retryable'), false);
+      assert.ok(sc1.services.some((s) => s.id === 'svc-hop1-cached'));
+
+      // (b) 2-hop /routes hit
+      seenUrls.length = 0;
+      const s2 = await mcp2026CallTool(
+        resRouter.baseUrl,
+        'discover',
+        { capability: 'web-search' },
+        { token: resUser.token }
+      );
+      const sc2 = s2.body.result.structuredContent;
+      assert.equal(sc2.degraded, false, `2-hop routes ${transientMode} must serve stale`);
+      assert.equal(sc2.stale, true);
+      assert.equal(Object.hasOwn(sc2, 'degraded_reason'), false);
+      assert.equal(Object.hasOwn(sc2, 'retryable'), false);
+      assert.ok(sc2.services.some((s) => s.id === 'svc-hop2-route'));
+      assert.equal(
+        seenUrls.some((u) => u.includes('/api/v2/discover')),
+        false,
+        `2-hop transient /routes ${transientMode} must NOT issue a live /v2/discover call`
+      );
+
+      // (c) 2-hop /routes=[] -> /v2/discover hit
+      seenUrls.length = 0;
+      const s3 = await mcp2026CallTool(
+        resRouter.baseUrl,
+        'discover',
+        { capability: 'image-gen' },
+        { token: resUser.token }
+      );
+      const sc3 = s3.body.result.structuredContent;
+      assert.equal(sc3.degraded, false, `2-hop fallback ${transientMode} must serve stale from /v2/discover cache`);
+      assert.equal(sc3.stale, true);
+      assert.equal(Object.hasOwn(sc3, 'degraded_reason'), false);
+      assert.equal(Object.hasOwn(sc3, 'retryable'), false);
+      assert.ok(sc3.services.some((s) => s.id === 'svc-hop2-fallback'));
+      assert.equal(
+        seenUrls.some((u) => u.includes('/api/v2/discover')),
+        false,
+        `2-hop transient /routes ${transientMode} must NOT issue a live /v2/discover call when falling back to stale cache`
+      );
+    }
+
+    // Advance clock past 600_000ms stale TTL -> timeout now returns truly degraded
+    now += 600_000;
+    mode = 'timeout';
+    for (const args of [{ q: 'Hop1' }, { capability: 'web-search' }, { capability: 'image-gen' }]) {
+      const expired = await mcp2026CallTool(resRouter.baseUrl, 'discover', args, { token: resUser.token });
+      const scExp = expired.body.result.structuredContent;
+      assert.equal(scExp.degraded, true);
+      assert.equal(scExp.degraded_reason, 'directory_timeout');
+      assert.equal(scExp.retryable, true);
+      assert.equal(Object.hasOwn(scExp, 'stale'), false);
+    }
+  });
+
+  test('account_status recent_receipts rows omit signature, tree_root, and public_key_id while preserving all other fields and top-level receipt_proof (#661)', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_AUTH_MODE: 'required' }
+    });
+    const tenant = seedAccountAndKey(router, {
+      accountId: 'acct_' + '83'.repeat(16),
+      paidMicros: 5_000_000
+    });
+    const ledger = createLedger(router.routerDb, { receiptStore: router.receiptStore });
+
+    const seqs = [];
+    for (let i = 1; i <= 6; i++) {
+      const lid = ledger.recordSettlement({
+        principal: tenant.accountId,
+        vkId: tenant.vkId,
+        serviceId: `svc-slim-${i}`,
+        upstream: `https://slim-${i}.example/v1/run`,
+        rail: 'x402',
+        network: 'eip155:8453',
+        route: 'direct-x402',
+        adapter: 'mock-x402',
+        quotedSats: 0,
+        settledSats: 0,
+        feeSats: 0,
+        chargedUsd: 0.01,
+        cogsUsd: 0.009,
+        btcUsd: null,
+        paymentIntent: `ledger:slim-${i}`,
+        jobNonce: null
+      });
+      const summary = ledger.recordDelivery(lid, { delivered: true, latencyMs: 25 + i });
+      seqs.push(summary.receipt_seq);
+    }
+
+    const expectedKeys = [
+      'ledger_id',
+      'receipt_seq',
+      'buyer_vk_id',
+      'service_id',
+      'upstream',
+      'rail',
+      'route',
+      'charged_usd',
+      'delivered',
+      'loss_sats',
+      'latency_ms',
+      'failure_reason',
+      'resolved_at',
+      'created_at',
+      'leaf_hash'
+    ].sort();
+
+    const assertSlimRows = (rows, label) => {
+      assert.ok(rows.length > 0, `${label}: expected non-empty recent_receipts`);
+      for (const row of rows) {
+        assert.equal(Object.hasOwn(row, 'signature'), false, `${label}: must omit signature`);
+        assert.equal(Object.hasOwn(row, 'tree_root'), false, `${label}: must omit tree_root`);
+        assert.equal(Object.hasOwn(row, 'public_key_id'), false, `${label}: must omit public_key_id`);
+        assert.deepEqual(Object.keys(row).sort(), expectedKeys, `${label}: exact preserved keys`);
+        assert.equal(row.buyer_vk_id, tenant.vkId);
+        assert.match(row.leaf_hash, /^[0-9a-f]{64}$/);
+      }
+    };
+
+    // 1. receipts_limit: 100
+    const r100 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 100 },
+      { token: tenant.token }
+    );
+    assert.equal(r100.status, 200);
+    assert.ok(!r100.body.result.isError);
+    assertSlimRows(r100.body.result.structuredContent.recent_receipts, 'limit=100 structuredContent');
+    assertSlimRows(JSON.parse(r100.body.result.content[0].text).recent_receipts, 'limit=100 content[0].text');
+
+    // 2. receipts_limit: 3 with before_seq pagination
+    const rPage = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 3, before_seq: seqs[seqs.length - 1] },
+      { token: tenant.token }
+    );
+    assert.equal(rPage.status, 200);
+    assert.ok(!rPage.body.result.isError);
+    assert.equal(rPage.body.result.structuredContent.recent_receipts.length, 3);
+    assertSlimRows(rPage.body.result.structuredContent.recent_receipts, 'before_seq page');
+
+    // 3. Combined receipt_seq + receipts_limit: recent_receipts stays slim, top-level receipt_proof carries full proof
+    const rCombined = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: seqs[2], receipts_limit: 10 },
+      { token: tenant.token }
+    );
+    assert.equal(rCombined.status, 200);
+    assert.ok(!rCombined.body.result.isError);
+    const scCombined = rCombined.body.result.structuredContent;
+    assertSlimRows(scCombined.recent_receipts, 'combined receipt_seq + receipts_limit');
+    assert.ok(scCombined.receipt_proof, 'top-level receipt_proof must be present');
+    assert.equal(scCombined.receipt_proof.seq, seqs[2]);
+    assert.equal(verifyReceiptProof(scCombined.receipt_proof).valid, true);
+  });
+
+  test('discover plural stemming, CVE vulnerability security wrappers across 0/14/20 upstream candidates, and stemmer safety (#661)', async (t) => {
+    let upstreamCount = 0;
+    const fetchImpl = async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname.includes('/api/v2/discover') && u.searchParams.get('q') === 'CVE vulnerability') {
+        const candidates = Array.from({ length: upstreamCount }, (_, i) => ({
+          id: `svc-sec-dir-${i + 1}`,
+          name: `Security Scanner ${i + 1}`,
+          provider: 'SecVendor',
+          description: `Automated security audit feed number ${i + 1}`,
+          url: `https://sec-${i + 1}.example/scan`,
+          protocol: 'x402',
+          capabilities: ['ai-security'],
+          supply_tier: 'verified',
+          verified: true,
+          price_usd: 0.01,
+          health_status: 'healthy'
+        }));
+        return new Response(JSON.stringify({ candidates }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({ candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_GOOGLE_PLACES: 'test-google-places-key'
+      },
+      overrides: { fetchImpl }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '84'.repeat(16) });
+
+    // 1. CVE vulnerability across 0, 14, and 20 verified healthy upstream directory candidates
+    for (const count of [0, 14, 20]) {
+      upstreamCount = count;
+      // Clear discover cache by using a fresh router or varying limit/params? Wait: same URL caches!
+      // Use separate max_price_usd per iteration so the upstream URL key is distinct while keeping all wrappers eligible.
+      const res = await mcp2026CallTool(
+        router.baseUrl,
+        'discover',
+        { q: 'CVE vulnerability', limit: 15, max_price_usd: 1 + count },
+        { token: user.token }
+      );
+      assert.equal(res.status, 200);
+      assert.ok(!res.body.result.isError, JSON.stringify(res.body));
+      const ids = res.body.result.structuredContent.services.map((s) => s.id);
+      assert.ok(ids.includes('nvd-cve'), `count=${count}: expected nvd-cve in ${JSON.stringify(ids)}`);
+      assert.ok(ids.includes('cisa-kev-search'), `count=${count}: expected cisa-kev-search in ${JSON.stringify(ids)}`);
+      assert.ok(ids.includes('epss-score'), `count=${count}: expected epss-score in ${JSON.stringify(ids)}`);
+      assert.ok(ids.includes('osv-vuln-detail'), `count=${count}: expected osv-vuln-detail in ${JSON.stringify(ids)}`);
+    }
+
+    // 2. Stemmer safety: 'news' does NOT match "Google Places Text Search (New)" (google-places-search)
+    const rGooglePlaces = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'google places', limit: 15 },
+      { token: user.token }
+    );
+    assert.ok(
+      rGooglePlaces.body.result.structuredContent.services.some((s) => s.id === 'google-places-search'),
+      'sanity check: google-places-search must be registered when VENDOR_KEY_GOOGLE_PLACES is set'
+    );
+    const rNews = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'news', limit: 50 },
+      { token: user.token }
+    );
+    assert.equal(rNews.status, 200);
+    assert.ok(!rNews.body.result.isError);
+    const newsIds = rNews.body.result.structuredContent.services.map((s) => s.id);
+    assert.equal(
+      newsIds.includes('google-places-search'),
+      false,
+      `q="news" must NOT match google-places-search, got ${JSON.stringify(newsIds)}`
+    );
+
+    // 3. Stemmer safety: 'vies' matches eu-vies-vat-check without matching 'view'/'overview' wrappers
+    const rVies = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'vies', limit: 50 },
+      { token: user.token }
+    );
+    assert.equal(rVies.status, 200);
+    assert.ok(!rVies.body.result.isError);
+    const viesIds = rVies.body.result.structuredContent.services.map((s) => s.id);
+    assert.ok(viesIds.includes('eu-vies-vat-check'), `q="vies" must match eu-vies-vat-check, got ${JSON.stringify(viesIds)}`);
+    for (const svc of rVies.body.result.structuredContent.services) {
+      const blob = `${svc.id} ${svc.name} ${svc.provider ?? ''} ${svc.description}`.toLowerCase();
+      assert.match(blob, /\bvies/, `q="vies" must not match non-vies wrapper ${svc.id}`);
+    }
+
+    // 4. Plural 'addresses' matches address wrappers (evm-rpc-address / mempool-address)
+    const rAddr = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'addresses', limit: 50 },
+      { token: user.token }
+    );
+    assert.equal(rAddr.status, 200);
+    assert.ok(!rAddr.body.result.isError);
+    const addrIds = rAddr.body.result.structuredContent.services.map((s) => s.id);
+    assert.ok(
+      addrIds.includes('evm-rpc-address') && addrIds.includes('mempool-address'),
+      `q="addresses" must match evm-rpc-address and mempool-address, got ${JSON.stringify(addrIds)}`
+    );
+
+    // 5. Words ending in ss/us/is remain intact ('epss', 'cvss', 'status', 'goplus')
+    const { tokenizeDiscoverWords } = await import('../dist/discover-helpers.js');
+    assert.deepEqual(tokenizeDiscoverWords('epss cvss status goplus whois news vies'), [
+      'epss',
+      'cvss',
+      'status',
+      'goplus',
+      'whois',
+      'news',
+      'vies'
+    ]);
+    assert.deepEqual(tokenizeDiscoverWords('vulnerabilities advisories addresses searches indexes CVEs scores'), [
+      'vulnerability',
+      'advisory',
+      'address',
+      'search',
+      'index',
+      'cve',
+      'score'
+    ]);
+
+    const rEpss = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'epss', limit: 15 }, { token: user.token });
+    assert.ok(rEpss.body.result.structuredContent.services.some((s) => s.id === 'epss-score'));
+    const rCvss = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'cvss', limit: 15 }, { token: user.token });
+    assert.ok(rCvss.body.result.structuredContent.services.some((s) => s.id === 'nvd-cve'));
+    const rStatus = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'status', limit: 50 }, { token: user.token });
+    assert.ok(rStatus.body.result.structuredContent.services.some((s) => s.id === 'nvd-cve'));
   });
 });

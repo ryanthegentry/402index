@@ -37,11 +37,15 @@ test('T11a: a delivered job returns the receipt as structuredContent, an authore
   assert.ok(!res.result.isError, JSON.stringify(res).slice(0, 400));
 
   const receipt = res.result.structuredContent;
+  const metaReceipt = res.result._meta['io.402index/receipt'];
   assert.ok(receipt, 'structuredContent carries the receipt');
   assert.equal(receipt.paid_sats, 580);
   assert.equal(receipt.charged_usd, 0.3045);
   assert.equal(receipt.mandated, false);
-  assert.deepEqual(receipt, res.result._meta['io.402index/receipt'], 'one receipt object on both surfaces');
+  assert.equal(Object.hasOwn(receipt, 'data'), true, 'structuredContent carries data');
+  assert.equal(Object.hasOwn(metaReceipt, 'data'), false, '_meta receipt omits data');
+  const { data: _receiptData, ...receiptWithoutData } = receipt;
+  assert.deepEqual(metaReceipt, receiptWithoutData, 'receipt metadata matches on both surfaces without duplicating data');
 
   assert.match(res.result.content[0].text, new RegExp(UPSTREAM_TEXT.slice(0, 10)), 'upstream body stays first');
   const line = res.result.content.at(-1).text;
@@ -200,10 +204,13 @@ test('T11e: legacy finalizeWin (Path 4) populates service_id and data identicall
     });
     assert.ok(!res.result.isError, `Path 4 ${c.label}: ${JSON.stringify(res).slice(0, 400)}`);
     const sc = res.result.structuredContent;
+    const metaReceipt = res.result._meta['io.402index/receipt'];
     assert.ok(typeof sc.service_id === 'string' && sc.service_id.length > 0, `Path 4 ${c.label} must include service_id`);
     assert.equal(Object.hasOwn(sc, 'data'), true, `Path 4 ${c.label} must include data`);
     assert.deepEqual(sc.data, c.expected, `Path 4 ${c.label} data mismatch`);
-    assert.deepEqual(sc, res.result._meta['io.402index/receipt'], `Path 4 ${c.label} _meta parity`);
+    assert.equal(Object.hasOwn(metaReceipt, 'data'), false, `Path 4 ${c.label} _meta must omit data`);
+    const { data: _scData, ...scWithoutData } = sc;
+    assert.deepEqual(metaReceipt, scWithoutData, `Path 4 ${c.label} _meta metadata parity`);
     assert.equal(res.result.content[0].text, c.body, `Path 4 ${c.label} content[0].text verbatim`);
   }
 });
