@@ -74,6 +74,12 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
 }
 
 function extractWrapperParams(req: UpstreamRequest): Record<string, unknown> {
+  if (Array.isArray(req.params)) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      'Reseller wrappers require a JSON object for params, not an array'
+    );
+  }
   if (isPlainObject(req.params)) {
     return req.params;
   }

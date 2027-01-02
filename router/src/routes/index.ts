@@ -26,6 +26,8 @@ const STRIPPED_PAYMENT_HEADERS = new Set([
   'payment-authorization'
 ]);
 
+export type StructuredParams = Record<string, unknown> | unknown[];
+
 export interface UpstreamRequest {
   url: string;
   method: string;
@@ -33,7 +35,7 @@ export interface UpstreamRequest {
   headers?: Record<string, string>;
   idempotencyKey?: string;
   rawInput?: string;
-  params?: Record<string, unknown>;
+  params?: StructuredParams;
 }
 
 export interface RouteQuote {

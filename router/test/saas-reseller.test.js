@@ -1349,4 +1349,39 @@ describe('6. Quote-time secret leak guard & basic_pair login collision (#640)', 
       );
     }
   });
+
+  test('rejects top-level array params with VendorError(VALIDATION_ERROR) on zero-arg-capable wrapper (mempool-fees) instead of coercing to {} (#647)', async () => {
+    const registry = createDefaultZeroCogsRegistry();
+    const spec = registry.get('mempool-fees');
+    assert.ok(spec, 'mempool-fees wrapper must be registered');
+
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS });
+    const candidate = {
+      id: spec.slug,
+      name: spec.name,
+      url: spec.upstreamBaseUrl,
+      priceSats: 0,
+      latencyMs: 50,
+      httpMethod: spec.httpMethod,
+      score: 1,
+      fallback: false,
+      degradedRoutes: [],
+      belowCatalogFloor: false,
+      resaleTier: spec.resaleTier,
+      wrapperSlug: spec.slug
+    };
+
+    await assert.rejects(
+      () =>
+        route.quote(
+          candidate,
+          { url: spec.upstreamBaseUrl, method: spec.httpMethod, params: [{ token: 'eth' }] },
+          { fetchImpl: async () => { throw new Error('must not fetch'); } }
+        ),
+      (err) =>
+        err instanceof VendorError &&
+        err.code === 'VALIDATION_ERROR' &&
+        /array/i.test(err.message)
+    );
+  });
 });

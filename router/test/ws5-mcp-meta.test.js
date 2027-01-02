@@ -2262,4 +2262,247 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     assert.equal(unavailRes.body.result.structuredContent, undefined);
     assert.equal(unavailRes.body.result.content[0].text, 'SERVICE_UNAVAILABLE: Merkle receipts are disabled');
   });
+
+  test('MCP describe_and_quote and invoke support top-level JSON array params for curated array-schema POST services while failing closed on canonical routes and reseller wrappers (#647)', async (t) => {
+    const arrayInputSchema = {
+      type: 'array',
+      minItems: 1,
+      items: {
+        type: 'object',
+        required: ['token'],
+        properties: { token: { type: 'string' } }
+      }
+    };
+    const seenUpstreamBodies = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/api/v1/services/svc-array-post/fallbacks')) {
+        return new Response(JSON.stringify({ service_id: 'svc-array-post', fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services/svc-array-post')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-array-post',
+            name: 'Batch Token Prices',
+            url: 'https://batch-prices.example/v1/prices',
+            protocol: 'x402',
+            rails: ['x402'],
+            http_method: 'POST',
+            capabilities: JSON.stringify(['finance-pricing']),
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            price_usd: 0.01,
+            input_schema: JSON.stringify(arrayInputSchema)
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://batch-prices.example/v1/prices') {
+        seenUpstreamBodies.push({
+          method: init?.method,
+          body: init?.body,
+          hasPayment: Boolean(init?.headers?.['payment-signature'] || init?.headers?.['PAYMENT-SIGNATURE'])
+        });
+        const hdrs = init?.headers ?? {};
+        const paid = Boolean(hdrs['payment-signature'] || hdrs['PAYMENT-SIGNATURE']);
+        if (!paid) {
+          return new Response(JSON.stringify({ error: 'payment required' }), {
+            status: 402,
+            headers: { 'payment-required': makeX402ChallengeHeader(10_000) }
+          });
+        }
+        return new Response(JSON.stringify({ prices: [{ token: 'eth', usd: 3500 }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, {
+      accountId: 'acct_' + '74'.repeat(16),
+      paidMicros: 5_000_000
+    });
+
+    const arrParams = [{ token: 'eth' }];
+
+    // 1. describe_and_quote accepts top-level array params for curated array-schema POST service
+    const dqOk = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-array-post', params: arrParams },
+      { token: user.token }
+    );
+    assert.equal(dqOk.status, 200);
+    assert.ok(!dqOk.body.error, JSON.stringify(dqOk.body));
+    assert.ok(!dqOk.body.result?.isError, JSON.stringify(dqOk.body));
+    assert.equal(dqOk.body.result.structuredContent.quote.firm, true);
+    assert.equal(dqOk.body.result.structuredContent.quote.service_id, 'svc-array-post');
+    assert.equal(seenUpstreamBodies[0].body, JSON.stringify(arrParams));
+
+    // 2. invoke accepts top-level array params and forwards JSON array body upstream
+    const invOk = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-array-post', params: arrParams, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(invOk.status, 200);
+    assert.ok(!invOk.body.error, JSON.stringify(invOk.body));
+    assert.ok(!invOk.body.result?.isError, JSON.stringify(invOk.body));
+    assert.deepEqual(invOk.body.result.structuredContent.data, { prices: [{ token: 'eth', usd: 3500 }] });
+    assert.equal(seenUpstreamBodies[seenUpstreamBodies.length - 1].body, JSON.stringify(arrParams));
+
+    const balAfterValidInvoke = router.billingLedger.getBalance(user.accountId).totalMicros;
+    const ledgerCountBeforeFailClosed = router.routerDb
+      .prepare('SELECT COUNT(*) AS c FROM spend_ledger')
+      .get().c;
+
+    // 3. Array params fail cleanly with isError: true + VALIDATION_ERROR and zero billing on canonical routes & reseller wrappers
+    for (const [label, tool, args] of [
+      ['describe_and_quote route doc-parse', 'describe_and_quote', { route: 'doc-parse', params: arrParams }],
+      ['invoke route doc-parse', 'invoke', { route: 'doc-parse', params: arrParams }],
+      ['invoke capability company-filings', 'invoke', { capability: 'company-filings', params: arrParams }],
+      ['invoke service_id mempool-fees', 'invoke', { service_id: 'mempool-fees', params: arrParams }]
+    ]) {
+      const res = await mcp2026CallTool(router.baseUrl, tool, args, { token: user.token });
+      assert.equal(res.status, 200, `${label}: HTTP 200`);
+      assert.equal(res.body.error, undefined, `${label}: must not be JSON-RPC schema error, got ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.result?.isError, true, `${label}: expected isError: true, got ${JSON.stringify(res.body)}`);
+      assert.match(
+        res.body.result?.content?.[0]?.text ?? '',
+        /VALIDATION_ERROR/,
+        `${label}: expected VALIDATION_ERROR, got ${JSON.stringify(res.body)}`
+      );
+    }
+
+    // 4. describe_and_quote({ service_id: 'mempool-fees', params: [...] }) returns quote.firm === false
+    const dqReseller = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'mempool-fees', params: arrParams },
+      { token: user.token }
+    );
+    assert.equal(dqReseller.status, 200);
+    assert.ok(!dqReseller.body.error, JSON.stringify(dqReseller.body));
+    assert.ok(!dqReseller.body.result?.isError, JSON.stringify(dqReseller.body));
+    assert.equal(dqReseller.body.result.structuredContent.quote.firm, false);
+
+    // Zero additional billing or spend_ledger rows from any of the rejected array calls
+    assert.equal(router.billingLedger.getBalance(user.accountId).totalMicros, balAfterValidInvoke);
+    assert.equal(
+      router.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_ledger').get().c,
+      ledgerCountBeforeFailClosed
+    );
+  });
+
+  test('describe_and_quote({ route: "doc-parse" }) computes dynamic spread-aware min_price_usd across configured backends and preserves it on !qRes.ok (#647)', async (t) => {
+    // 1. Only VENDOR_KEY_MISTRAL_OCR configured (default spreadBps=500 -> $0.015)
+    const rMistralOnly = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      }
+    });
+    const u1 = seedAccountAndKey(rMistralOnly, { accountId: 'acct_' + '75'.repeat(16) });
+    const dq1 = await mcp2026CallTool(
+      rMistralOnly.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u1.token }
+    );
+    assert.equal(dq1.status, 200);
+    assert.ok(!dq1.body.result?.isError, JSON.stringify(dq1.body));
+    assert.equal(dq1.body.result.structuredContent.quote.min_price_usd, 0.015);
+    assert.equal(dq1.body.result.structuredContent.fallback_chain.length, 1);
+    assert.equal(dq1.body.result.structuredContent.fallback_chain[0].id, 'mistral-ocr');
+    assert.equal(dq1.body.result.structuredContent.fallback_chain[0].price_usd, 0.015);
+
+    // 2. Under-budget failed live quote (!qRes.ok) preserves min_price_usd === 0.015
+    const dqUnderBudget = await mcp2026CallTool(
+      rMistralOnly.baseUrl,
+      'describe_and_quote',
+      {
+        route: 'doc-parse',
+        params: { document_url: 'https://example.com/a.pdf' },
+        max_price_usd: 0.01
+      },
+      { token: u1.token }
+    );
+    assert.equal(dqUnderBudget.status, 200);
+    assert.ok(!dqUnderBudget.body.result?.isError, JSON.stringify(dqUnderBudget.body));
+    assert.equal(dqUnderBudget.body.result.structuredContent.quote.firm, false);
+    assert.equal(dqUnderBudget.body.result.structuredContent.quote.min_price_usd, 0.015);
+    assert.ok(dqUnderBudget.body.result.structuredContent.quote.quote_error);
+
+    // 3. Spread-adjusted pricing when spreadBps exceeds spec.priceUsd (cogsUsd=0.01, spreadBps=10000 -> 0.02)
+    const rHighSpread = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key',
+        ROUTER_SPREAD_BPS: '10000'
+      }
+    });
+    const u2 = seedAccountAndKey(rHighSpread, { accountId: 'acct_' + '76'.repeat(16) });
+    const dqSpread = await mcp2026CallTool(
+      rHighSpread.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u2.token }
+    );
+    assert.equal(dqSpread.status, 200);
+    assert.ok(!dqSpread.body.result?.isError, JSON.stringify(dqSpread.body));
+    assert.equal(dqSpread.body.result.structuredContent.quote.min_price_usd, 0.02);
+    assert.equal(dqSpread.body.result.structuredContent.fallback_chain[0].price_usd, 0.02);
+
+    // 4. Both VENDOR_KEY_MISTRAL_OCR and DOCLING_BASE_URL configured -> min_price_usd === 0.005
+    const rWithDocling = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key',
+        DOCLING_BASE_URL: 'http://docling.railway.internal:5001'
+      }
+    });
+    const u3 = seedAccountAndKey(rWithDocling, { accountId: 'acct_' + '77'.repeat(16) });
+    const dqDocling = await mcp2026CallTool(
+      rWithDocling.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u3.token }
+    );
+    assert.equal(dqDocling.status, 200);
+    assert.ok(!dqDocling.body.result?.isError, JSON.stringify(dqDocling.body));
+    assert.equal(dqDocling.body.result.structuredContent.quote.min_price_usd, 0.005);
+
+    // 5. Zero OCR backends configured -> falls back to catalog entry min_price_usd === 0.005
+    const rNone = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required'
+      }
+    });
+    const u4 = seedAccountAndKey(rNone, { accountId: 'acct_' + '78'.repeat(16) });
+    const dqNone = await mcp2026CallTool(
+      rNone.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u4.token }
+    );
+    assert.equal(dqNone.status, 200);
+    assert.ok(!dqNone.body.result?.isError, JSON.stringify(dqNone.body));
+    assert.equal(dqNone.body.result.structuredContent.quote.min_price_usd, 0.005);
+    assert.deepEqual(dqNone.body.result.structuredContent.fallback_chain, []);
+  });
 });
