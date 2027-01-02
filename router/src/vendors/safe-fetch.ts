@@ -7,6 +7,7 @@ import { buildAnonymizedUpstreamHeaders } from '../privacy/headers.js';
 
 export const DEFAULT_USER_AGENT = '402index-router/1.0 (+https://402index.io; hello@402index.io)';
 export const DEFAULT_TIMEOUT_MS = 15_000;
+export const DEFAULT_CALLER_URL_PROBE_TIMEOUT_MS = 5_000;
 export const DEFAULT_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_ALLOWED_REDIRECTS = 3;
 
@@ -56,6 +57,7 @@ export interface SafeFetchOptions {
   signal?: AbortSignal;
   userAgent?: string;
   binaryResponse?: boolean;
+  skipBody?: boolean;
 }
 
 export interface SafeFetchResponse {
@@ -765,6 +767,18 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
         continue;
       }
 
+      if (currentMethod === 'HEAD' || opts.skipBody === true) {
+        await cancelBodyQuietly(res);
+        return {
+          status: res.status,
+          ok: res.ok,
+          headers: res.headers,
+          url: validated.toString(),
+          bodyText: '',
+          byteLength: 0
+        };
+      }
+
       const { bodyText, bodyBytes, byteLength } = await readBodyWithCapAndSignal(
         res,
         maxBytes,
@@ -789,4 +803,166 @@ export async function safeFetch(url: string, opts: SafeFetchOptions): Promise<Sa
       opts.signal.removeEventListener('abort', onExternalAbort);
     }
   }
+}
+
+export interface ProbePublicCallerUrlSizeOptions {
+  maxBytes: number;
+  timeoutMs?: number;
+  maxRedirects?: number;
+  allowCrossOriginRedirects?: boolean;
+  fetchImpl?: typeof fetch;
+  resolveDns?: ResolveDnsFn;
+  userAgent?: string;
+}
+
+export interface ProbePublicCallerUrlSizeResult {
+  byteLength: number;
+  url: string;
+}
+
+function parseStrictContentLength(raw: string | null, maxBytes: number): number {
+  if (raw === null) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL response missing Content-Length header (max ${maxBytes} bytes)`
+    );
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL returned invalid Content-Length header (max ${maxBytes} bytes)`
+    );
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL Content-Length must be a positive integer (max ${maxBytes} bytes)`
+    );
+  }
+  if (n > maxBytes) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL file size (${n} bytes) exceeds maximum allowed size (${maxBytes} bytes)`
+    );
+  }
+  return n;
+}
+
+function parseStrictContentRangeTotal(raw: string | null, maxBytes: number): number {
+  if (raw === null) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL 206 response missing Content-Range header (max ${maxBytes} bytes)`
+    );
+  }
+  const trimmed = raw.trim();
+  const match = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(trimmed);
+  if (!match) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL returned invalid Content-Range header (max ${maxBytes} bytes)`
+    );
+  }
+  const total = Number(match[1]);
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL Content-Range total size must be a positive integer (max ${maxBytes} bytes)`
+    );
+  }
+  if (total > maxBytes) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL file size (${total} bytes) exceeds maximum allowed size (${maxBytes} bytes)`
+    );
+  }
+  return total;
+}
+
+/**
+ * SSRF-safe, non-degrading pre-flight size probe for caller-supplied public URLs.
+ * Performs HEAD (skipBody: true) and falls back once to Range: bytes=0-0 GET on 403/405
+ * under a single shared wall-clock deadline. Preserves SSRF_BLOCKED and VALIDATION_ERROR;
+ * translates every other failure into VALIDATION_ERROR so caller URLs never poison
+ * candidate degradation state.
+ */
+export async function probePublicCallerUrlSize(
+  rawUrl: string,
+  opts: ProbePublicCallerUrlSizeOptions
+): Promise<ProbePublicCallerUrlSizeResult> {
+  if (
+    typeof opts?.maxBytes !== 'number' ||
+    !Number.isSafeInteger(opts.maxBytes) ||
+    opts.maxBytes <= 0
+  ) {
+    throw new VendorError('VALIDATION_ERROR', 'maxBytes must be a positive integer');
+  }
+
+  const validated = await validatePublicCallerUrl(rawUrl, { resolveDns: opts.resolveDns });
+  const effectiveTimeoutMs =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : DEFAULT_CALLER_URL_PROBE_TIMEOUT_MS;
+  const maxRedirects = opts.maxRedirects ?? MAX_ALLOWED_REDIRECTS;
+  const allowCrossOriginRedirects = opts.allowCrossOriginRedirects ?? true;
+  const deadlineMs = Date.now() + effectiveTimeoutMs;
+
+  const runProbe = async (
+    method: 'HEAD' | 'GET',
+    headers?: Record<string, string>
+  ): Promise<SafeFetchResponse> => {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new VendorError('VALIDATION_ERROR', 'Caller URL size probe timed out');
+    }
+    try {
+      return await safeFetch(validated.toString(), {
+        baseUrl: validated.origin,
+        method,
+        ...(headers ? { headers } : {}),
+        skipBody: true,
+        timeoutMs: remainingMs,
+        maxRedirects,
+        allowCrossOriginRedirects,
+        fetchImpl: opts.fetchImpl,
+        resolveDns: opts.resolveDns,
+        userAgent: opts.userAgent
+      });
+    } catch (err) {
+      if (err instanceof VendorError && (err.code === 'SSRF_BLOCKED' || err.code === 'VALIDATION_ERROR')) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new VendorError('VALIDATION_ERROR', `Caller URL size probe failed: ${msg}`);
+    }
+  };
+
+  const headRes = await runProbe('HEAD');
+  if (headRes.status >= 200 && headRes.status < 300) {
+    const byteLength = parseStrictContentLength(headRes.headers.get('content-length'), opts.maxBytes);
+    return { byteLength, url: headRes.url };
+  }
+
+  if (headRes.status === 403 || headRes.status === 405) {
+    const getRes = await runProbe('GET', { Range: 'bytes=0-0' });
+    if (getRes.status === 206) {
+      const byteLength = parseStrictContentRangeTotal(getRes.headers.get('content-range'), opts.maxBytes);
+      return { byteLength, url: getRes.url };
+    }
+    if (getRes.status === 200) {
+      const byteLength = parseStrictContentLength(getRes.headers.get('content-length'), opts.maxBytes);
+      return { byteLength, url: getRes.url };
+    }
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      `Caller URL size probe GET fallback returned HTTP ${getRes.status}`
+    );
+  }
+
+  throw new VendorError(
+    'VALIDATION_ERROR',
+    `Caller URL size probe returned HTTP ${headRes.status}`
+  );
 }

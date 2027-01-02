@@ -319,7 +319,8 @@ export function registerGeoAudioSecurityWrappers(
       slug: 'deepgram-transcribe',
       name: 'Deepgram Pre-Recorded Audio Transcription',
       provider: 'Deepgram',
-      description: 'Transcribe a public HTTPS audio URL with Deepgram Nova-2 or Nova-3.',
+      description:
+        'Transcribe a public HTTPS audio URL with Deepgram Nova-2 or Nova-3 (flat-price cap: <= 5 MiB verified via pre-flight size check).',
       capability: 'voice-speech',
       upstreamBaseUrl: 'https://api.deepgram.com',
       httpMethod: 'POST',
@@ -329,6 +330,12 @@ export function registerGeoAudioSecurityWrappers(
       privacyTier: 'green',
       wholesaleAuth: deepgramAuth,
       callerUrlFields: ['audio_url'],
+      callerUrlPreflight: {
+        maxBytes: 5 * 1024 * 1024,
+        timeoutMs: 5_000,
+        maxRedirects: 3,
+        allowCrossOriginRedirects: true
+      },
       rateLimit: { bucketKey: 'api.deepgram.com', requestsPerSecond: 5, burst: 10, minIntervalMs: 200 },
       cacheTtlMs: 0,
       maxRedirects: 0,
@@ -347,7 +354,13 @@ export function registerGeoAudioSecurityWrappers(
         additionalProperties: false,
         required: ['audio_url'],
         properties: {
-          audio_url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048 },
+          audio_url: {
+            type: 'string',
+            format: 'uri',
+            minLength: 1,
+            maxLength: 2048,
+            description: 'Public HTTPS audio URL (max 5 MiB flat-price cap; verified via pre-flight HEAD/Range size check)'
+          },
           model: { type: 'string', enum: ['nova-2', 'nova-3'], default: 'nova-3' },
           language: { type: 'string' },
           smart_format: { type: 'boolean', default: true },
@@ -404,7 +417,8 @@ export function registerGeoAudioSecurityWrappers(
       slug: 'assemblyai-transcribe',
       name: 'AssemblyAI Async Audio Transcription',
       provider: 'AssemblyAI',
-      description: 'Submit and poll AssemblyAI universal speech transcription (capped at audio_end_at <= 300s).',
+      description:
+        'Submit and poll AssemblyAI universal speech transcription (flat-price caps: <= 25 MiB audio file verified via pre-flight size check, audio_end_at <= 300s).',
       capability: 'voice-speech',
       upstreamBaseUrl: 'https://api.assemblyai.com',
       httpMethod: 'POST',
@@ -414,6 +428,12 @@ export function registerGeoAudioSecurityWrappers(
       privacyTier: 'green',
       wholesaleAuth: assemblyAiAuth,
       callerUrlFields: ['audio_url'],
+      callerUrlPreflight: {
+        maxBytes: 25 * 1024 * 1024,
+        timeoutMs: 5_000,
+        maxRedirects: 3,
+        allowCrossOriginRedirects: true
+      },
       rateLimit: {
         bucketKey: 'api.assemblyai.com',
         requestsPerSecond: 5,
@@ -436,7 +456,13 @@ export function registerGeoAudioSecurityWrappers(
         additionalProperties: false,
         required: ['audio_url'],
         properties: {
-          audio_url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048 },
+          audio_url: {
+            type: 'string',
+            format: 'uri',
+            minLength: 1,
+            maxLength: 2048,
+            description: 'Public HTTPS audio URL (max 25 MiB flat-price cap; verified via pre-flight HEAD/Range size check)'
+          },
           language_code: { type: 'string' },
           audio_end_at: { type: 'integer', minimum: 1, maximum: 300_000, default: 300_000 }
         }
