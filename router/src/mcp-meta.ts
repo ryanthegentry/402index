@@ -3,6 +3,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import type { Database } from 'better-sqlite3';
 import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js';
 import { clearRequestTelemetryError, recordRequestTelemetry } from './access-log.js';
+import { secretEnvFromConfig } from './backup.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import { formatChargedUsd } from './billing/pricing.js';
 import { loadActiveDegradedRoutes } from './db.js';
@@ -15,8 +16,13 @@ import {
   tokenizeDiscoverWords
 } from './discover-helpers.js';
 import { PRIVACY_TIER_RANK, type PrivacyTier } from './macaroon.js';
-import { buildAnonymizedUpstreamHeaders, UNIFORM_ROUTER_USER_AGENT } from './privacy/headers.js';
+import {
+  buildAnonymizedUpstreamHeaders,
+  sanitizePrivacyErrorText,
+  UNIFORM_ROUTER_USER_AGENT
+} from './privacy/headers.js';
 import { isWaveASettleableCandidate, resolveApiBases, toCapabilitySlug, type Candidate } from './quote.js';
+import type { ReceiptProofResponse } from './receipts.js';
 import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
@@ -500,7 +506,9 @@ type MetaInvokeArgs = z.infer<typeof metaInvokeInputSchema>;
 
 const accountStatusInputSchema = z
   .object({
-    receipts_limit: z.number().int().min(0).max(20).optional().default(10)
+    receipts_limit: z.number().int().min(0).max(100).optional().default(10),
+    before_seq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+    receipt_seq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional()
   })
   .strict();
 
@@ -562,8 +570,46 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       : DEFAULT_DISCOVER_TIMEOUT_MS;
 
   const currentNowMs = () => (deps.nowMs ? deps.nowMs() : Date.now());
+  const secretEnv = secretEnvFromConfig(deps.config);
   const stmtGetAccount = deps.routerDb.prepare(
     'SELECT account_id, frozen_at_ms FROM accounts WHERE account_id = ?'
+  );
+  const stmtGetVkOwner = deps.routerDb.prepare(
+    'SELECT principal FROM verification_keys WHERE vk_id = ?'
+  );
+  const recentReceiptsSelectCols = `
+    SELECT
+      sl.id AS ledger_id,
+      sl.vk_id AS buyer_vk_id,
+      sl.service_id,
+      sl.upstream,
+      sl.rail,
+      sl.route,
+      sl.charged_usd,
+      sl.delivered,
+      sl.loss_sats,
+      sl.latency_ms,
+      sl.failure_reason,
+      sl.resolved_at,
+      sl.created_at,
+      mr.seq AS receipt_seq,
+      mr.leaf_hash,
+      mr.tree_root,
+      mr.signature,
+      mr.public_key_id
+    FROM spend_ledger sl
+    LEFT JOIN merkle_receipts mr ON mr.ledger_id = sl.id`;
+  const stmtListRecentReceipts = deps.routerDb.prepare(
+    `${recentReceiptsSelectCols}
+     WHERE sl.principal = ?
+     ORDER BY mr.seq DESC, sl.id DESC
+     LIMIT ?`
+  );
+  const stmtListRecentReceiptsBeforeSeq = deps.routerDb.prepare(
+    `${recentReceiptsSelectCols}
+     WHERE sl.principal = ? AND mr.seq IS NOT NULL AND mr.seq < ?
+     ORDER BY mr.seq DESC, sl.id DESC
+     LIMIT ?`
   );
 
   const effectiveDeps: InvokeDeps = {
@@ -2089,8 +2135,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     {
       description:
         'Check your 402index account balances (paid, paid trial, zero-COGS trial), active API key caveats ' +
-        '(including privacy_tier=green zero-PII enforcement), live 24h spend-cap state, and recent tenant-scoped ' +
-        'Ed25519 delivery receipts.',
+        '(including privacy_tier=green zero-PII enforcement), live 24h spend-cap state, recent tenant-scoped ' +
+        'Ed25519 delivery receipts (up to 100 per page via before_seq), and optional Ed25519 Merkle inclusion ' +
+        'proofs via receipt_seq.',
       inputSchema: accountStatusInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -2107,6 +2154,30 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       const authCheck = requireLedgerVkAuth(auth, true);
       if (!authCheck.ok) return authCheck.res;
       const verifiedAuth = authCheck.auth;
+
+      let receiptProof: ReceiptProofResponse | undefined;
+      if (args.receipt_seq !== undefined) {
+        if (!deps.receiptStore) {
+          return errResult('SERVICE_UNAVAILABLE: Merkle receipts are disabled');
+        }
+        let proof: ReceiptProofResponse | null;
+        try {
+          proof = deps.receiptStore.getProof(args.receipt_seq);
+        } catch (err) {
+          return errResult(
+            `INTERNAL_ERROR: ${sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)}`
+          );
+        }
+        if (!proof || !proof.payload.buyer_vk_id) {
+          return errResult('NOT_FOUND: Receipt not found');
+        }
+        const ownerRow = stmtGetVkOwner.get(proof.payload.buyer_vk_id) as { principal: string } | undefined;
+        if (!ownerRow || ownerRow.principal !== verifiedAuth.principal) {
+          return errResult('NOT_FOUND: Receipt not found');
+        }
+        receiptProof = proof;
+      }
+
       const nowMs = currentNowMs();
 
       const bal = billingLedger.getBalance(verifiedAuth.principal, { nowMs }) ?? {
@@ -2124,37 +2195,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         nowMs
       });
 
-      const receiptsLimit = Math.max(0, Math.min(20, Math.trunc(args.receipts_limit)));
-      const recentReceipts =
+      const receiptsLimit = Math.max(0, Math.min(100, Math.trunc(args.receipts_limit)));
+      const recentReceiptRows =
         receiptsLimit > 0
-          ? (deps.routerDb
-              .prepare(
-                `SELECT
-                   sl.id AS ledger_id,
-                   sl.vk_id AS buyer_vk_id,
-                   sl.service_id,
-                   sl.upstream,
-                   sl.rail,
-                   sl.route,
-                   sl.charged_usd,
-                   sl.delivered,
-                   sl.loss_sats,
-                   sl.latency_ms,
-                   sl.failure_reason,
-                   sl.resolved_at,
-                   sl.created_at,
-                   mr.seq AS receipt_seq,
-                   mr.leaf_hash,
-                   mr.tree_root,
-                   mr.signature,
-                   mr.public_key_id
-                 FROM spend_ledger sl
-                 LEFT JOIN merkle_receipts mr ON mr.ledger_id = sl.id
-                 WHERE sl.principal = ?
-                 ORDER BY sl.id DESC
-                 LIMIT ?`
-              )
-              .all(verifiedAuth.principal, receiptsLimit) as {
+          ? ((args.before_seq !== undefined
+              ? stmtListRecentReceiptsBeforeSeq.all(verifiedAuth.principal, args.before_seq, receiptsLimit)
+              : stmtListRecentReceipts.all(verifiedAuth.principal, receiptsLimit)) as {
               ledger_id: number;
               buyer_vk_id: string | null;
               service_id: string | null;
@@ -2173,27 +2219,28 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               tree_root: string | null;
               signature: string | null;
               public_key_id: string | null;
-            }[]).map((row) => ({
-              ledger_id: row.ledger_id,
-              receipt_seq: row.receipt_seq,
-              buyer_vk_id: row.buyer_vk_id,
-              service_id: row.service_id,
-              upstream: row.upstream,
-              rail: row.rail,
-              route: row.route,
-              charged_usd: row.charged_usd,
-              delivered: row.delivered === null ? null : row.delivered === 1,
-              loss_sats: row.loss_sats,
-              latency_ms: row.latency_ms,
-              failure_reason: row.failure_reason,
-              resolved_at: row.resolved_at,
-              created_at: row.created_at,
-              leaf_hash: row.leaf_hash,
-              tree_root: row.tree_root,
-              signature: row.signature,
-              public_key_id: row.public_key_id
-            }))
+            }[])
           : [];
+      const recentReceipts = recentReceiptRows.map((row) => ({
+        ledger_id: row.ledger_id,
+        receipt_seq: row.receipt_seq,
+        buyer_vk_id: row.buyer_vk_id,
+        service_id: row.service_id,
+        upstream: row.upstream,
+        rail: row.rail,
+        route: row.route,
+        charged_usd: row.charged_usd,
+        delivered: row.delivered === null ? null : row.delivered === 1,
+        loss_sats: row.loss_sats,
+        latency_ms: row.latency_ms,
+        failure_reason: row.failure_reason,
+        resolved_at: row.resolved_at,
+        created_at: row.created_at,
+        leaf_hash: row.leaf_hash,
+        tree_root: row.tree_root,
+        signature: row.signature,
+        public_key_id: row.public_key_id
+      }));
 
       const payload = {
         account_id: verifiedAuth.principal,
@@ -2224,7 +2271,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           principal: spendSummary.principal_summary ?? null,
           key: spendSummary.vk_summary ?? null
         },
-        recent_receipts: recentReceipts
+        recent_receipts: recentReceipts,
+        ...(receiptProof !== undefined ? { receipt_proof: receiptProof } : {})
       };
 
       recordToolAttribution(verifiedAuth, 'account_status', false, 0);

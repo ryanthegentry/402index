@@ -3211,7 +3211,9 @@ async function executeJob(
         hadRealCogsOrIrreversibleSettlement =
           hadRealCogsOrIrreversibleSettlement || fbRes.countsTowardRefundAbuse;
         lastFailure = fbRes.failure;
-        lastFailedReceiptSummary = fbRes.failedReceiptSummary;
+        if (fbRes.failedReceiptSummary) {
+          lastFailedReceiptSummary = fbRes.failedReceiptSummary;
+        }
         lastDegradeCandidate = fbRes.degradeCandidate;
         lastSelfRoutingBlocked = lastSelfRoutingBlocked || fbRes.selfRoutingBlocked;
         lastCredentialId = fbRes.credentialId;
@@ -3233,15 +3235,18 @@ async function executeJob(
     reservationFinalized = true;
 
     const releasePhrase = `reservation ${m.paymentIntentId} was released and you were charged $0.`;
+    const receiptSuffix = lastFailedReceiptSummary
+      ? ` (receipt #${lastFailedReceiptSummary.receipt_seq}, leaf ${lastFailedReceiptSummary.leaf_hash})`
+      : '';
     const failText =
-      lastSelfRoutingBlocked || hadSelfRoutingBlockedFailover
+      (lastSelfRoutingBlocked || hadSelfRoutingBlockedFailover
         ? `SELF_ROUTING_BLOCKED: ${sanitizePrivacyErrorText(lastFailure, secretEnv)} — ${releasePhrase}`
         : `UPSTREAM_FAILED (${sanitizePrivacyErrorText(lastFailure, secretEnv)}) — ${releasePhrase}` +
           (lastDegradeCandidate
             ? lastCredentialId !== null
               ? ' The candidate was marked degraded; the paid credential is retained for retry.'
               : ' The candidate was marked degraded.'
-            : '');
+            : '')) + receiptSuffix;
     recordRequestTelemetry({
       routeOrService: lastAttemptedServiceId,
       rail: lastAttemptedRail,
