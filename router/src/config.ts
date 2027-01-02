@@ -221,6 +221,8 @@ export interface RouterConfig {
   zapriteOrgId: string;
   // Maximum single Zaprite top-up pack / custom amount in whole USD (5..2000, default 500)
   zapriteMaxPackUsd: number;
+  // Structured secret-redacted stdout access logging (default true in NODE_ENV=production, else false)
+  accessLogEnabled: boolean;
 }
 
 const VENDOR_KEY_ENV_RE = /^VENDOR_KEY_[A-Z0-9_]+$/;
@@ -646,6 +648,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     MIN_ZAPRITE_PACK_USD,
     MAX_ZAPRITE_PACK_USD
   );
+  const accessLogEnabled = parseStrictBooleanFlag(
+    env.ROUTER_ACCESS_LOG,
+    'ROUTER_ACCESS_LOG',
+    env.NODE_ENV === 'production'
+  );
 
   const cfg: RouterConfig = {
     port: Number(env.ROUTER_PORT || env.PORT || 4402),
@@ -752,7 +759,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RouterConfig {
     zapriteWebhookSignatureHeader,
     zapriteCustomCheckoutId,
     zapriteOrgId,
-    zapriteMaxPackUsd
+    zapriteMaxPackUsd,
+    accessLogEnabled
   };
   assertStripeBootSafety(cfg, env);
   assertX402TopupBootSafety(cfg, env);

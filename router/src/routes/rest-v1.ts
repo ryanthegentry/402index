@@ -9,6 +9,7 @@ import { AccountsError, type AccountsService } from '../accounts.js';
 import type { ReceiptStore } from '../receipts.js';
 import { canonicalJson } from '../receipts.js';
 import { authContext, resolveToken, type AuthPrincipal } from '../auth.js';
+import { recordRequestTelemetry } from '../access-log.js';
 import { secretEnvFromConfig } from '../backup.js';
 import { PRIVACY_TIER_RANK, parseStrictPrivacyTier, type PrivacyTier } from '../macaroon.js';
 import {
@@ -570,6 +571,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
   }
 
   function sendUnauthorized(res: Response): null {
+    recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
     res.setHeader('WWW-Authenticate', 'Bearer');
     res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
     return null;
@@ -587,6 +589,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!hasBearerShape) {
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -597,6 +600,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     // 2. Bearer-shaped requests: read-only peek on authIpLimiter before token verification
     const authPeek = authIpLimiter.peek(clientIp, nowMs);
     if (!authPeek.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -632,6 +636,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       // Failed auth charges ONLY unauthIpLimiter (never authIpLimiter)
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -642,12 +647,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     // 4. Valid auth charges authIpLimiter (higher bounded NAT ceiling)
     const authIpCheck = authIpLimiter.check(clientIp, nowMs);
     if (!authIpCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
     }
 
     if (account.frozen_at_ms !== null) {
+      recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
       res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
       return null;
     }
@@ -655,12 +662,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     // 5. Post-auth per-key and per-account rate limits
     const vkCheck = vkLimiter.check(resolved!.vkId!, nowMs);
     if (!vkCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(vkCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
     }
     const acctCheck = accountLimiter.check(account.account_id, nowMs);
     if (!acctCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(acctCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -670,10 +679,15 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     try {
       const ks = await spendCapStore.isKilled({ principal: account.account_id, vkId: resolved!.vkId! });
       if (ks.killed) {
+        recordRequestTelemetry({ errorCode: 'ACCOUNT_KILLED' }, res);
         res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
         return null;
       }
     } catch (err) {
+      recordRequestTelemetry(
+        { errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
@@ -709,6 +723,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!hasBearerShape) {
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -718,6 +733,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const authPeek = authIpLimiter.peek(clientIp, nowMs);
     if (!authPeek.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -728,6 +744,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!rawToken.startsWith('402a_')) {
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -743,15 +760,18 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (err instanceof AccountsError && err.code === 'ACCOUNT_FROZEN') {
         const authIpCheck = authIpLimiter.check(clientIp, nowMs);
         if (!authIpCheck.allowed) {
+          recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
           res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
           res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
           return null;
         }
+        recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
         res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
         return null;
       }
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -761,6 +781,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const authIpCheck = authIpLimiter.check(clientIp, nowMs);
     if (!authIpCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -768,6 +789,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const acctCheck = accountLimiter.check(accountId, nowMs);
     if (!acctCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(acctCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -776,10 +798,15 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     try {
       const ks = await spendCapStore.isKilled({ principal: accountId, vkId: null });
       if (ks.killed) {
+        recordRequestTelemetry({ errorCode: 'ACCOUNT_KILLED' }, res);
         res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
         return null;
       }
     } catch (err) {
+      recordRequestTelemetry(
+        { errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
@@ -823,6 +850,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
   function handleRestAccountError(res: Response, err: unknown): void {
     if (res.headersSent || res.writableEnded) return;
     if (err instanceof StripeBillingError) {
+      recordRequestTelemetry({ errorCode: err.code, errorSummary: err.message }, res);
       res.status(err.status).json({ ok: false, code: err.code, error: err.message });
       return;
     }
@@ -830,9 +858,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (err.retryAfterSec !== undefined) {
         res.setHeader('Retry-After', String(err.retryAfterSec));
       }
+      recordRequestTelemetry({ errorCode: err.code, errorSummary: err.message }, res);
       res.status(err.status).json({ ok: false, code: err.code, error: err.message });
       return;
     }
+    recordRequestTelemetry(
+      { errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+      res
+    );
     res.status(500).json({
       ok: false,
       error: 'INTERNAL_ERROR',
@@ -847,11 +880,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const raw = req.headers['idempotency-key'];
     if (raw === undefined) return { ok: true, key: null };
     if (Array.isArray(raw)) {
+      recordRequestTelemetry({ errorCode: 'INVALID_IDEMPOTENCY_KEY' }, res);
       res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
       return { ok: false };
     }
     const trimmed = raw.trim();
     if (!IDEMPOTENCY_KEY_RE.test(trimmed)) {
+      recordRequestTelemetry({ errorCode: 'INVALID_IDEMPOTENCY_KEY' }, res);
       res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
       return { ok: false };
     }
@@ -885,11 +920,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const body = req.body as unknown;
     if (!isPlainObject(body)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
       return;
     }
     const capability = typeof body.capability === 'string' ? body.capability.trim() : '';
     if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({
         ok: false,
         error: 'VALIDATION_ERROR',
@@ -898,14 +935,17 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       return;
     }
     if (body.input !== undefined && typeof body.input !== 'string') {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'input must be a string' });
       return;
     }
     if (body.params !== undefined && !isPlainObject(body.params)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object' });
       return;
     }
     if (body.input !== undefined && body.params !== undefined) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'provide either input or params, not both' });
       return;
     }
@@ -915,6 +955,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     let maxPriceUsd = 1.0;
     if (hasExplicitMaxPrice) {
       if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
         res.status(400).json({
           ok: false,
           error: 'VALIDATION_ERROR',
@@ -941,7 +982,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     let canonicalPlan: CanonicalRoutePlan | null = null;
     let canonicalBody: Record<string, unknown> | null = null;
     if (canonicalSlug !== null) {
+      recordRequestTelemetry({ routeOrService: canonicalSlug }, res);
       if (inputVal !== undefined) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
         res.status(400).json({
           ok: false,
           error: 'VALIDATION_ERROR',
@@ -967,6 +1010,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         nowMs: ctx.nowMs
       });
       if (!planRes.ok) {
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: planRes.code, errorSummary: planRes.error },
+          res
+        );
         res.status(planRes.status).json({
           ok: false,
           error: planRes.code,
@@ -975,6 +1022,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
       canonicalPlan = planRes;
+    } else {
+      const matchedSpec = vendorRegistry.get(capability);
+      if (matchedSpec) {
+        recordRequestTelemetry({ routeOrService: matchedSpec.slug }, res);
+      }
     }
 
     const idemParsed = parseOptionalIdempotencyKey(req, res);
@@ -1001,6 +1053,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
       if (claim.outcome === 'conflict') {
+        recordRequestTelemetry({ errorCode: claim.error }, res);
         res.status(409).json({ ok: false, error: claim.error });
         return;
       }
@@ -1084,6 +1137,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
           idemClaimToken = null;
         }
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: execResult.code, errorSummary: execResult.error },
+          res
+        );
         res.status(execResult.status).json({
           ok: false,
           error: execResult.code,
@@ -1140,6 +1197,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         }
       }
       if (res.headersSent || res.writableEnded) return;
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
@@ -1162,9 +1223,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const rawSlug = String(req.params.capability || '').trim().toLowerCase();
     if (!isCanonicalRouteSlug(rawSlug)) {
+      recordRequestTelemetry({ errorCode: 'UNKNOWN_CANONICAL_ROUTE' }, res);
       res.status(404).json({ ok: false, error: 'UNKNOWN_CANONICAL_ROUTE' });
       return;
     }
+    recordRequestTelemetry({ routeOrService: rawSlug }, res);
 
     const plan = await planCanonicalRoute(rawSlug, req.body, {
       deps: invokeDeps,
@@ -1174,6 +1237,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       nowMs: ctx.nowMs
     });
     if (!plan.ok) {
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: plan.code, errorSummary: plan.error },
+        res
+      );
       res.status(plan.status).json({
         ok: false,
         error: plan.code,
@@ -1206,6 +1273,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
       if (claim.outcome === 'conflict') {
+        recordRequestTelemetry({ errorCode: claim.error }, res);
         res.status(409).json({ ok: false, error: claim.error });
         return;
       }
@@ -1247,6 +1315,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
           idemClaimToken = null;
         }
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: execResult.code, errorSummary: execResult.error },
+          res
+        );
         res.status(execResult.status).json({
           ok: false,
           error: execResult.code,
@@ -1299,6 +1371,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         }
       }
       if (res.headersSent || res.writableEnded) return;
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
@@ -1608,11 +1684,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const body = req.body as unknown;
     if (!isPlainObject(body)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
       return;
     }
     const capability = typeof body.capability === 'string' ? body.capability.trim() : '';
     if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({
         ok: false,
         error: 'VALIDATION_ERROR',
@@ -1621,14 +1699,17 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       return;
     }
     if (body.input !== undefined && typeof body.input !== 'string') {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'input must be a string' });
       return;
     }
     if (body.params !== undefined && !isPlainObject(body.params)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object' });
       return;
     }
     if (body.input !== undefined && body.params !== undefined) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'provide either input or params, not both' });
       return;
     }
@@ -1638,6 +1719,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     let maxPriceUsd = 1.0;
     if (hasExplicitMaxPrice) {
       if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
         res.status(400).json({
           ok: false,
           error: 'VALIDATION_ERROR',
@@ -1664,7 +1746,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       let quoteRes;
 
       if (canonicalSlug !== null) {
+        recordRequestTelemetry({ routeOrService: canonicalSlug }, res);
         if (inputVal !== undefined) {
+          recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
           res.status(400).json({
             ok: false,
             error: 'VALIDATION_ERROR',
@@ -1690,6 +1774,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           nowMs: ctx.nowMs
         });
         if (!plan.ok) {
+          recordRequestTelemetry(
+            { isInvokeError: true, errorCode: plan.code, errorSummary: plan.error },
+            res
+          );
           res.status(plan.status).json({
             ok: false,
             error: plan.code,
@@ -1710,6 +1798,9 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         );
       } else {
         const directSpec = vendorRegistry.get(capability);
+        if (directSpec) {
+          recordRequestTelemetry({ routeOrService: directSpec.slug }, res);
+        }
         const candidatesOverride = directSpec ? [buildZeroCogsCandidate(directSpec)] : undefined;
         quoteRes = await authContext.run(ctx.auth, async () => {
           const q1 = await quoteDirectCandidates(invokeDeps, {
@@ -1761,6 +1852,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
 
       if (!quoteRes.ok) {
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: quoteRes.code, errorSummary: quoteRes.error },
+          res
+        );
         res.status(quoteRes.status).json({
           ok: false,
           error: quoteRes.code,
@@ -1784,6 +1879,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
     } catch (err) {
       if (res.headersSent || res.writableEnded) return;
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
@@ -1920,6 +2019,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const clientIp = extractClientIp(req);
     const ipLimit = accountCreateIpLimiter.check(clientIp, nowMs);
     if (!ipLimit.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -1995,6 +2095,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const ctx = await authenticateAccountTokenRequest(req, res);
     if (!ctx) return;
     if (!isPlainObject(req.body)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
       return;
     }
