@@ -699,6 +699,110 @@ describe('3. Hostname-shared rate limiter & dual-bounded LRU cache', () => {
     );
     assert.equal(cache.stats().entries, 0, 'parse errors must never be cached');
   });
+
+  test('shouldCache validates at registration, gates cache writes on false, and fails open to HTTP 200 without caching on throw (#659)', async () => {
+    const registry = createVendorRegistry();
+
+    // (a) Non-function shouldCache rejected at registration time
+    for (const bad of [true, 'true', 123, {}]) {
+      assert.throws(
+        () =>
+          registry.register(
+            makeWrapperSpec({
+              slug: `bad-should-cache-${typeof bad}`,
+              shouldCache: bad
+            })
+          ),
+        (err) => err instanceof VendorError && err.code === 'VALIDATION_ERROR' && /shouldCache/i.test(err.message)
+      );
+    }
+
+    // (b) shouldCache returning false prevents caching; returning true caches
+    registry.register(
+      makeWrapperSpec({
+        slug: 'conditional-cache',
+        cacheTtlMs: 60_000,
+        parseResponse: (_res, bodyText) => JSON.parse(bodyText),
+        shouldCache: (cached) => cached.items.length > 0
+      })
+    );
+
+    // (c) throwing shouldCache still returns HTTP 200 MISS and skips caching
+    registry.register(
+      makeWrapperSpec({
+        slug: 'throwing-should-cache',
+        cacheTtlMs: 60_000,
+        parseResponse: (_res, bodyText) => JSON.parse(bodyText),
+        shouldCache: () => {
+          throw new Error('predicate boom');
+        }
+      })
+    );
+
+    const cache = createVendorCache();
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS, cache });
+
+    let emptyFetches = 0;
+    const emptyFetch = async () => {
+      emptyFetches += 1;
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    };
+    const emptyJob = {
+      redeem_url: 'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',
+      http_method: 'GET',
+      body: null,
+      credential: 'conditional-cache'
+    };
+    const emptyProof = { proof: 'zero-cogs:conditional-cache:' + 'a'.repeat(64) };
+
+    const e1 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: emptyFetch });
+    assert.equal(e1.status, 200);
+    assert.equal(e1.headers.get('x-402index-cache'), 'MISS');
+    assert.deepEqual(await e1.json(), { items: [] });
+
+    const e2 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: emptyFetch });
+    assert.equal(e2.status, 200);
+    assert.equal(e2.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(emptyFetches, 2, 'shouldCache returning false must bypass cache and re-fetch upstream');
+    assert.equal(cache.stats().entries, 0);
+
+    // Non-empty payload returns true -> cached on second call
+    let populatedFetches = 0;
+    const populatedFetch = async () => {
+      populatedFetches += 1;
+      return new Response(JSON.stringify({ items: ['ok'] }), { status: 200 });
+    };
+    const p1 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: populatedFetch });
+    assert.equal(p1.headers.get('x-402index-cache'), 'MISS');
+    const p2 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: populatedFetch });
+    assert.equal(p2.headers.get('x-402index-cache'), 'HIT');
+    assert.deepEqual(await p2.json(), { items: ['ok'] });
+    assert.equal(populatedFetches, 1);
+
+    // Throwing shouldCache still returns HTTP 200 MISS and skips caching
+    let throwFetches = 0;
+    const throwFetch = async () => {
+      throwFetches += 1;
+      return new Response(JSON.stringify({ entityName: 'Safe', cik: '2' }), { status: 200 });
+    };
+    const throwJob = {
+      redeem_url: 'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000002.json',
+      http_method: 'GET',
+      body: null,
+      credential: 'throwing-should-cache'
+    };
+    const throwProof = { proof: 'zero-cogs:throwing-should-cache:' + 'b'.repeat(64) };
+
+    const t1 = await route.redeem(throwJob, throwProof, { timeoutMs: 5000, fetchImpl: throwFetch });
+    assert.equal(t1.status, 200);
+    assert.equal(t1.headers.get('x-402index-cache'), 'MISS');
+    assert.deepEqual(await t1.json(), { entityName: 'Safe', cik: '2' });
+
+    const t2 = await route.redeem(throwJob, throwProof, { timeoutMs: 5000, fetchImpl: throwFetch });
+    assert.equal(t2.status, 200);
+    assert.equal(t2.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(throwFetches, 2, 'throwing shouldCache must not cache the response');
+  });
 });
 
 // =========================================================================

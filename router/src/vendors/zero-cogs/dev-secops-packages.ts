@@ -32,6 +32,7 @@ const GO_VERSION_RE = /^[A-Za-z0-9.+_-]{1,64}$/;
 const MAVEN_COORD_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const WAYBACK_TS_RE = /^\d{4,14}$/;
+const CRTSH_TZLESS_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
 
 const RESERVED_TLDS = new Set([
   'localhost',
@@ -94,6 +95,23 @@ function optionalIntWithDefault(min: number, max: number, defaultVal: number) {
     if (typeof val === 'string' && /^\d+$/.test(val.trim())) return Number(val.trim());
     return val;
   }, z.number().int().min(min).max(max));
+}
+
+function strictOptionalBooleanWithDefault(defaultVal: boolean) {
+  return z
+    .union([z.boolean(), z.literal('true'), z.literal('false')])
+    .transform((v) => (typeof v === 'boolean' ? v : v === 'true'))
+    .optional()
+    .default(defaultVal);
+}
+
+function parseCrtshNotAfterMs(val: string | null): number | null {
+  if (!val) return null;
+  const normalized = CRTSH_TZLESS_TIMESTAMP_RE.test(val)
+    ? `${val.replace(' ', 'T')}Z`
+    : val;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function validateStrictPublicDomain(raw: string): string | null {
@@ -540,12 +558,14 @@ export function registerDevSecOpsPackageWrappers(
     slug: 'crtsh-certs',
     name: 'crt.sh Certificate Transparency Lookup',
     provider: 'crt.sh (Sectigo)',
-    description: 'Query active non-expired TLS certificates from Certificate Transparency logs via crt.sh.',
+    description:
+      'Query TLS certificates from Certificate Transparency logs via crt.sh (returns active certificates by default, with optional subdomain and expired history support).',
     capability: 'domain-intel',
     upstreamBaseUrl: 'https://crt.sh',
     httpMethod: 'GET',
     maxBytes: 4 * 1024 * 1024,
     maxRedirects: 0,
+    timeoutMs: 25_000,
     priceUsd: 0.01,
     cogsUsd: 0,
     resaleTier: 'zero_cogs_public',
@@ -564,22 +584,33 @@ export function registerDevSecOpsPackageWrappers(
         }
         return valid;
       }),
-      limit: optionalIntWithDefault(1, 100, 50)
+      limit: optionalIntWithDefault(1, 100, 50),
+      include_subdomains: strictOptionalBooleanWithDefault(false),
+      include_expired: strictOptionalBooleanWithDefault(false)
     }),
     inputSchema: {
       type: 'object',
       properties: {
         domain: { type: 'string', minLength: 4, maxLength: 253 },
-        limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 }
+        limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+        include_subdomains: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, query wildcard subdomains (%.<domain>) in addition to the apex domain.'
+        },
+        include_expired: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, include expired certificates in the returned certificates array.'
+        }
       },
       required: ['domain']
     },
     buildRequest(params) {
       const url = new URL('/', 'https://crt.sh');
-      url.searchParams.set('q', params.domain);
+      url.searchParams.set('q', params.include_subdomains ? `%.${params.domain}` : params.domain);
       url.searchParams.set('output', 'json');
       url.searchParams.set('deduplicate', 'Y');
-      url.searchParams.set('exclude', 'expired');
       return {
         url: url.toString(),
         headers: { ...JSON_ACCEPT_HEADERS }
@@ -591,24 +622,92 @@ export function registerDevSecOpsPackageWrappers(
         throw new Error('crt.sh response must be a JSON array');
       }
       const limit = params?.limit ?? 50;
-      const certificates = parsed
-        .filter(isPlainObject)
-        .slice(0, limit)
-        .map((c) => ({
+      const includeSubdomains = params?.include_subdomains ?? false;
+      const includeExpired = params?.include_expired ?? false;
+
+      const rows = parsed.filter(isPlainObject).map((c, index) => {
+        const notAfter = asNullableString(c.not_after);
+        const cert = {
           id: asOptionalNumber(c.id),
           issuer_name: asNullableString(c.issuer_name),
           common_name: asNullableString(c.common_name),
           name_value: asNullableString(c.name_value),
           not_before: asNullableString(c.not_before),
-          not_after: asNullableString(c.not_after),
+          not_after: notAfter,
           serial_number: asNullableString(c.serial_number)
-        }));
+        };
+        return {
+          cert,
+          notAfterMs: parseCrtshNotAfterMs(notAfter),
+          index
+        };
+      });
+
+      rows.sort((a, b) => {
+        if (a.notAfterMs !== b.notAfterMs) {
+          if (a.notAfterMs === null) return 1;
+          if (b.notAfterMs === null) return -1;
+          return b.notAfterMs - a.notAfterMs;
+        }
+        if (a.cert.id !== b.cert.id) {
+          if (a.cert.id === null) return 1;
+          if (b.cert.id === null) return -1;
+          return b.cert.id - a.cert.id;
+        }
+        return a.index - b.index;
+      });
+
+      const seenKeys = new Set<string>();
+      const deduped: typeof rows = [];
+      for (const row of rows) {
+        const key =
+          row.cert.serial_number !== null
+            ? `serial:${row.cert.serial_number.toLowerCase()}`
+            : row.cert.id !== null
+              ? `id:${row.cert.id}`
+              : `row:${row.index}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        deduped.push(row);
+      }
+
+      const nowMs = Date.now();
+      const activeCerts: Array<(typeof rows)[number]['cert']> = [];
+      const expiredCerts: Array<(typeof rows)[number]['cert']> = [];
+      for (const row of deduped) {
+        if (row.notAfterMs === null || row.notAfterMs > nowMs) {
+          activeCerts.push(row.cert);
+        } else {
+          expiredCerts.push(row.cert);
+        }
+      }
+
+      const activeCount = activeCerts.length;
+      const expiredCount = expiredCerts.length;
+      const total = deduped.length;
+      const certificates = includeExpired
+        ? deduped.slice(0, limit).map((r) => r.cert)
+        : activeCerts.slice(0, limit);
+
       return {
         domain: params?.domain ?? null,
-        total: parsed.length,
+        include_subdomains: includeSubdomains,
+        include_expired: includeExpired,
+        total,
+        active_count: activeCount,
+        expired_count: expiredCount,
         count: certificates.length,
-        certificates
+        certificates,
+        ...(!includeExpired && activeCount === 0 && expiredCount > 0
+          ? {
+              expired_certs: expiredCerts.slice(0, Math.min(limit, 5)),
+              note: 'No active certificates were found in crt.sh (CT log indexing may lag behind live renewals). Recent expired certificates are included in expired_certs; pass include_expired: true for full expired history.'
+            }
+          : {})
       };
+    },
+    shouldCache(cached) {
+      return cached.total > 0;
     }
   });
 

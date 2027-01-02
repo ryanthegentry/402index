@@ -179,6 +179,67 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
       assert.equal(res.ok, true, `false positive rejection for ${tc.body} (${tc.ct}): ${JSON.stringify(res)}`);
     }
   });
+
+  test('detects CoinMarketCap nested status.error_code soft-errors, classifies client vs upstream codes, and never leaks error_message (#659)', () => {
+    // (a) 400 client input error with empty data array -> soft-error + isClientInputError: true + canonical reason
+    const cmc400 = validateResponseBody(
+      JSON.stringify({
+        status: { error_code: 400, error_message: 'Invalid address SECRET_CMC_INTERNAL_MSG' },
+        data: []
+      }),
+      { contentType: 'application/json' }
+    );
+    assert.equal(cmc400.ok, false);
+    assert.equal(cmc400.code, 'upstream_soft_error');
+    assert.equal(cmc400.reason, 'upstream_soft_error');
+    assert.equal(cmc400.isClientInputError, true);
+    assert.equal(cmc400.code.includes('SECRET_CMC_INTERNAL_MSG'), false);
+    assert.equal(cmc400.reason.includes('SECRET_CMC_INTERNAL_MSG'), false);
+
+    // (b) 422 -> isClientInputError: true
+    const cmc422 = validateResponseBody(
+      JSON.stringify({
+        status: { error_code: 422, error_message: 'Unprocessable entity' },
+        data: []
+      }),
+      { contentType: 'application/json' }
+    );
+    assert.equal(cmc422.ok, false);
+    assert.equal(cmc422.code, 'upstream_soft_error');
+    assert.equal(cmc422.reason, 'upstream_soft_error');
+    assert.equal(cmc422.isClientInputError, true);
+
+    // Non-client auth/billing/rate-limit/server/CMC 1001+ codes -> isClientInputError: false even if error_message mentions invalid_request
+    for (const errorCode of [401, 402, 403, 429, 500, 1002]) {
+      const res = validateResponseBody(
+        JSON.stringify({
+          status: { error_code: errorCode, error_message: 'invalid_request SECRET_CMC_INTERNAL_MSG' },
+          data: []
+        }),
+        { contentType: 'application/json' }
+      );
+      assert.equal(res.ok, false, `expected soft-error for status.error_code=${errorCode}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(
+        res.isClientInputError,
+        false,
+        `expected isClientInputError=false for status.error_code=${errorCode}`
+      );
+      assert.equal(res.reason.includes('SECRET_CMC_INTERNAL_MSG'), false);
+    }
+
+    // (c) error_code: 0 + data: [], non-numeric "0", and substantive data with non-zero error_code -> pass ok: true
+    const validCmcCases = [
+      { status: { error_code: 0, error_message: null }, data: [] },
+      { status: { error_code: '0' } },
+      { status: { error_code: 400 }, data: [{ id: 1 }] }
+    ];
+    for (const bodyObj of validCmcCases) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, true, `expected ok:true for ${JSON.stringify(bodyObj)}, got ${JSON.stringify(res)}`);
+    }
+  });
 });
 
 describe('3. End-to-end invoke & retryUnredeemed response validation integration', () => {

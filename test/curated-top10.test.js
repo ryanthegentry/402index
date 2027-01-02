@@ -543,6 +543,30 @@ describe('Curated Group A YAML manifests validation', () => {
       bySlug.get('blockrun-defillama-prices').url,
       'https://blockrun.ai/api/v1/defillama/prices/coingecko:bitcoin'
     )
+
+    // CoinMarketCap curated manifest clarity & flexible identifier queries (#659)
+    const cmcQuotes = bySlug.get('coinmarketcap-quotes')
+    assert.ok(cmcQuotes, 'Missing curated manifest: coinmarketcap-quotes')
+    const cmcQuotesSchema = JSON.parse(cmcQuotes.input_schema)
+    assert.equal(cmcQuotesSchema.properties?.symbol?.type, 'string')
+    assert.equal(cmcQuotesSchema.properties?.slug?.type, 'string')
+    assert.equal(cmcQuotesSchema.properties?.id?.type, 'string')
+    assert.equal(
+      Array.isArray(cmcQuotesSchema.required) && cmcQuotesSchema.required.includes('symbol'),
+      false,
+      'coinmarketcap-quotes must not require symbol so callers can query by slug or id'
+    )
+    assert.equal(
+      resolveProbeUrl(cmcQuotes.url, cmcQuotes.input_schema),
+      'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest?symbol=BTC'
+    )
+
+    const cmcDexPairs = bySlug.get('coinmarketcap-dex-pairs')
+    assert.ok(cmcDexPairs, 'Missing curated manifest: coinmarketcap-dex-pairs')
+    const cmcDexPairsSchema = JSON.parse(cmcDexPairs.input_schema)
+    const contractDesc = cmcDexPairsSchema.properties?.contract_address?.description || ''
+    assert.match(contractDesc, /pool|pair/i, 'coinmarketcap-dex-pairs contract_address must document DEX pool/pair semantics')
+    assert.match(contractDesc, /erc-?20|token/i, 'coinmarketcap-dex-pairs contract_address must clarify it is not an ERC-20 token address')
   })
 
   it('rejects unsafe YAML tags, bad URLs/private IPs, non-canonical slugs, invalid tiers, self-edges, dangling targets, and duplicates', () => {
