@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_RESPONSE_MAX_BYTES,
+  parseNumericStatusErrorCode,
   validateResponseBody,
   readAndValidateResponse
 } from '../dist/response-validator.js';
@@ -310,6 +311,178 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
       assert.equal(res.code, 'upstream_soft_error');
       assert.equal(res.reason, 'upstream_soft_error');
       assert.equal(res.isClientInputError, false, `expected isClientInputError=false for ${JSON.stringify(bodyObj)}`);
+    }
+  });
+
+  test('parseNumericStatusErrorCode handles finite numbers, trimmed safe-integer strings, -0 normalization, and rejects invalid inputs (#695)', () => {
+    assert.equal(typeof parseNumericStatusErrorCode, 'function');
+
+    // Finite numbers
+    assert.equal(Object.is(parseNumericStatusErrorCode(0), 0), true);
+    assert.equal(Object.is(parseNumericStatusErrorCode(-0), 0), true);
+    assert.equal(parseNumericStatusErrorCode(400), 400);
+    assert.equal(parseNumericStatusErrorCode(-1), -1);
+
+    // Trimmed safe-integer strings
+    assert.equal(Object.is(parseNumericStatusErrorCode('0'), 0), true);
+    assert.equal(Object.is(parseNumericStatusErrorCode('-0'), 0), true);
+    assert.equal(Object.is(parseNumericStatusErrorCode(' 0 '), 0), true);
+    assert.equal(parseNumericStatusErrorCode(' 400 '), 400);
+    assert.equal(parseNumericStatusErrorCode('422'), 422);
+    assert.equal(parseNumericStatusErrorCode('1001'), 1001);
+    assert.equal(parseNumericStatusErrorCode('-1'), -1);
+
+    // Rejected values
+    const rejectedValues = [
+      '',
+      '   ',
+      '0.5',
+      'abc',
+      '9007199254740992',
+      '-9007199254740992',
+      null,
+      undefined,
+      true,
+      {},
+      [],
+      NaN,
+      Infinity,
+      -Infinity
+    ];
+    for (const val of rejectedValues) {
+      assert.equal(
+        parseNumericStatusErrorCode(val),
+        null,
+        `expected null for ${typeof val === 'object' ? JSON.stringify(val) : String(val)}`
+      );
+    }
+  });
+
+  test('normalizes numeric-string status.error_code across Rule 6, Rule 7, and classifyClientInputError without regressions (#695)', () => {
+    // Live CMC v3 string "0" zero-credit empty data payloads -> soft-error + isClientInputError: true + no secret leak
+    const stringZeroPositiveCases = [
+      {
+        data: [],
+        status: {
+          timestamp: '2027-01-02T14:28:04.031Z',
+          error_code: '0',
+          error_message: '',
+          elapsed: 736,
+          credit_count: 0
+        }
+      },
+      {
+        data: {},
+        status: {
+          error_code: ' 0 ',
+          error_message: 'SECRET_CMC_MSG',
+          credit_count: 0
+        }
+      },
+      {
+        data: null,
+        status: {
+          error_code: '-0',
+          error_message: '',
+          credit_count: 0
+        }
+      }
+    ];
+
+    for (const bodyObj of stringZeroPositiveCases) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, false, `expected soft-error rejection for ${JSON.stringify(bodyObj)}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(res.isClientInputError, true, `expected isClientInputError=true for ${JSON.stringify(bodyObj)}`);
+      assert.equal(res.code.includes('SECRET_CMC_MSG'), false);
+      assert.equal(res.reason.includes('SECRET_CMC_MSG'), false);
+    }
+
+    // String client-input codes "400", " 400 ", "422" -> isClientInputError: true, no error_message leak
+    for (const errorCode of ['400', ' 400 ', '422']) {
+      const res = validateResponseBody(
+        JSON.stringify({
+          status: { error_code: errorCode, error_message: 'SECRET_CMC_CLIENT_MSG' },
+          data: []
+        }),
+        { contentType: 'application/json' }
+      );
+      assert.equal(res.ok, false, `expected soft-error for status.error_code=${JSON.stringify(errorCode)}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(res.isClientInputError, true);
+      assert.equal(res.code.includes('SECRET_CMC_CLIENT_MSG'), false);
+      assert.equal(res.reason.includes('SECRET_CMC_CLIENT_MSG'), false);
+    }
+
+    // Non-client numeric-string codes (including with credit_count: 0) -> isClientInputError: false, no leak
+    for (const errorCode of ['401', '402', '403', '429', ' 429 ', '500', '1001', '1002']) {
+      for (const extraStatus of [{}, { credit_count: 0 }]) {
+        const res = validateResponseBody(
+          JSON.stringify({
+            status: {
+              error_code: errorCode,
+              error_message: 'invalid_request SECRET_CMC_INTERNAL_MSG',
+              ...extraStatus
+            },
+            data: []
+          }),
+          { contentType: 'application/json' }
+        );
+        assert.equal(res.ok, false, `expected soft-error for status.error_code=${JSON.stringify(errorCode)}`);
+        assert.equal(res.code, 'upstream_soft_error');
+        assert.equal(res.reason, 'upstream_soft_error');
+        assert.equal(
+          res.isClientInputError,
+          false,
+          `expected isClientInputError=false for status.error_code=${JSON.stringify(errorCode)}`
+        );
+        assert.equal(res.code.includes('SECRET_CMC_INTERNAL_MSG'), false);
+        assert.equal(res.reason.includes('SECRET_CMC_INTERNAL_MSG'), false);
+      }
+    }
+
+    // Raw string token preservation in classifyClientInputError
+    for (const token of ['invalid_request', 'validation_error']) {
+      const res = validateResponseBody(
+        JSON.stringify({ ok: false, status: { error_code: token }, data: [] }),
+        { contentType: 'application/json' }
+      );
+      assert.equal(res.ok, false);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(res.isClientInputError, true, `expected isClientInputError=true for token ${token}`);
+    }
+
+    // Rules 1-5 server-error precedence alongside status: { error_code: '0', credit_count: 0 }
+    const stringZeroServerErrors = [
+      { error: { code: 500, message: 'Internal failure' }, status: { error_code: '0', credit_count: 0 }, data: [] },
+      { data: null, errors: [{ message: 'Backend timeout' }], status: { error_code: '0', credit_count: 0 } },
+      { ok: false, status: { error_code: '0', credit_count: 0 }, data: [] }
+    ];
+    for (const bodyObj of stringZeroServerErrors) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, false, `expected soft-error rejection for ${JSON.stringify(bodyObj)}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(res.isClientInputError, false, `expected isClientInputError=false for ${JSON.stringify(bodyObj)}`);
+    }
+
+    // Negative / ok: true cases
+    const stringNegativeCases = [
+      { data: [], status: { error_code: '0', credit_count: '0' } },
+      { data: [], status: { error_code: '0' } },
+      { data: [{ symbol: 'BTC', quote: { USD: { price: 95000 } } }], status: { error_code: '0', credit_count: 0 } },
+      { data: [], status: { error_code: 'abc', credit_count: 0 } },
+      { data: [], status: { error_code: '', credit_count: 0 } },
+      { data: [], status: { error_code: '   ', credit_count: 0 } },
+      { data: [], status: { error_code: '0.5', credit_count: 0 } },
+      { data: [], status: { error_code: '9007199254740992', credit_count: 0 } }
+    ];
+    for (const bodyObj of stringNegativeCases) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, true, `expected ok:true for ${JSON.stringify(bodyObj)}, got ${JSON.stringify(res)}`);
     }
   });
 });
@@ -677,6 +850,171 @@ describe('3. End-to-end invoke & retryUnredeemed response validation integration
       routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c,
       0,
       'CMC v3 zero-credit empty data response must NOT degrade candidate'
+    );
+
+    const refund = routerDb.prepare('SELECT refunded_micros, reason FROM refund_events').get();
+    assert.ok(refund, 'refund_events row must be recorded');
+    assert.equal(refund.reason, 'upstream_soft_error');
+    assert.ok(refund.refunded_micros > 0, 'refunded_micros must be > 0');
+
+    const proof = receiptStore.getProof(1);
+    assert.equal(proof.payload.delivered, false);
+    assert.equal(proof.payload.refund_reason, 'upstream_soft_error');
+  });
+
+  test('CoinMarketCap v3 string error_code "0" zero-credit empty data response charges $0, avoids candidate degradation, and records refund_events and receipt (#695)', async (t) => {
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const kpPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const dataDir = mkdtempSync(join(tmpdir(), 'resp-val-cmc-str-zero-'));
+    const config = loadConfig({
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_STATE_KEY: 'ab'.repeat(32),
+      ROUTER_AUTH_MODE: 'off',
+      ROUTER_ROUTE_ORDER: 'direct-l402',
+      SETTLEMENT_ADAPTER: 'mock',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kpPem,
+      ROUTER_MAX_SATS_PER_JOB: '2000',
+      ROUTER_MAX_TOTAL_SATS: '20000'
+    });
+
+    const realAdapter = {
+      name: 'fake-real',
+      minSats: 333,
+      movesRealFunds: true,
+      payInvoice: async () => ({
+        proof: 'ef'.repeat(32),
+        proofKind: 'preimage',
+        preimage: 'ef'.repeat(32),
+        paidSats: 500,
+        paidAmount: '500',
+        feeSats: 1,
+        durationMs: 5
+      })
+    };
+
+    const cmcLiveStringZeroPayload = JSON.stringify({
+      data: [],
+      status: {
+        timestamp: '2027-01-02T14:28:04.031Z',
+        error_code: '0',
+        error_message: '',
+        elapsed: 736,
+        credit_count: 0
+      }
+    });
+
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-cmc-v3',
+                name: 'CoinMarketCap v3 Quotes',
+                url: 'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest',
+                protocol: 'L402',
+                rails: ['L402'],
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_sats: 500,
+                lnget_compatible: true,
+                input_schema: {
+                  type: 'object',
+                  properties: { symbol: { type: 'string' } },
+                  required: ['symbol']
+                },
+                fallbacks: []
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://pro-api.coinmarketcap.com/')) {
+        const auth = init.headers?.Authorization ?? init.headers?.authorization;
+        if (!auth) {
+          return new Response(JSON.stringify(fxDirect.body), {
+            status: 402,
+            headers: { 'www-authenticate': fxDirect.wwwAuthenticate, 'content-type': 'application/json' }
+          });
+        }
+        return new Response(cmcLiveStringZeroPayload, {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      throw new Error(`unexpected URL ${u}`);
+    };
+
+    const { app, shutdown, routerDb, receiptStore, billingLedger } = createRouterApp(config, {
+      fetchImpl,
+      adapter: realAdapter,
+      btcUsd: async () => 50000,
+      resolveDns: PUBLIC_DNS
+    });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    const accountId = 'acct_' + 'ee'.repeat(16);
+    const nowMs = Date.now();
+    const initialPaidMicros = 50_000_000;
+    routerDb
+      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
+      .run(accountId, nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: initialPaidMicros,
+      refId: 'seed:cmc-str-agent',
+      nowMs
+    });
+    const { token } = issueVerificationKey(routerDb, accountId, { encryptionKeyHex: config.stateKeyHex });
+
+    const res = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'invoke'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'invoke',
+          arguments: { capability: 'crypto-quotes', params: { symbol: 'ZZZZNOTATOKEN999' }, max_price_usd: 1.0 },
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+            'io.modelcontextprotocol/clientInfo': { name: 'cmc-str-agent', version: '1.0.0' }
+          }
+        }
+      })
+    }).then((r) => r.json());
+
+    assert.equal(res.result.isError, true);
+    assert.match(res.result.content[0].text, /upstream_soft_error/);
+    assert.equal(
+      billingLedger.getBalance(accountId).paidMicros,
+      initialPaidMicros,
+      'ledger hold must be released ($0 charged) on live CMC v3 string "0" zero-credit empty data response'
+    );
+    assert.equal(
+      routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c,
+      0,
+      'live CMC v3 string "0" zero-credit empty data response must NOT degrade candidate'
     );
 
     const refund = routerDb.prepare('SELECT refunded_micros, reason FROM refund_events').get();

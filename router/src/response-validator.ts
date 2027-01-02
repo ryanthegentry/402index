@@ -109,6 +109,20 @@ function hasSubstantivePayload(obj: Record<string, unknown>): boolean {
   return false;
 }
 
+export function parseNumericStatusErrorCode(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return val === 0 ? 0 : val;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n)) return null;
+    return n === 0 ? 0 : n;
+  }
+  return null;
+}
+
 function isClientInputToken(val: unknown): boolean {
   if (typeof val === 'number') {
     return val === -32600 || val === -32602;
@@ -155,14 +169,17 @@ function classifyClientInputError(obj: Record<string, unknown>): boolean {
 
   if (isPlainObject(obj.status)) {
     const st = obj.status;
-    const code = st.error_code;
-    if (code === 400 || code === 422 || isClientInputToken(code)) {
+    const numericCode = parseNumericStatusErrorCode(st.error_code);
+    if (numericCode === 400 || numericCode === 422 || isClientInputToken(st.error_code)) {
       return true;
     }
     const isNonClientNumericCode =
-      typeof code === 'number' &&
-      Number.isFinite(code) &&
-      (code === 401 || code === 402 || code === 403 || code === 429 || code >= 500);
+      numericCode !== null &&
+      (numericCode === 401 ||
+        numericCode === 402 ||
+        numericCode === 403 ||
+        numericCode === 429 ||
+        numericCode >= 500);
     if (!isNonClientNumericCode && isClientInputToken(st.error_message)) {
       return true;
     }
@@ -227,25 +244,24 @@ function detectJsonSoftError(parsed: unknown): { isSoftError: boolean; isClientI
     softError = true;
   }
 
+  const statusObj = isPlainObject(parsed.status) ? parsed.status : null;
+  const statusErrorCode = statusObj ? parseNumericStatusErrorCode(statusObj.error_code) : null;
+
   // 6. Nested `status.error_code` (e.g. CoinMarketCap `{ status: { error_code: 400, error_message: "..." }, data: [] }`)
-  if (
-    !softError &&
-    isPlainObject(parsed.status) &&
-    typeof parsed.status.error_code === 'number' &&
-    Number.isFinite(parsed.status.error_code) &&
-    parsed.status.error_code !== 0
-  ) {
+  if (!softError && statusErrorCode !== null && statusErrorCode !== 0) {
     softError = true;
   }
 
-  // 7. Zero-credit empty API status envelope (e.g. CoinMarketCap v3 unknown symbol `{ data: [], status: { error_code: 0, credit_count: 0 } }`)
+  // 7. Zero-credit empty API status envelope (e.g. CoinMarketCap v3 unknown symbol `{ data: [], status: { error_code: "0", credit_count: 0 } }`)
   if (
     !softError &&
-    isPlainObject(parsed.status) &&
-    parsed.status.error_code === 0 &&
-    parsed.status.credit_count === 0 &&
+    statusObj !== null &&
+    statusErrorCode === 0 &&
+    statusObj.credit_count === 0 &&
     Object.prototype.hasOwnProperty.call(parsed, 'data') &&
-    (Array.isArray(parsed.data) || isPlainObject(parsed.data) || parsed.data === null)
+    ((Array.isArray(parsed.data) && parsed.data.length === 0) ||
+      (isPlainObject(parsed.data) && Object.keys(parsed.data).length === 0) ||
+      parsed.data === null)
   ) {
     return { isSoftError: true, isClientInputError: true };
   }
