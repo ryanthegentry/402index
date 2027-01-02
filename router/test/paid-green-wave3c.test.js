@@ -2948,3 +2948,874 @@ describe('8. Issue #662 & #684: DataForSEO SERP resolve_goto_urls/local unwrap/p
     assert.equal(urlEdgeOut.data.data[3].author_username, 'satoshi');
   });
 });
+
+// =========================================================================
+// 9. Issue #694: Local bounded parallel resolution of opaque Google /goto SERP redirects
+// =========================================================================
+
+describe('9. Issue #694: safeFetch returnRedirectResponse, postParseRedirects validation, and dataforseo-serp /goto resolution', () => {
+  function makeDataForSeoSerpPayload(items, keyword = 'bitcoin') {
+    return {
+      status_code: 20000,
+      status_message: 'Ok.',
+      tasks: [
+        {
+          status_code: 20000,
+          status_message: 'Ok.',
+          result: [{ keyword, se_results_count: items.length, items }]
+        }
+      ]
+    };
+  }
+
+  function makeOrganicItem(rank, url, domain = 'google.com', title = `Result ${rank}`) {
+    return {
+      rank_group: rank,
+      rank_absolute: rank,
+      type: 'organic',
+      title,
+      url,
+      domain,
+      breadcrumb: domain,
+      description: `Snippet ${rank}`
+    };
+  }
+
+  test('safeFetch returnRedirectResponse returns body-cancelled 3xx when maxRedirects === 0/omitted, rejects non-zero maxRedirects, and keeps default fail-closed', async () => {
+    let cancelCount = 0;
+    let pullCount = 0;
+    const makeRedirectRes = (location = 'https://target.example.org/landing') => {
+      const stream = new ReadableStream(
+        {
+          pull(controller) {
+            pullCount += 1;
+            controller.enqueue(new TextEncoder().encode('should-not-buffer'));
+            controller.close();
+          },
+          cancel() {
+            cancelCount += 1;
+          }
+        },
+        { highWaterMark: 0 }
+      );
+      return new Response(stream, { status: 302, headers: { location } });
+    };
+
+    // 1. returnRedirectResponse: true with explicit maxRedirects: 0 returns 302 + headers and cancels body
+    const resExplicit = await safeFetch('https://www.google.com/goto?url=CAESabc', {
+      baseUrl: 'https://www.google.com',
+      method: 'GET',
+      maxRedirects: 0,
+      returnRedirectResponse: true,
+      skipBody: true,
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async () => makeRedirectRes('https://example.org/resolved-1')
+    });
+    assert.equal(resExplicit.status, 302);
+    assert.equal(resExplicit.ok, false);
+    assert.equal(resExplicit.headers.get('location'), 'https://example.org/resolved-1');
+    assert.equal(resExplicit.url, 'https://www.google.com/goto?url=CAESabc');
+    assert.equal(resExplicit.bodyText, '');
+    assert.equal(resExplicit.byteLength, 0);
+    assert.equal(cancelCount, 1);
+
+    // 2. returnRedirectResponse: true with omitted maxRedirects also returns 302 + headers and cancels body
+    const resOmitted = await safeFetch('https://www.google.com/goto?url=CAESdef', {
+      baseUrl: 'https://www.google.com',
+      method: 'GET',
+      returnRedirectResponse: true,
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async () => makeRedirectRes('https://example.org/resolved-2')
+    });
+    assert.equal(resOmitted.status, 302);
+    assert.equal(resOmitted.ok, false);
+    assert.equal(resOmitted.headers.get('location'), 'https://example.org/resolved-2');
+    assert.equal(resOmitted.bodyText, '');
+    assert.equal(resOmitted.byteLength, 0);
+    assert.equal(cancelCount, 2);
+    assert.equal(pullCount, 0, '3xx body stream must be cancelled without reading');
+
+    // 3. returnRedirectResponse: true with maxRedirects: 1 throws VALIDATION_ERROR (even when allowPrivateBaseUrl: true)
+    let calledOnInvalid = false;
+    await assert.rejects(
+      () =>
+        safeFetch('https://www.google.com/goto?url=CAESabc', {
+          baseUrl: 'https://www.google.com',
+          maxRedirects: 1,
+          returnRedirectResponse: true,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async () => {
+            calledOnInvalid = true;
+            return makeRedirectRes();
+          }
+        }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    await assert.rejects(
+      () =>
+        safeFetch('http://internal.railway.internal/goto?url=CAESabc', {
+          baseUrl: 'http://internal.railway.internal',
+          allowPrivateBaseUrl: true,
+          maxRedirects: 1,
+          returnRedirectResponse: true,
+          resolveDns: async () => [{ address: '10.0.0.5', family: 4 }],
+          fetchImpl: async () => {
+            calledOnInvalid = true;
+            return makeRedirectRes();
+          }
+        }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(calledOnInvalid, false);
+
+    // 4. Default (returnRedirectResponse omitted / false) remains strictly fail-closed with SSRF_BLOCKED
+    await assert.rejects(
+      () =>
+        safeFetch('https://www.google.com/goto?url=CAESabc', {
+          baseUrl: 'https://www.google.com',
+          maxRedirects: 0,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async () => makeRedirectRes()
+        }),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+    await assert.rejects(
+      () =>
+        safeFetch('https://www.google.com/goto?url=CAESabc', {
+          baseUrl: 'https://www.google.com',
+          maxRedirects: 0,
+          returnRedirectResponse: false,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async () => makeRedirectRes()
+        }),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+  });
+
+  test('validateWrapperSpec locks down postParseRedirects configs and keeps postParseRedirects.allowedBaseUrls isolated from primary origins', async () => {
+    const validHook = () => ({
+      allowedBaseUrls: ['https://www.google.com'],
+      rateLimit: { requestsPerSecond: 10, burst: 10, maxConcurrency: 5 },
+      maxUrls: 20,
+      maxConcurrency: 5,
+      perRequestTimeoutMs: 2_000,
+      totalBudgetMs: 6_000,
+      degradedCacheTtlMs: 60_000,
+      shouldRun: () => true,
+      extractRequests: () => [],
+      shouldShortCircuit: () => false,
+      applyResults: (primary) => ({ result: primary, degraded: false })
+    });
+
+    const baseSpec = (slug, postParseRedirects) => ({
+      slug,
+      name: `Test ${slug}`,
+      capability: 'web-seo-audit',
+      upstreamBaseUrl: 'https://api.example.org',
+      httpMethod: 'GET',
+      paramsSchema: z.object({}).strict(),
+      inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+      priceUsd: 0.01,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      rateLimit: { requestsPerSecond: 5, burst: 5 },
+      buildRequest: () => ({ url: 'https://api.example.org/items' }),
+      parseResponse: (_res, text) => JSON.parse(text),
+      postParseRedirects
+    });
+
+    const invalidCases = [
+      ['non-object null', null],
+      ['non-object array', []],
+      ['empty allowedBaseUrls', { ...validHook(), allowedBaseUrls: [] }],
+      ['http allowedBaseUrls', { ...validHook(), allowedBaseUrls: ['http://www.google.com'] }],
+      ['private IP allowedBaseUrls', { ...validHook(), allowedBaseUrls: ['https://127.0.0.1'] }],
+      ['allowPrivateBaseUrl: true', { ...validHook(), allowPrivateBaseUrl: true }],
+      ['maxRedirects: 1', { ...validHook(), maxRedirects: 1 }],
+      ['allowCrossOriginRedirects: true', { ...validHook(), allowCrossOriginRedirects: true }],
+      ['maxUrls: 0', { ...validHook(), maxUrls: 0 }],
+      ['maxUrls: 21', { ...validHook(), maxUrls: 21 }],
+      ['maxUrls float', { ...validHook(), maxUrls: 2.5 }],
+      ['maxConcurrency: 0', { ...validHook(), maxConcurrency: 0 }],
+      ['maxConcurrency: 6', { ...validHook(), maxConcurrency: 6 }],
+      ['perRequestTimeoutMs: 0', { ...validHook(), perRequestTimeoutMs: 0 }],
+      ['perRequestTimeoutMs: 2001', { ...validHook(), perRequestTimeoutMs: 2_001 }],
+      ['totalBudgetMs: 0', { ...validHook(), totalBudgetMs: 0 }],
+      ['totalBudgetMs: 6001', { ...validHook(), totalBudgetMs: 6_001 }],
+      ['degradedCacheTtlMs: -1', { ...validHook(), degradedCacheTtlMs: -1 }],
+      ['missing rateLimit.maxConcurrency', { ...validHook(), rateLimit: { requestsPerSecond: 10, burst: 10 } }],
+      ['invalid rateLimit.maxConcurrency: 0', { ...validHook(), rateLimit: { requestsPerSecond: 10, maxConcurrency: 0 } }],
+      ['non-function shouldShortCircuit', { ...validHook(), shouldShortCircuit: true }],
+      ['missing shouldRun', { ...validHook(), shouldRun: undefined }],
+      ['missing extractRequests', { ...validHook(), extractRequests: undefined }],
+      ['missing applyResults', { ...validHook(), applyResults: undefined }]
+    ];
+
+    for (const [label, hook] of invalidCases) {
+      const reg = createVendorRegistry();
+      assert.throws(
+        () => reg.register(baseSpec('bad-hook', hook)),
+        (err) => err.code === 'VALIDATION_ERROR' || err.code === 'SSRF_BLOCKED',
+        `Expected registration to reject ${label}`
+      );
+    }
+
+    // Valid config registers cleanly, and postParseRedirects.allowedBaseUrls MUST NOT be accepted as primary origin
+    const reg = createVendorRegistry();
+    reg.register({
+      ...baseSpec('good-hook-isolation', validHook()),
+      buildRequest: () => ({ url: 'https://www.google.com/goto?url=CAESescape' })
+    });
+    const spec = reg.get('good-hook-isolation');
+    const route = createSaasResellerRoute({
+      registry: reg,
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async () => new Response('{}', { status: 200 })
+    });
+
+    await assert.rejects(
+      () =>
+        route.quote(
+          makeCandidate(spec),
+          { url: spec.upstreamBaseUrl, method: 'GET', params: {} },
+          {}
+        ),
+      (err) => err.code === 'SSRF_BLOCKED',
+      'quote() must reject postParseRedirects.allowedBaseUrls as a primary origin'
+    );
+
+    await assert.rejects(
+      () =>
+        route.redeem(
+          {
+            redeem_url: 'https://www.google.com/goto?url=CAESescape',
+            http_method: 'GET',
+            body: null,
+            credential: spec.slug,
+            headers: null,
+            wrapper_params: {},
+            params: {}
+          },
+          { proof: `reseller:${spec.slug}:${'0'.repeat(64)}` },
+          { timeoutMs: 10_000 }
+        ),
+      (err) => err.code === 'SSRF_BLOCKED',
+      'redeem() must reject postParseRedirects.allowedBaseUrls as a primary origin'
+    );
+  });
+
+  test('dataforseo-serp resolves opaque /goto URLs, unwraps nested /url Location, deduplicates variants, enforces concurrency <= 5, and skips on raw/resolve_goto_urls', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
+    });
+    const serpSpec = reg.get('dataforseo-serp');
+
+    const gotoCalls = [];
+    let inFlightGoto = 0;
+    let peakInFlightGoto = 0;
+
+    // 10 items: #1 & #2 & #3 are host/scheme/fragment variants of CAES_ONE; #4 resolves via nested /url; #5..#10 are 6 more unique tokens (8 unique total > 5 concurrency)
+    const serpItems = [
+      makeOrganicItem(1, 'https://google.com/goto?url=CAES_ONE&gsessionid=abc#frag1', 'google.com'),
+      makeOrganicItem(2, 'http://m.google.co.uk/goto?url=CAES_ONE&gsessionid=abc#frag2', 'm.google.co.uk'),
+      makeOrganicItem(3, 'https://www.google.com/goto?url=CAES_ONE&gsessionid=abc', 'www.google.com'),
+      makeOrganicItem(4, 'https://google.com/goto?url=CAES_NESTED&gsessionid=xyz', 'google.com'),
+      ...Array.from({ length: 6 }, (_, i) =>
+        makeOrganicItem(5 + i, `https://google.com/goto?url=CAES_BATCH_${i}&gsessionid=b${i}`, 'google.com')
+      )
+    ];
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith('https://api.dataforseo.com/')) {
+          return new Response(JSON.stringify(makeDataForSeoSerpPayload(serpItems)), { status: 200 });
+        }
+        if (u.startsWith('https://www.google.com/goto?')) {
+          inFlightGoto += 1;
+          peakInFlightGoto = Math.max(peakInFlightGoto, inFlightGoto);
+          gotoCalls.push({ url: u, method: init.method, redirect: init.redirect, headers: init.headers });
+          await new Promise((r) => setTimeout(r, 15));
+          inFlightGoto -= 1;
+
+          const parsed = new URL(u);
+          const tok = parsed.searchParams.get('url');
+          if (tok === 'CAES_ONE') {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://docs.example.org/bitcoin-guide' }
+            });
+          }
+          if (tok === 'CAES_NESTED') {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                location: 'https://www.google.com/url?q=https%3A%2F%2Ffinal.example.org%2Fpage'
+              }
+            });
+          }
+          return new Response(null, {
+            status: 302,
+            headers: { location: `https://site-${tok.toLowerCase()}.example.org/path` }
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      }
+    });
+
+    const out = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin' });
+    // 8 unique normalized URLs (3 variants of CAES_ONE deduped to 1)
+    assert.equal(gotoCalls.length, 8);
+    assert.ok(peakInFlightGoto >= 2 && peakInFlightGoto <= 5, `Expected peak concurrency in [2, 5], got ${peakInFlightGoto}`);
+    assert.equal(
+      gotoCalls[0].url,
+      'https://www.google.com/goto?url=CAES_ONE&gsessionid=abc',
+      'Must normalize to https://www.google.com/goto and strip #fragment'
+    );
+    for (const call of gotoCalls) {
+      assert.equal(call.method, 'GET');
+      assert.equal(call.redirect, 'manual');
+      assert.equal(call.headers?.['User-Agent'], '402index-router/1.0');
+      assert.equal(call.headers?.Authorization, undefined);
+      assert.equal(call.headers?.authorization, undefined);
+    }
+
+    // All 3 deduped items resolved
+    for (const idx of [0, 1, 2]) {
+      assert.equal(out.data.items[idx].url, 'https://docs.example.org/bitcoin-guide');
+      assert.equal(out.data.items[idx].domain, 'docs.example.org');
+    }
+    // Nested /url Location unwrapped
+    assert.equal(out.data.items[3].url, 'https://final.example.org/page');
+    assert.equal(out.data.items[3].domain, 'final.example.org');
+    // Batch items resolved
+    assert.equal(out.data.items[4].url, 'https://site-caes_batch_0.example.org/path');
+    assert.equal(out.data.items[4].domain, 'site-caes_batch_0.example.org');
+
+    // raw: true makes 0 local /goto fetches
+    const callsBeforeRaw = gotoCalls.length;
+    const rawOut = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin', raw: true });
+    assert.equal(gotoCalls.length, callsBeforeRaw, 'raw: true must make 0 local /goto fetches');
+    assert.equal(rawOut.data.items[0].url, serpItems[0].url);
+
+    // resolve_goto_urls: true makes 0 local /goto fetches
+    const callsBeforeOptIn = gotoCalls.length;
+    const optInOut = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin', resolve_goto_urls: true });
+    assert.equal(gotoCalls.length, callsBeforeOptIn, 'resolve_goto_urls: true must make 0 local /goto fetches');
+    assert.equal(optInOut.data.items[0].url, serpItems[0].url);
+  });
+
+  test('dataforseo-serp rejects unsafe/malformed /goto candidates with 0 outbound fetches and fails open on unsafe Location headers', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
+    });
+    const serpSpec = reg.get('dataforseo-serp');
+
+    const unsafeCandidates = [
+      makeOrganicItem(1, 'https://www.google.com/goto?url=javascript:alert(1)'),
+      makeOrganicItem(2, 'https://www.google.com/goto?url=https://user:pass@example.org'),
+      makeOrganicItem(3, 'https://www.google.com/goto?url=CAES1\n'),
+      makeOrganicItem(4, 'https://www.google.com/goto?url=CAES1%0a'),
+      makeOrganicItem(5, 'https://www.google.com:8443/goto?url=CAES1'),
+      makeOrganicItem(6, `https://www.google.com/goto?url=CAES1&pad=${'a'.repeat(4100)}`),
+      makeOrganicItem(7, 'https://evil.example.com/goto?url=CAES1', 'evil.example.com'),
+      makeOrganicItem(8, 'https://www.google.com/goto/nested?url=CAES1'),
+      makeOrganicItem(9, 'https://user:pass@www.google.com/goto?url=CAES1'),
+      makeOrganicItem(10, 'https://www.google.com/goto?url=')
+    ];
+
+    let gotoFetchCount = 0;
+    const routeUnsafeCandidates = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async (url) => {
+        if (String(url).startsWith('https://api.dataforseo.com/')) {
+          return new Response(JSON.stringify(makeDataForSeoSerpPayload(unsafeCandidates, 'unsafe-candidates')), {
+            status: 200
+          });
+        }
+        gotoFetchCount += 1;
+        return new Response(null, { status: 302, headers: { location: 'https://should-not-run.example/' } });
+      }
+    });
+
+    const out1 = await quoteAndRedeem(routeUnsafeCandidates, serpSpec, { keyword: 'unsafe-candidates' });
+    assert.equal(gotoFetchCount, 0, 'Unsafe/malformed candidate /goto URLs must trigger 0 outbound fetches');
+    for (let i = 0; i < unsafeCandidates.length; i += 1) {
+      assert.equal(out1.data.items[i].url, unsafeCandidates[i].url);
+      assert.equal(out1.data.items[i].domain, unsafeCandidates[i].domain);
+    }
+
+    // Now test unsafe Location headers returned by Google /goto (all must fail open & preserve original item)
+    const unsafeLocations = [
+      ['raw CRLF', 'https://example.org/crlf\r\nX-Injected: 1'],
+      ['raw tab', '\thttps://example.org/tab'],
+      ['relative path', '/relative/path'],
+      ['javascript scheme', 'javascript:alert(1)'],
+      ['userinfo', 'https://user:pass@example.org/secret'],
+      ['metadata IP', 'http://169.254.169.254/latest/meta-data/'],
+      ['loopback IP', 'http://127.0.0.1/admin'],
+      ['nested /url metadata IP', 'https://www.google.com/url?q=http%3A%2F%2F169.254.169.254%2F'],
+      ['consent interstitial', 'https://consent.google.com/m?continue=https://example.org'],
+      ['accounts interstitial', 'https://accounts.google.com/ServiceLogin?continue=https://example.org'],
+      ['sorry host', 'https://sorry.google.com/sorry/index?continue=https://example.org'],
+      ['goto loop', 'https://www.google.com/goto?url=CAESloop'],
+      ['un-unwrappable /url', 'https://www.google.com/url?foo=bar']
+    ];
+
+    // Keep sorry.google.com last since it triggers short-circuiting
+    const orderedUnsafeLocations = [
+      ...unsafeLocations.filter(([label]) => label !== 'sorry host'),
+      unsafeLocations.find(([label]) => label === 'sorry host')
+    ];
+    const orderedLocItems = orderedUnsafeLocations.map(([label], i) =>
+      makeOrganicItem(i + 1, `https://google.com/goto?url=CAES_LOC_${i}`, 'google.com', label)
+    );
+
+    let unsafeLocFetchCount = 0;
+    const routeUnsafeLocs = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://api.dataforseo.com/')) {
+          return new Response(JSON.stringify(makeDataForSeoSerpPayload(orderedLocItems, 'unsafe-locs')), {
+            status: 200
+          });
+        }
+        unsafeLocFetchCount += 1;
+        const tok = new URL(u).searchParams.get('url');
+        const idx = Number(tok.replace('CAES_LOC_', ''));
+        const rawLoc = orderedUnsafeLocations[idx][1];
+        // Return lightweight Response-like object so raw \r\n / \t headers can be tested directly
+        return {
+          status: 302,
+          ok: false,
+          headers: {
+            get(name) {
+              return String(name).toLowerCase() === 'location' ? rawLoc : null;
+            }
+          },
+          body: null
+        };
+      }
+    });
+
+    const out2 = await quoteAndRedeem(routeUnsafeLocs, serpSpec, { keyword: 'unsafe-locs' });
+    assert.equal(unsafeLocFetchCount, orderedLocItems.length, 'All unsafe-Location candidates should be probed');
+    for (let i = 0; i < orderedLocItems.length; i += 1) {
+      assert.equal(
+        out2.data.items[i].url,
+        orderedLocItems[i].url,
+        `Unsafe Location (${orderedUnsafeLocations[i][0]}) must preserve original URL`
+      );
+      assert.equal(out2.data.items[i].domain, 'google.com');
+    }
+  });
+
+  test('postParseRedirects cancels non-3xx streaming bodies (skipBody: true), strips auth/wholesale/cookie/client headers, enforces maxUrls <= 20, and does not mutate on applyResults throw', async () => {
+    let bodyCancelled = false;
+    let bodyRead = false;
+    const seenRedirectHeaders = [];
+    let redirectFetchCount = 0;
+
+    const reg = createVendorRegistry();
+    reg.register({
+      slug: 'custom-redirect-test',
+      name: 'Custom Redirect Test',
+      capability: 'web-seo-audit',
+      upstreamBaseUrl: 'https://api.vendor.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ mode: z.enum(['stream', 'truncate', 'throw']) }).strict(),
+      inputSchema: { type: 'object', additionalProperties: false, properties: { mode: { type: 'string' } } },
+      priceUsd: 0.02,
+      cogsUsd: 0.01,
+      resaleTier: 'commercial_wholesale',
+      wholesaleAuth: { mode: 'header', envVar: 'VENDOR_KEY_CUSTOM_REDIR', headerName: 'X-Custom-Vendor-Key' },
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      cacheTtlMs: 10 * 60_000,
+      maxRedirects: 0,
+      buildRequest: (params) => ({ url: `https://api.vendor.example/search?mode=${params.mode}` }),
+      parseResponse: (_res, text) => JSON.parse(text),
+      postParseRedirects: {
+        allowedBaseUrls: ['https://www.google.com'],
+        rateLimit: { bucketKey: 'custom-redir:google', requestsPerSecond: 50, burst: 50, maxConcurrency: 5 },
+        maxUrls: 20,
+        maxConcurrency: 5,
+        perRequestTimeoutMs: 2_000,
+        totalBudgetMs: 6_000,
+        degradedCacheTtlMs: 60_000,
+        shouldRun: () => true,
+        extractRequests: (primary) =>
+          primary.urls.map((url) => ({
+            url,
+            headers: {
+              Authorization: 'Bearer leaked-token',
+              'X-Custom-Vendor-Key': 'leaked-wholesale-key',
+              Cookie: 'session=secret',
+              'X-Forwarded-For': '1.2.3.4',
+              'User-Agent': 'EvilClient/9.9',
+              Accept: 'text/html'
+            }
+          })),
+        applyResults: (primary, outcomes, params) => {
+          if (params?.mode === 'throw') {
+            throw new Error('applyResults exploded');
+          }
+          return {
+            result: {
+              ...primary,
+              resolved: [...outcomes.entries()].map(([u, o]) => ({ u, loc: o.location }))
+            },
+            degraded: false
+          };
+        }
+      }
+    });
+
+    const spec = reg.get('custom-redirect-test');
+    let now = 1_000_000;
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_CUSTOM_REDIR: 'test-custom-vendor-secret' },
+      resolveDns: PUBLIC_DNS,
+      nowMs: () => now,
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith('https://api.vendor.example/')) {
+          const mode = new URL(u).searchParams.get('mode');
+          if (mode === 'stream') {
+            return new Response(JSON.stringify({ urls: ['https://www.google.com/goto?url=CAES_200'] }), { status: 200 });
+          }
+          if (mode === 'truncate') {
+            const urls = Array.from({ length: 25 }, (_, i) => `https://www.google.com/goto?url=CAES_${i}`);
+            return new Response(JSON.stringify({ urls }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ urls: ['https://www.google.com/goto?url=CAES_THROW'], original: true }), {
+            status: 200
+          });
+        }
+        redirectFetchCount += 1;
+        seenRedirectHeaders.push(init.headers ?? {});
+        if (u.includes('CAES_200')) {
+          const stream = new ReadableStream(
+            {
+              pull(controller) {
+                bodyRead = true;
+                controller.enqueue(new TextEncoder().encode('large html page'));
+                controller.close();
+              },
+              cancel() {
+                bodyCancelled = true;
+              }
+            },
+            { highWaterMark: 0 }
+          );
+          return new Response(stream, { status: 200, headers: { 'content-type': 'text/html' } });
+        }
+        return new Response(null, { status: 302, headers: { location: 'https://ok.example.org/' } });
+      }
+    });
+
+    // 1. Non-3xx 200 OK cancels streaming body without buffering + strips headers
+    await quoteAndRedeem(route, spec, { mode: 'stream' });
+    assert.equal(bodyCancelled, true, '200 OK streaming body must be cancelled via skipBody: true');
+    assert.equal(bodyRead, false, '200 OK streaming body must not be buffered');
+    const hdrs = seenRedirectHeaders[0];
+    const lowerKeys = Object.keys(hdrs).map((k) => k.toLowerCase());
+    assert.equal(lowerKeys.includes('authorization'), false);
+    assert.equal(lowerKeys.includes('x-custom-vendor-key'), false);
+    assert.equal(lowerKeys.includes('cookie'), false);
+    assert.equal(lowerKeys.includes('x-forwarded-for'), false);
+    assert.equal(hdrs['User-Agent'], '402index-router/1.0');
+
+    // 2. Truncates 25 unique URLs to maxUrls === 20 and marks degraded TTL (expires after 60s)
+    redirectFetchCount = 0;
+    const truncOut = await quoteAndRedeem(route, spec, { mode: 'truncate' });
+    assert.equal(redirectFetchCount, 20, 'maxUrls must cap fetches at 20');
+    assert.equal(truncOut.data.resolved.length, 20);
+    now += 61_000;
+    const truncAfterDegradedTtl = await quoteAndRedeem(route, spec, { mode: 'truncate' });
+    assert.equal(truncAfterDegradedTtl.res.headers.get('x-402index-cache'), 'MISS', 'Truncated result must use degradedCacheTtlMs');
+
+    // 3. applyResults throw leaves primary parsed object intact and uses degraded TTL
+    const throwOut = await quoteAndRedeem(route, spec, { mode: 'throw' });
+    assert.equal(throwOut.data.original, true);
+    assert.deepEqual(throwOut.data.urls, ['https://www.google.com/goto?url=CAES_THROW']);
+    assert.equal('resolved' in throwOut.data, false);
+  });
+
+  test('dataforseo-serp short-circuits immediately on HTTP 429, absolute /sorry Location, and relative /sorry Location', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
+    });
+    const serpSpec = reg.get('dataforseo-serp');
+
+    const cases = [
+      ['HTTP 429', () => new Response(null, { status: 429 })],
+      [
+        'absolute /sorry Location',
+        () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: 'https://www.google.com/sorry/index?continue=https://www.google.com/goto' }
+          })
+      ],
+      [
+        'relative /sorry Location',
+        () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: '/sorry/index?continue=https://www.google.com/goto' }
+          })
+      ]
+    ];
+
+    for (const [label, makeShortCircuitRes] of cases) {
+      let gotoAttempts = 0;
+      let abortedSiblings = 0;
+      const items = Array.from({ length: 15 }, (_, i) =>
+        makeOrganicItem(i + 1, `https://google.com/goto?url=CAES_SC_${i}`, 'google.com')
+      );
+
+      const route = createSaasResellerRoute({
+        registry: reg,
+        vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+        resolveDns: PUBLIC_DNS,
+        fetchImpl: async (url, init = {}) => {
+          const u = String(url);
+          if (u.startsWith('https://api.dataforseo.com/')) {
+            return new Response(JSON.stringify(makeDataForSeoSerpPayload(items, label)), { status: 200 });
+          }
+          gotoAttempts += 1;
+          if (u.includes('CAES_SC_0')) {
+            return makeShortCircuitRes();
+          }
+          // Sibling requests wait until aborted by budgetController.abort()
+          return new Promise((_resolve, reject) => {
+            if (init.signal?.aborted) {
+              abortedSiblings += 1;
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              reject(e);
+              return;
+            }
+            init.signal?.addEventListener(
+              'abort',
+              () => {
+                abortedSiblings += 1;
+                const e = new Error('aborted');
+                e.name = 'AbortError';
+                reject(e);
+              },
+              { once: true }
+            );
+          });
+        }
+      });
+
+      const out = await quoteAndRedeem(route, serpSpec, { keyword: label });
+      assert.equal(out.res.status, 200, `${label}: primary 200 must succeed`);
+      assert.ok(
+        gotoAttempts <= 5,
+        `${label}: short-circuit must prevent dispatching remaining items (got ${gotoAttempts} attempts for 15 items)`
+      );
+      assert.ok(abortedSiblings >= 1, `${label}: sibling in-flight requests must be aborted immediately`);
+      assert.equal(out.data.items[0].url, items[0].url, `${label}: unresolved items preserved`);
+    }
+  });
+
+  test('dataforseo-serp enforces cross-request rateLimit.maxConcurrency, expired redeemDeadlineMs, budget clamping, params === undefined, and degradedCacheTtlMs', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
+    });
+    const serpSpec = reg.get('dataforseo-serp');
+
+    // 1. Cross-request rateLimit.maxConcurrency <= 5 across two concurrent redeems
+    let inFlightAcrossRequests = 0;
+    let peakAcrossRequests = 0;
+    const sharedLimiter = createUpstreamRateLimiter();
+    const sharedRoute = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      rateLimiter: sharedLimiter,
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://api.dataforseo.com/')) {
+          const items = Array.from({ length: 6 }, (_, i) =>
+            makeOrganicItem(i + 1, `https://google.com/goto?url=CAES_CONC_${Math.random().toString(36).slice(2)}_${i}`)
+          );
+          return new Response(JSON.stringify(makeDataForSeoSerpPayload(items)), { status: 200 });
+        }
+        inFlightAcrossRequests += 1;
+        peakAcrossRequests = Math.max(peakAcrossRequests, inFlightAcrossRequests);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlightAcrossRequests -= 1;
+        return new Response(null, { status: 302, headers: { location: 'https://ok.example.org/item' } });
+      }
+    });
+
+    await Promise.all([
+      quoteAndRedeem(sharedRoute, serpSpec, { keyword: 'concurrent-a' }),
+      quoteAndRedeem(sharedRoute, serpSpec, { keyword: 'concurrent-b' })
+    ]);
+    assert.ok(
+      peakAcrossRequests <= 5,
+      `Cross-request rateLimit.maxConcurrency must cap combined in-flight <= 5, got ${peakAcrossRequests}`
+    );
+
+    // 2. Expired redeemDeadlineMs makes 0 DNS lookups and 0 fetch calls for /goto
+    let fakeNow = 5_000_000;
+    let googleDnsCalls = 0;
+    let googleFetchCalls = 0;
+    const expiredRoute = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      nowMs: () => fakeNow,
+      resolveDns: async (host) => {
+        if (host === 'www.google.com') googleDnsCalls += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://api.dataforseo.com/')) {
+          // Simulate primary call consuming entire timeout budget
+          fakeNow += 15_000;
+          return new Response(
+            JSON.stringify(
+              makeDataForSeoSerpPayload([makeOrganicItem(1, 'https://google.com/goto?url=CAES_EXPIRED')])
+            ),
+            { status: 200 }
+          );
+        }
+        googleFetchCalls += 1;
+        return new Response(null, { status: 302, headers: { location: 'https://should-not-run.example/' } });
+      }
+    });
+
+    const expiredOut = await quoteAndRedeem(expiredRoute, serpSpec, { keyword: 'expired-budget' }, { timeoutMs: 10_000 });
+    assert.equal(expiredOut.res.status, 200);
+    assert.equal(googleDnsCalls, 0, 'Expired redeemDeadlineMs must make 0 DNS lookups for /goto');
+    assert.equal(googleFetchCalls, 0, 'Expired redeemDeadlineMs must make 0 fetch calls for /goto');
+    assert.equal(expiredOut.data.items[0].url, 'https://google.com/goto?url=CAES_EXPIRED');
+
+    // 3. Budget clamping after DNS validation prevents timeoutMs <= 0 fallback to 15_000ms
+    let clampNow = 6_000_000;
+    let postDnsGoogleFetchCalls = 0;
+    const clampRoute = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      nowMs: () => clampNow,
+      resolveDns: async (host) => {
+        if (host === 'www.google.com') {
+          // Simulate DNS lookup exhausting the remaining budget
+          clampNow += 10_000;
+        }
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://api.dataforseo.com/')) {
+          return new Response(
+            JSON.stringify(
+              makeDataForSeoSerpPayload([makeOrganicItem(1, 'https://google.com/goto?url=CAES_CLAMP')])
+            ),
+            { status: 200 }
+          );
+        }
+        postDnsGoogleFetchCalls += 1;
+        return new Response(null, { status: 302, headers: { location: 'https://should-not-run.example/' } });
+      }
+    });
+
+    const clampOut = await quoteAndRedeem(clampRoute, serpSpec, { keyword: 'clamp-after-dns' }, { timeoutMs: 5_000 });
+    assert.equal(clampOut.res.status, 200);
+    assert.equal(postDnsGoogleFetchCalls, 0, 'Zero remaining budget after DNS must bail without calling safeFetch');
+
+    // 4. params === undefined safety + degradedCacheTtlMs (60_000ms) vs healthy TTL (10 * 60_000ms)
+    let ttlNow = 7_000_000;
+    let primaryFetches = 0;
+    let shouldDegrade = false;
+    const ttlRoute = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      nowMs: () => ttlNow,
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://api.dataforseo.com/')) {
+          primaryFetches += 1;
+          return new Response(
+            JSON.stringify(
+              makeDataForSeoSerpPayload([makeOrganicItem(1, 'https://google.com/goto?url=CAES_TTL')])
+            ),
+            { status: 200 }
+          );
+        }
+        if (shouldDegrade) {
+          return new Response(null, { status: 500 });
+        }
+        return new Response(null, { status: 302, headers: { location: 'https://healthy.example.org/doc' } });
+      }
+    });
+
+    // Direct redeem with params: null & wrapper_params: null (params === undefined)
+    const directQuote = await ttlRoute.quote(
+      makeCandidate(serpSpec),
+      { url: serpSpec.upstreamBaseUrl, method: serpSpec.httpMethod, params: { keyword: 'undef-params' } },
+      {}
+    );
+    const directRes = await ttlRoute.redeem(
+      {
+        redeem_url: directQuote.redeemUrl,
+        http_method: directQuote.httpMethod,
+        body: directQuote.body ?? null,
+        credential: serpSpec.slug,
+        headers: directQuote.headers ?? null,
+        wrapper_params: null,
+        params: null
+      },
+      { proof: `reseller:${serpSpec.slug}:${'0'.repeat(64)}` },
+      { timeoutMs: 10_000 }
+    );
+    const directData = await directRes.json();
+    assert.equal(directData.items[0].url, 'https://healthy.example.org/doc');
+    assert.equal(directData.items[0].domain, 'healthy.example.org');
+
+    // Healthy resolution stays cached past 60s (10 * 60_000ms TTL)
+    shouldDegrade = false;
+    const healthyMiss = await quoteAndRedeem(ttlRoute, serpSpec, { keyword: 'ttl-healthy' });
+    assert.equal(healthyMiss.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(healthyMiss.data.items[0].url, 'https://healthy.example.org/doc');
+    ttlNow += 120_000;
+    const healthyHit = await quoteAndRedeem(ttlRoute, serpSpec, { keyword: 'ttl-healthy' });
+    assert.equal(healthyHit.res.headers.get('x-402index-cache'), 'HIT', 'Healthy result must stay cached past 60s');
+
+    // Degraded resolution uses degradedCacheTtlMs === 60_000ms (HIT at +30s, MISS at +61s)
+    shouldDegrade = true;
+    const degradedMiss = await quoteAndRedeem(ttlRoute, serpSpec, { keyword: 'ttl-degraded' });
+    assert.equal(degradedMiss.res.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(degradedMiss.data.items[0].url, 'https://google.com/goto?url=CAES_TTL');
+    const fetchesAfterDegraded = primaryFetches;
+
+    ttlNow += 30_000;
+    const degradedHit = await quoteAndRedeem(ttlRoute, serpSpec, { keyword: 'ttl-degraded' });
+    assert.equal(degradedHit.res.headers.get('x-402index-cache'), 'HIT', 'Degraded result should still be cached at +30s');
+    assert.equal(primaryFetches, fetchesAfterDegraded);
+
+    ttlNow += 31_000; // total +61s > 60_000ms degradedCacheTtlMs
+    const degradedExpired = await quoteAndRedeem(ttlRoute, serpSpec, { keyword: 'ttl-degraded' });
+    assert.equal(degradedExpired.res.headers.get('x-402index-cache'), 'MISS', 'Degraded result must expire after 60s');
+    assert.equal(primaryFetches, fetchesAfterDegraded + 1);
+  });
+});

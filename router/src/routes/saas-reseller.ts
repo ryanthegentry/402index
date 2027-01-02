@@ -18,12 +18,15 @@ import {
   type ResolveDnsFn
 } from '../vendors/safe-fetch.js';
 import {
+  DEFAULT_RATE_LIMIT_MAX_WAIT_MS,
   buildCacheKey,
   createUpstreamRateLimiter,
   createVendorCache,
   isWholesaleKeyValidForAuth,
   splitPairSecret,
   type BuiltUpstreamRequest,
+  type PostParseRedirectOutcome,
+  type PostParseRedirectRequest,
   type UpstreamRateLimiter,
   type VendorCache,
   type VendorRegistry,
@@ -63,6 +66,11 @@ const ASYNC_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_ASYNC_POLLS = 30;
 const DEFAULT_ASYNC_POLL_INTERVAL_MS = 1_500;
 const MAX_SECONDARY_FALLBACK_TIMEOUT_MS = 10_000;
+const MAX_POST_PARSE_REDIRECT_URLS = 20;
+const MAX_POST_PARSE_REDIRECT_CONCURRENCY = 5;
+const MAX_POST_PARSE_REDIRECT_PER_REQUEST_TIMEOUT_MS = 2_000;
+const MAX_POST_PARSE_REDIRECT_TOTAL_BUDGET_MS = 6_000;
+const REDIRECT_HTTP_STATUSES = new Set([301, 302, 303, 307, 308]);
 const FALLBACK_STRIP_HEADERS = new Set([
   'authorization',
   'user-agent',
@@ -1233,6 +1241,255 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
           }
         }
 
+        let redirectsDegraded = false;
+        if (res.ok && spec.postParseRedirects) {
+          const hook = spec.postParseRedirects;
+          let shouldRunRedirects = false;
+          try {
+            shouldRunRedirects = hook.shouldRun(parsed, validatedParams) === true;
+          } catch {
+            shouldRunRedirects = false;
+            redirectsDegraded = true;
+          }
+
+          if (shouldRunRedirects) {
+            try {
+              const extracted = hook.extractRequests(parsed, validatedParams);
+              if (!Array.isArray(extracted)) {
+                redirectsDegraded = true;
+              } else {
+                const maxUrls = Math.min(
+                  hook.maxUrls ?? MAX_POST_PARSE_REDIRECT_URLS,
+                  MAX_POST_PARSE_REDIRECT_URLS
+                );
+                const uniqueRequests: PostParseRedirectRequest[] = [];
+                const seenUrls = new Set<string>();
+                let exceededMaxUrls = false;
+
+                for (const entry of extracted) {
+                  if (
+                    !isPlainObject(entry) ||
+                    typeof entry.url !== 'string' ||
+                    entry.url.trim().length === 0
+                  ) {
+                    redirectsDegraded = true;
+                    continue;
+                  }
+                  if (seenUrls.has(entry.url)) {
+                    continue;
+                  }
+                  seenUrls.add(entry.url);
+                  if (uniqueRequests.length >= maxUrls) {
+                    exceededMaxUrls = true;
+                    continue;
+                  }
+                  uniqueRequests.push({
+                    url: entry.url,
+                    headers: isPlainObject(entry.headers)
+                      ? (entry.headers as Record<string, string>)
+                      : undefined
+                  });
+                }
+
+                if (exceededMaxUrls) {
+                  redirectsDegraded = true;
+                }
+
+                if (uniqueRequests.length > 0) {
+                  const remainingRedeemMs = redeemDeadlineMs - nowFn();
+                  if (remainingRedeemMs <= 0) {
+                    redirectsDegraded = true;
+                  } else {
+                    const effectiveBudgetMs = Math.min(
+                      hook.totalBudgetMs ?? MAX_POST_PARSE_REDIRECT_TOTAL_BUDGET_MS,
+                      MAX_POST_PARSE_REDIRECT_TOTAL_BUDGET_MS,
+                      remainingRedeemMs
+                    );
+                    const budgetDeadlineMs = nowFn() + effectiveBudgetMs;
+                    const budgetController = new AbortController();
+                    const budgetTimer = setTimeout(() => {
+                      budgetController.abort();
+                    }, effectiveBudgetMs);
+                    budgetTimer.unref?.();
+
+                    const redirectStripHeaders = new Set<string>([
+                      ...FALLBACK_STRIP_HEADERS,
+                      ...stripHeaderList
+                    ]);
+
+                    const outcomes = new Map<string, PostParseRedirectOutcome>();
+                    let shortCircuited = false;
+                    let cursor = 0;
+
+                    try {
+                      const workerCount = Math.min(
+                        hook.maxConcurrency ?? MAX_POST_PARSE_REDIRECT_CONCURRENCY,
+                        MAX_POST_PARSE_REDIRECT_CONCURRENCY,
+                        uniqueRequests.length
+                      );
+
+                      const runWorker = async (): Promise<void> => {
+                        while (true) {
+                          const idx = cursor;
+                          cursor += 1;
+                          if (idx >= uniqueRequests.length) {
+                            return;
+                          }
+                          const req = uniqueRequests[idx];
+
+                          if (
+                            shortCircuited ||
+                            budgetController.signal.aborted ||
+                            budgetDeadlineMs - nowFn() <= 0
+                          ) {
+                            redirectsDegraded = true;
+                            return;
+                          }
+
+                          try {
+                            const validatedTargetUrl = await validateUpstreamUrl(
+                              req.url,
+                              hook.allowedBaseUrls,
+                              {
+                                resolveDns,
+                                allowPrivateBaseUrl: false
+                              }
+                            );
+
+                            const remainingBeforeAcquire = budgetDeadlineMs - nowFn();
+                            if (
+                              shortCircuited ||
+                              budgetController.signal.aborted ||
+                              remainingBeforeAcquire <= 0
+                            ) {
+                              redirectsDegraded = true;
+                              return;
+                            }
+
+                            const redirectBucketKey =
+                              hook.rateLimit.bucketKey ?? validatedTargetUrl.hostname.toLowerCase();
+                            const acquireMaxWaitMs = Math.min(
+                              hook.rateLimit.maxWaitMs ?? DEFAULT_RATE_LIMIT_MAX_WAIT_MS,
+                              remainingBeforeAcquire
+                            );
+                            const releaseRedirect = await rateLimiter.acquire(
+                              redirectBucketKey,
+                              {
+                                ...hook.rateLimit,
+                                maxWaitMs: acquireMaxWaitMs
+                              },
+                              { signal: budgetController.signal }
+                            );
+
+                            try {
+                              const remainingBeforeFetch = budgetDeadlineMs - nowFn();
+                              if (
+                                shortCircuited ||
+                                budgetController.signal.aborted ||
+                                remainingBeforeFetch <= 0
+                              ) {
+                                redirectsDegraded = true;
+                                return;
+                              }
+
+                              const perReqTimeoutMs = Math.min(
+                                hook.perRequestTimeoutMs ??
+                                  MAX_POST_PARSE_REDIRECT_PER_REQUEST_TIMEOUT_MS,
+                                MAX_POST_PARSE_REDIRECT_PER_REQUEST_TIMEOUT_MS,
+                                remainingBeforeFetch
+                              );
+                              const redirectHeaders = sanitizeHeaders(
+                                req.headers,
+                                redirectStripHeaders
+                              );
+
+                              const redirectRes = await safeFetch(validatedTargetUrl.toString(), {
+                                baseUrl: validatedTargetUrl.origin,
+                                method: 'GET',
+                                headers: redirectHeaders,
+                                timeoutMs: perReqTimeoutMs,
+                                maxRedirects: 0,
+                                allowCrossOriginRedirects: false,
+                                allowPrivateBaseUrl: false,
+                                returnRedirectResponse: true,
+                                skipBody: true,
+                                signal: budgetController.signal,
+                                userAgent: UNIFORM_ROUTER_USER_AGENT,
+                                fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
+                                resolveDns
+                              });
+
+                              const outcome: PostParseRedirectOutcome = {
+                                url: req.url,
+                                status: redirectRes.status,
+                                location: redirectRes.headers.get('location')
+                              };
+                              outcomes.set(req.url, outcome);
+
+                              let triggerShortCircuit = outcome.status === 429;
+                              if (!triggerShortCircuit && hook.shouldShortCircuit) {
+                                try {
+                                  triggerShortCircuit = hook.shouldShortCircuit(outcome) === true;
+                                } catch {
+                                  redirectsDegraded = true;
+                                }
+                              }
+                              if (triggerShortCircuit) {
+                                shortCircuited = true;
+                                redirectsDegraded = true;
+                                budgetController.abort();
+                                return;
+                              }
+
+                              if (!REDIRECT_HTTP_STATUSES.has(outcome.status)) {
+                                redirectsDegraded = true;
+                              }
+                            } finally {
+                              if (typeof releaseRedirect === 'function') {
+                                releaseRedirect();
+                              }
+                            }
+                          } catch {
+                            redirectsDegraded = true;
+                          }
+                        }
+                      };
+
+                      const workers: Promise<void>[] = [];
+                      for (let i = 0; i < workerCount; i += 1) {
+                        workers.push(runWorker());
+                      }
+                      await Promise.all(workers);
+                    } finally {
+                      clearTimeout(budgetTimer);
+                    }
+
+                    if (outcomes.size < uniqueRequests.length) {
+                      redirectsDegraded = true;
+                    }
+
+                    try {
+                      const applied = hook.applyResults(parsed, outcomes, validatedParams);
+                      if (applied && typeof applied === 'object' && 'result' in applied) {
+                        parsed = applied.result;
+                        if (applied.degraded === true) {
+                          redirectsDegraded = true;
+                        }
+                      } else {
+                        redirectsDegraded = true;
+                      }
+                    } catch {
+                      redirectsDegraded = true;
+                    }
+                  }
+                }
+              }
+            } catch {
+              redirectsDegraded = true;
+            }
+          }
+        }
+
         // Never cache non-2xx accepted responses (e.g. 404 negative lookups)
         if (res.ok && cacheTtlMs > 0) {
           let allowCache = true;
@@ -1244,10 +1501,19 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
             }
           }
           if (allowCache) {
-            const effectiveCacheTtlMs =
-              fallbackDegraded && spec.secondaryFallback?.degradedCacheTtlMs !== undefined
-                ? Math.min(cacheTtlMs, spec.secondaryFallback.degradedCacheTtlMs)
-                : cacheTtlMs;
+            let effectiveCacheTtlMs = cacheTtlMs;
+            if (fallbackDegraded && spec.secondaryFallback?.degradedCacheTtlMs !== undefined) {
+              effectiveCacheTtlMs = Math.min(
+                effectiveCacheTtlMs,
+                spec.secondaryFallback.degradedCacheTtlMs
+              );
+            }
+            if (redirectsDegraded && spec.postParseRedirects?.degradedCacheTtlMs !== undefined) {
+              effectiveCacheTtlMs = Math.min(
+                effectiveCacheTtlMs,
+                spec.postParseRedirects.degradedCacheTtlMs
+              );
+            }
             if (effectiveCacheTtlMs > 0) {
               cache.set(cacheKey, parsed, effectiveCacheTtlMs);
             }

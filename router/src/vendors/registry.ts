@@ -219,6 +219,35 @@ export interface SecondaryFallbackConfig<TParams = unknown, TCached = unknown> {
   ) => TCached;
 }
 
+export interface PostParseRedirectRequest {
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export interface PostParseRedirectOutcome {
+  url: string;
+  status: number;
+  location: string | null;
+}
+
+export interface PostParseRedirectsConfig<TParams = unknown, TCached = unknown> {
+  allowedBaseUrls: readonly string[];
+  rateLimit: WrapperRateLimitConfig;
+  maxUrls?: number;
+  maxConcurrency?: number;
+  perRequestTimeoutMs?: number;
+  totalBudgetMs?: number;
+  degradedCacheTtlMs?: number;
+  shouldRun: (primary: TCached, params?: TParams) => boolean;
+  extractRequests: (primary: TCached, params?: TParams) => readonly PostParseRedirectRequest[];
+  shouldShortCircuit?: (outcome: PostParseRedirectOutcome) => boolean;
+  applyResults: (
+    primary: TCached,
+    outcomes: ReadonlyMap<string, PostParseRedirectOutcome>,
+    params?: TParams
+  ) => { result: TCached; degraded?: boolean };
+}
+
 export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> {
   slug: string;
   name: string;
@@ -259,6 +288,7 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   postProcess?: (cached: TCached, params: TParams) => TResult;
   datasetCache?: WrapperDatasetCacheConfig<TParams, TResult>;
   secondaryFallback?: SecondaryFallbackConfig<TParams, TCached>;
+  postParseRedirects?: PostParseRedirectsConfig<TParams, TCached>;
 }
 
 export type ZeroCogsWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> =
@@ -776,6 +806,136 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
       throw new VendorError(
         'VALIDATION_ERROR',
         `Wrapper "${s.slug}": secondaryFallback requires shouldFallback, buildRequest, and mergeResponse functions`
+      );
+    }
+  }
+
+  if (s.postParseRedirects !== undefined) {
+    if (!isPlainObject(s.postParseRedirects)) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects must be a plain object`
+      );
+    }
+    const pr = s.postParseRedirects as Record<string, unknown>;
+    if (!Array.isArray(pr.allowedBaseUrls) || pr.allowedBaseUrls.length === 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.allowedBaseUrls must be a non-empty array of strings`
+      );
+    }
+    for (const entry of pr.allowedBaseUrls) {
+      if (typeof entry !== 'string' || entry.trim().length === 0) {
+        throw new VendorError(
+          'VALIDATION_ERROR',
+          `Wrapper "${s.slug}": every postParseRedirects.allowedBaseUrls entry must be a non-empty string`
+        );
+      }
+      validateBaseUrl(entry);
+    }
+    if (pr.allowPrivateBaseUrl !== undefined && pr.allowPrivateBaseUrl !== false) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.allowPrivateBaseUrl must be false or undefined`
+      );
+    }
+    if (pr.maxRedirects !== undefined && pr.maxRedirects !== 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.maxRedirects must be 0 or undefined`
+      );
+    }
+    if (pr.allowCrossOriginRedirects !== undefined && pr.allowCrossOriginRedirects !== false) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.allowCrossOriginRedirects must be false or undefined`
+      );
+    }
+    validateRateLimitConfig(s.slug, 'postParseRedirects.rateLimit', pr.rateLimit);
+    const prRateLimit = pr.rateLimit as Record<string, unknown>;
+    if (
+      typeof prRateLimit.maxConcurrency !== 'number' ||
+      !Number.isInteger(prRateLimit.maxConcurrency) ||
+      prRateLimit.maxConcurrency < 1
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.rateLimit.maxConcurrency must be a positive integer >= 1`
+      );
+    }
+    if (
+      pr.maxUrls !== undefined &&
+      (typeof pr.maxUrls !== 'number' ||
+        !Number.isInteger(pr.maxUrls) ||
+        pr.maxUrls < 1 ||
+        pr.maxUrls > 20)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.maxUrls must be an integer in [1, 20]`
+      );
+    }
+    if (
+      pr.maxConcurrency !== undefined &&
+      (typeof pr.maxConcurrency !== 'number' ||
+        !Number.isInteger(pr.maxConcurrency) ||
+        pr.maxConcurrency < 1 ||
+        pr.maxConcurrency > 5)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.maxConcurrency must be an integer in [1, 5]`
+      );
+    }
+    if (
+      pr.perRequestTimeoutMs !== undefined &&
+      (typeof pr.perRequestTimeoutMs !== 'number' ||
+        !Number.isFinite(pr.perRequestTimeoutMs) ||
+        pr.perRequestTimeoutMs <= 0 ||
+        pr.perRequestTimeoutMs > 2_000)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.perRequestTimeoutMs must be a positive finite number <= 2000`
+      );
+    }
+    if (
+      pr.totalBudgetMs !== undefined &&
+      (typeof pr.totalBudgetMs !== 'number' ||
+        !Number.isFinite(pr.totalBudgetMs) ||
+        pr.totalBudgetMs <= 0 ||
+        pr.totalBudgetMs > 6_000)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.totalBudgetMs must be a positive finite number <= 6000`
+      );
+    }
+    if (
+      pr.degradedCacheTtlMs !== undefined &&
+      (typeof pr.degradedCacheTtlMs !== 'number' ||
+        !Number.isFinite(pr.degradedCacheTtlMs) ||
+        pr.degradedCacheTtlMs < 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.degradedCacheTtlMs must be a non-negative finite number`
+      );
+    }
+    if (
+      typeof pr.shouldRun !== 'function' ||
+      typeof pr.extractRequests !== 'function' ||
+      typeof pr.applyResults !== 'function'
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects requires shouldRun, extractRequests, and applyResults functions`
+      );
+    }
+    if (pr.shouldShortCircuit !== undefined && typeof pr.shouldShortCircuit !== 'function') {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": postParseRedirects.shouldShortCircuit must be a function`
       );
     }
   }
