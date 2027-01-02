@@ -89,7 +89,7 @@ jobs:
 
       - name: Download previous eval-state artifact
         if: steps.prev_state.outputs.run_id != ''
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: eval-state
           run-id: ${{ steps.prev_state.outputs.run_id }}
