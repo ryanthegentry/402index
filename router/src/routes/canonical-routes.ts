@@ -35,6 +35,7 @@ import {
   computeWholesaleBuyerPriceMicros,
   isWholesaleSpecConfigured
 } from '../vendors/paid-green/index.js';
+import { RequestBuildError, validateJsonSchema } from '../request-builder.js';
 import type { Route, UpstreamRequest } from './index.js';
 import {
   checkCandidateCaveats,
@@ -1348,15 +1349,35 @@ function parseCandidateUrl(rawUrl: string): URL | null {
 
 function hasIncompatibleRequiredSchema(
   schema: Record<string, unknown> | null | undefined,
-  supportedKeys: readonly string[]
+  emittedPayload: Record<string, unknown>
 ): boolean {
   if (!schema || !isPlainObject(schema)) return false;
   const required = Array.isArray(schema.required)
     ? schema.required.filter((r): r is string => typeof r === 'string')
     : [];
-  if (required.length === 0) return false;
-  const allowed = new Set(supportedKeys.map((k) => k.toLowerCase()));
-  return required.some((reqKey) => !allowed.has(reqKey.toLowerCase()));
+  if (required.length > 0) {
+    const allowed = new Set(Object.keys(emittedPayload).map((k) => k.toLowerCase()));
+    if (required.some((reqKey) => !allowed.has(reqKey.toLowerCase()))) {
+      return true;
+    }
+  }
+  const projected: Record<string, unknown> = {};
+  let hasProjectedKeyword = false;
+  for (const keyword of ['minProperties', 'anyOf', 'oneOf'] as const) {
+    if (Object.prototype.hasOwnProperty.call(schema, keyword) && schema[keyword] !== undefined) {
+      projected[keyword] = schema[keyword];
+      hasProjectedKeyword = true;
+    }
+  }
+  if (hasProjectedKeyword) {
+    try {
+      validateJsonSchema(emittedPayload, projected, '$');
+    } catch (err) {
+      if (err instanceof RequestBuildError) return true;
+      throw err;
+    }
+  }
+  return false;
 }
 
 function normalizeWebSearchResponse(rawText: string, query: string) {
@@ -2087,47 +2108,41 @@ export async function planCanonicalRoute(
       const parsedUrl = parseCandidateUrl(candidate.url);
       if (!parsedUrl) return null;
       if (matchesProvider(candidate, 'exa')) {
-        if (
-          hasIncompatibleRequiredSchema(candidate.inputSchema, [
-            'query',
-            'numResults',
-            'contents',
-            ...(startPublishedDate ? ['startPublishedDate'] : [])
-          ])
-        ) {
+        const emittedPayload = {
+          query,
+          numResults: num_results,
+          ...(startPublishedDate ? { startPublishedDate } : {}),
+          contents: { highlights: { maxCharacters: 400 } }
+        };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({
-            query,
-            numResults: num_results,
-            ...(startPublishedDate ? { startPublishedDate } : {}),
-            contents: { highlights: { maxCharacters: 400 } }
-          })
+          body: JSON.stringify(emittedPayload)
         };
       }
       if (matchesProvider(candidate, 'parallel')) {
-        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['objective', 'max_results'])) {
+        const emittedPayload = { objective: query, max_results: num_results };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ objective: query, max_results: num_results })
+          body: JSON.stringify(emittedPayload)
         };
       }
       if (matchesProvider(candidate, 'brave')) {
-        if (
-          hasIncompatibleRequiredSchema(candidate.inputSchema, [
-            'q',
-            'count',
-            ...(freshness ? ['freshness'] : [])
-          ])
-        ) {
+        const emittedPayload = {
+          q: query,
+          count: num_results,
+          ...(freshness ? { freshness } : {})
+        };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         parsedUrl.searchParams.set('q', query);
@@ -2139,25 +2154,37 @@ export async function planCanonicalRoute(
           headers: { accept: 'application/json' }
         };
       }
-      if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['query', 'q', 'num_results', 'count', 'limit', 'freshness'])) {
+      const method = (candidate.httpMethod?.trim() || 'POST').toUpperCase();
+      if (method !== 'GET' && method !== 'POST') {
         return null;
       }
-      const method = (candidate.httpMethod || 'POST').toUpperCase();
       if (method === 'GET') {
+        const emittedPayload = {
+          q: query,
+          count: num_results,
+          ...(freshness ? { freshness } : {})
+        };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
+          return null;
+        }
         parsedUrl.searchParams.set('q', query);
         parsedUrl.searchParams.set('count', String(num_results));
         if (freshness) parsedUrl.searchParams.set('freshness', freshness);
         return { url: parsedUrl.toString(), method: 'GET', headers: { accept: 'application/json' } };
       }
+      const emittedPayload = {
+        query,
+        num_results,
+        ...(freshness ? { freshness } : {})
+      };
+      if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
+        return null;
+      }
       return {
         url: candidate.url,
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({
-          query,
-          num_results,
-          ...(freshness ? { freshness } : {})
-        })
+        body: JSON.stringify(emittedPayload)
       };
     };
     const compatibleCandidates = privacyAllowed
@@ -2275,70 +2302,79 @@ export async function planCanonicalRoute(
       const parsedUrl = parseCandidateUrl(candidate.url);
       if (!parsedUrl) return null;
       if (matchesProvider(candidate, 'firecrawl')) {
-        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['url', 'formats'])) {
+        const emittedPayload = { url, formats: [format] };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ url, formats: [format] })
+          body: JSON.stringify(emittedPayload)
         };
       }
       if (matchesProvider(candidate, 'apify')) {
-        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['actorId', 'input'])) {
+        const emittedPayload = {
+          actorId: 'apify/website-content-crawler',
+          input: { startUrls: [{ url }], maxCrawlPages: 1 }
+        };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({
-            actorId: 'apify/website-content-crawler',
-            input: { startUrls: [{ url }], maxCrawlPages: 1 }
-          })
+          body: JSON.stringify(emittedPayload)
         };
       }
       if (matchesProvider(candidate, 'exa')) {
-        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['urls', 'text'])) {
+        const emittedPayload = {
+          urls: [url],
+          text: format === 'html' ? { includeHtmlTags: true } : true
+        };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({
-            urls: [url],
-            text: format === 'html' ? { includeHtmlTags: true } : true
-          })
+          body: JSON.stringify(emittedPayload)
         };
       }
       if (matchesProvider(candidate, 'parallel')) {
-        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['urls'])) {
+        const emittedPayload = { urls: [url] };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ urls: [url] })
+          body: JSON.stringify(emittedPayload)
         };
       }
       if (matchesProvider(candidate, 'tako')) {
-        if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['urls'])) {
+        const emittedPayload = { urls: [url] };
+        if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
           return null;
         }
         return {
           url: candidate.url,
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({ urls: [url] })
+          body: JSON.stringify(emittedPayload)
         };
       }
-      if (hasIncompatibleRequiredSchema(candidate.inputSchema, ['url', 'format', 'formats'])) {
+      const method = (candidate.httpMethod?.trim() || 'POST').toUpperCase();
+      if (method !== 'GET' && method !== 'POST') {
         return null;
       }
-      const method = (candidate.httpMethod || 'POST').toUpperCase();
+      const emittedPayload = { url, format };
+      if (hasIncompatibleRequiredSchema(candidate.inputSchema, emittedPayload)) {
+        return null;
+      }
       if (method === 'GET') {
         parsedUrl.searchParams.set('url', url);
         parsedUrl.searchParams.set('format', format);
@@ -2348,7 +2384,7 @@ export async function planCanonicalRoute(
         url: candidate.url,
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ url, format })
+        body: JSON.stringify(emittedPayload)
       };
     };
     const compatibleCandidates = privacyAllowed

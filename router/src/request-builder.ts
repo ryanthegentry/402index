@@ -11,6 +11,8 @@ import { isForbiddenPrivacyHeaderName } from './privacy/headers.js';
 import type { StructuredParams, UpstreamRequest } from './routes/index.js';
 
 export const MAX_SCHEMA_DEPTH = 16;
+export const MAX_COMBINATOR_BRANCHES = 32;
+export const MAX_SCHEMA_EVAL_STEPS = 4096;
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT']);
 const FORBIDDEN_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -153,14 +155,78 @@ function matchesJsonType(value: unknown, expected: string): boolean {
   }
 }
 
-function validateJsonSchema(
+type SchemaEvalResult = { ok: true } | { ok: false; fatal: boolean; message: string };
+
+interface SchemaEvalState {
+  steps: number;
+}
+
+function prevalidateCombinator(
+  branches: unknown,
+  keyword: 'anyOf' | 'oneOf',
+  path: string
+): SchemaEvalResult | null {
+  if (!Array.isArray(branches)) {
+    return { ok: false, fatal: true, message: `${path} ${keyword} must be a non-empty array` };
+  }
+  if (branches.length === 0) {
+    return { ok: false, fatal: true, message: `${path} ${keyword} must not be empty` };
+  }
+  if (branches.length > MAX_COMBINATOR_BRANCHES) {
+    return {
+      ok: false,
+      fatal: true,
+      message: `${path} ${keyword} exceeds maximum branch count (${MAX_COMBINATOR_BRANCHES})`
+    };
+  }
+  for (let i = 0; i < branches.length; i++) {
+    const branch = branches[i];
+    if (typeof branch !== 'boolean' && !isPlainObject(branch)) {
+      return {
+        ok: false,
+        fatal: true,
+        message: `${path} ${keyword}[${i}] must be a schema object or boolean`
+      };
+    }
+  }
+  return null;
+}
+
+function evalCombinatorBranch(
+  value: unknown,
+  branch: boolean | Record<string, unknown>,
+  path: string,
+  depth: number,
+  state: SchemaEvalState
+): SchemaEvalResult {
+  if (typeof branch === 'boolean') {
+    state.steps += 1;
+    if (state.steps > MAX_SCHEMA_EVAL_STEPS) {
+      return { ok: false, fatal: true, message: `Schema validation step budget exceeded at ${path}` };
+    }
+    if (depth > MAX_SCHEMA_DEPTH) {
+      return { ok: false, fatal: true, message: `Schema validation depth exceeded at ${path}` };
+    }
+    return branch
+      ? { ok: true }
+      : { ok: false, fatal: false, message: `${path} rejected by false sub-schema` };
+  }
+  return evalJsonSchema(value, branch, path, depth, state);
+}
+
+function evalJsonSchema(
   value: unknown,
   schema: Record<string, unknown>,
   path: string,
-  depth: number
-): void {
+  depth: number,
+  state: SchemaEvalState
+): SchemaEvalResult {
+  state.steps += 1;
+  if (state.steps > MAX_SCHEMA_EVAL_STEPS) {
+    return { ok: false, fatal: true, message: `Schema validation step budget exceeded at ${path}` };
+  }
   if (depth > MAX_SCHEMA_DEPTH) {
-    throw new RequestBuildError('VALIDATION_ERROR', `Schema validation depth exceeded at ${path}`);
+    return { ok: false, fatal: true, message: `Schema validation depth exceeded at ${path}` };
   }
 
   if (schema.type !== undefined) {
@@ -170,22 +236,23 @@ function validateJsonSchema(
         ? [schema.type]
         : [];
     if (allowedTypes.length > 0 && !allowedTypes.some((t) => matchesJsonType(value, t))) {
-      throw new RequestBuildError(
-        'VALIDATION_ERROR',
-        `${path} must match type ${allowedTypes.join(' | ')}`
-      );
+      return {
+        ok: false,
+        fatal: false,
+        message: `${path} must match type ${allowedTypes.join(' | ')}`
+      };
     }
   }
 
   if (hasOwn(schema, 'const')) {
     if (!deepEqual(value, schema.const)) {
-      throw new RequestBuildError('VALIDATION_ERROR', `${path} must equal constant value`);
+      return { ok: false, fatal: false, message: `${path} must equal constant value` };
     }
   }
 
   if (Array.isArray(schema.enum)) {
     if (!schema.enum.some((candidate) => deepEqual(value, candidate))) {
-      throw new RequestBuildError('VALIDATION_ERROR', `${path} must be one of the allowed enum values`);
+      return { ok: false, fatal: false, message: `${path} must be one of the allowed enum values` };
     }
   }
 
@@ -193,29 +260,29 @@ function validateJsonSchema(
     if (typeof schema.minimum === 'number' && Number.isFinite(schema.minimum)) {
       if (schema.exclusiveMinimum === true) {
         if (value <= schema.minimum) {
-          throw new RequestBuildError('VALIDATION_ERROR', `${path} must be > ${schema.minimum}`);
+          return { ok: false, fatal: false, message: `${path} must be > ${schema.minimum}` };
         }
       } else if (value < schema.minimum) {
-        throw new RequestBuildError('VALIDATION_ERROR', `${path} must be >= ${schema.minimum}`);
+        return { ok: false, fatal: false, message: `${path} must be >= ${schema.minimum}` };
       }
     }
     if (typeof schema.maximum === 'number' && Number.isFinite(schema.maximum)) {
       if (schema.exclusiveMaximum === true) {
         if (value >= schema.maximum) {
-          throw new RequestBuildError('VALIDATION_ERROR', `${path} must be < ${schema.maximum}`);
+          return { ok: false, fatal: false, message: `${path} must be < ${schema.maximum}` };
         }
       } else if (value > schema.maximum) {
-        throw new RequestBuildError('VALIDATION_ERROR', `${path} must be <= ${schema.maximum}`);
+        return { ok: false, fatal: false, message: `${path} must be <= ${schema.maximum}` };
       }
     }
     if (typeof schema.exclusiveMinimum === 'number' && Number.isFinite(schema.exclusiveMinimum)) {
       if (value <= schema.exclusiveMinimum) {
-        throw new RequestBuildError('VALIDATION_ERROR', `${path} must be > ${schema.exclusiveMinimum}`);
+        return { ok: false, fatal: false, message: `${path} must be > ${schema.exclusiveMinimum}` };
       }
     }
     if (typeof schema.exclusiveMaximum === 'number' && Number.isFinite(schema.exclusiveMaximum)) {
       if (value >= schema.exclusiveMaximum) {
-        throw new RequestBuildError('VALIDATION_ERROR', `${path} must be < ${schema.exclusiveMaximum}`);
+        return { ok: false, fatal: false, message: `${path} must be < ${schema.exclusiveMaximum}` };
       }
     }
   }
@@ -224,33 +291,48 @@ function validateJsonSchema(
     // Intentionally NEVER execute schema.pattern via RegExp (ReDoS immunity)
     const charLen = [...value].length;
     if (typeof schema.minLength === 'number' && Number.isFinite(schema.minLength) && charLen < schema.minLength) {
-      throw new RequestBuildError('VALIDATION_ERROR', `${path} length must be >= ${schema.minLength}`);
+      return { ok: false, fatal: false, message: `${path} length must be >= ${schema.minLength}` };
     }
     if (typeof schema.maxLength === 'number' && Number.isFinite(schema.maxLength) && charLen > schema.maxLength) {
-      throw new RequestBuildError('VALIDATION_ERROR', `${path} length must be <= ${schema.maxLength}`);
+      return { ok: false, fatal: false, message: `${path} length must be <= ${schema.maxLength}` };
     }
   }
 
   if (Array.isArray(value)) {
     if (typeof schema.minItems === 'number' && Number.isFinite(schema.minItems) && value.length < schema.minItems) {
-      throw new RequestBuildError('VALIDATION_ERROR', `${path} must have at least ${schema.minItems} items`);
+      return { ok: false, fatal: false, message: `${path} must have at least ${schema.minItems} items` };
     }
     if (typeof schema.maxItems === 'number' && Number.isFinite(schema.maxItems) && value.length > schema.maxItems) {
-      throw new RequestBuildError('VALIDATION_ERROR', `${path} must have at most ${schema.maxItems} items`);
+      return { ok: false, fatal: false, message: `${path} must have at most ${schema.maxItems} items` };
     }
     if (isPlainObject(schema.items)) {
       for (let i = 0; i < value.length; i++) {
-        validateJsonSchema(value[i], schema.items, `${path}[${i}]`, depth + 1);
+        const res = evalJsonSchema(value[i], schema.items, `${path}[${i}]`, depth + 1, state);
+        if (!res.ok) return res;
       }
     }
   }
 
   if (isPlainObject(value)) {
+    if (typeof schema.minProperties === 'number' && Number.isFinite(schema.minProperties)) {
+      let definedCount = 0;
+      for (const key of Object.keys(value)) {
+        if (value[key] !== undefined) definedCount += 1;
+      }
+      if (definedCount < schema.minProperties) {
+        return {
+          ok: false,
+          fatal: false,
+          message: `${path} must have at least ${schema.minProperties} properties`
+        };
+      }
+    }
+
     if (Array.isArray(schema.required)) {
       for (const reqKey of schema.required) {
         if (typeof reqKey !== 'string') continue;
         if (!hasOwn(value, reqKey) || value[reqKey] === undefined) {
-          throw new RequestBuildError('VALIDATION_ERROR', `Missing required parameter "${reqKey}"`);
+          return { ok: false, fatal: false, message: `Missing required parameter "${reqKey}"` };
         }
       }
     }
@@ -262,14 +344,65 @@ function validateJsonSchema(
       if (props && hasOwn(props, key)) {
         const propSchema = props[key];
         if (isPlainObject(propSchema)) {
-          validateJsonSchema(propVal, propSchema, `${path}.${key}`, depth + 1);
+          const res = evalJsonSchema(propVal, propSchema, `${path}.${key}`, depth + 1, state);
+          if (!res.ok) return res;
         }
       } else if (schema.additionalProperties === false) {
-        throw new RequestBuildError('VALIDATION_ERROR', `Unexpected parameter "${key}"`);
+        return { ok: false, fatal: false, message: `Unexpected parameter "${key}"` };
       } else if (isPlainObject(schema.additionalProperties)) {
-        validateJsonSchema(propVal, schema.additionalProperties, `${path}.${key}`, depth + 1);
+        const res = evalJsonSchema(propVal, schema.additionalProperties, `${path}.${key}`, depth + 1, state);
+        if (!res.ok) return res;
       }
     }
+  }
+
+  if (hasOwn(schema, 'anyOf') && schema.anyOf !== undefined) {
+    const preErr = prevalidateCombinator(schema.anyOf, 'anyOf', path);
+    if (preErr) return preErr;
+    const branches = schema.anyOf as Array<boolean | Record<string, unknown>>;
+    let matched = false;
+    for (const branch of branches) {
+      const res = evalCombinatorBranch(value, branch, path, depth + 1, state);
+      if (!res.ok && res.fatal) return res;
+      if (res.ok) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return { ok: false, fatal: false, message: `${path} must match at least one anyOf schema` };
+    }
+  }
+
+  if (hasOwn(schema, 'oneOf') && schema.oneOf !== undefined) {
+    const preErr = prevalidateCombinator(schema.oneOf, 'oneOf', path);
+    if (preErr) return preErr;
+    const branches = schema.oneOf as Array<boolean | Record<string, unknown>>;
+    let matched = 0;
+    for (const branch of branches) {
+      const res = evalCombinatorBranch(value, branch, path, depth + 1, state);
+      if (!res.ok && res.fatal) return res;
+      if (res.ok) matched += 1;
+    }
+    if (matched === 0) {
+      return { ok: false, fatal: false, message: `${path} must match exactly one oneOf schema (matched 0)` };
+    }
+    if (matched > 1) {
+      return { ok: false, fatal: false, message: `${path} must match exactly one oneOf schema (matched ${matched})` };
+    }
+  }
+
+  return { ok: true };
+}
+
+export function validateJsonSchema(
+  value: unknown,
+  schema: Record<string, unknown>,
+  path = '$'
+): void {
+  const res = evalJsonSchema(value, schema, path, 0, { steps: 0 });
+  if (!res.ok) {
+    throw new RequestBuildError('VALIDATION_ERROR', res.message);
   }
 }
 
@@ -471,7 +604,7 @@ export async function buildUpstreamRequest(
       );
     }
     assertCleanStructure(inputSchema, 0, 'input_schema');
-    validateJsonSchema(rawParams, inputSchema, '$', 0);
+    validateJsonSchema(rawParams, inputSchema, '$');
 
     const segments = parsedUrl.pathname.split('/');
     for (const seg of segments) {
@@ -488,7 +621,7 @@ export async function buildUpstreamRequest(
   } else {
     if (inputSchema) {
       assertCleanStructure(inputSchema, 0, 'input_schema');
-      validateJsonSchema(rawParams, inputSchema, '$', 0);
+      validateJsonSchema(rawParams, inputSchema, '$');
     }
 
     const consumed = new Set<string>();

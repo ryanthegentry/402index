@@ -1580,3 +1580,234 @@ describe('Issue #657: company-filings filing URLs and compliance-check potential
     assert.equal(blockscoutCalls, 1);
   });
 });
+
+describe('Issue #693: method-aware canonical fallback schemas and top-level combinator gating', () => {
+  test('web-search generic fallback gates required keys by normalized GET/POST method, freshness, and rejects PUT/DELETE/PATCH', async (t) => {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ routes: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    const ctx = makePlanCtx(t, { fetchImpl });
+
+    const planNoFresh = await planCanonicalRoute('web-search', { query: 'bitcoin', num_results: 5 }, ctx);
+    assert.equal(planNoFresh.ok, true);
+
+    const planWithFresh = await planCanonicalRoute(
+      'web-search',
+      { query: 'bitcoin', num_results: 5, freshness: 'week' },
+      ctx
+    );
+    assert.equal(planWithFresh.ok, true);
+
+    // Generic POST rejects required: ['q'] (including Serper MPP search/news shapes), ['count'], ['limit'], and ['freshness'] when omitted
+    const serperSearch = cand('serper-mpp-search', 'Serper Google Web Search (MPP)', 'https://serper.mpp.tempo.xyz/search', {
+      capabilities: ['web-search'],
+      httpMethod: 'POST',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' }, num: { type: 'integer' } }, required: ['q'] }
+    });
+    const serperNews = cand('serper-mpp-news', 'Serper Google News Search (MPP)', 'https://serper.mpp.tempo.xyz/news', {
+      capabilities: ['web-search'],
+      httpMethod: 'POST',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' }, num: { type: 'integer' } }, required: ['q'] }
+    });
+    assert.equal(await planNoFresh.resolveCandidateRequest(serperSearch), null);
+    assert.equal(await planNoFresh.resolveCandidateRequest(serperNews), null);
+    assert.equal(await planWithFresh.resolveCandidateRequest(serperSearch), null);
+
+    for (const reqKey of ['q', 'count', 'limit', 'freshness']) {
+      const badPost = cand(`generic-post-${reqKey}`, 'Generic Search', 'https://search.example.com/v1/search', {
+        capabilities: ['web-search'],
+        httpMethod: 'POST',
+        inputSchema: { type: 'object', required: [reqKey] }
+      });
+      assert.equal(
+        await planNoFresh.resolveCandidateRequest(badPost),
+        null,
+        `web-search POST without freshness must reject required: [${reqKey}]`
+      );
+    }
+
+    // Generic POST accepts required: ['query'] and required: ['query', 'freshness'] when freshness is provided
+    const goodPost = cand('generic-post-ok', 'Generic Search', 'https://search.example.com/v1/search', {
+      capabilities: ['web-search'],
+      httpMethod: 'POST',
+      inputSchema: { type: 'object', required: ['query'] }
+    });
+    const goodPostReq = await planNoFresh.resolveCandidateRequest(goodPost);
+    assert.equal(goodPostReq?.method, 'POST');
+    assert.deepEqual(JSON.parse(goodPostReq.body), { query: 'bitcoin', num_results: 5 });
+
+    const freshPost = cand('generic-post-fresh', 'Generic Search', 'https://search.example.com/v1/search', {
+      capabilities: ['web-search'],
+      httpMethod: 'POST',
+      inputSchema: { type: 'object', required: ['query', 'freshness'] }
+    });
+    assert.equal(await planNoFresh.resolveCandidateRequest(freshPost), null);
+    const freshPostReq = await planWithFresh.resolveCandidateRequest(freshPost);
+    assert.equal(freshPostReq?.method, 'POST');
+    assert.deepEqual(JSON.parse(freshPostReq.body), { query: 'bitcoin', num_results: 5, freshness: 'week' });
+
+    // Generic GET (including untrimmed ' GET ') rejects required: ['query'], ['num_results'], ['limit'], and ['freshness'] when omitted
+    for (const reqKey of ['query', 'num_results', 'limit', 'freshness']) {
+      const badGet = cand(`generic-get-${reqKey}`, 'Generic Search', 'https://search.example.com/v1/search', {
+        capabilities: ['web-search'],
+        httpMethod: ' GET ',
+        inputSchema: { type: 'object', required: [reqKey] }
+      });
+      assert.equal(
+        await planNoFresh.resolveCandidateRequest(badGet),
+        null,
+        `web-search GET without freshness must reject required: [${reqKey}]`
+      );
+    }
+
+    // Generic GET (trimmed ' GET ') accepts required: ['q', 'count'] and required: ['q', 'freshness'] when freshness provided
+    const goodGet = cand('generic-get-ok', 'Generic Search', 'https://search.example.com/v1/search', {
+      capabilities: ['web-search'],
+      httpMethod: ' GET ',
+      inputSchema: { type: 'object', required: ['q', 'count'] }
+    });
+    const goodGetReq = await planNoFresh.resolveCandidateRequest(goodGet);
+    assert.equal(goodGetReq?.method, 'GET');
+    assert.equal(goodGetReq?.url, 'https://search.example.com/v1/search?q=bitcoin&count=5');
+
+    const freshGet = cand('generic-get-fresh', 'Generic Search', 'https://search.example.com/v1/search', {
+      capabilities: ['web-search'],
+      httpMethod: 'GET',
+      inputSchema: { type: 'object', required: ['q', 'freshness'] }
+    });
+    assert.equal(await planNoFresh.resolveCandidateRequest(freshGet), null);
+    const freshGetReq = await planWithFresh.resolveCandidateRequest(freshGet);
+    assert.equal(freshGetReq?.method, 'GET');
+    assert.equal(freshGetReq?.url, 'https://search.example.com/v1/search?q=bitcoin&count=5&freshness=week');
+
+    // Non-GET/POST methods return null
+    for (const method of ['PUT', 'DELETE', 'PATCH']) {
+      const badMethod = cand(`generic-ws-${method}`, 'Generic Search', 'https://search.example.com/v1/search', {
+        capabilities: ['web-search'],
+        httpMethod: method
+      });
+      assert.equal(
+        await planNoFresh.resolveCandidateRequest(badMethod),
+        null,
+        `web-search generic fallback must reject httpMethod=${method}`
+      );
+    }
+  });
+
+  test('web-scrape generic fallback rejects required: ["formats"] and PUT/DELETE/PATCH while accepting url/format and trimmed " GET "', async (t) => {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ routes: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    const ctx = makePlanCtx(t, { fetchImpl });
+    const plan = await planCanonicalRoute('web-scrape', { url: 'https://example.org/doc', format: 'markdown' }, ctx);
+    assert.equal(plan.ok, true);
+
+    for (const method of ['GET', ' GET ', 'POST']) {
+      const badFormats = cand(`scrape-formats-${method.trim()}`, 'Generic Scraper', 'https://scraper.example.com/v1/scrape', {
+        capabilities: ['web-scraping'],
+        httpMethod: method,
+        inputSchema: { type: 'object', required: ['formats'] }
+      });
+      assert.equal(
+        await plan.resolveCandidateRequest(badFormats),
+        null,
+        `web-scrape generic ${method} must reject required: ['formats']`
+      );
+    }
+
+    const okGet = cand('scrape-ok-get', 'Generic Scraper', 'https://scraper.example.com/v1/scrape', {
+      capabilities: ['web-scraping'],
+      httpMethod: ' GET ',
+      inputSchema: { type: 'object', required: ['url', 'format'] }
+    });
+    const okGetReq = await plan.resolveCandidateRequest(okGet);
+    assert.equal(okGetReq?.method, 'GET');
+    assert.equal(okGetReq?.url, 'https://scraper.example.com/v1/scrape?url=https%3A%2F%2Fexample.org%2Fdoc&format=markdown');
+
+    const okPost = cand('scrape-ok-post', 'Generic Scraper', 'https://scraper.example.com/v1/scrape', {
+      capabilities: ['web-scraping'],
+      httpMethod: 'POST',
+      inputSchema: { type: 'object', required: ['url', 'format'] }
+    });
+    const okPostReq = await plan.resolveCandidateRequest(okPost);
+    assert.equal(okPostReq?.method, 'POST');
+    assert.deepEqual(JSON.parse(okPostReq.body), { url: 'https://example.org/doc', format: 'markdown' });
+
+    for (const method of ['PUT', 'DELETE', 'PATCH']) {
+      const badMethod = cand(`scrape-bad-${method}`, 'Generic Scraper', 'https://scraper.example.com/v1/scrape', {
+        capabilities: ['web-scraping'],
+        httpMethod: method
+      });
+      assert.equal(
+        await plan.resolveCandidateRequest(badMethod),
+        null,
+        `web-scrape generic fallback must reject httpMethod=${method}`
+      );
+    }
+  });
+
+  test('canonical web-search and web-scrape evaluate top-level minProperties, anyOf, and oneOf against emittedPayload', async (t) => {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ routes: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    const ctx = makePlanCtx(t, { fetchImpl });
+
+    const searchPlan = await planCanonicalRoute('web-search', { query: 'bitcoin', num_results: 5 }, ctx);
+    assert.equal(searchPlan.ok, true);
+    const scrapePlan = await planCanonicalRoute('web-scrape', { url: 'https://example.org/doc', format: 'markdown' }, ctx);
+    assert.equal(scrapePlan.ok, true);
+
+    // Unsatisfiable minProperties: 3 on web-scrape (emits only { url, format })
+    assert.equal(
+      await scrapePlan.resolveCandidateRequest(
+        cand('scrape-minprops', 'Generic Scraper', 'https://scraper.example.com/v1/scrape', {
+          capabilities: ['web-scraping'],
+          httpMethod: 'POST',
+          inputSchema: { type: 'object', minProperties: 3 }
+        })
+      ),
+      null
+    );
+
+    // Unsatisfiable anyOf on web-search generic POST (emits { query, num_results })
+    assert.equal(
+      await searchPlan.resolveCandidateRequest(
+        cand('search-anyof-fail', 'Generic Search', 'https://search.example.com/v1/search', {
+          capabilities: ['web-search'],
+          httpMethod: 'POST',
+          inputSchema: { type: 'object', anyOf: [{ required: ['q'] }, { required: ['location'] }] }
+        })
+      ),
+      null
+    );
+
+    // Ambiguous oneOf (2 matches) on web-search generic POST (emits { query, num_results })
+    assert.equal(
+      await searchPlan.resolveCandidateRequest(
+        cand('search-oneof-two', 'Generic Search', 'https://search.example.com/v1/search', {
+          capabilities: ['web-search'],
+          httpMethod: 'POST',
+          inputSchema: { type: 'object', oneOf: [{ required: ['query'] }, { required: ['num_results'] }] }
+        })
+      ),
+      null
+    );
+
+    // Satisfied oneOf (exactly 1 match) on web-search generic POST
+    const oneOfOk = await searchPlan.resolveCandidateRequest(
+      cand('search-oneof-ok', 'Generic Search', 'https://search.example.com/v1/search', {
+        capabilities: ['web-search'],
+        httpMethod: 'POST',
+        inputSchema: { type: 'object', oneOf: [{ required: ['q'] }, { required: ['query'] }] }
+      })
+    );
+    assert.equal(oneOfOk?.method, 'POST');
+    assert.deepEqual(JSON.parse(oneOfOk.body), { query: 'bitcoin', num_results: 5 });
+  });
+});
