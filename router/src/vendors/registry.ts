@@ -191,6 +191,13 @@ export interface WrapperDatasetCacheConfig<TParams = unknown, TResult = unknown>
   queryDataset: (dataset: unknown, params: TParams) => TResult;
 }
 
+export interface CallerUrlPreflightConfig {
+  maxBytes: number;
+  timeoutMs?: number;
+  maxRedirects?: number;
+  allowCrossOriginRedirects?: boolean;
+}
+
 export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached = TResult> {
   slug: string;
   name: string;
@@ -201,6 +208,7 @@ export interface VendorWrapperSpec<TParams = unknown, TResult = unknown, TCached
   allowedBaseUrls?: readonly string[];
   allowPrivateBaseUrl?: boolean;
   callerUrlFields?: readonly string[];
+  callerUrlPreflight?: CallerUrlPreflightConfig;
   httpMethod: 'GET' | 'POST' | 'PUT' | 'DELETE';
   paramsSchema: z.ZodType<TParams>;
   inputSchema: Record<string, unknown>;
@@ -454,6 +462,58 @@ function validateWrapperSpec(spec: unknown): asserts spec is VendorWrapperSpec {
       throw new VendorError(
         'VALIDATION_ERROR',
         `Wrapper "${s.slug}": callerUrlFields must be a non-empty array of non-empty field names`
+      );
+    }
+  }
+
+  if (s.callerUrlPreflight !== undefined) {
+    if (!isPlainObject(s.callerUrlPreflight)) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlPreflight must be a plain object`
+      );
+    }
+    if (!Array.isArray(s.callerUrlFields) || s.callerUrlFields.length === 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlPreflight requires callerUrlFields to be configured`
+      );
+    }
+    const pf = s.callerUrlPreflight as Record<string, unknown>;
+    if (typeof pf.maxBytes !== 'number' || !Number.isSafeInteger(pf.maxBytes) || pf.maxBytes <= 0) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlPreflight.maxBytes must be a positive finite integer`
+      );
+    }
+    if (
+      pf.timeoutMs !== undefined &&
+      (typeof pf.timeoutMs !== 'number' || !Number.isFinite(pf.timeoutMs) || pf.timeoutMs <= 0)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlPreflight.timeoutMs must be a positive finite number`
+      );
+    }
+    if (
+      pf.maxRedirects !== undefined &&
+      (typeof pf.maxRedirects !== 'number' ||
+        !Number.isInteger(pf.maxRedirects) ||
+        pf.maxRedirects < 0 ||
+        pf.maxRedirects > MAX_ALLOWED_REDIRECTS)
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlPreflight.maxRedirects must be an integer in [0, ${MAX_ALLOWED_REDIRECTS}]`
+      );
+    }
+    if (
+      pf.allowCrossOriginRedirects !== undefined &&
+      typeof pf.allowCrossOriginRedirects !== 'boolean'
+    ) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Wrapper "${s.slug}": callerUrlPreflight.allowCrossOriginRedirects must be a boolean`
       );
     }
   }

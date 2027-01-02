@@ -208,7 +208,14 @@ export const CANONICAL_ROUTE_CATALOG: readonly CanonicalRouteCatalogEntry[] = Ob
             start: { type: 'integer', minimum: 1 },
             end: { type: 'integer', minimum: 1 }
           },
-          description: 'Optional 1-indexed page range (max 10 pages across commercial OCR providers)'
+          description:
+            'Optional 1-indexed page range (max 10 pages across commercial OCR providers; defaults to pages 1-10 when omitted)'
+        },
+        include_page_markdown: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Optional: include resolved per-page markdown inside pages[] when using Mistral OCR (omitted by default)'
         },
         max_price_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000 }
       }
@@ -598,6 +605,7 @@ const docParseBodySchema = z
       .refine((r) => r.end >= r.start, 'page_range.end must be >= page_range.start')
       .refine((r) => r.end - r.start + 1 <= 10, 'page_range span must be <= 10 pages')
       .optional(),
+    include_page_markdown: z.boolean().optional(),
     max_price_usd: maxPriceOptional
   })
   .strict();
@@ -1781,7 +1789,7 @@ export async function planCanonicalRoute(
         error: parsed.error.issues.map((i) => i.message).join('; ')
       };
     }
-    const { document_url, page_range, max_price_usd } = parsed.data;
+    const { document_url, page_range, include_page_markdown, max_price_usd } = parsed.data;
     const maxPriceUsd = max_price_usd ?? DEFAULT_CANONICAL_MAX_PRICE_USD;
     const chain = ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse'];
     return buildZeroCogsPlan(
@@ -1799,7 +1807,8 @@ export async function planCanonicalRoute(
                     (_, i) => page_range.start - 1 + i
                   )
                 }
-              : {})
+              : {}),
+            ...(include_page_markdown !== undefined ? { include_page_markdown } : {})
           };
         }
         if (wrapperSlug === 'reducto-parse' || wrapperSlug === 'docling-parse') {

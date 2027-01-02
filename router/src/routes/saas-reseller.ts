@@ -8,8 +8,10 @@ import { deriveOpaqueVendorTenantId } from '../privacy/tenant-id.js';
 import type { Candidate } from '../quote.js';
 import { canonicalJson } from '../receipts.js';
 import {
+  DEFAULT_CALLER_URL_PROBE_TIMEOUT_MS,
   DEFAULT_TIMEOUT_MS,
   VendorError,
+  probePublicCallerUrlSize,
   safeFetch,
   validatePublicCallerUrl,
   validateUpstreamUrl,
@@ -28,7 +30,7 @@ import {
   type VendorWrapperSpec
 } from '../vendors/registry.js';
 import type { ZeroCogsApiKeys } from '../vendors/zero-cogs/index.js';
-import type { RedeemJob, Route, RouteQuote, UpstreamRequest } from './index.js';
+import type { RedeemJob, Route, RouteQuote, RouteQuoteContext, UpstreamRequest } from './index.js';
 
 export interface SaasResellerRouteOptions {
   registry: VendorRegistry;
@@ -67,6 +69,19 @@ function sleepUnref(ms: number): Promise<void> {
     const t = setTimeout(resolve, ms);
     t.unref?.();
   });
+}
+
+function formatValidationErrorMessage(
+  slug: string,
+  issues: readonly { message?: string }[]
+): string {
+  const summary = issues
+    .map((i) => (typeof i.message === 'string' ? i.message.trim() : ''))
+    .filter(Boolean)
+    .join('; ');
+  return summary
+    ? `Invalid parameters for wrapper "${slug}": ${summary}`
+    : `Invalid parameters for wrapper "${slug}"`;
 }
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
@@ -281,13 +296,41 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
 
   async function validateCallerUrls(
     spec: VendorWrapperSpec,
-    params: Record<string, unknown> | undefined
+    params: Record<string, unknown> | undefined,
+    probeOpts?: { fetchImpl?: typeof fetch; timeoutMs?: number }
   ): Promise<void> {
-    if (!spec.callerUrlFields || !params) return;
+    if (!spec.callerUrlFields) return;
+    if (spec.callerUrlPreflight && !params) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Missing validated parameters required for caller URL pre-flight on wrapper "${spec.slug}"`
+      );
+    }
+    if (!params) return;
     for (const field of spec.callerUrlFields) {
       const val = params[field];
       if (typeof val === 'string' && val.trim().length > 0) {
-        await validatePublicCallerUrl(val, { resolveDns });
+        if (spec.callerUrlPreflight) {
+          const preflight = spec.callerUrlPreflight;
+          const baseTimeoutMs = preflight.timeoutMs ?? DEFAULT_CALLER_URL_PROBE_TIMEOUT_MS;
+          const clampedTimeoutMs =
+            typeof probeOpts?.timeoutMs === 'number' &&
+            Number.isFinite(probeOpts.timeoutMs) &&
+            probeOpts.timeoutMs > 0
+              ? Math.min(baseTimeoutMs, probeOpts.timeoutMs)
+              : baseTimeoutMs;
+          await probePublicCallerUrlSize(val, {
+            maxBytes: preflight.maxBytes,
+            timeoutMs: clampedTimeoutMs,
+            maxRedirects: preflight.maxRedirects,
+            allowCrossOriginRedirects: preflight.allowCrossOriginRedirects,
+            fetchImpl: probeOpts?.fetchImpl ?? defaultFetchImpl,
+            resolveDns,
+            userAgent: UNIFORM_ROUTER_USER_AGENT
+          });
+        } else {
+          await validatePublicCallerUrl(val, { resolveDns });
+        }
       }
     }
   }
@@ -564,7 +607,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       return true;
     },
 
-    async quote(candidate: Candidate, req: UpstreamRequest): Promise<RouteQuote> {
+    async quote(
+      candidate: Candidate,
+      req: UpstreamRequest,
+      ctx?: Partial<RouteQuoteContext>
+    ): Promise<RouteQuote> {
       const spec = resolveWrapper(candidate);
       if (!spec) {
         throw new VendorError('UNKNOWN_WRAPPER', `No reseller wrapper registered for candidate "${candidate.id}"`);
@@ -586,15 +633,20 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         const rawParams = extractWrapperParams(req);
         const parsed = spec.paramsSchema.safeParse(rawParams);
         if (!parsed.success) {
-          throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
-            details: parsed.error.issues
-          });
+          throw new VendorError(
+            'VALIDATION_ERROR',
+            formatValidationErrorMessage(spec.slug, parsed.error.issues),
+            { details: parsed.error.issues }
+          );
         }
 
         const wrapperParams = isPlainObject(parsed.data)
           ? (parsed.data as Record<string, unknown>)
           : undefined;
-        await validateCallerUrls(spec, wrapperParams);
+        await validateCallerUrls(spec, wrapperParams, {
+          fetchImpl: ctx?.fetchImpl ?? defaultFetchImpl,
+          timeoutMs: ctx?.timeoutMs
+        });
         const built = spec.buildRequest(parsed.data);
         const method = (built.method ?? spec.httpMethod).toUpperCase();
         const validatedUrl = await validateUpstreamUrl(built.url, allowedBaseUrls(spec), {
@@ -706,9 +758,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         if (rawJobParams !== undefined && rawJobParams !== null) {
           const parsedParams = spec.paramsSchema.safeParse(rawJobParams);
           if (!parsedParams.success) {
-            throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
-              details: parsedParams.error.issues
-            });
+            throw new VendorError(
+              'VALIDATION_ERROR',
+              formatValidationErrorMessage(spec.slug, parsedParams.error.issues),
+              { details: parsedParams.error.issues }
+            );
           }
           validatedParams = isPlainObject(parsedParams.data)
             ? (parsedParams.data as Record<string, unknown>)
@@ -716,16 +770,35 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         } else if (spec.postProcess || spec.datasetCache) {
           const parsedParams = spec.paramsSchema.safeParse({});
           if (!parsedParams.success) {
-            throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
-              details: parsedParams.error.issues
-            });
+            throw new VendorError(
+              'VALIDATION_ERROR',
+              formatValidationErrorMessage(spec.slug, parsedParams.error.issues),
+              { details: parsedParams.error.issues }
+            );
           }
           validatedParams = isPlainObject(parsedParams.data)
             ? (parsedParams.data as Record<string, unknown>)
             : undefined;
         }
 
-        await validateCallerUrls(spec, validatedParams);
+        const wrapperTimeoutMs = spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        const effectiveTimeoutMs =
+          typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+            ? Math.min(opts.timeoutMs, wrapperTimeoutMs)
+            : wrapperTimeoutMs;
+        const redeemDeadlineMs = nowFn() + effectiveTimeoutMs;
+
+        if (spec.callerUrlPreflight && !validatedParams) {
+          throw new VendorError(
+            'VALIDATION_ERROR',
+            `Missing validated parameters required for caller URL pre-flight on wrapper "${spec.slug}"`
+          );
+        }
+
+        await validateCallerUrls(spec, validatedParams, {
+          fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
+          timeoutMs: effectiveTimeoutMs
+        });
 
         const validatedUrl = await validateUpstreamUrl(job.redeem_url, allowedBaseUrls(spec), {
           resolveDns,
@@ -733,12 +806,6 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         });
         const safeUrlString = validatedUrl.toString();
         const bucketKey = spec.rateLimit.bucketKey ?? validatedUrl.hostname.toLowerCase();
-        const wrapperTimeoutMs = spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-        const effectiveTimeoutMs =
-          typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-            ? Math.min(opts.timeoutMs, wrapperTimeoutMs)
-            : wrapperTimeoutMs;
-        const redeemDeadlineMs = nowFn() + effectiveTimeoutMs;
 
         const stripHeaderList = getWholesaleStripHeaders(spec);
         if (spec.oauth2ClientCredentials) {
