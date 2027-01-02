@@ -18,7 +18,3 @@ capabilities:
 input_schema:
   type: object
   properties: {}
-fallback_for:
-  - target: mycelia-gas-eth
-    capability: onchain-data
-    priority: 30

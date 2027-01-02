@@ -22,6 +22,7 @@ const HYDRATION_COLUMNS =
   'id, name, description, url, protocol, category, provider, source, health_status, http_method, price_usd, price_sats, payment_asset, payment_network, latency_p50_ms, reliability_score, featured, domain_verified, verified, is_template, is_demo, x402_payment_valid, lnget_compatible, hostname'
 
 const SERVICE_COLUMNS_CACHE = new WeakMap()
+const FALLBACK_EDGES_COLUMNS_CACHE = new WeakMap()
 const TABLE_EXISTENCE_CACHE = new WeakMap()
 const DISTINCT_CATEGORIES_CACHE = new WeakMap()
 const DISTINCT_CAPABILITY_SLUGS_CACHE = new WeakMap()
@@ -37,6 +38,19 @@ export function getServiceColumnSet(database) {
       cols = new Set()
     }
     SERVICE_COLUMNS_CACHE.set(database, cols)
+  }
+  return cols
+}
+
+function getFallbackEdgesColumnSet(database) {
+  let cols = FALLBACK_EDGES_COLUMNS_CACHE.get(database)
+  if (!cols) {
+    try {
+      cols = new Set(database.prepare('PRAGMA table_info(fallback_edges)').all().map((c) => c.name))
+    } catch {
+      cols = new Set()
+    }
+    FALLBACK_EDGES_COLUMNS_CACHE.set(database, cols)
   }
   return cols
 }
@@ -1757,7 +1771,11 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit, priv
      WHERE fb.id <> $serviceId AND mid.id <> $serviceId
        AND fb.health_status = 'healthy'
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
-       AND fb.is_template = false AND fb.is_demo = false${fbPrivacyPredicate}
+       AND fb.is_template = false AND fb.is_demo = false
+       AND r1.capability IS NOT NULL AND trim(r1.capability) <> ''
+       AND r1.capability = r2.capability
+       AND r1.source IN ['explicit', 'curated', 'exact_url']
+       AND r2.source IN ['explicit', 'curated', 'exact_url']${fbPrivacyPredicate}
      RETURN fb.id AS id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r1.priority AS p1, r2.priority AS p2, r1.source AS src
      LIMIT ${hopLimit}`
   for (const chunk of privacyChunks) {
@@ -1903,22 +1921,36 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
     const hop1 = database
       .prepare('SELECT to_service_id, priority, source FROM fallback_edges WHERE from_service_id = ? ORDER BY priority ASC LIMIT 100')
       .all(serviceId)
-    const hop1Ids = []
     for (const e of hop1) {
       if (e.to_service_id === serviceId) continue
       recordCandidate(e.to_service_id, 1, e.priority ?? 100, e.source || 'explicit')
-      hop1Ids.push(e.to_service_id)
     }
 
-    if (hop1Ids.length > 0) {
-      const placeholders = hop1Ids.map(() => '?').join(', ')
-      const hop2 = database
-        .prepare(`SELECT from_service_id, to_service_id, priority, source FROM fallback_edges WHERE from_service_id IN (${placeholders}) ORDER BY priority ASC LIMIT 200`)
-        .all(...hop1Ids)
-      for (const e of hop2) {
-        if (e.to_service_id === serviceId) continue
-        const p1 = rawMap.get(e.from_service_id)?.priority ?? 100
-        recordCandidate(e.to_service_id, 2, p1 + (e.priority ?? 100), e.source || 'explicit')
+    if (hop1.length > 0) {
+      const fbCols = getFallbackEdgesColumnSet(database)
+      if (fbCols.has('capability_slug') && fbCols.has('source')) {
+        const hop2 = database
+          .prepare(`
+            SELECT e2.to_service_id AS to_service_id,
+                   COALESCE(e1.priority, 100) + COALESCE(e2.priority, 100) AS total_priority,
+                   e2.source AS source
+            FROM fallback_edges e1
+            JOIN fallback_edges e2
+              ON e2.from_service_id = e1.to_service_id
+             AND e2.capability_slug = e1.capability_slug
+            WHERE e1.from_service_id = ?
+              AND e1.to_service_id != ?
+              AND e2.to_service_id != ?
+              AND TRIM(COALESCE(e1.capability_slug, '')) != ''
+              AND e1.source IN ('explicit', 'curated', 'exact_url')
+              AND e2.source IN ('explicit', 'curated', 'exact_url')
+            ORDER BY total_priority ASC, e2.to_service_id ASC
+            LIMIT 200
+          `)
+          .all(serviceId, serviceId, serviceId)
+        for (const e of hop2) {
+          recordCandidate(e.to_service_id, 2, e.total_priority, e.source || 'explicit')
+        }
       }
     }
   }
