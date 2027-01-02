@@ -16,6 +16,8 @@ const MIN_MS = 60_000;
 const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
 const NUMERIC_ID_RE = /^\d{1,20}$/;
 const X_USERNAME_RE = /^[A-Za-z0-9_]{1,15}$/;
+const TWEET_URL_ID_RE = /^[0-9]{1,30}$/;
+const TWEET_URL_USERNAME_RE = /^[A-Za-z0-9_]{1,32}$/;
 
 const JSON_ACCEPT_HEADERS = Object.freeze({ Accept: 'application/json' });
 const JSON_POST_HEADERS = Object.freeze({
@@ -106,10 +108,21 @@ function enrichXTweet(
 ): Record<string, unknown> {
   const authorId = typeof tweet.author_id === 'string' ? tweet.author_id.trim() : '';
   const user = authorId && NUMERIC_ID_RE.test(authorId) ? userMap.get(authorId) : undefined;
+  const rawTweetId = typeof tweet.id === 'string' ? tweet.id.trim() : '';
+  const validTweetId = rawTweetId && TWEET_URL_ID_RE.test(rawTweetId) ? rawTweetId : null;
+  let url: string | null = null;
+  if (validTweetId) {
+    const username = user?.username;
+    url =
+      typeof username === 'string' && TWEET_URL_USERNAME_RE.test(username)
+        ? `https://x.com/${username}/status/${validTweetId}`
+        : `https://x.com/i/status/${validTweetId}`;
+  }
   return {
     ...tweet,
     author_username: user?.username ?? null,
-    author_name: user?.name ?? null
+    author_name: user?.name ?? null,
+    url
   };
 }
 

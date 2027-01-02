@@ -15,6 +15,7 @@ const CONTROL_CHAR_RE = /[\r\n\u0000-\u001F\u007F]/;
 const LANG_CODE_RE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
 const COUNTRY_CODE_RE = /^[a-z]{2}$/i;
 const DOMAIN_OR_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._:/?=&%-]{0,252}$/;
+const GOOGLE_REDIRECT_HOST_RE = /^(?:www\.|m\.)?google\.(?:com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/i;
 
 const JSON_POST_HEADERS = Object.freeze({
   'Content-Type': 'application/json',
@@ -81,14 +82,76 @@ function synthesizeAiOverviewText(item: Record<string, unknown>): string | null 
   return parts.length > 0 ? parts.join('\n\n') : null;
 }
 
+function unwrapGoogleRedirectUrl(rawUrl: string): { url: string; domain: string } | null {
+  let currentUrl = rawUrl;
+  let unwrapped: { url: string; domain: string } | null = null;
+
+  for (let hop = 0; hop < 2; hop += 1) {
+    if (CONTROL_CHAR_RE.test(currentUrl)) {
+      return unwrapped;
+    }
+    let outer: URL;
+    try {
+      outer = new URL(currentUrl);
+    } catch {
+      return unwrapped;
+    }
+    if (
+      (outer.protocol !== 'http:' && outer.protocol !== 'https:') ||
+      !GOOGLE_REDIRECT_HOST_RE.test(outer.hostname) ||
+      (outer.pathname !== '/url' && outer.pathname !== '/goto')
+    ) {
+      return unwrapped;
+    }
+
+    const candidates = [outer.searchParams.get('q'), outer.searchParams.get('url')];
+    let nextTarget: URL | null = null;
+    for (const rawCandidate of candidates) {
+      if (typeof rawCandidate !== 'string' || CONTROL_CHAR_RE.test(rawCandidate)) continue;
+      const candidate = rawCandidate.trim();
+      if (!candidate || CONTROL_CHAR_RE.test(candidate)) continue;
+      let parsed: URL;
+      try {
+        parsed = new URL(candidate);
+      } catch {
+        continue;
+      }
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.hostname.length > 0 &&
+        parsed.username === '' &&
+        parsed.password === '' &&
+        !CONTROL_CHAR_RE.test(parsed.href)
+      ) {
+        nextTarget = parsed;
+        break;
+      }
+    }
+
+    if (!nextTarget) {
+      return unwrapped;
+    }
+
+    currentUrl = nextTarget.toString();
+    unwrapped = {
+      url: currentUrl,
+      domain: nextTarget.hostname
+    };
+  }
+
+  return unwrapped;
+}
+
 function projectDataForSeoSerpItem(item: Record<string, unknown>) {
+  const rawUrl = typeof item.url === 'string' ? item.url : null;
+  const unwrapped = rawUrl !== null ? unwrapGoogleRedirectUrl(rawUrl) : null;
   return {
     rank_group: asOptionalFiniteNumber(item.rank_group),
     rank_absolute: asOptionalFiniteNumber(item.rank_absolute),
     type: typeof item.type === 'string' ? item.type : null,
     title: typeof item.title === 'string' ? item.title : null,
-    url: typeof item.url === 'string' ? item.url : null,
-    domain: typeof item.domain === 'string' ? item.domain : null,
+    url: unwrapped ? unwrapped.url : rawUrl,
+    domain: unwrapped ? unwrapped.domain : (typeof item.domain === 'string' ? item.domain : null),
     breadcrumb: typeof item.breadcrumb === 'string' ? item.breadcrumb : null,
     description: typeof item.description === 'string' ? item.description : null,
     ai_overview_text: synthesizeAiOverviewText(item)
@@ -133,19 +196,19 @@ export function registerSeoSerpWrappers(
       name: 'DataForSEO Google Organic SERP',
       provider: 'DataForSEO',
       description:
-        'Live Google organic SERP results (capped at depth <= 20) via DataForSEO with resolved URLs and compact item projection by default (set raw: true for full DataForSEO items).',
+        'Live Google organic SERP results (capped at depth <= 20) via DataForSEO with local Google /url redirect unwrapping and compact item projection by default (set resolve_goto_urls: true for upstream redirect resolution, which can add 30-60s latency; set raw: true for full DataForSEO items).',
       capability: 'web-seo-audit',
       upstreamBaseUrl: 'https://api.dataforseo.com',
       httpMethod: 'POST',
-      priceUsd: 0.005,
-      cogsUsd: 0.002,
+      priceUsd: 0.006,
+      cogsUsd: 0.004,
       resaleTier: 'commercial_wholesale',
       privacyTier: 'green',
       wholesaleAuth: dfsAuth,
       rateLimit: dfsRateLimit,
       cacheTtlMs: 10 * MIN_MS,
       maxRedirects: 0,
-      timeoutMs: 60_000,
+      timeoutMs: 120_000,
       paramsSchema: z
         .object({
           keyword: safeNonEmptyString(300, 'keyword'),
@@ -153,7 +216,8 @@ export function registerSeoSerpWrappers(
           language_code: z.string().trim().regex(LANG_CODE_RE, 'invalid language_code').optional().default('en'),
           device: z.enum(['desktop', 'mobile']).optional().default('desktop'),
           depth: z.number().int().min(1).max(20).optional().default(10),
-          raw: z.boolean().optional().default(false)
+          raw: z.boolean().optional().default(false),
+          resolve_goto_urls: z.boolean().optional().default(false)
         })
         .strict(),
       inputSchema: {
@@ -166,24 +230,31 @@ export function registerSeoSerpWrappers(
           language_code: { type: 'string', default: 'en' },
           device: { type: 'string', enum: ['desktop', 'mobile'], default: 'desktop' },
           depth: { type: 'integer', minimum: 1, maximum: 20, default: 10 },
-          raw: { type: 'boolean', default: false }
+          raw: { type: 'boolean', default: false },
+          resolve_goto_urls: {
+            type: 'boolean',
+            default: false,
+            description:
+              'When true, asks DataForSEO to resolve Google /goto redirects upstream (can add 30-60s of latency). Defaults to false; standard Google /url redirects are unwrapped locally at 0ms.'
+          }
         }
       },
       buildRequest(params) {
+        const payload: Record<string, unknown> = {
+          keyword: params.keyword,
+          location_code: params.location_code,
+          language_code: params.language_code,
+          device: params.device,
+          depth: params.depth
+        };
+        if (params.resolve_goto_urls === true) {
+          payload.resolve_goto_urls = true;
+        }
         return {
           url: 'https://api.dataforseo.com/v3/serp/google/organic/live/advanced',
           method: 'POST',
           headers: { ...JSON_POST_HEADERS },
-          body: JSON.stringify([
-            {
-              keyword: params.keyword,
-              location_code: params.location_code,
-              language_code: params.language_code,
-              device: params.device,
-              depth: params.depth,
-              resolve_goto_urls: true
-            }
-          ])
+          body: JSON.stringify([payload])
         };
       },
       parseResponse(_res, bodyText, params) {
@@ -211,12 +282,12 @@ export function registerSeoSerpWrappers(
       name: 'DataForSEO Keyword Search Volume',
       provider: 'DataForSEO',
       description:
-        'Google Ads keyword search volume, CPC, and competition metrics (flat $0.06 per call for up to 20 keywords; batch up to 20 keywords per request; search_volume: null means low or unindexed Google Ads search volume).',
+        'Google Ads keyword search volume, CPC, and competition metrics (flat $0.11 per call for up to 20 keywords; batch up to 20 keywords per request; search_volume: null means low or unindexed Google Ads search volume).',
       capability: 'web-seo-audit',
       upstreamBaseUrl: 'https://api.dataforseo.com',
       httpMethod: 'POST',
-      priceUsd: 0.06,
-      cogsUsd: 0.05,
+      priceUsd: 0.11,
+      cogsUsd: 0.09,
       resaleTier: 'commercial_wholesale',
       privacyTier: 'green',
       wholesaleAuth: dfsAuth,
