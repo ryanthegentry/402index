@@ -697,6 +697,68 @@ function isRouteDegradedForCandidate(candidate: Candidate, routeName: string): b
   return candidate.degradedRoutes.includes('*') || candidate.degradedRoutes.includes(routeName);
 }
 
+const SINGLE_PROTOCOL_ROUTE_NAME: Record<string, string> = {
+  mpp: 'direct-mpp',
+  x402: 'direct-x402',
+  l402: 'direct-l402'
+};
+
+export function orderRoutesForCandidate<T extends { name: string }>(
+  routes: readonly T[],
+  candidate: Pick<Candidate, 'protocol' | 'rails'>
+): T[] {
+  const protocol = typeof candidate.protocol === 'string' ? candidate.protocol.trim().toLowerCase() : '';
+  const promotedName = SINGLE_PROTOCOL_ROUTE_NAME[protocol];
+  if (!promotedName) {
+    return [...routes];
+  }
+  const normalizedRails = new Set<string>();
+  if (Array.isArray(candidate.rails)) {
+    for (const r of candidate.rails) {
+      if (typeof r !== 'string') continue;
+      const norm = r.trim().toLowerCase();
+      if (norm.length > 0) normalizedRails.add(norm);
+    }
+  }
+  if (normalizedRails.size > 0 && (normalizedRails.size !== 1 || !normalizedRails.has(protocol))) {
+    return [...routes];
+  }
+  const promoted = routes.find((r) => r.name === promotedName);
+  if (!promoted) {
+    return [...routes];
+  }
+  const out: T[] = [];
+  const reseller = routes.find((r) => r.name === 'saas-reseller');
+  if (reseller) {
+    out.push(reseller);
+  }
+  out.push(promoted);
+  for (const r of routes) {
+    if (r !== reseller && r !== promoted) {
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+const FEE_QUOTE_LOCAL_FAULT_RE =
+  /\b(?:connect\s+(?:timed?\s*out|failed)|disconnected\s+during\s+connect|prepareSendPayment\s+timed?\s*out|no\s+route\s+to\s+host|insufficient\s+(?:balance|funds)|not\s+enough\s+(?:balance|funds))\b/i;
+const FEE_QUOTE_ROUTING_FAULT_RE =
+  /\b(?:no_path_found|no\s+path|no\s+route|route\s+not\s+found|unroutable|unable\s+to\s+find\s+(?:a\s+)?(?:route|path)|path\s+not\s+found)\b/i;
+const FEE_QUOTE_INVOICE_FAULT_RE =
+  /\b(?:invalid_invoice|invalid\s+invoice|invoice\s+(?:is\s+)?expired|bolt11\s+invoice\s+(?:is\s+expired|could\s+not\s+be\s+decoded|missing\s+positive\s+amount|amount\s+must\s+be\s+positive|amount\s+exceeds\s+safe\s+integer\s+range|missing\s+valid\s+64-hex\s+payment\s+hash)|bolt11\s+amount\b.*\bdoes\s+not\s+match|unexpected\s+paymentMethod\s+type)\b/i;
+
+export function shouldDegradeOnFeeQuoteError(err: unknown): boolean {
+  if (err instanceof SettlementError && err.code !== 'PAY_FAILED') {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (FEE_QUOTE_LOCAL_FAULT_RE.test(msg)) {
+    return false;
+  }
+  return FEE_QUOTE_ROUTING_FAULT_RE.test(msg) || FEE_QUOTE_INVOICE_FAULT_RE.test(msg);
+}
+
 function shouldDegradeOnQuoteError(err: unknown): boolean {
   if (err instanceof RequestBuildError) return false;
   if (err instanceof VendorError) {
@@ -1168,6 +1230,7 @@ async function prepareJob(
 
   let scannedCandidates = 0;
   let deadCandidateCount = 0;
+  let budgetRejectedCandidateCount = 0;
 
   for (const candidate of orderedCandidates) {
     if (scannedCandidates >= MAX_SCANNED_CANDIDATES || deadCandidateCount >= MAX_DEAD_CANDIDATES) {
@@ -1175,6 +1238,7 @@ async function prepareJob(
     }
     scannedCandidates += 1;
     let candidateHadNonValidationFailure = false;
+    let candidateHadBudgetRejection = false;
     recordRequestTelemetry({ routeOrService: candidate.id });
     let upstream: UpstreamRequest;
     const isReseller = isResellerCandidate(candidate);
@@ -1241,8 +1305,11 @@ async function prepareJob(
       }
       return directProbePromise;
     };
-    for (const route of effectiveRoutes.filter(
-      (r) => r.supports(candidate) && !isRouteDegradedForCandidate(candidate, r.name)
+    for (const route of orderRoutesForCandidate(
+      effectiveRoutes.filter(
+        (r) => r.supports(candidate) && !isRouteDegradedForCandidate(candidate, r.name)
+      ),
+      candidate
     )) {
       recordRequestTelemetry({
         routeOrService: candidate.id,
@@ -1317,6 +1384,14 @@ async function prepareJob(
           quotedFeeSats = await adapter.quoteFeeSats(pr, { nowMs: currentNowMs(deps) });
         } catch (err) {
           const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+          if (overrides?.skipDegrade !== true && shouldDegradeOnFeeQuoteError(err)) {
+            recordDegradedCandidate(deps.routerDb, {
+              serviceId: candidate.id,
+              route: route.name,
+              reason: safeMsg,
+              nowMs: currentNowMs(deps)
+            });
+          }
           const msg = `${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: fee quote failed (${safeMsg})`;
           allFailures.push(msg);
           nonValidationFailures.push(msg);
@@ -1347,6 +1422,7 @@ async function prepareJob(
         allFailures.push(msg);
         nonValidationFailures.push(msg);
         candidateHadNonValidationFailure = true;
+        candidateHadBudgetRejection = true;
         continue;
       }
       const chargedMicros = priced.buyerPriceMicros;
@@ -1472,6 +1548,9 @@ async function prepareJob(
         }
       };
     }
+    if (candidateHadBudgetRejection) {
+      budgetRejectedCandidateCount += 1;
+    }
     if (candidateHadNonValidationFailure) {
       deadCandidateCount += 1;
     }
@@ -1531,7 +1610,20 @@ async function prepareJob(
       error: `VALIDATION_ERROR: no matching candidate accepts the supplied parameters (${validationFailures.slice(0, 5).join(' | ')})`
     };
   }
-  return { ok: false, error: `ALL_CANDIDATES_FAILED after ${allFailures.length}: ${allFailures.join(' | ')}` };
+  return {
+    ok: false,
+    error: `ALL_CANDIDATES_FAILED after ${allFailures.length}: ${allFailures.join(' | ')}`,
+    ...(budgetRejectedCandidateCount > 0 && budgetRejectedCandidateCount === scannedCandidates
+      ? {
+          meta: {
+            'io.402index/error': {
+              code: 'ALL_CANDIDATES_FAILED',
+              reason: 'budget_exceeded'
+            }
+          }
+        }
+      : {})
+  };
 }
 
 async function handleColdCall(
@@ -2989,8 +3081,11 @@ async function executeJob(
         };
 
         const settleableFailoverRoutes = filterSettleableRoutes(deps.routes, deps.registry);
-        const supportingRoutes = settleableFailoverRoutes.filter(
-          (r) => r.supports(fbCandidate) && !activeDegraded.has(r.name)
+        const supportingRoutes = orderRoutesForCandidate(
+          settleableFailoverRoutes.filter(
+            (r) => r.supports(fbCandidate) && !activeDegraded.has(r.name)
+          ),
+          fbCandidate
         );
         if (supportingRoutes.length === 0) continue;
 
@@ -3105,6 +3200,14 @@ async function executeJob(
                 fbQuotedFeeSats = await fbAdapter.quoteFeeSats(fbPr, { nowMs: currentNowMs(deps) });
               } catch (err) {
                 const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+                if (shouldDegradeOnFeeQuoteError(err)) {
+                  recordDegradedCandidate(deps.routerDb, {
+                    serviceId: fbCandidate.id,
+                    route: route.name,
+                    reason: safeMsg,
+                    nowMs: currentNowMs(deps)
+                  });
+                }
                 lastFailure = `fee quote failed (${safeMsg})`;
                 continue;
               }

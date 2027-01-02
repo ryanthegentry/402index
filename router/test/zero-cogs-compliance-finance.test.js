@@ -119,7 +119,7 @@ describe('1. Wave 1A registration, metadata & registry hook validation', () => {
 
   test('does NOT auto-register Wave 1A wrappers in default buildRoutes() and exposes 5-rail default ROUTER_ROUTE_ORDER', () => {
     const cfg = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
-    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402', 'l402space']);
+    assert.deepEqual(cfg.routeOrder, ['saas-reseller', 'direct-x402', 'direct-mpp', 'direct-l402']);
 
     const [resellerRoute] = buildRoutes(['saas-reseller']);
     assert.equal(

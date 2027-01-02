@@ -11,7 +11,10 @@ import { loadConfig } from '../dist/config.js';
 import { issueToken, issueVerificationKey, revokeVerificationKey } from '../dist/auth.js';
 import { verifyReceiptProof } from '../dist/receipts.js';
 import { createAdapterRegistry } from '../dist/settlement/index.js';
-import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
+import {
+  createWholesaleResellerSettlement,
+  createZeroCogsSettlement
+} from '../dist/settlement/zero-cogs.js';
 import { createVendorRegistry } from '../dist/vendors/registry.js';
 import {
   CANONICAL_ROUTE_CATALOG,
@@ -5165,5 +5168,362 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     }
     assert.match(byName.discover.description, /l402, x402, mpp, and reseller/);
     assert.doesNotMatch(byName.discover.description, /L402, x402, MPP/);
+  });
+
+  test('Issue #696: describe_and_quote sets degraded:true on non-budget ALL_CANDIDATES_FAILED (NO_PATH_FOUND, upstream 502) and degraded:false on pure under-budget ALL_CANDIDATES_FAILED (reseller & single-rail x402 with dual routes active)', async (t) => {
+    const LEAK_SECRET = 'test-issue-696-secret-sentinel';
+    const makeBolt11 = (amountSats, preimageHex) => {
+      const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+      const polymod = (vals) => {
+        const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        let chk = 1;
+        for (const v of vals) {
+          const b = chk >> 25;
+          chk = ((chk & 0x1ffffff) << 5) ^ v;
+          for (let i = 0; i < 5; i++) if ((b >> i) & 1) chk ^= GEN[i];
+        }
+        return chk;
+      };
+      const hrpExpand = (h) => {
+        const r = [];
+        for (let i = 0; i < h.length; i++) r.push(h.charCodeAt(i) >> 5);
+        r.push(0);
+        for (let i = 0; i < h.length; i++) r.push(h.charCodeAt(i) & 31);
+        return r;
+      };
+      const toWords5 = (bytes) => {
+        const out = [];
+        let acc = 0;
+        let bits = 0;
+        for (const b of bytes) {
+          acc = (acc << 8) | b;
+          bits += 8;
+          while (bits >= 5) {
+            bits -= 5;
+            out.push((acc >> bits) & 31);
+          }
+        }
+        if (bits > 0) out.push((acc << (5 - bits)) & 31);
+        return out;
+      };
+      const int5 = (val, count) => {
+        const out = [];
+        for (let i = count - 1; i >= 0; i--) out.push(Number((BigInt(val) >> BigInt(i * 5)) & 31n));
+        return out;
+      };
+      const hrp = `lnbc${amountSats * 10}n`;
+      const hash = createHash('sha256').update(Buffer.from(preimageHex, 'hex')).digest();
+      const ts = Math.floor(Date.now() / 1000) - 30;
+      const data = [
+        ...int5(ts, 7),
+        1, 1, 20, ...toWords5(hash),
+        6, 0, 4, ...int5(3600, 4),
+        ...new Array(104).fill(0)
+      ];
+      const pm = polymod([...hrpExpand(hrp), ...data, 0, 0, 0, 0, 0, 0]) ^ 1;
+      const checksum = [];
+      for (let i = 0; i < 6; i++) checksum.push((pm >> (5 * (5 - i))) & 31);
+      return `${hrp}1${[...data, ...checksum].map((w) => CHARSET[w]).join('')}`;
+    };
+
+    const inv50 = makeBolt11(50, 'dd'.repeat(32));
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register(createWholesaleResellerSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => { throw new Error('unused'); },
+      pay: async (req) => ({
+        proof: Buffer.from(JSON.stringify({ x402Version: 2, payload: { sig: '0xabc' } }), 'utf8').toString('base64'),
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 2
+      })
+    });
+    registry.register({
+      name: 'mock-mpp',
+      minSats: 0,
+      rails: ['mpp'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'mpp',
+      payInvoice: async () => { throw new Error('unused'); },
+      pay: async (req) => ({
+        proof: 'Payment mock',
+        proofKind: 'mpp_credential',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 2
+      })
+    });
+    registry.register({
+      name: 'breez-spark',
+      minSats: 1,
+      rails: ['l402'],
+      networks: ['lightning'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'l402' && req.network === 'lightning' && req.amountSats !== null,
+      quoteFeeSats: async () => {
+        throw new Error(`breez-spark prepareSendPayment failed: NO_PATH_FOUND secret=${LEAK_SECRET}`);
+      },
+      payInvoice: async () => { throw new Error('unused'); },
+      pay: async () => { throw new Error('unused'); }
+    });
+
+    const l402Unroutable = {
+      id: 'svc-ln-nopath',
+      name: 'Unroutable L402',
+      url: 'https://ln-nopath.example/v1/run',
+      protocol: 'L402',
+      rails: ['L402'],
+      capabilities: ['ln-test'],
+      supply_tier: 'tier1_curated',
+      privacy_tier: 'green',
+      health_status: 'healthy',
+      http_method: 'GET',
+      price_sats: 50
+    };
+    const upstream502 = {
+      id: 'svc-upstream-502',
+      name: 'Upstream 502 API',
+      url: 'https://broken-502.example/v1/run',
+      protocol: 'x402',
+      rails: ['x402'],
+      capabilities: ['err-test'],
+      supply_tier: 'tier1_curated',
+      privacy_tier: 'green',
+      health_status: 'healthy',
+      http_method: 'GET',
+      price_usd: 0.01
+    };
+    const x402Expensive = {
+      id: 'svc-x402-budget',
+      name: 'Priced x402 API',
+      url: 'https://priced-x402.example/v1/run',
+      protocol: 'x402',
+      rails: ['x402'],
+      capabilities: ['budget-test'],
+      supply_tier: 'tier1_curated',
+      privacy_tier: 'green',
+      health_status: 'healthy',
+      http_method: 'GET',
+      price_usd: 0.05
+    };
+
+    const byId = {
+      [l402Unroutable.id]: l402Unroutable,
+      [upstream502.id]: upstream502,
+      [x402Expensive.id]: x402Expensive
+    };
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      for (const [id, row] of Object.entries(byId)) {
+        if (u.includes(`/api/v1/services/${id}/fallbacks`)) {
+          return new Response(JSON.stringify({ service_id: id, fallbacks: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        if (u.includes(`/api/v1/services/${id}`)) {
+          return new Response(JSON.stringify(row), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+      }
+      if (u.includes('ln-nopath.example')) {
+        return new Response('pay', {
+          status: 402,
+          headers: { 'www-authenticate': `L402 macaroon="MAC_NP=", invoice="${inv50}"` }
+        });
+      }
+      if (u.includes('broken-502.example')) {
+        return new Response('bad gateway', { status: 502 });
+      }
+      if (u.includes('priced-x402.example')) {
+        // Single-rail x402 (no MPP header) returning $0.05 firm quote
+        return new Response('', {
+          status: 402,
+          headers: { 'payment-required': makeX402ChallengeHeader(50_000) }
+        });
+      }
+      return new Response(JSON.stringify({ routes: [], candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'saas-reseller,direct-x402,direct-mpp,direct-l402',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        ROUTER_ADMIN_SECRET: LEAK_SECRET,
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-ocr-key'
+      },
+      overrides: { fetchImpl, registry }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'e1'.repeat(16) });
+
+    // (a1) LN NO_PATH_FOUND -> ALL_CANDIDATES_FAILED with degraded: true and sanitized quote_error_detail
+    const lnRes = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: l402Unroutable.id },
+      { token: user.token }
+    );
+    assert.equal(lnRes.status, 200);
+    const lnSc = lnRes.body.result.structuredContent;
+    assert.equal(lnSc.degraded, true, 'LN NO_PATH_FOUND ALL_CANDIDATES_FAILED must set degraded: true');
+    assert.equal(lnSc.quote.quote_error, 'ALL_CANDIDATES_FAILED');
+    assert.equal(typeof lnSc.quote.quote_error_detail, 'string');
+    assert.match(lnSc.quote.quote_error_detail, /NO_PATH_FOUND/);
+    assert.equal(lnSc.quote.quote_error_detail.includes(LEAK_SECRET), false);
+
+    // (a2) Upstream 502 -> ALL_CANDIDATES_FAILED with degraded: true + quote_error_detail
+    const err502Res = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: upstream502.id },
+      { token: user.token }
+    );
+    assert.equal(err502Res.status, 200);
+    const err502Sc = err502Res.body.result.structuredContent;
+    assert.equal(err502Sc.degraded, true, 'upstream 502 ALL_CANDIDATES_FAILED must set degraded: true');
+    assert.equal(err502Sc.quote.quote_error, 'ALL_CANDIDATES_FAILED');
+    assert.equal(typeof err502Sc.quote.quote_error_detail, 'string');
+
+    // (b1) Pure under-budget rejection on reseller canonical route doc-parse -> degraded: false
+    const resellerBudgetRes = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse', params: { document_url: 'https://example.com/doc.pdf' }, max_price_usd: 0.0001 },
+      { token: user.token }
+    );
+    assert.equal(resellerBudgetRes.status, 200);
+    const resellerBudgetSc = resellerBudgetRes.body.result.structuredContent;
+    assert.equal(resellerBudgetSc.quote.quote_error, 'ALL_CANDIDATES_FAILED');
+    assert.equal(resellerBudgetSc.degraded, false, 'under-budget doc-parse must keep degraded: false');
+
+    // (b2) Pure under-budget rejection on single-rail x402 endpoint with BOTH direct-x402 and direct-mpp active -> degraded: false
+    const x402BudgetRes = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: x402Expensive.id, max_price_usd: 0.001 },
+      { token: user.token }
+    );
+    assert.equal(x402BudgetRes.status, 200);
+    const x402BudgetSc = x402BudgetRes.body.result.structuredContent;
+    assert.equal(x402BudgetSc.quote.quote_error, 'ALL_CANDIDATES_FAILED');
+    assert.equal(
+      x402BudgetSc.degraded,
+      false,
+      'under-budget single-rail x402 endpoint with direct-x402+direct-mpp active must keep degraded: false'
+    );
+  });
+
+  test('Issue #696: account_status recent_receipts exposes numeric fee_sats (0 and >0) on L402 rows and omits it on NULL-fee L402 and non-L402 rows across initial and before_seq pages', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_AUTH_MODE: 'required' }
+    });
+    const tenant = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'e2'.repeat(16),
+      paidMicros: 5_000_000
+    });
+    const ledger = createLedger(router.routerDb, { receiptStore: router.receiptStore });
+
+    const seedRow = ({ serviceId, rail, network, route, adapter, feeSats }) => {
+      const lid = ledger.recordSettlement({
+        principal: tenant.accountId,
+        vkId: tenant.vkId,
+        serviceId,
+        upstream: `https://${serviceId}.example/v1/run`,
+        rail,
+        network,
+        route,
+        adapter,
+        quotedSats: rail === 'l402' ? 100 : 0,
+        settledSats: rail === 'l402' ? 100 : 0,
+        feeSats,
+        chargedUsd: 0.01,
+        cogsUsd: 0.009,
+        btcUsd: rail === 'l402' ? 100_000 : null,
+        paymentIntent: `ledger:${serviceId}`,
+        jobNonce: null
+      });
+      if (feeSats === null) {
+        router.routerDb.prepare('UPDATE spend_ledger SET fee_sats = NULL WHERE id = ?').run(lid);
+      }
+      const summary = ledger.recordDelivery(lid, { delivered: true, latencyMs: 30 });
+      return { ledgerId: lid, seq: summary.receipt_seq };
+    };
+
+    // Seed 6 rows across rails so pagination with receipts_limit: 3 spans both pages
+    const rReseller = seedRow({ serviceId: 'svc-fee-reseller', rail: 'reseller', network: 'zero-cogs', route: 'saas-reseller', adapter: 'zero-cogs', feeSats: 0 });
+    const rMpp = seedRow({ serviceId: 'svc-fee-mpp', rail: 'mpp', network: 'tempo', route: 'direct-mpp', adapter: 'mpp-tempo', feeSats: 0 });
+    const rX402 = seedRow({ serviceId: 'svc-fee-x402', rail: 'x402', network: 'eip155:8453', route: 'direct-x402', adapter: 'x402-base', feeSats: 0 });
+    const rL402Null = seedRow({ serviceId: 'svc-fee-l402-null', rail: 'l402', network: 'lightning', route: 'direct-l402', adapter: 'breez-spark', feeSats: null });
+    const rL402Zero = seedRow({ serviceId: 'svc-fee-l402-zero', rail: 'l402', network: 'lightning', route: 'direct-l402', adapter: 'breez-spark', feeSats: 0 });
+    const rL402Pos = seedRow({ serviceId: 'svc-fee-l402-pos', rail: 'l402', network: 'lightning', route: 'direct-l402', adapter: 'breez-spark', feeSats: 4 });
+
+    // Page 1 (initial): 3 newest rows -> rL402Pos (fee_sats: 4), rL402Zero (fee_sats: 0), rL402Null (omitted)
+    const page1 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 3 },
+      { token: tenant.token }
+    );
+    assert.equal(page1.status, 200);
+    assert.ok(!page1.body.result.isError);
+    const p1Rows = page1.body.result.structuredContent.recent_receipts;
+    assert.deepEqual(
+      p1Rows.map((r) => r.service_id),
+      ['svc-fee-l402-pos', 'svc-fee-l402-zero', 'svc-fee-l402-null']
+    );
+    assert.equal(p1Rows[0].fee_sats, 4);
+    assert.equal(p1Rows[1].fee_sats, 0);
+    assert.equal(Object.hasOwn(p1Rows[2], 'fee_sats'), false, 'NULL-fee L402 row must omit fee_sats');
+
+    // Page 2 (before_seq): remaining 3 non-L402 rows -> all omit fee_sats
+    const page2 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 3, before_seq: rL402Null.seq },
+      { token: tenant.token }
+    );
+    assert.equal(page2.status, 200);
+    assert.ok(!page2.body.result.isError);
+    const p2Rows = page2.body.result.structuredContent.recent_receipts;
+    assert.deepEqual(
+      p2Rows.map((r) => r.service_id),
+      ['svc-fee-x402', 'svc-fee-mpp', 'svc-fee-reseller']
+    );
+    for (const row of p2Rows) {
+      assert.equal(Object.hasOwn(row, 'fee_sats'), false, `non-L402 rail ${row.rail} must omit fee_sats`);
+    }
+
+    // Verify before_seq page starting after rL402Pos also preserves numeric fee_sats: 0 on L402
+    const pageMid = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 2, before_seq: rL402Pos.seq },
+      { token: tenant.token }
+    );
+    assert.equal(pageMid.status, 200);
+    const midRows = pageMid.body.result.structuredContent.recent_receipts;
+    assert.equal(midRows[0].receipt_seq, rL402Zero.seq);
+    assert.equal(midRows[0].fee_sats, 0);
+    assert.equal(midRows[1].receipt_seq, rL402Null.seq);
+    assert.equal(Object.hasOwn(midRows[1], 'fee_sats'), false);
+    assert.ok(rReseller.seq < rMpp.seq && rMpp.seq < rX402.seq);
   });
 });

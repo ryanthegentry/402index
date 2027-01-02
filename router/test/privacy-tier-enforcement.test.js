@@ -1206,6 +1206,9 @@ describe('outbound header anonymization & real node:http echo-server proof (#613
     };
 
     const srv = await startRouter(t, {
+      envOverrides: {
+        ROUTER_ROUTE_ORDER: 'saas-reseller,direct-x402,direct-mpp,direct-l402,l402space'
+      },
       overrides: {
         fetchImpl: bridgeFetch,
         registry: makeMultiRailTestRegistry(),
@@ -1410,6 +1413,9 @@ describe('attribution suppression & zero-query-string scrubbing under privacy_ti
     };
 
     const srv = await startRouter(t, {
+      envOverrides: {
+        ROUTER_ROUTE_ORDER: 'saas-reseller,direct-x402,direct-mpp,direct-l402,l402space'
+      },
       overrides: {
         fetchImpl: mockFetch,
         registry: makeMultiRailTestRegistry()
