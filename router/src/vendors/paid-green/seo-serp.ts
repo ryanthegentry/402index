@@ -2,8 +2,10 @@ import { z } from 'zod';
 import {
   VendorError,
   isWholesaleKeyValidForAuth,
+  type PostParseRedirectRequest,
   type VendorRegistry
 } from '../registry.js';
+import { isBlockedHostname } from '../safe-fetch.js';
 
 // Wave 3C Module 1: SEO & SERP wrappers (6 total)
 // - DataForSEO (4): dataforseo-serp, dataforseo-keywords, dataforseo-backlinks, dataforseo-onpage
@@ -16,6 +18,13 @@ const LANG_CODE_RE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
 const COUNTRY_CODE_RE = /^[a-z]{2}$/i;
 const DOMAIN_OR_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._:/?=&%-]{0,252}$/;
 const GOOGLE_REDIRECT_HOST_RE = /^(?:www\.|m\.)?google\.(?:com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/i;
+const GOOGLE_INTERSTITIAL_HOST_RE =
+  /^(?:consent|accounts|sorry)\.google\.(?:com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/i;
+const GOOGLE_SORRY_HOST_RE = /^sorry\.google\.(?:com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/i;
+const RELATIVE_SORRY_LOCATION_RE = /^\/sorry(?:[/?#]|$)/i;
+const URL_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_GOTO_SEARCH_LENGTH = 4096;
 
 const JSON_POST_HEADERS = Object.freeze({
   'Content-Type': 'application/json',
@@ -140,6 +149,154 @@ function unwrapGoogleRedirectUrl(rawUrl: string): { url: string; domain: string 
   }
 
   return unwrapped;
+}
+
+function normalizeOpaqueGoogleGotoUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || CONTROL_CHAR_RE.test(rawUrl)) {
+    return null;
+  }
+  let outer: URL;
+  try {
+    outer = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (
+    (outer.protocol !== 'http:' && outer.protocol !== 'https:') ||
+    outer.username !== '' ||
+    outer.password !== '' ||
+    outer.port !== '' ||
+    !GOOGLE_REDIRECT_HOST_RE.test(outer.hostname) ||
+    outer.pathname !== '/goto' ||
+    outer.search.length > MAX_GOTO_SEARCH_LENGTH
+  ) {
+    return null;
+  }
+  const urlParam = outer.searchParams.get('url');
+  if (
+    typeof urlParam !== 'string' ||
+    urlParam.trim().length === 0 ||
+    CONTROL_CHAR_RE.test(urlParam) ||
+    URL_SCHEME_PREFIX_RE.test(urlParam.trim())
+  ) {
+    return null;
+  }
+  if (unwrapGoogleRedirectUrl(rawUrl) !== null) {
+    return null;
+  }
+  return `https://www.google.com/goto${outer.search}`;
+}
+
+function isGoogleInterstitialOrLoop(u: URL): boolean {
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+  if (GOOGLE_INTERSTITIAL_HOST_RE.test(host)) {
+    return true;
+  }
+  if (GOOGLE_REDIRECT_HOST_RE.test(host)) {
+    const path = u.pathname.toLowerCase();
+    if (
+      path === '/sorry' ||
+      path.startsWith('/sorry/') ||
+      path === '/goto' ||
+      path.startsWith('/goto/') ||
+      path === '/url' ||
+      path.startsWith('/url/')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isGoogleSorryLocation(rawLocation: string | null): boolean {
+  if (typeof rawLocation !== 'string' || CONTROL_CHAR_RE.test(rawLocation)) {
+    return false;
+  }
+  const trimmed = rawLocation.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (RELATIVE_SORRY_LOCATION_RE.test(trimmed)) {
+    return true;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (GOOGLE_SORRY_HOST_RE.test(host)) {
+    return true;
+  }
+  if (GOOGLE_REDIRECT_HOST_RE.test(host)) {
+    const path = parsed.pathname.toLowerCase();
+    if (path === '/sorry' || path.startsWith('/sorry/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateResolvedGotoLocation(
+  rawLocation: string | null
+): { url: string; domain: string } | null {
+  if (typeof rawLocation !== 'string' || CONTROL_CHAR_RE.test(rawLocation)) {
+    return null;
+  }
+  const trimmed = rawLocation.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.hostname.length === 0 ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    CONTROL_CHAR_RE.test(parsed.href)
+  ) {
+    return null;
+  }
+
+  let finalUrl = parsed;
+  const parsedHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (GOOGLE_REDIRECT_HOST_RE.test(parsedHost) && parsed.pathname === '/url') {
+    const unwrapped = unwrapGoogleRedirectUrl(parsed.toString());
+    if (!unwrapped) {
+      return null;
+    }
+    try {
+      finalUrl = new URL(unwrapped.url);
+    } catch {
+      return null;
+    }
+  }
+
+  if (
+    (finalUrl.protocol !== 'http:' && finalUrl.protocol !== 'https:') ||
+    finalUrl.hostname.length === 0 ||
+    finalUrl.username !== '' ||
+    finalUrl.password !== '' ||
+    CONTROL_CHAR_RE.test(finalUrl.href) ||
+    isBlockedHostname(finalUrl.hostname) ||
+    isGoogleInterstitialOrLoop(finalUrl)
+  ) {
+    return null;
+  }
+
+  return {
+    url: finalUrl.toString(),
+    domain: finalUrl.hostname
+  };
 }
 
 function projectDataForSeoSerpItem(item: Record<string, unknown>) {
@@ -273,6 +430,79 @@ export function registerSeoSerpWrappers(
           se_results_count: first.se_results_count ?? null,
           items
         };
+      },
+      postParseRedirects: {
+        allowedBaseUrls: ['https://www.google.com'],
+        rateLimit: {
+          bucketKey: 'www.google.com:goto',
+          requestsPerSecond: 10,
+          burst: 10,
+          maxWaitMs: 1_500,
+          maxQueueDepth: 20,
+          maxConcurrency: 5
+        },
+        maxUrls: 20,
+        maxConcurrency: 5,
+        perRequestTimeoutMs: 2_000,
+        totalBudgetMs: 6_000,
+        degradedCacheTtlMs: MIN_MS,
+        shouldRun(_primary, params) {
+          return params?.raw !== true && params?.resolve_goto_urls !== true;
+        },
+        extractRequests(primary) {
+          if (!isPlainObject(primary) || !Array.isArray(primary.items)) {
+            return [];
+          }
+          const seen = new Set<string>();
+          const requests: PostParseRedirectRequest[] = [];
+          for (const item of primary.items) {
+            if (!isPlainObject(item)) continue;
+            const normalized = normalizeOpaqueGoogleGotoUrl(item.url);
+            if (!normalized || seen.has(normalized)) continue;
+            seen.add(normalized);
+            requests.push({ url: normalized });
+          }
+          return requests;
+        },
+        shouldShortCircuit(outcome) {
+          return (
+            outcome.status === 429 ||
+            (REDIRECT_STATUSES.has(outcome.status) && isGoogleSorryLocation(outcome.location))
+          );
+        },
+        applyResults(primary, outcomes) {
+          if (!isPlainObject(primary) || !Array.isArray(primary.items)) {
+            return { result: primary, degraded: false };
+          }
+          let degraded = false;
+          const nextItems = primary.items.map((item) => {
+            if (!isPlainObject(item)) return item;
+            const normalized = normalizeOpaqueGoogleGotoUrl(item.url);
+            if (!normalized) return item;
+            const outcome = outcomes.get(normalized);
+            if (!outcome || !REDIRECT_STATUSES.has(outcome.status)) {
+              degraded = true;
+              return item;
+            }
+            const resolved = validateResolvedGotoLocation(outcome.location);
+            if (!resolved) {
+              degraded = true;
+              return item;
+            }
+            return {
+              ...item,
+              url: resolved.url,
+              domain: resolved.domain
+            };
+          });
+          return {
+            result: {
+              ...primary,
+              items: nextItems
+            },
+            degraded
+          };
+        }
       }
     });
 
