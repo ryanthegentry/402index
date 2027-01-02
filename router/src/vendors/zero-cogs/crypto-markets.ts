@@ -1226,11 +1226,14 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   });
 
   // 12. honeypot-token-check
+  const HONEYPOT_SCOPE_NOTE =
+    'Honeypot.is evaluates swap mechanics and buy/sell taxes only; it does not verify whether a token contract is canonical, migrated, or deprecated.';
   registry.register({
     slug: 'honeypot-token-check',
     name: 'Honeypot.is Token Security Check',
     provider: 'Honeypot.is',
-    description: 'Check an EVM token contract for honeypot risk, buy/sell taxes, and simulation flags via Honeypot.is v2.',
+    description:
+      'Check an EVM token contract for honeypot risk, buy/sell taxes, and simulation flags via Honeypot.is v2. Evaluates swap mechanics and taxes only; does not verify whether a token contract is canonical, migrated, or deprecated.',
     capability: 'token-security',
     upstreamBaseUrl: 'https://api.honeypot.is',
     httpMethod: 'GET',
@@ -1311,7 +1314,8 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
             }
           : null,
         openSource: typeof contractCode?.openSource === 'boolean' ? contractCode.openSource : null,
-        isProxy: typeof contractCode?.isProxy === 'boolean' ? contractCode.isProxy : null
+        isProxy: typeof contractCode?.isProxy === 'boolean' ? contractCode.isProxy : null,
+        scopeNote: HONEYPOT_SCOPE_NOTE
       };
     }
   });

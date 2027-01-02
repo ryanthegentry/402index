@@ -2341,3 +2341,272 @@ describe('7. Issue #658: doc-parse page defaults, mistral-ocr table/markdown ded
     assert.equal(vendorCalled, false);
   });
 });
+
+// =========================================================================
+// 8. Issue #662: DataForSEO SERP Projection/URLs & X @username Expansion
+// =========================================================================
+
+describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG repricing + @username expansion', () => {
+  test('dataforseo-serp sends resolve_goto_urls: true without raw, sets timeoutMs: 60_000, projects compact items + ai_overview_text by default, supports raw: true, and updates dataforseo-keywords description', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
+    });
+
+    const serpSpec = reg.get('dataforseo-serp');
+    const kwSpec = reg.get('dataforseo-keywords');
+    assert.ok(serpSpec && kwSpec);
+    assert.equal(serpSpec.timeoutMs, 60_000);
+    assert.match(kwSpec.description, /\$0\.06/);
+    assert.match(kwSpec.description, /20/);
+    assert.match(kwSpec.description, /search_volume.*null|null.*search_volume/i);
+
+    const seenBodies = [];
+    const upstreamPayload = {
+      status_code: 20000,
+      status_message: 'Ok.',
+      tasks: [
+        {
+          status_code: 20000,
+          status_message: 'Ok.',
+          result: [
+            {
+              keyword: 'bitcoin l402',
+              se_results_count: 12345,
+              items: [
+                {
+                  rank_group: 1,
+                  rank_absolute: 1,
+                  type: 'organic',
+                  title: '402index',
+                  url: 'https://402index.io',
+                  domain: '402index.io',
+                  breadcrumb: 'https://402index.io',
+                  description: 'Directory of paid APIs',
+                  markdown: 'should not become ai_overview_text on organic item',
+                  rectangle: { x: 0, y: 0, width: 800, height: 120 },
+                  links: [{ title: 'bloat', url: 'https://402index.io/about' }],
+                  extended_snippet: 'extra bloat'
+                },
+                {
+                  rank_group: 2,
+                  rank_absolute: 2,
+                  type: 'ai_overview',
+                  title: 'AI Overview Direct',
+                  url: null,
+                  domain: null,
+                  breadcrumb: null,
+                  description: null,
+                  markdown: 'Direct markdown overview'
+                },
+                {
+                  rank_group: 3,
+                  rank_absolute: 3,
+                  type: 'ai_overview',
+                  title: 'AI Overview Nested',
+                  items: [
+                    { markdown: 'Part 1 markdown', text: 'Part 1 fallback' },
+                    { text: 'Part 2 text' },
+                    { text: '   ' }
+                  ]
+                },
+                null,
+                'non-object-item'
+              ]
+            }
+          ]
+        }
+      ]
+    };
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      fetchImpl: async (_url, init = {}) => {
+        seenBodies.push(JSON.parse(init.body));
+        return new Response(JSON.stringify(upstreamPayload), { status: 200 });
+      },
+      resolveDns: PUBLIC_DNS
+    });
+
+    // 1. Default compact mode
+    const compact = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin l402' });
+    assert.equal(seenBodies[0][0].resolve_goto_urls, true);
+    assert.equal('raw' in seenBodies[0][0], false, 'raw must never be forwarded in DataForSEO POST body');
+    assert.equal(compact.data.items.length, 3, 'non-plain-object items must be ignored in compact projection');
+    assert.deepEqual(compact.data.items[0], {
+      rank_group: 1,
+      rank_absolute: 1,
+      type: 'organic',
+      title: '402index',
+      url: 'https://402index.io',
+      domain: '402index.io',
+      breadcrumb: 'https://402index.io',
+      description: 'Directory of paid APIs',
+      ai_overview_text: null
+    });
+    assert.equal(compact.data.items[1].ai_overview_text, 'Direct markdown overview');
+    assert.equal(compact.data.items[2].ai_overview_text, 'Part 1 markdown\n\nPart 2 text');
+
+    // 2. Opt-in raw: true returns raw items and does not collide with compact cache
+    const rawOut = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin l402', raw: true });
+    assert.equal(seenBodies.length, 2, 'raw: true must not return compact cached entry');
+    assert.equal(seenBodies[1][0].resolve_goto_urls, true);
+    assert.equal('raw' in seenBodies[1][0], false);
+    assert.deepEqual(rawOut.data.items[0].rectangle, { x: 0, y: 0, width: 800, height: 120 });
+    assert.equal(rawOut.data.items[0].extended_snippet, 'extra bloat');
+  });
+
+  test('x-search-recent and x-post-lookup enforce PAYG repricing, max_results=10 cap, author_id expansion, and Map-safe enrichment', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_X_READ: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_X_READ }
+    });
+
+    const searchSpec = reg.get('x-search-recent');
+    const postSpec = reg.get('x-post-lookup');
+    assert.equal(searchSpec.priceUsd, 0.18);
+    assert.equal(searchSpec.cogsUsd, 0.15);
+    assert.equal(postSpec.priceUsd, 0.02);
+    assert.equal(postSpec.cogsUsd, 0.015);
+
+    const seenUrls = [];
+    let responseMode = 'full';
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_X_READ: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_X_READ },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        seenUrls.push(u);
+        if (u.includes('/2/tweets/search/recent')) {
+          if (responseMode === 'edge') {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  { id: '1', text: 'no author' },
+                  { id: '2', text: 'proto author', author_id: '__proto__' },
+                  { id: '3', text: 'ctor author', author_id: 'constructor' },
+                  null,
+                  42
+                ],
+                includes: {
+                  users: [
+                    { id: '__proto__', username: 'evil_proto', name: 'Evil' },
+                    { id: 'constructor', username: 'evil_ctor', name: 'Evil2' },
+                    { id: '999', username: 'gooduser', name: 'Good User', verified: false, public_metrics: { followers_count: 10 } }
+                  ]
+                },
+                meta: { result_count: 3 }
+              }),
+              { status: 200 }
+            );
+          }
+          if (responseMode === 'no-includes') {
+            return new Response(
+              JSON.stringify({
+                data: [{ id: '10', text: 'orphan tweet', author_id: '777' }]
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: '101', text: 'hello bitcoin', author_id: '42' },
+                { id: '102', text: 'unknown author', author_id: '99999' }
+              ],
+              includes: {
+                users: [
+                  {
+                    id: '42',
+                    username: 'satoshi',
+                    name: 'Satoshi Nakamoto',
+                    verified: true,
+                    public_metrics: { followers_count: 1000 },
+                    extra_field_ignored: 'bloat'
+                  }
+                ]
+              },
+              meta: { result_count: 2 }
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('/2/tweets/555')) {
+          return new Response(
+            JSON.stringify({
+              data: { id: '555', text: 'single post', author_id: '42' },
+              includes: {
+                users: [
+                  {
+                    id: '42',
+                    username: 'satoshi',
+                    name: 'Satoshi Nakamoto',
+                    verified: true,
+                    public_metrics: { followers_count: 1000 }
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+      resolveDns: PUBLIC_DNS
+    });
+
+    // Reject max_results: 11
+    await assert.rejects(
+      () =>
+        route.quote(
+          makeCandidate(searchSpec),
+          { url: searchSpec.upstreamBaseUrl, method: 'GET', params: { query: 'btc', max_results: 11 } },
+          {}
+        ),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+
+    // 1. x-search-recent full enrichment
+    const sOut = await quoteAndRedeem(route, searchSpec, { query: 'btc', max_results: 10 });
+    const sUrl = new URL(seenUrls[0]);
+    assert.equal(sUrl.searchParams.get('expansions'), 'author_id');
+    assert.equal(sUrl.searchParams.get('user.fields'), 'username,name,verified,public_metrics');
+    assert.equal(sOut.data.data[0].author_username, 'satoshi');
+    assert.equal(sOut.data.data[0].author_name, 'Satoshi Nakamoto');
+    assert.equal(sOut.data.data[1].author_username, null);
+    assert.equal(sOut.data.data[1].author_name, null);
+    assert.deepEqual(sOut.data.users['42'], {
+      id: '42',
+      username: 'satoshi',
+      name: 'Satoshi Nakamoto',
+      verified: true,
+      public_metrics: { followers_count: 1000 }
+    });
+
+    // 2. x-post-lookup full enrichment
+    const pOut = await quoteAndRedeem(route, postSpec, { tweet_id: '555' });
+    const pUrl = new URL(seenUrls[1]);
+    assert.equal(pUrl.searchParams.get('expansions'), 'author_id');
+    assert.equal(pUrl.searchParams.get('user.fields'), 'username,name,verified,public_metrics');
+    assert.equal(pOut.data.data.author_username, 'satoshi');
+    assert.equal(pOut.data.data.author_name, 'Satoshi Nakamoto');
+    assert.equal(pOut.data.users['42'].username, 'satoshi');
+
+    // 3. Edge cases: missing includes, missing author_id, non-object items, __proto__/constructor resistance
+    responseMode = 'no-includes';
+    const noIncOut = await quoteAndRedeem(route, searchSpec, { query: 'orphan' });
+    assert.equal(noIncOut.data.data[0].author_username, null);
+    assert.equal(noIncOut.data.data[0].author_name, null);
+    assert.deepEqual(noIncOut.data.users, {});
+
+    responseMode = 'edge';
+    const edgeOut = await quoteAndRedeem(route, searchSpec, { query: 'proto-test' });
+    assert.equal(edgeOut.data.data.length, 3);
+    for (const tw of edgeOut.data.data) {
+      assert.equal(tw.author_username, null);
+      assert.equal(tw.author_name, null);
+    }
+    assert.deepEqual(Object.keys(edgeOut.data.users), ['999']);
+  });
+});

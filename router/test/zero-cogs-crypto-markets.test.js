@@ -819,6 +819,38 @@ describe('6. Honeypot.is, Web3.bio, ENSData, and LI.FI wrappers', () => {
     assert.equal(out.data.taxes, null);
   });
 
+  test('honeypot-token-check description and scopeNote disclose non-canonical contract limitation (#662)', async () => {
+    const registry = createVendorRegistry();
+    registerCryptoMarketWrappers(registry);
+    const spec = registry.get('honeypot-token-check');
+    assert.ok(spec);
+    assert.match(spec.description, /swap mechanics|taxes/i);
+    assert.match(spec.description, /canonical/i);
+    assert.match(spec.description, /migrated|deprecated/i);
+
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS, rateLimiter: NOOP_RATE_LIMITER });
+    const out = await quoteAndRedeem(
+      route,
+      registry,
+      'honeypot-token-check',
+      { address: VALID_ADDR },
+      async () =>
+        new Response(
+          JSON.stringify({
+            token: { address: VALID_ADDR, name: 'Test', symbol: 'TST', decimals: 18 },
+            simulationSuccess: true,
+            honeypotResult: { isHoneypot: false },
+            summary: { risk: 'low', riskLevel: 1, flags: [] }
+          }),
+          { status: 200 }
+        )
+    );
+    assert.equal(typeof out.data.scopeNote, 'string');
+    assert.match(out.data.scopeNote, /swap mechanics|taxes/i);
+    assert.match(out.data.scopeNote, /canonical/i);
+    assert.match(out.data.scopeNote, /migrated|deprecated/i);
+  });
+
   test('web3bio-profile parses JSON array responses and rejects path traversal / injection inputs', async () => {
     const registry = createVendorRegistry();
     registerCryptoMarketWrappers(registry);

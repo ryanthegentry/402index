@@ -2616,4 +2616,208 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(std2.headers.get('idempotency-replayed'), 'true');
     assert.deepEqual(await std2.json(), std1Body);
   });
+
+  test('REST GET /v1/discover aligns dynamic canonical pricing/descriptions, filters max_price_usd via enrichment, tolerates 404 enrichment & btcUsd failures (#662)', async (t) => {
+    const makeX402Registry = () => {
+      const reg = createAdapterRegistry();
+      reg.register(createZeroCogsSettlement());
+      reg.register({
+        name: 'mock-x402',
+        minSats: 0,
+        rails: ['x402'],
+        networks: ['*'],
+        movesRealFunds: true,
+        canSettle: (req) => req.rail === 'x402',
+        payInvoice: async () => {
+          throw new Error('not l402');
+        },
+        pay: async (req) => ({
+          proof: Buffer.from(JSON.stringify({ x402Version: 2, payload: { sig: '0xabc' } }), 'utf8').toString('base64'),
+          proofKind: 'authorization',
+          paidSats: 0,
+          paidAmount: req.amount,
+          feeSats: 0,
+          durationMs: 2,
+          preimage: ''
+        })
+      });
+      return reg;
+    };
+    let mode = 'standard';
+    let btcUsdCalls = 0;
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (mode === 'enrichment-404') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (mode === 'sats-only-btc-fail') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  id: 'svc-rest-l402-sats',
+                  name: 'L402 Search',
+                  url: 'https://l402.example/search',
+                  protocol: 'L402',
+                  rails: ['L402'],
+                  capabilities: ['web-search'],
+                  supply_tier: 'tier1_curated',
+                  health_status: 'healthy',
+                  price_usd: null,
+                  price_sats: 150
+                }
+              ]
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (u.includes('/api/v2/discover')) {
+        const maxP = new URL(u).searchParams.get('max_price_usd');
+        if (maxP !== null && Number(maxP) < 0.02) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-rest-exa',
+                name: 'Exa Search',
+                url: 'https://api.exa.ai/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02
+              },
+              {
+                id: 'svc-rest-bad-prices',
+                name: 'Zero Price',
+                url: 'https://zero.example/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 1e-9
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        assert.equal(new URL(u).searchParams.get('max_price_usd'), null, 'enrichment must not forward max_price_usd');
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-rest-exa',
+                name: 'Exa Search',
+                url: 'https://api.exa.ai/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: {
+        fetchImpl: mockFetch,
+        registry: makeX402Registry(),
+        btcUsd: async () => {
+          btcUsdCalls += 1;
+          return 100_000;
+        }
+      }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'e4'.repeat(16) });
+
+    // 1. Dynamic pricing & active provider descriptions
+    const res1 = await fetch(`${router.baseUrl}/v1/discover?limit=50`, {
+      headers: { Authorization: `Bearer ${acct.token}` }
+    });
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.degraded, false);
+    const bySlug = Object.fromEntries(body1.canonical_routes.map((cr) => [cr.slug, cr]));
+    assert.equal(bySlug['doc-parse'].min_price_usd, 0.015);
+    assert.match(bySlug['doc-parse'].description, /Mistral OCR/);
+    assert.doesNotMatch(bySlug['doc-parse'].description, /Reducto|Mathpix|Docling/);
+    assert.match(bySlug['crypto-market'].description, /evm-rpc-address/);
+    assert.equal(bySlug['web-search'].min_price_usd, 0.021);
+    assert.match(bySlug['web-search'].description, /Exa/);
+    assert.equal(btcUsdCalls, 0);
+
+    // 2. max_price_usd=0.01 excludes doc-parse ($0.015) and web-search ($0.021 via enrichment when primary returns 0 rows)
+    const resBudget = await fetch(`${router.baseUrl}/v1/discover?max_price_usd=0.01&limit=50`, {
+      headers: { Authorization: `Bearer ${acct.token}` }
+    });
+    assert.equal(resBudget.status, 200);
+    const bodyBudget = await resBudget.json();
+    assert.equal(bodyBudget.degraded, false);
+    const budgetSlugs = new Set(bodyBudget.canonical_routes.map((cr) => cr.slug));
+    assert.equal(budgetSlugs.has('doc-parse'), false);
+    assert.equal(budgetSlugs.has('web-search'), false);
+
+    // 3. Optional enrichment 404 keeps degraded: false
+    const router404 = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller' },
+      overrides: { fetchImpl: mockFetch, registry: makeX402Registry() }
+    });
+    const acct404 = seedAccountAndKey(router404, { accountId: 'acct_' + 'e5'.repeat(16) });
+    mode = 'enrichment-404';
+    const res404 = await fetch(`${router404.baseUrl}/v1/discover?limit=50`, {
+      headers: { Authorization: `Bearer ${acct404.token}` }
+    });
+    assert.equal(res404.status, 200);
+    const body404 = await res404.json();
+    assert.equal(body404.degraded, false);
+    assert.equal(body404.canonical_routes.length, 6);
+
+    // 4. Rejecting btcUsd() on sats-only L402 row must not fail REST /v1/discover
+    const routerBtc = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-l402,saas-reseller' },
+      overrides: {
+        fetchImpl: mockFetch,
+        btcUsd: async () => {
+          throw new Error('CoinGecko 503');
+        }
+      }
+    });
+    const acctBtc = seedAccountAndKey(routerBtc, { accountId: 'acct_' + 'e6'.repeat(16) });
+    mode = 'sats-only-btc-fail';
+    const resBtc = await fetch(`${routerBtc.baseUrl}/v1/discover?limit=50`, {
+      headers: { Authorization: `Bearer ${acctBtc.token}` }
+    });
+    assert.equal(resBtc.status, 200);
+    const bodyBtc = await resBtc.json();
+    assert.equal(bodyBtc.ok, true);
+    assert.equal(bodyBtc.degraded, false);
+  });
 });

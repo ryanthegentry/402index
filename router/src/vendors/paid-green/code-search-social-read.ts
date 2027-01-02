@@ -71,6 +71,48 @@ function injectExaTenantHmac(req: BuiltUpstreamRequest, ctx?: PrepareFetchContex
   };
 }
 
+interface CompactXUser {
+  id: string;
+  username: string | null;
+  name: string | null;
+  verified: boolean | null;
+  public_metrics: Record<string, unknown> | null;
+}
+
+function parseXAuthorUsers(data: Record<string, unknown>): Map<string, CompactXUser> {
+  const userMap = new Map<string, CompactXUser>();
+  const includes = isPlainObject(data.includes) ? data.includes : null;
+  const rawUsers = includes && Array.isArray(includes.users) ? includes.users : [];
+  for (const u of rawUsers) {
+    if (!isPlainObject(u)) continue;
+    const id = typeof u.id === 'string' ? u.id.trim() : '';
+    if (!id || !NUMERIC_ID_RE.test(id)) continue;
+    const username = typeof u.username === 'string' && u.username.trim().length > 0 ? u.username.trim() : null;
+    const name = typeof u.name === 'string' && u.name.trim().length > 0 ? u.name.trim() : null;
+    userMap.set(id, {
+      id,
+      username,
+      name,
+      verified: typeof u.verified === 'boolean' ? u.verified : null,
+      public_metrics: isPlainObject(u.public_metrics) ? u.public_metrics : null
+    });
+  }
+  return userMap;
+}
+
+function enrichXTweet(
+  tweet: Record<string, unknown>,
+  userMap: ReadonlyMap<string, CompactXUser>
+): Record<string, unknown> {
+  const authorId = typeof tweet.author_id === 'string' ? tweet.author_id.trim() : '';
+  const user = authorId && NUMERIC_ID_RE.test(authorId) ? userMap.get(authorId) : undefined;
+  return {
+    ...tweet,
+    author_username: user?.username ?? null,
+    author_name: user?.name ?? null
+  };
+}
+
 function assertXReadSuccess(data: Record<string, unknown>, slug: string): void {
   if (Array.isArray(data.errors) && data.errors.length > 0 && data.data === undefined) {
     const first = isPlainObject(data.errors[0]) ? data.errors[0] : null;
@@ -257,12 +299,13 @@ export function registerCodeSearchSocialReadWrappers(
       slug: 'x-search-recent',
       name: 'X v2 Recent Posts Search (Read-Only)',
       provider: 'X API v2',
-      description: 'Read-only recent post search on X API v2 (GET /2/tweets/search/recent, max_results 10..20).',
+      description:
+        'Read-only recent post search on X API v2 (GET /2/tweets/search/recent, max_results=10) with expanded author @username and profile metadata.',
       capability: 'social-news',
       upstreamBaseUrl: 'https://api.x.com',
       httpMethod: 'GET',
-      priceUsd: 0.01,
-      cogsUsd: 0.005,
+      priceUsd: 0.18,
+      cogsUsd: 0.15,
       resaleTier: 'commercial_wholesale',
       privacyTier: 'green',
       wholesaleAuth: xAuth,
@@ -273,7 +316,7 @@ export function registerCodeSearchSocialReadWrappers(
       paramsSchema: z
         .object({
           query: safeNonEmptyString(512, 'query'),
-          max_results: z.number().int().min(10).max(20).optional().default(10),
+          max_results: z.number().int().min(10).max(10).optional().default(10),
           sort_order: z.enum(['recency', 'relevancy']).optional()
         })
         .strict(),
@@ -283,7 +326,7 @@ export function registerCodeSearchSocialReadWrappers(
         required: ['query'],
         properties: {
           query: { type: 'string', minLength: 1, maxLength: 512 },
-          max_results: { type: 'integer', minimum: 10, maximum: 20, default: 10 },
+          max_results: { type: 'integer', minimum: 10, maximum: 10, default: 10 },
           sort_order: { type: 'string', enum: ['recency', 'relevancy'] }
         }
       },
@@ -292,6 +335,8 @@ export function registerCodeSearchSocialReadWrappers(
         u.searchParams.set('query', params.query);
         u.searchParams.set('max_results', String(params.max_results));
         u.searchParams.set('tweet.fields', 'created_at,author_id,public_metrics,lang');
+        u.searchParams.set('expansions', 'author_id');
+        u.searchParams.set('user.fields', 'username,name,verified,public_metrics');
         if (params.sort_order) u.searchParams.set('sort_order', params.sort_order);
         return {
           url: u.toString(),
@@ -303,9 +348,12 @@ export function registerCodeSearchSocialReadWrappers(
       parseResponse(_res, bodyText) {
         const data = parseJsonObject(bodyText, 'x-search-recent');
         assertXReadSuccess(data, 'x-search-recent');
+        const userMap = parseXAuthorUsers(data);
+        const rawTweets = Array.isArray(data.data) ? data.data : [];
         return {
           provider: 'x',
-          data: Array.isArray(data.data) ? data.data : [],
+          data: rawTweets.filter(isPlainObject).map((tweet) => enrichXTweet(tweet, userMap)),
+          users: Object.fromEntries(userMap),
           meta: isPlainObject(data.meta) ? data.meta : null
         };
       }
@@ -316,12 +364,13 @@ export function registerCodeSearchSocialReadWrappers(
       slug: 'x-post-lookup',
       name: 'X v2 Post Lookup (Read-Only)',
       provider: 'X API v2',
-      description: 'Read-only lookup of a single X post by numeric tweet_id (GET /2/tweets/:id).',
+      description:
+        'Read-only lookup of a single X post by numeric tweet_id (GET /2/tweets/:id) with expanded author @username and profile metadata.',
       capability: 'social-news',
       upstreamBaseUrl: 'https://api.x.com',
       httpMethod: 'GET',
-      priceUsd: 0.005,
-      cogsUsd: 0.002,
+      priceUsd: 0.02,
+      cogsUsd: 0.015,
       resaleTier: 'commercial_wholesale',
       privacyTier: 'green',
       wholesaleAuth: xAuth,
@@ -345,6 +394,8 @@ export function registerCodeSearchSocialReadWrappers(
       buildRequest(params) {
         const u = new URL(`/2/tweets/${encodeURIComponent(params.tweet_id)}`, 'https://api.x.com');
         u.searchParams.set('tweet.fields', 'created_at,author_id,public_metrics,lang');
+        u.searchParams.set('expansions', 'author_id');
+        u.searchParams.set('user.fields', 'username,name,verified,public_metrics');
         return {
           url: u.toString(),
           method: 'GET',
@@ -355,9 +406,11 @@ export function registerCodeSearchSocialReadWrappers(
       parseResponse(_res, bodyText) {
         const data = parseJsonObject(bodyText, 'x-post-lookup');
         assertXReadSuccess(data, 'x-post-lookup');
+        const userMap = parseXAuthorUsers(data);
         return {
           provider: 'x',
-          data: isPlainObject(data.data) ? data.data : null
+          data: isPlainObject(data.data) ? enrichXTweet(data.data, userMap) : null,
+          users: Object.fromEntries(userMap)
         };
       }
     });
