@@ -561,11 +561,12 @@ describe('4. Offline verification tamper rejection', () => {
 
     const flipHexChar = (hex) => (hex[0] === 'a' ? 'b' : 'a') + hex.slice(1);
 
-    // Every single one of the 13 payload fields
+    // Every single one of the 14 L402 payload fields
     const payloadMutations = [
       { buyer_commitment: flipHexChar(base.payload.buyer_commitment) },
       { charged_usd: base.payload.charged_usd + 0.01 },
       { delivered: !base.payload.delivered },
+      { fee_sats: base.payload.fee_sats + 1 },
       { latency_ms: (base.payload.latency_ms ?? 0) + 1 },
       { ledger_id: base.payload.ledger_id + 1 },
       { loss_sats: base.payload.loss_sats + 1 },
@@ -577,7 +578,7 @@ describe('4. Offline verification tamper rejection', () => {
       { upstream: 'https://evil.example.com/v1' },
       { upstream_payment_proof: flipHexChar(base.payload.upstream_payment_proof) }
     ];
-    assert.equal(Object.keys(base.payload).length, 13, 'exact 13-field payload');
+    assert.equal(Object.keys(base.payload).length, 14, 'exact 14-field L402 payload');
     for (const patch of payloadMutations) {
       const tampered = { ...base, payload: { ...base.payload, ...patch } };
       assert.equal(
@@ -1984,5 +1985,203 @@ describe('9. Zero-trust receipt verification (v2 privacy, verification metadata,
     assert.match(planBeforeSeq, /idx_spend_ledger_principal_receipt_seq_id/);
     assert.doesNotMatch(planBeforeSeq, /\bSCAN\b/);
     assert.doesNotMatch(planBeforeSeq, /USE TEMP B-TREE FOR ORDER BY/);
+  });
+
+  test('Issue #697: L402 fee_sats persisted in v2 Merkle receipts, non-L402 stays 13-field, and historical v1/v2 coexist cleanly', async (t) => {
+    const { createPrivateKey, sign } = await import('node:crypto');
+    const {
+      buildBilateralReceiptPayload,
+      canonicalJson,
+      createReceiptStore,
+      hashInternal,
+      hashLeaf,
+      verifyReceiptProof
+    } = await import('../dist/receipts.js');
+
+    // 1. Unit checks on buildBilateralReceiptPayload normalization & strict omission
+    const baseInput = {
+      buyer_vk_id: 'vk_fee_unit_1',
+      charged_usd: 0.25,
+      delivered: true,
+      latency_ms: 42,
+      ledger_id: 10,
+      loss_sats: 0,
+      rail: ' l402 ',
+      refund_reason: null,
+      resolved_at: '2026-12-30 12:00:00',
+      service_id: 'svc-l402-unit',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://api.example.com/v1',
+      upstream_payment_proof: 'bb'.repeat(32)
+    };
+
+    const negZeroPayload = buildBilateralReceiptPayload({ ...baseInput, fee_sats: -0 });
+    assert.equal(negZeroPayload.rail, 'l402');
+    assert.equal(Object.hasOwn(negZeroPayload, 'fee_sats'), true);
+    assert.equal(Object.is(negZeroPayload.fee_sats, 0), true, '-0 must normalize to +0');
+    assert.equal(Object.keys(negZeroPayload).length, 14);
+    assert.ok(canonicalJson(negZeroPayload).includes('"fee_sats":0'));
+
+    for (const invalidFee of [1.5, -1, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, null, undefined]) {
+      const p = buildBilateralReceiptPayload({ ...baseInput, fee_sats: invalidFee });
+      assert.equal(Object.hasOwn(p, 'fee_sats'), false, `fee_sats=${String(invalidFee)} must be omitted`);
+      assert.equal(Object.keys(p).length, 13);
+      assert.doesNotThrow(() => canonicalJson(p));
+    }
+
+    for (const nonL402Rail of ['x402', 'mpp', 'reseller']) {
+      const p = buildBilateralReceiptPayload({ ...baseInput, rail: nonL402Rail, fee_sats: 4 });
+      assert.equal(Object.hasOwn(p, 'fee_sats'), false, `non-L402 rail ${nonL402Rail} must omit fee_sats`);
+      assert.equal(Object.keys(p).length, 13);
+      assert.doesNotThrow(() => canonicalJson(p));
+    }
+
+    // 2. Real SQLite: L402 fee_sats > 0, fee_sats === 0, SQL NULL fee_sats, and non-L402 invariance
+    const kp = makeEd25519Keypair();
+    const { db } = freshDb(t);
+    const store = createReceiptStore(db, { signingKey: kp.privateKeyPem });
+    const ledger = createLedger(db, { receiptStore: store });
+
+    const lidFee4 = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-fee-4', rail: 'l402', feeSats: 4 }));
+    const rFee4 = ledger.recordDelivery(lidFee4, { delivered: true, latencyMs: 110 });
+    const pFee4 = store.getProof(rFee4.receipt_seq);
+    assert.equal(pFee4.payload.fee_sats, 4);
+    assert.equal(Object.keys(pFee4.payload).length, 14);
+    assert.equal(verifyReceiptProof(pFee4).valid, true);
+    const rowFee4 = db.prepare('SELECT payload_json FROM merkle_receipts WHERE seq = ?').get(rFee4.receipt_seq);
+    assert.ok(rowFee4.payload_json.includes('"fee_sats":4'));
+
+    const lidFee0 = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-fee-0', rail: 'l402', feeSats: 0 }));
+    const rFee0 = ledger.recordDelivery(lidFee0, { delivered: true, latencyMs: 95 });
+    const pFee0 = store.getProof(rFee0.receipt_seq);
+    assert.equal(pFee0.payload.fee_sats, 0);
+    assert.equal(Object.keys(pFee0.payload).length, 14);
+    assert.equal(verifyReceiptProof(pFee0).valid, true);
+    const rowFee0 = db.prepare('SELECT payload_json FROM merkle_receipts WHERE seq = ?').get(rFee0.receipt_seq);
+    assert.ok(rowFee0.payload_json.includes('"fee_sats":0'));
+
+    const lidFeeNull = ledger.recordSettlement(makeSettlement({ serviceId: 'svc-fee-null', rail: 'l402', feeSats: 5 }));
+    db.prepare('UPDATE spend_ledger SET fee_sats = NULL WHERE id = ?').run(lidFeeNull);
+    const rFeeNull = ledger.recordDelivery(lidFeeNull, { delivered: true, latencyMs: 80 });
+    const pFeeNull = store.getProof(rFeeNull.receipt_seq);
+    assert.equal(Object.hasOwn(pFeeNull.payload, 'fee_sats'), false, 'SQL NULL fee_sats must omit fee_sats key');
+    assert.equal(Object.keys(pFeeNull.payload).length, 13);
+    assert.equal(verifyReceiptProof(pFeeNull).valid, true);
+
+    for (const rail of ['x402', 'mpp', 'reseller']) {
+      const lidNonL402 = ledger.recordSettlement(
+        makeSettlement({
+          serviceId: `svc-non-l402-${rail}`,
+          rail,
+          network: rail === 'x402' ? 'eip155:8453' : rail === 'mpp' ? 'eip155:4217' : 'saas',
+          route: rail === 'reseller' ? 'saas-reseller' : `direct-${rail}`,
+          feeSats: 7
+        })
+      );
+      const rNonL402 = ledger.recordDelivery(lidNonL402, { delivered: true, latencyMs: 60 });
+      const pNonL402 = store.getProof(rNonL402.receipt_seq);
+      assert.equal(Object.hasOwn(pNonL402.payload, 'fee_sats'), false, `${rail} receipt must omit fee_sats`);
+      assert.equal(Object.keys(pNonL402.payload).length, 13, `${rail} receipt must remain exact 13-field`);
+      assert.equal(verifyReceiptProof(pNonL402).valid, true);
+    }
+
+    // 3. Mixed SQLite Merkle tree: historical 13-field v1 + historical 13-field v2 (no fee_sats) + new 14-field L402 v2
+    const { db: mixedDb } = freshDb(t);
+    const privKeyObj = createPrivateKey(kp.privateKeyPem);
+    const mixedStore = createReceiptStore(mixedDb, { signingKey: kp.privateKeyPem });
+    const mixedLedger = createLedger(mixedDb, { receiptStore: mixedStore });
+
+    const histV1Payload = {
+      buyer_vk_id: 'vk_hist_v1',
+      charged_usd: 0.1,
+      delivered: true,
+      latency_ms: 50,
+      ledger_id: 901,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-11-01 00:00:00',
+      service_id: 'svc-hist-v1',
+      tool_schema_hash: '11'.repeat(32),
+      upstream: 'https://hist-v1.example.com/api',
+      upstream_payment_proof: '22'.repeat(32)
+    };
+    const histV2Payload = {
+      buyer_commitment: '33'.repeat(32),
+      charged_usd: 0.2,
+      delivered: true,
+      latency_ms: 60,
+      ledger_id: 902,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-01 00:00:00',
+      service_id: 'svc-hist-v2',
+      tool_schema_hash: '44'.repeat(32),
+      upstream: 'https://hist-v2.example.com/api',
+      upstream_payment_proof: '55'.repeat(32)
+    };
+    assert.equal(Object.keys(histV1Payload).length, 13);
+    assert.equal(Object.keys(histV2Payload).length, 13);
+
+    const histV1Json = canonicalJson(histV1Payload);
+    const histV1Leaf = hashLeaf(histV1Json);
+    const histV1LeafHex = histV1Leaf.toString('hex');
+    const histV1Sth = canonicalJson({
+      public_key_id: mixedStore.publicKeyId,
+      tree_root: histV1LeafHex,
+      tree_size: 1
+    });
+    const histV1Sig = sign(null, Buffer.from(histV1Sth, 'utf8'), privKeyObj).toString('base64');
+
+    const histV2Json = canonicalJson(histV2Payload);
+    const histV2Leaf = hashLeaf(histV2Json);
+    const histV2LeafHex = histV2Leaf.toString('hex');
+    const root2Hex = hashInternal(histV1Leaf, histV2Leaf).toString('hex');
+    const histV2Sth = canonicalJson({
+      public_key_id: mixedStore.publicKeyId,
+      tree_root: root2Hex,
+      tree_size: 2
+    });
+    const histV2Sig = sign(null, Buffer.from(histV2Sth, 'utf8'), privKeyObj).toString('base64');
+
+    mixedDb.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (0, 0, ?)').run(histV1LeafHex);
+    mixedDb.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (0, 1, ?)').run(histV2LeafHex);
+    mixedDb.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (1, 0, ?)').run(root2Hex);
+    const seedReceipt = mixedDb.prepare(`
+      INSERT INTO merkle_receipts
+        (seq, ledger_id, buyer_vk_id, service_id, leaf_hash, tree_root, signature, public_key_id, payload_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    seedReceipt.run(1, 901, 'vk_hist_v1', 'svc-hist-v1', histV1LeafHex, histV1LeafHex, histV1Sig, mixedStore.publicKeyId, histV1Json, histV1Payload.resolved_at);
+    seedReceipt.run(2, 902, 'vk_hist_v2', 'svc-hist-v2', histV2LeafHex, root2Hex, histV2Sig, mixedStore.publicKeyId, histV2Json, histV2Payload.resolved_at);
+
+    // Append new 14-field L402 v2 receipts (seq=3 with fee_sats: 4, seq=4 with fee_sats: 0)
+    const lidNew1 = mixedLedger.recordSettlement(makeSettlement({ serviceId: 'svc-new-l402-1', rail: 'l402', feeSats: 4 }));
+    mixedLedger.recordDelivery(lidNew1, { delivered: true, latencyMs: 70 });
+    const lidNew2 = mixedLedger.recordSettlement(makeSettlement({ serviceId: 'svc-new-l402-2', rail: 'l402', feeSats: 0 }));
+    mixedLedger.recordDelivery(lidNew2, { delivered: true, latencyMs: 75 });
+
+    const mp1 = mixedStore.getProof(1);
+    const mp2 = mixedStore.getProof(2);
+    const mp3 = mixedStore.getProof(3);
+    const mp4 = mixedStore.getProof(4);
+
+    assert.equal(mp1.verification.spec, '402index-merkle-receipt-v1');
+    assert.equal(Object.keys(mp1.payload).length, 13);
+    assert.equal(mp2.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(Object.keys(mp2.payload).length, 13);
+    assert.equal(Object.hasOwn(mp2.payload, 'fee_sats'), false);
+    assert.equal(mp3.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(Object.keys(mp3.payload).length, 14);
+    assert.equal(mp3.payload.fee_sats, 4);
+    assert.equal(mp4.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(Object.keys(mp4.payload).length, 14);
+    assert.equal(mp4.payload.fee_sats, 0);
+
+    for (const p of [mp1, mp2, mp3, mp4]) {
+      assert.equal(p.tree_size, 4);
+      assert.equal(verifyReceiptProof(p).valid, true, `mixed tree seq=${p.seq} must verify cleanly`);
+    }
   });
 });
