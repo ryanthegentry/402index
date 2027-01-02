@@ -138,17 +138,21 @@ export function decodeMppRequest(requestB64) {
   }
 }
 
-function resolveMppCurrencyInfo(currency, methodLower) {
+function resolveMppCurrencyInfo(currency, methodLower, methodDetailsNetwork) {
   if (typeof currency === 'string' && currency.trim()) {
     const trimmed = currency.trim()
     const lower = trimmed.toLowerCase()
-    if (MPP_KNOWN_CURRENCIES[lower]) return MPP_KNOWN_CURRENCIES[lower]
-    if (isKnownUSDC(lower).known) return { asset: 'USDC', decimals: 6, usdPegged: true }
+    if (Object.hasOwn(MPP_KNOWN_CURRENCIES, lower)) return MPP_KNOWN_CURRENCIES[lower]
+    if (isKnownUSDC(trimmed, methodDetailsNetwork || methodLower || undefined).known) {
+      return { asset: 'USDC', decimals: 6, usdPegged: true }
+    }
     if (lower.startsWith('0x')) return { asset: null, decimals: null, usdPegged: false }
     const asset = /^[A-Za-z]+$/.test(trimmed) ? trimmed.toUpperCase() : trimmed
     return { asset, decimals: null, usdPegged: false }
   }
-  const methodDefaults = methodLower ? MPP_METHOD_DEFAULTS[methodLower] : null
+  const methodDefaults = methodLower && Object.hasOwn(MPP_METHOD_DEFAULTS, methodLower)
+    ? MPP_METHOD_DEFAULTS[methodLower]
+    : null
   if (methodDefaults) return methodDefaults
   return { asset: null, decimals: null, usdPegged: false }
 }
@@ -188,12 +192,14 @@ export function extractMppPaymentDetails(details) {
   if (!reqData || typeof reqData !== 'object') return empty
 
   const methodLower = details.method ? String(details.method).trim().toLowerCase() : null
-  const currInfo = resolveMppCurrencyInfo(reqData.currency, methodLower)
   const methodDetailsNetwork =
     typeof reqData.methodDetails?.network === 'string' && reqData.methodDetails.network.trim()
       ? reqData.methodDetails.network.trim()
       : null
-  const paymentNetwork = methodDetailsNetwork || (methodLower ? (MPP_NETWORK_MAP[methodLower] || details.method) : null)
+  const currInfo = resolveMppCurrencyInfo(reqData.currency, methodLower, methodDetailsNetwork)
+  const paymentNetwork = methodDetailsNetwork || (methodLower
+    ? ((Object.hasOwn(MPP_NETWORK_MAP, methodLower) ? MPP_NETWORK_MAP[methodLower] : null) || details.method)
+    : null)
   const paymentAsset = currInfo.asset
 
   const explicitDecimals = reqData.methodDetails?.decimals ?? reqData.decimals

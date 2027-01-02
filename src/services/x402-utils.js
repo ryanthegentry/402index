@@ -11,20 +11,39 @@
 
 import { isValidInvoice } from './l402-utils.js'
 
-// Known USDC contract addresses by chain
-const KNOWN_USDC = {
+// Known EVM USDC contract addresses by chain (lowercased)
+const KNOWN_USDC = new Map([
   // Base mainnet
-  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913': 'Base',
+  ['0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', 'Base'],
   // Ethereum mainnet
-  '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': 'Ethereum',
+  ['0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', 'Ethereum'],
   // Arbitrum One
-  '0xaf88d065e77c8cc2239327c5edb3a432268e5831': 'Arbitrum',
+  ['0xaf88d065e77c8cc2239327c5edb3a432268e5831', 'Arbitrum'],
   // Optimism
-  '0x0b2c639c533813f4aa9d7837caf62653d097ff85': 'Optimism',
+  ['0x0b2c639c533813f4aa9d7837caf62653d097ff85', 'Optimism'],
   // Polygon
-  '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359': 'Polygon',
+  ['0x3c499c542cef5e3811e1192ce70d8cc03d5c3359', 'Polygon'],
   // Base Sepolia (testnet)
-  '0x036cbd53842c5426634e7929541ec2318f3dcf7e': 'Base Sepolia',
+  ['0x036cbd53842c5426634e7929541ec2318f3dcf7e', 'Base Sepolia'],
+])
+
+// Circle Solana mainnet USDC mint and accepted mainnet network identifiers
+const SOLANA_MAINNET_NETWORKS = new Set([
+  'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+  'solana',
+])
+
+const SOLANA_MAINNET_USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+
+/**
+ * Check if a network string targets Solana (case-insensitive prefix detection).
+ * @param {string} network
+ * @returns {boolean}
+ */
+function isSolanaNetwork(network) {
+  if (typeof network !== 'string') return false
+  const lower = network.toLowerCase()
+  return lower === 'solana' || lower.startsWith('solana:')
 }
 
 // Known native assets (non-contract, chain-native currencies)
@@ -305,14 +324,21 @@ export function isValidPaymentAddress(address) {
 }
 
 /**
- * Check if the asset address is a known USDC contract.
+ * Check if the asset address is a known USDC contract/mint.
  * @param {string} address
+ * @param {string} [network]
  * @returns {{ known: boolean, chain: string|null }}
  */
-export function isKnownUSDC(address) {
-  if (!address) return { known: false, chain: null }
-  const lower = address.toLowerCase()
-  const chain = KNOWN_USDC[lower] || null
+export function isKnownUSDC(address, network) {
+  if (!address || typeof address !== 'string') return { known: false, chain: null }
+  if (network != null && typeof network !== 'string') return { known: false, chain: null }
+  if (isSolanaNetwork(network)) {
+    if (SOLANA_MAINNET_NETWORKS.has(network) && address === SOLANA_MAINNET_USDC_MINT) {
+      return { known: true, chain: 'Solana' }
+    }
+    return { known: false, chain: null }
+  }
+  const chain = KNOWN_USDC.get(address.toLowerCase()) || null
   return { known: !!chain, chain }
 }
 
@@ -375,6 +401,11 @@ export function validatePaymentRequirements(accepts) {
       hasAmount: false,
       facilitatorUrl: null,
       valid: false,
+    }
+
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      entries.push(result)
+      continue
     }
 
     // Lightning x402: validate BOLT11 invoice instead of address formats
@@ -480,20 +511,21 @@ export function validatePaymentRequirements(accepts) {
       continue
     }
 
+    const solanaNetwork = isSolanaNetwork(entry.network)
+
     // payTo (required)
     if (entry.payTo) {
       result.hasPayTo = true
-      result.payToValid = isValidPaymentAddress(entry.payTo)
+      result.payToValid = solanaNetwork ? isValidSolanaAddress(entry.payTo) : isValidPaymentAddress(entry.payTo)
     }
 
     // asset (required — the token contract address)
     if (entry.asset) {
       result.hasAsset = true
-      result.assetValid = isValidAssetAddress(entry.asset)
-      const usdcCheck = isKnownUSDC(entry.asset)
+      result.assetValid = solanaNetwork ? isValidSolanaAddress(entry.asset) : isValidAssetAddress(entry.asset)
+      const usdcCheck = isKnownUSDC(entry.asset, entry.network)
       result.assetKnown = usdcCheck.known
       result.assetChain = usdcCheck.chain
-      if (usdcCheck.known) anyAssetKnown = true
     }
 
     // network (optional but expected — CAIP-2 chain ID)
@@ -515,7 +547,10 @@ export function validatePaymentRequirements(accepts) {
 
     // An entry is valid if it has payTo + asset + amount
     result.valid = result.hasPayTo && result.payToValid && result.hasAsset && result.assetValid && result.hasAmount
-    if (result.valid) anyValid = true
+    if (result.valid) {
+      anyValid = true
+      if (result.assetKnown) anyAssetKnown = true
+    }
 
     entries.push(result)
   }

@@ -286,6 +286,58 @@ describe('isKnownUSDC', () => {
     assert.equal(result.known, true)
     assert.equal(result.chain, 'Base Sepolia')
   })
+
+  it('recognizes Circle Solana mainnet USDC for CAIP-2 and v1 solana networks', () => {
+    const SOLANA_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    assert.deepEqual(
+      isKnownUSDC(SOLANA_USDC, 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'),
+      { known: true, chain: 'Solana' }
+    )
+    assert.deepEqual(
+      isKnownUSDC(SOLANA_USDC, 'solana'),
+      { known: true, chain: 'Solana' }
+    )
+  })
+
+  it('fails closed for wrong-case Solana mint, omitted/devnet/testnet/wrong-case network, cross-chain, non-strings, and prototype keys', () => {
+    const SOLANA_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+    const unknown = { known: false, chain: null }
+
+    // Case sensitivity of Base58 mint
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC.toLowerCase(), 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC.toLowerCase(), 'solana'), unknown)
+
+    // Omitted network fails closed for Solana mint
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, undefined), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, null), unknown)
+
+    // Solana devnet / testnet / wrong-case networks fail closed
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1'), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, 'solana:4uhcVJyU9pJkvQyS88uRDiswHXSCkY3z'), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, 'solana:5EYKT4UsFv8P8NJdTREpY1vzqKqZKvdp'), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, 'Solana'), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, 'SOLANA'), unknown)
+
+    // Cross-chain combinations fail closed (no EVM fallthrough on Solana networks)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, 'eip155:8453'), unknown)
+    assert.deepEqual(isKnownUSDC(BASE_USDC, 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'), unknown)
+    assert.deepEqual(isKnownUSDC(BASE_USDC, 'solana'), unknown)
+    assert.deepEqual(isKnownUSDC(BASE_USDC, 'Solana'), unknown)
+    assert.deepEqual(isKnownUSDC(BASE_USDC, 'SOLANA:mainnet'), unknown)
+
+    // Non-string inputs do not throw
+    assert.deepEqual(isKnownUSDC(123), unknown)
+    assert.deepEqual(isKnownUSDC({}), unknown)
+    assert.deepEqual(isKnownUSDC(''), unknown)
+    assert.deepEqual(isKnownUSDC(BASE_USDC, 123), unknown)
+    assert.deepEqual(isKnownUSDC(SOLANA_USDC, {}), unknown)
+
+    // Object.prototype keys
+    assert.deepEqual(isKnownUSDC('constructor'), unknown)
+    assert.deepEqual(isKnownUSDC('toString'), unknown)
+  })
 })
 
 // ─── extractFacilitatorUrl ──────────────────────────────────────────────────
@@ -456,6 +508,76 @@ describe('validatePaymentRequirements', () => {
     const result = validatePaymentRequirements([noAmount])
     assert.equal(result.entries[0].hasAmount, false)
     assert.equal(result.valid, false)
+  })
+
+  it('validates Solana mainnet USDC and enforces address-family coherence, non-object guards, and valid-entry assetKnown gating', () => {
+    const SOLANA_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    const SOLANA_PAYTO = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin'
+    const CUSTOM_SPL = 'Cv6bw86A111111111111111111111111111111111111'
+    const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+    const EVM_PAYTO = '0x1234567890abcdef1234567890abcdef12345678'
+
+    const solMainnet = validatePaymentRequirements([{
+      network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+      asset: SOLANA_USDC,
+      payTo: SOLANA_PAYTO,
+      amount: '50000',
+    }])
+    assert.equal(solMainnet.valid, true)
+    assert.equal(solMainnet.assetKnown, true)
+    assert.equal(solMainnet.entries[0].assetChain, 'Solana')
+
+    // Non-object entry preserves entries.length === accepts.length
+    const withNull = validatePaymentRequirements([null, validEntry])
+    assert.equal(withNull.valid, true)
+    assert.equal(withNull.entries.length, 2)
+    assert.equal(withNull.entries[0].valid, false)
+    assert.equal(withNull.entries[1].valid, true)
+
+    // Solana network (including mixed-case 'Solana') with EVM payTo or EVM USDC asset must fail
+    for (const net of ['solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', 'solana', 'Solana']) {
+      const badPayTo = validatePaymentRequirements([{
+        network: net,
+        asset: SOLANA_USDC,
+        payTo: EVM_PAYTO,
+        amount: '50000',
+      }])
+      assert.equal(badPayTo.valid, false, `EVM payTo on ${net}`)
+      assert.equal(badPayTo.assetKnown, false, `EVM payTo assetKnown on ${net}`)
+      assert.equal(badPayTo.entries[0].payToValid, false, `EVM payToValid on ${net}`)
+
+      const badAsset = validatePaymentRequirements([{
+        network: net,
+        asset: BASE_USDC,
+        payTo: SOLANA_PAYTO,
+        amount: '50000',
+      }])
+      assert.equal(badAsset.valid, false, `EVM asset on ${net}`)
+      assert.equal(badAsset.assetKnown, false, `EVM asset assetKnown on ${net}`)
+      assert.equal(badAsset.entries[0].assetValid, false, `EVM assetValid on ${net}`)
+    }
+
+    // Invalid USDC entry paired with valid custom SPL entry -> valid: true, assetKnown: false
+    const invalidUsdcPlusValidSpl = validatePaymentRequirements([
+      {
+        network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+        asset: SOLANA_USDC,
+        payTo: 'not-a-solana-address',
+        amount: '50000',
+      },
+      {
+        network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+        asset: CUSTOM_SPL,
+        payTo: SOLANA_PAYTO,
+        amount: '50000',
+      },
+    ])
+    assert.equal(invalidUsdcPlusValidSpl.valid, true)
+    assert.equal(invalidUsdcPlusValidSpl.assetKnown, false)
+    assert.equal(invalidUsdcPlusValidSpl.entries[0].valid, false)
+    assert.equal(invalidUsdcPlusValidSpl.entries[0].assetKnown, true)
+    assert.equal(invalidUsdcPlusValidSpl.entries[1].valid, true)
+    assert.equal(invalidUsdcPlusValidSpl.entries[1].assetKnown, false)
   })
 })
 

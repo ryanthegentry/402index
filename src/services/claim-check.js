@@ -583,7 +583,7 @@ function extractStrictAtomicAmount(entry) {
 function getKnownX402UsdDecimals(entry) {
   if (!entry || typeof entry.asset !== 'string') return null
 
-  if (isKnownUSDC(entry.asset).known) {
+  if (isKnownUSDC(entry.asset, entry.network).known) {
     return 6
   }
 

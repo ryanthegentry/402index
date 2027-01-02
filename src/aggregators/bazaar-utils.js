@@ -4,6 +4,27 @@ import { MAX_PRICE_USD } from '../services/detect-protocol.js'
 
 const NON_USD_NATIVE_ASSETS = new Set(['xno', 'xrp', 'ada', 'lovelace'])
 
+const PAYMENT_NETWORK_MAP = new Map([
+  ['base', 'Base'],
+  ['base-sepolia', 'Base Sepolia'],
+  ['ethereum', 'Ethereum'],
+  ['arbitrum', 'Arbitrum'],
+  ['optimism', 'Optimism'],
+  ['polygon', 'Polygon'],
+  ['solana', 'Solana'],
+  // CAIP-2 (x402 v2): the same set the db.js backfill normalizes
+  ['eip155:8453', 'Base'],
+  ['eip155:84532', 'Base Sepolia'],
+  ['eip155:1', 'Ethereum'],
+  ['eip155:42161', 'Arbitrum'],
+  ['eip155:10', 'Optimism'],
+  ['eip155:137', 'Polygon'],
+  ['solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', 'Solana'],
+  ['nano:mainnet', 'Nano'],
+  ['xrpl:0', 'XRPL'],
+  ['cardano:mainnet', 'Cardano'],
+])
+
 /**
  * Friendly network name for a Bazaar network id. x402 v1 items name the network ('base');
  * v2 items, which CDP's /discovery/resources serves, use CAIP-2 ids ('eip155:8453'). The
@@ -13,25 +34,7 @@ const NON_USD_NATIVE_ASSETS = new Set(['xno', 'xrp', 'ada', 'lovelace'])
  * @returns {string} Friendly network name, or the original value if unmapped
  */
 export function mapNetworkToPaymentNetwork(network) {
-  const map = {
-    'base': 'Base',
-    'base-sepolia': 'Base Sepolia',
-    'ethereum': 'Ethereum',
-    'arbitrum': 'Arbitrum',
-    'optimism': 'Optimism',
-    'polygon': 'Polygon',
-    // CAIP-2 (x402 v2): the same set the db.js backfill normalizes
-    'eip155:8453': 'Base',
-    'eip155:84532': 'Base Sepolia',
-    'eip155:1': 'Ethereum',
-    'eip155:42161': 'Arbitrum',
-    'eip155:10': 'Optimism',
-    'eip155:137': 'Polygon',
-    'nano:mainnet': 'Nano',
-    'xrpl:0': 'XRPL',
-    'cardano:mainnet': 'Cardano',
-  }
-  return map[network] || network
+  return PAYMENT_NETWORK_MAP.get(network) ?? network
 }
 
 /**
