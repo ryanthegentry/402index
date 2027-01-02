@@ -376,7 +376,8 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
       return null;
     }
 
-    // Strict Bearer auth accepting ONLY 402a_* account tokens and vk_*.<macaroon> tokens
+    // Strict Bearer auth permitting ONLY 402a_* master account tokens.
+    // Valid delegated vk_*.<macaroon> tokens are verified first and rejected with 403 FORBIDDEN.
     const authHeader = req.headers.authorization;
     const bearerMatch =
       typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
@@ -389,7 +390,7 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
     }
 
     let accountId: string;
-    let vkId: string | null = null;
+    const vkId: string | null = null;
 
     if (rawToken.startsWith('402a_')) {
       try {
@@ -433,13 +434,13 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return null;
       }
-      if (acct.frozen_at_ms !== null) {
-        recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
-        res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
-        return null;
-      }
-      accountId = acct.account_id;
-      vkId = resolved.vkId;
+      recordRequestTelemetry({ errorCode: 'FORBIDDEN' }, res);
+      res.status(403).json({
+        ok: false,
+        error: 'FORBIDDEN',
+        detail: 'Zaprite top-up requires a master account token (402a_); delegated vk_ keys are not permitted'
+      });
+      return null;
     } else {
       recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
       res.setHeader('WWW-Authenticate', 'Bearer');

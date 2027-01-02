@@ -344,6 +344,100 @@ describe('api.mjs security & request contracts', () => {
     assert.equal(code, 0, err)
     assert.equal(JSON.parse(out).valid, true)
   })
+
+  it('Issue #663: supports --service-id, array --params on quote/invoke (keeping route object-only), search --privacy-tier, and updated --help', async (t) => {
+    const captured = []
+    const baseUrl = await startLocalServer(t, (req, res) => {
+      let body = ''
+      req.on('data', (c) => { body += c })
+      req.on('end', () => {
+        captured.push({
+          method: req.method,
+          url: req.url,
+          body: body ? JSON.parse(body) : null,
+        })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, services: [], data: [] }))
+      })
+    })
+
+    const run = async (args) => {
+      let out = ''
+      let err = ''
+      const code = await runCli(args, {
+        env: { INDEX402_API_KEY: FAKE_TOKEN },
+        stdout: { write: (s) => { out += s } },
+        stderr: { write: (s) => { err += s } },
+      })
+      return { code, out, err }
+    }
+
+    // 1. quote --service-id with top-level array --params
+    const qRes = await run([
+      'quote',
+      '--service-id',
+      '11111111-2222-4333-8444-555555555555',
+      '--params',
+      '[{"method":"eth_blockNumber"}]',
+      '--base-url',
+      baseUrl,
+    ])
+    assert.equal(qRes.code, 0, qRes.err)
+    assert.equal(captured[0].url, '/v1/quote')
+    assert.deepEqual(captured[0].body, {
+      service_id: '11111111-2222-4333-8444-555555555555',
+      params: [{ method: 'eth_blockNumber' }],
+    })
+
+    // 2. invoke --service-id with top-level array --params
+    const invRes = await run([
+      'invoke',
+      '--service-id',
+      '11111111-2222-4333-8444-555555555555',
+      '--params',
+      '[1,2,3]',
+      '--base-url',
+      baseUrl,
+    ])
+    assert.equal(invRes.code, 0, invRes.err)
+    assert.equal(captured[1].url, '/v1/invoke')
+    assert.deepEqual(captured[1].body, {
+      service_id: '11111111-2222-4333-8444-555555555555',
+      params: [1, 2, 3],
+    })
+
+    // 3. Mutual exclusivity on quote & invoke (both or neither -> non-zero)
+    for (const cmd of ['quote', 'invoke']) {
+      const both = await run([cmd, 'web-search', '--service-id', 'svc-1', '--base-url', baseUrl])
+      assert.equal(both.code, 1, `${cmd} must reject both capability and --service-id`)
+      const neither = await run([cmd, '--params', '{}', '--base-url', baseUrl])
+      assert.equal(neither.code, 1, `${cmd} must reject missing target`)
+    }
+
+    // 4. route still rejects array --params
+    const badRoute = await run(['route', 'web-search', '--params', '[1,2]', '--base-url', baseUrl])
+    assert.equal(badRoute.code, 1)
+    assert.match(badRoute.err, /JSON object/i)
+
+    // 5. search --privacy-tier GREEN sends privacy_tier=green, invalid tier fails
+    const searchOk = await run(['search', 'crypto', '--privacy-tier', 'GREEN', '--base-url', baseUrl])
+    assert.equal(searchOk.code, 0, searchOk.err)
+    const searchUrl = new URL(captured[2].url, 'http://localhost')
+    assert.equal(searchUrl.pathname, '/v1/discover')
+    assert.equal(searchUrl.searchParams.get('privacy_tier'), 'green')
+
+    const searchBad = await run(['search', '--privacy-tier', 'purple', '--base-url', baseUrl])
+    assert.equal(searchBad.code, 1)
+    assert.match(searchBad.err, /--privacy-tier/)
+
+    // 6. --help includes doc-parse, --service-id, --privacy-tier, and 402a_ top-up guidance
+    const help = await run(['--help'])
+    assert.equal(help.code, 0)
+    assert.match(help.out, /doc-parse/)
+    assert.match(help.out, /--service-id/)
+    assert.match(help.out, /--privacy-tier/)
+    assert.match(help.out, /402a_/)
+  })
 })
 
 describe('device-auth RFC 8628 state machine', () => {

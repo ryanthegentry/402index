@@ -248,4 +248,30 @@ describe('CLI 402index topup & topup status (#614)', () => {
     assert.match(r, /#access=\[REDACTED\]/)
     assert.match(r, /\/webhooks\/zaprite\/\[REDACTED\]/)
   })
+
+  it('Issue #663: topup and topup status surface INDEX402_API_KEY="402a_..." hint on 403 FORBIDDEN', async (t) => {
+    const baseUrl = await startLocalServer(t, (_req, res) => {
+      res.writeHead(403, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        ok: false,
+        error: 'FORBIDDEN',
+        detail: 'Zaprite top-up requires a master account token (402a_); delegated vk_ keys are not permitted',
+      }))
+    })
+
+    for (const args of [
+      ['topup', '--pack', 'pack_10', '--base-url', baseUrl],
+      ['topup', 'status', 'zptres_0123456789abcdef0123456789abcdef', '--base-url', baseUrl],
+    ]) {
+      const out = makeCaptureStream()
+      const err = makeCaptureStream()
+      const code = await runCli(args, {
+        stdout: out.stream,
+        stderr: err.stream,
+        env: { INDEX402_API_KEY: 'vk_subkey1234.syntheticmacaroontoken' },
+      })
+      assert.equal(code, 1)
+      assert.match(err.text(), /INDEX402_API_KEY="402a_\.\.\."/, `expected 402a_ hint for ${args.join(' ')}`)
+    }
+  })
 })

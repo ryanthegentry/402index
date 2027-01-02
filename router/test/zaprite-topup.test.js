@@ -355,7 +355,7 @@ describe('Zaprite zero-PII top-up integration (#614)', () => {
     }
   });
 
-  test('order creation: auth (402a_ & vk_ macaroon), validation, zero-PII payload, idempotency, failure retry, mid-flight freeze, max 10 open orders', async () => {
+  test('order creation: auth (402a_ master token), validation, zero-PII payload, idempotency, failure retry, mid-flight freeze, max 10 open orders', async () => {
     let nowMs = BASE_NOW_MS;
     const zDouble = makeZapriteDouble();
     const r = await startRouter(
@@ -506,7 +506,7 @@ describe('Zaprite zero-PII top-up integration (#614)', () => {
       const failRes = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${key.token}`,
+          Authorization: `Bearer ${acct.account_token}`,
           'Content-Type': 'application/json',
           'Idempotency-Key': 'idem-retry-after-502'
         },
@@ -518,7 +518,7 @@ describe('Zaprite zero-PII top-up integration (#614)', () => {
       const retryRes = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${key.token}`,
+          Authorization: `Bearer ${acct.account_token}`,
           'Content-Type': 'application/json',
           'Idempotency-Key': 'idem-retry-after-502'
         },
@@ -1103,6 +1103,144 @@ describe('Zaprite zero-PII top-up integration (#614)', () => {
       assert.equal(afterOpen.checkout_url, null);
       assert.equal(afterPending.status, 'failed');
       assert.equal(afterPending.checkout_url, null);
+    } finally {
+      await r.close();
+    }
+  });
+
+  test('Issue #663: Zaprite top-up rejects valid vk_ sub-keys with 403 before accountLimiter/frozen checks and returns 401 for invalid/expired/revoked vk_ tokens', async () => {
+    let nowMs = BASE_NOW_MS;
+    const zDouble = makeZapriteDouble();
+    const r = await startRouter(
+      {},
+      {
+        zapriteClient: zDouble,
+        nowMs: () => nowMs,
+        zapriteRateLimit: { maxRequests: 3, windowMs: 60_000 }
+      }
+    );
+    try {
+      const acct = await createAccount(r.baseUrl);
+      const accountId = acct.account.account_id;
+      const validKey = await mintKey(r.baseUrl, accountId);
+
+      // Create one real order using 402a_ master token so GET /:orderId has a real order to target
+      const created = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${acct.account_token}`,
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.1'
+        },
+        body: JSON.stringify({ pack_id: 'pack_10' })
+      });
+      assert.equal(created.status, 201);
+      const ord = await created.json();
+      const callsBefore = zDouble.calls.createOrder.length + zDouble.calls.getOrder.length;
+
+      // 1. Valid vk_ sub-key receives 403 FORBIDDEN on POST and GET with 0 Zaprite calls
+      const postVk = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${validKey.token}`,
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.2'
+        },
+        body: JSON.stringify({ pack_id: 'pack_10' })
+      });
+      assert.equal(postVk.status, 403);
+      const postVkBody = await postVk.json();
+      assert.equal(postVkBody.error, 'FORBIDDEN');
+      assert.match(postVkBody.detail, /402a_/);
+
+      const getVk = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite/${ord.reservation_id}`, {
+        headers: {
+          Authorization: `Bearer ${validKey.token}`,
+          'X-Forwarded-For': '198.51.100.3'
+        }
+      });
+      assert.equal(getVk.status, 403);
+      const getVkBody = await getVk.json();
+      assert.equal(getVkBody.error, 'FORBIDDEN');
+      assert.match(getVkBody.detail, /402a_/);
+      assert.equal(zDouble.calls.createOrder.length + zDouble.calls.getOrder.length, callsBefore);
+
+      // 2. Burst of valid vk_ calls (> maxRequests=3 across distinct IPs) MUST NOT exhaust accountLimiter for 402a_
+      for (let i = 0; i < 6; i++) {
+        const burst = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${validKey.token}`,
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': `198.51.100.${10 + i}`
+          },
+          body: JSON.stringify({ pack_id: 'pack_10' })
+        });
+        assert.equal(burst.status, 403);
+      }
+
+      // 402a_ master token still succeeds on POST (201) and GET (200)
+      const masterPost = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${acct.account_token}`,
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.50'
+        },
+        body: JSON.stringify({ pack_id: 'pack_5' })
+      });
+      assert.equal(masterPost.status, 201);
+
+      const masterGet = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite/${ord.reservation_id}`, {
+        headers: {
+          Authorization: `Bearer ${acct.account_token}`,
+          'X-Forwarded-For': '198.51.100.51'
+        }
+      });
+      assert.equal(masterGet.status, 200);
+
+      // 3. Forged, expired, and revoked vk_ tokens MUST return 401 UNAUTHORIZED (not 403)
+      const { issueVerificationKey, revokeVerificationKey } = await import('../dist/auth.js');
+      const expired = issueVerificationKey(r.routerDb, accountId, {
+        encryptionKeyHex: r.config.stateKeyHex,
+        expiresAt: new Date(nowMs - 60_000).toISOString()
+      });
+      const revoked = issueVerificationKey(r.routerDb, accountId, {
+        encryptionKeyHex: r.config.stateKeyHex
+      });
+      revokeVerificationKey(r.routerDb, revoked.vkId);
+
+      for (const [label, tok] of [
+        ['forged', 'vk_0123456789abcdef0123456789abcdef.forgedmacaroonpayload'],
+        ['expired', expired.token],
+        ['revoked', revoked.token]
+      ]) {
+        const res = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': `198.51.100.${label === 'forged' ? 60 : label === 'expired' ? 61 : 62}`
+          },
+          body: JSON.stringify({ pack_id: 'pack_10' })
+        });
+        assert.equal(res.status, 401, `${label} vk_ token must return 401`);
+        assert.equal(res.headers.get('www-authenticate'), 'Bearer');
+      }
+
+      // 4. Valid vk_ on frozen account still returns 403 FORBIDDEN (not ACCOUNT_FROZEN)
+      r.routerDb.prepare('UPDATE accounts SET frozen_at_ms = ? WHERE account_id = ?').run(nowMs, accountId);
+      const frozenVk = await fetch(`${r.baseUrl}/v1/billing/topup/zaprite`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${validKey.token}`,
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '198.51.100.70'
+        },
+        body: JSON.stringify({ pack_id: 'pack_10' })
+      });
+      assert.equal(frozenVk.status, 403);
+      assert.equal((await frozenVk.json()).error, 'FORBIDDEN');
     } finally {
       await r.close();
     }
