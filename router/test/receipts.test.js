@@ -1880,4 +1880,109 @@ describe('9. Zero-trust receipt verification (v2 privacy, verification metadata,
     assert.equal(disabledRes.status, 200);
     assert.deepEqual(disabledRes.body, { keys: [], latest_sth: null });
   });
+
+  test('Issue #664: denormalizes spend_ledger.receipt_seq, backfills idempotently with 0 repeat writes, syncs in appendInTx, keeps 0 triggers, and avoids SCAN / TEMP B-TREE', async (t) => {
+    const { backfillSpendLedgerReceiptSeq } = await import('../dist/db.js');
+    const { createReceiptStore } = await import('../dist/receipts.js');
+    assert.equal(typeof backfillSpendLedgerReceiptSeq, 'function', 'backfillSpendLedgerReceiptSeq must be exported from db.ts');
+
+    // 1. Fresh DB has receipt_seq column, composite index, and 0 triggers
+    const { db, dir } = freshDb(t);
+    const cols = new Set(db.prepare('PRAGMA table_info(spend_ledger)').all().map((c) => c.name));
+    assert.equal(cols.has('receipt_seq'), true, 'spend_ledger must have receipt_seq column');
+
+    const idx = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_spend_ledger_principal_receipt_seq_id'")
+      .get();
+    assert.ok(idx?.sql, 'idx_spend_ledger_principal_receipt_seq_id must exist');
+
+    const triggerCount = db
+      .prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'")
+      .get().c;
+    assert.equal(triggerCount, 0, 'router.db must retain 0 triggers');
+
+    // 2. appendInTx updates spend_ledger.receipt_seq atomically when spend_ledger.receipt_seq exists
+    const store = createReceiptStore(db);
+    const lid1 = db
+      .prepare('INSERT INTO spend_ledger (sats, principal, upstream) VALUES (10, ?, ?)')
+      .run('acct_backfill_test_1', 'https://a.example/v1').lastInsertRowid;
+    const lid2 = db
+      .prepare('INSERT INTO spend_ledger (sats, principal, upstream) VALUES (20, ?, ?)')
+      .run('acct_backfill_test_1', 'https://b.example/v1').lastInsertRowid;
+    const lidUnreceipted = db
+      .prepare('INSERT INTO spend_ledger (sats, principal, upstream) VALUES (30, ?, ?)')
+      .run('acct_backfill_test_1', 'https://c.example/v1').lastInsertRowid;
+
+    // Append in inverted order: lid2 -> seq 1, lid1 -> seq 2
+    const r1 = store.append({
+      ledger_id: Number(lid2),
+      buyer_vk_id: 'vk_bf_1',
+      delivered: true,
+      resolved_at: '2026-12-30 10:00:00'
+    });
+    const r2 = store.append({
+      ledger_id: Number(lid1),
+      buyer_vk_id: 'vk_bf_1',
+      delivered: true,
+      resolved_at: '2026-12-30 10:01:00'
+    });
+    assert.equal(r1.receipt_seq, 1);
+    assert.equal(r2.receipt_seq, 2);
+
+    assert.equal(db.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid2).receipt_seq, 1);
+    assert.equal(db.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid1).receipt_seq, 2);
+    assert.equal(db.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lidUnreceipted).receipt_seq, null);
+
+    // 3. Simulate legacy DB (receipt_seq NULL on rows with existing merkle_receipts), reopen -> idempotent backfill
+    db.prepare('UPDATE spend_ledger SET receipt_seq = NULL').run();
+    db.close();
+
+    const reopened1 = openRouterDb(dir);
+    try {
+      assert.equal(reopened1.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid2).receipt_seq, 1);
+      assert.equal(reopened1.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid1).receipt_seq, 2);
+      assert.equal(reopened1.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lidUnreceipted).receipt_seq, null);
+
+      // Second backfill call must execute 0 writes
+      const changesBefore = reopened1.prepare('SELECT total_changes() AS c').get().c;
+      backfillSpendLedgerReceiptSeq(reopened1);
+      const changesAfter = reopened1.prepare('SELECT total_changes() AS c').get().c;
+      assert.equal(changesAfter - changesBefore, 0, 'idempotent backfill must execute 0 writes when already backfilled');
+    } finally {
+      reopened1.close();
+    }
+
+    // Reopening a second time also preserves values and keeps 0 triggers
+    const reopened2 = openRouterDb(dir);
+    t.after(() => { if (reopened2.open) reopened2.close(); });
+    assert.equal(reopened2.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid1).receipt_seq, 2);
+    assert.equal(reopened2.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get().c, 0);
+
+    // 4. EXPLAIN QUERY PLAN without ANALYZE: zero SCAN, zero USE TEMP B-TREE FOR ORDER BY
+    const planInitial = reopened2.prepare(`
+      EXPLAIN QUERY PLAN
+      SELECT sl.id, mr.seq
+      FROM spend_ledger sl
+      LEFT JOIN merkle_receipts mr ON mr.seq = sl.receipt_seq
+      WHERE sl.principal = ?
+      ORDER BY sl.receipt_seq DESC, sl.id DESC
+      LIMIT ?
+    `).all('acct_backfill_test_1', 10).map((r) => r.detail).join('\n');
+    assert.match(planInitial, /idx_spend_ledger_principal_receipt_seq_id/);
+    assert.doesNotMatch(planInitial, /\bSCAN\b/);
+    assert.doesNotMatch(planInitial, /USE TEMP B-TREE FOR ORDER BY/);
+
+    const planBeforeSeq = reopened2.prepare(`
+      EXPLAIN QUERY PLAN
+      SELECT sl.id, mr.seq
+      FROM spend_ledger sl
+      LEFT JOIN merkle_receipts mr ON mr.seq = sl.receipt_seq
+      WHERE sl.principal = ? AND sl.receipt_seq IS NOT NULL AND sl.receipt_seq < ?
+      ORDER BY sl.receipt_seq DESC, sl.id DESC
+      LIMIT ?
+    `).all('acct_backfill_test_1', 2, 10).map((r) => r.detail).join('\n');
+    assert.match(planBeforeSeq, /idx_spend_ledger_principal_receipt_seq_id/);
+    assert.doesNotMatch(planBeforeSeq, /\bSCAN\b/);
+    assert.doesNotMatch(planBeforeSeq, /USE TEMP B-TREE FOR ORDER BY/);
+  });
 });

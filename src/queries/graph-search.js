@@ -357,13 +357,17 @@ function isCacheableDiscoveryResult(result) {
 
 const SQLITE_IN_CHUNK_SIZE = 900
 
-function hydrateServicesByIds(database, ids, { includeTemplates = false, minReliability = null, privacyTier = null } = {}) {
+function hydrateServicesByIds(database, ids, { includeTemplates = false, minReliability = null, privacyTier = null, onlyHealthy = false } = {}) {
   const uniqueIds = [...new Set((ids || []).filter((id) => typeof id === 'string' && id.length > 0))]
   if (uniqueIds.length === 0) return new Map()
 
   const hasScores = hasTable(database, 'graph_endpoint_scores')
   const extraConditions = [LISTED]
   const extraParams = []
+
+  if (onlyHealthy) {
+    extraConditions.push("health_status = 'healthy'")
+  }
 
   if (privacyTier) {
     if (!getServiceColumnSet(database).has('privacy_tier')) return new Map()
@@ -1345,6 +1349,7 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
   const hop1Query = `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint)
      WHERE p.id IN $ids AND fb.id <> p.id
        AND (r.capability = $capability OR r.source = 'exact_url')
+       AND fb.health_status = 'healthy'
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false${privacyPredicate}
      RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r.priority AS priority, r.source AS src
@@ -1372,6 +1377,7 @@ async function fetchGraphFallbacksForPrimaries(store, primaryIds, capability, ma
      WHERE p.id IN $ids AND fb.id <> p.id AND mid.id <> p.id
        AND (r1.capability = $capability OR r1.source = 'exact_url')
        AND (r2.capability = $capability OR r2.source = 'exact_url')
+       AND fb.health_status = 'healthy'
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false${privacyPredicate}
      RETURN p.id AS primary_id, fb.id AS fb_id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r1.priority AS p1, r2.priority AS p2, r1.source AS src
@@ -1435,7 +1441,7 @@ async function capabilityRoutesViaGraph(store, database, { slug, protocol, maxPr
   }
 
   const fbIdList = [...allFbIds]
-  const hydratedFb = hydrateServicesByIds(database, fbIdList, { includeTemplates: false, privacyTier })
+  const hydratedFb = hydrateServicesByIds(database, fbIdList, { includeTemplates: false, privacyTier, onlyHealthy: true })
   const hydratedFbIds = fbIdList.filter((id) => hydratedFb.has(id))
   const [fbOutcomes, fbCaps] =
     hydratedFbIds.length > 0
@@ -1552,7 +1558,7 @@ function capabilityRoutesViaSqlite(database, { slug, protocol, maxPriceUsd, priv
     for (const entry of fbByPrimary.get(cand.id) || []) {
       if (seen.has(entry.id)) continue
       const row = hydratedMap.get(entry.id)
-      if (!row) continue
+      if (!row || row.health_status !== 'healthy') continue
       seen.add(entry.id)
       const scoreInfo = scoresMap.get(entry.id)
       fallbacks.push(
@@ -1724,6 +1730,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit, priv
   const hopLimit = Math.min(200, Math.max(limit * 4, 50))
   const hop1Query = `MATCH (fb:Endpoint)-[r:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
      WHERE fb.id <> $serviceId
+       AND fb.health_status = 'healthy'
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false${fbPrivacyPredicate}
      RETURN fb.id AS id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r.priority AS priority, r.source AS src
@@ -1748,6 +1755,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit, priv
   // 2-hop incoming: (fb)-[:FALLBACK_FOR]->(mid)-[:FALLBACK_FOR]->(p)
   const hop2Query = `MATCH (fb:Endpoint)-[r1:FALLBACK_FOR]->(mid:Endpoint)-[r2:FALLBACK_FOR]->(p:Endpoint {id: $serviceId})
      WHERE fb.id <> $serviceId AND mid.id <> $serviceId
+       AND fb.health_status = 'healthy'
        AND fb.supply_tier <> 'quarantined' AND fb.supply_tier <> 'template'
        AND fb.is_template = false AND fb.is_demo = false${fbPrivacyPredicate}
      RETURN fb.id AS id, fb.authority_score AS authority_score, fb.supply_tier AS supply_tier, r1.priority AS p1, r2.priority AS p2, r1.source AS src
@@ -1819,7 +1827,7 @@ async function serviceFallbacksViaGraph(store, database, primaryRow, limit, priv
     return { service_id: serviceId, fallbacks: [], total: 0, source: 'graph', degraded_reason: null }
   }
 
-  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false, privacyTier })
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false, privacyTier, onlyHealthy: true })
   const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
   const [outcomesMap, capsMap] =
     hydratedIds.length > 0
@@ -1920,7 +1928,7 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
     const ptSql = privacyAllowed ? ` AND privacy_tier IN (${privacyAllowed.map(() => '?').join(', ')})` : ''
     const ptArgs = privacyAllowed ?? []
     const exactRows = database
-      .prepare(`SELECT id, url FROM services WHERE url = ? AND id != ? AND ${LISTED}${ptSql} LIMIT 50`)
+      .prepare(`SELECT id, url FROM services WHERE url = ? AND id != ? AND ${LISTED} AND health_status = 'healthy'${ptSql} LIMIT 50`)
       .all(primaryRow.url, serviceId, ...ptArgs)
     for (const r of exactRows) {
       recordCandidate(r.id, 1, 10, 'exact_url')
@@ -1930,7 +1938,7 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
     const normPrimary = normalizeUrl(primaryRow.url)
     if (normPrimary && normPrimary !== primaryRow.url) {
       const normRows = database
-        .prepare(`SELECT id FROM services WHERE url = ? AND id != ? AND ${LISTED}${ptSql} LIMIT 50`)
+        .prepare(`SELECT id FROM services WHERE url = ? AND id != ? AND ${LISTED} AND health_status = 'healthy'${ptSql} LIMIT 50`)
         .all(normPrimary, serviceId, ...ptArgs)
       for (const r of normRows) {
         recordCandidate(r.id, 1, 10, 'exact_url')
@@ -1999,7 +2007,7 @@ function serviceFallbacksViaSqlite(database, primaryRow, limit, degradedReason, 
     }
   }
 
-  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false, privacyTier })
+  const hydratedMap = hydrateServicesByIds(database, candidateIds, { includeTemplates: false, privacyTier, onlyHealthy: true })
   const hydratedIds = candidateIds.filter((id) => hydratedMap.has(id))
   const scoresMap = fetchSqliteScores(database, hydratedIds)
   const outcomesMap = fetchSqliteOutcomes(database, hydratedIds)

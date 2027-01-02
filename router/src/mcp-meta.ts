@@ -355,17 +355,17 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       mr.seq AS receipt_seq,
       mr.leaf_hash
     FROM spend_ledger sl
-    LEFT JOIN merkle_receipts mr ON mr.ledger_id = sl.id`;
+    LEFT JOIN merkle_receipts mr ON mr.seq = sl.receipt_seq`;
   const stmtListRecentReceipts = deps.routerDb.prepare(
     `${recentReceiptsSelectCols}
      WHERE sl.principal = ?
-     ORDER BY mr.seq DESC, sl.id DESC
+     ORDER BY sl.receipt_seq DESC, sl.id DESC
      LIMIT ?`
   );
   const stmtListRecentReceiptsBeforeSeq = deps.routerDb.prepare(
     `${recentReceiptsSelectCols}
-     WHERE sl.principal = ? AND mr.seq IS NOT NULL AND mr.seq < ?
-     ORDER BY mr.seq DESC, sl.id DESC
+     WHERE sl.principal = ? AND sl.receipt_seq IS NOT NULL AND sl.receipt_seq < ?
+     ORDER BY sl.receipt_seq DESC, sl.id DESC
      LIMIT ?`
   );
 

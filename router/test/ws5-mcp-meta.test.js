@@ -3870,4 +3870,131 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     const rStatus = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'status', limit: 50 }, { token: user.token });
     assert.ok(rStatus.body.result.structuredContent.services.some((s) => s.id === 'nvd-cve'));
   });
+
+  test('Issue #664: account_status recent_receipts uses idx_spend_ledger_principal_receipt_seq_id (no SCAN / no TEMP B-TREE) and preserves ordering for inverted seq, NULL receipt_seq, and legacy buyer_vk_id IS NULL', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_RECEIPTS_ENABLED: 'true'
+      }
+    });
+
+    // Capture exact SQL prepared by registerMetaRouterTools (via McpServer probe on routerDb)
+    const { registerMetaRouterTools } = await import('../dist/mcp-meta.js');
+    const capturedSqls = [];
+    const origPrepare = router.routerDb.prepare.bind(router.routerDb);
+    router.routerDb.prepare = (sql) => {
+      capturedSqls.push(String(sql));
+      return origPrepare(sql);
+    };
+    try {
+      const dummyServer = { registerTool: () => {} };
+      registerMetaRouterTools(dummyServer, {
+        routerDb: router.routerDb,
+        config: router.cfg,
+        routes: [],
+        fetchImpl: fetch,
+        resolveDns: PUBLIC_DNS,
+        btcUsd: async () => 100_000,
+        billingLedger: router.billingLedger,
+        receiptStore: router.receiptStore
+      });
+    } finally {
+      router.routerDb.prepare = origPrepare;
+    }
+
+    const recentSqls = capturedSqls.filter((s) => s.includes('FROM spend_ledger sl') && s.includes('LEFT JOIN merkle_receipts mr'));
+    assert.equal(recentSqls.length, 2, `Expected 2 recent receipt prepared statements, got ${recentSqls.length}`);
+    for (const sql of recentSqls) {
+      const isBeforeSeq = sql.includes('< ?');
+      const params = isBeforeSeq ? ['acct_plan', 10, 10] : ['acct_plan', 10];
+      const planText = router.routerDb.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((r) => r.detail).join('\n');
+      assert.match(planText, /idx_spend_ledger_principal_receipt_seq_id/, `Expected composite index on query:\n${sql}\nGot plan:\n${planText}`);
+      assert.doesNotMatch(planText, /\bSCAN\b/, `Must have zero SCAN:\n${planText}`);
+      assert.doesNotMatch(planText, /USE TEMP B-TREE FOR ORDER BY/, `Must have zero TEMP B-TREE:\n${planText}`);
+    }
+
+    const triggers = router.routerDb.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get().c;
+    assert.equal(triggers, 0, 'router.db must have 0 triggers');
+
+    // Seed account and spend_ledger rows exercising:
+    // - inverted sl.id vs mr.seq (id1 -> seq 3, id2 -> seq 1, id3 -> seq 2 with buyer_vk_id = NULL)
+    // - two unreceipted rows (id4, id5 with receipt_seq IS NULL) -> sorted after receipted rows by sl.id DESC
+    const tenant = seedAccountAndKey(router, { accountId: 'acct_' + '81'.repeat(16), paidMicros: 1_000_000 });
+    const insertLedger = router.routerDb.prepare(`
+      INSERT INTO spend_ledger (sats, principal, vk_id, service_id, upstream, rail, route, charged_usd, delivered, loss_sats, latency_ms, resolved_at)
+      VALUES (10, ?, ?, ?, ?, 'l402', 'direct', 0.01, 1, 0, 50, '2026-12-30 12:00:00')
+    `);
+    const id1 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-1', 'https://s1.example/a').lastInsertRowid);
+    const id2 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-2', 'https://s2.example/a').lastInsertRowid);
+    const id3 = Number(insertLedger.run(tenant.accountId, null, 'svc-3-legacy', 'https://s3.example/a').lastInsertRowid);
+    const id4 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-4-unreceipted', 'https://s4.example/a').lastInsertRowid);
+    const id5 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-5-unreceipted', 'https://s5.example/a').lastInsertRowid);
+
+    // Append receipts in inverted order relative to sl.id: id2->seq 1, id3(null vk)->seq 2, id1->seq 3
+    router.receiptStore.append({
+      ledger_id: id2,
+      buyer_vk_id: tenant.vkId,
+      service_id: 'svc-2',
+      delivered: true,
+      resolved_at: '2026-12-30 12:00:01'
+    });
+    router.receiptStore.append({
+      ledger_id: id3,
+      buyer_vk_id: null,
+      service_id: 'svc-3-legacy',
+      delivered: true,
+      resolved_at: '2026-12-30 12:00:02'
+    });
+    router.receiptStore.append({
+      ledger_id: id1,
+      buyer_vk_id: tenant.vkId,
+      service_id: 'svc-1',
+      delivered: true,
+      resolved_at: '2026-12-30 12:00:03'
+    });
+
+    // Initial page: seq 3 (id1), seq 2 (id3, buyer_vk_id=null), seq 1 (id2), then NULL seq ordered by sl.id DESC (id5, id4)
+    const initialRes = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 10 },
+      { token: tenant.token }
+    );
+    assert.equal(initialRes.status, 200);
+    assert.ok(!initialRes.body.result.isError);
+    const initial = initialRes.body.result.structuredContent.recent_receipts;
+    assert.deepEqual(
+      initial.map((r) => ({ ledger_id: r.ledger_id, receipt_seq: r.receipt_seq, buyer_vk_id: r.buyer_vk_id })),
+      [
+        { ledger_id: id1, receipt_seq: 3, buyer_vk_id: tenant.vkId },
+        { ledger_id: id3, receipt_seq: 2, buyer_vk_id: null },
+        { ledger_id: id2, receipt_seq: 1, buyer_vk_id: tenant.vkId },
+        { ledger_id: id5, receipt_seq: null, buyer_vk_id: tenant.vkId },
+        { ledger_id: id4, receipt_seq: null, buyer_vk_id: tenant.vkId }
+      ]
+    );
+    // Verify receipted rows joined merkle_receipts metadata cleanly
+    assert.ok(initial[0].leaf_hash);
+    assert.ok(initial[1].leaf_hash);
+    assert.equal(initial[3].leaf_hash, null);
+
+    // before_seq=3 returns strictly seq < 3 (seq 2, seq 1) and excludes receipt_seq IS NULL rows
+    const page2Res = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 10, before_seq: 3 },
+      { token: tenant.token }
+    );
+    assert.equal(page2Res.status, 200);
+    assert.ok(!page2Res.body.result.isError);
+    const page2 = page2Res.body.result.structuredContent.recent_receipts;
+    assert.deepEqual(
+      page2.map((r) => ({ ledger_id: r.ledger_id, receipt_seq: r.receipt_seq, buyer_vk_id: r.buyer_vk_id })),
+      [
+        { ledger_id: id3, receipt_seq: 2, buyer_vk_id: null },
+        { ledger_id: id2, receipt_seq: 1, buyer_vk_id: tenant.vkId }
+      ]
+    );
+  });
 });

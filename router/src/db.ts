@@ -39,7 +39,8 @@ const LEDGER_COLUMNS: [string, string][] = [
   ['upstream_payment_proof', 'TEXT'],
   ['tool_schema_hash', 'TEXT'],
   ['app_referer', 'TEXT'],
-  ['app_title', 'TEXT']
+  ['app_title', 'TEXT'],
+  ['receipt_seq', 'INTEGER']
 ];
 
 export function backfillResolutionSeq(db: Database.Database): void {
@@ -61,6 +62,26 @@ export function backfillResolutionSeq(db: Database.Database): void {
   run();
 }
 
+export function backfillSpendLedgerReceiptSeq(db: Database.Database): void {
+  const run = db.transaction(() => {
+    const rows = db
+      .prepare(
+        `SELECT mr.ledger_id, MAX(mr.seq) AS seq
+         FROM merkle_receipts mr
+         INNER JOIN spend_ledger sl ON sl.id = mr.ledger_id
+         WHERE sl.receipt_seq IS NULL
+         GROUP BY mr.ledger_id`
+      )
+      .all() as { ledger_id: number; seq: number }[];
+    if (rows.length === 0) return;
+    const update = db.prepare('UPDATE spend_ledger SET receipt_seq = ? WHERE id = ?');
+    for (const row of rows) {
+      update.run(row.seq, row.ledger_id);
+    }
+  });
+  run();
+}
+
 function migrateSpendLedger(db: Database.Database): void {
   const existing = new Set(
     (db.prepare('PRAGMA table_info(spend_ledger)').all() as { name: string }[]).map((c) => c.name)
@@ -73,7 +94,11 @@ function migrateSpendLedger(db: Database.Database): void {
   db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_resolution_seq ON spend_ledger (resolution_seq)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_vk_id_time ON spend_ledger (vk_id, settled_at, created_at)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_spend_ledger_principal_id ON spend_ledger (principal, id DESC)');
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_spend_ledger_principal_receipt_seq_id ON spend_ledger (principal, receipt_seq DESC, id DESC)'
+  );
   backfillResolutionSeq(db);
+  backfillSpendLedgerReceiptSeq(db);
 }
 
 // pending_jobs grew route/rail material in the multirail build; same

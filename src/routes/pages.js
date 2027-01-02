@@ -4,7 +4,7 @@ import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import db, { logQuery } from '../db.js'
 import { queryServices, attachRelatedProtocols, PAGE_COLUMNS, API_COLUMNS } from '../queries/services.js'
-import { resolveMaxServicesOffset } from '../queries/service-params.js'
+import { DEFAULT_MAX_SERVICES_OFFSET, resolveMaxServicesOffset } from '../queries/service-params.js'
 import { scalarParam } from '../queries/graph-search.js'
 import { getCachedBtcUsdRate } from '../services/btc-price.js'
 import { homePage } from '../views/home.js'
@@ -428,7 +428,7 @@ Example response (\`201 Created\`):
 
 ## Additional v1 Endpoints
 
-- \`GET /api/v1/services\` — Paginated search & filter (\`protocol\`, \`category\`, \`health\`, \`source\`, \`q\`/\`search\`, \`verified\`, \`max_price_usd\`, \`payment_asset\`, \`exclude_templates\`, \`sort\`, \`order\`, \`limit\`, \`offset\`, \`cursor\`, \`l402_format\`, \`lnget_compatible\`). \`offset\` is capped at \`10000\` (\`1000\` for hybrid \`?q=\`/\`?search=\` without explicit \`?sort=\`). For deep catalog traversal, use keyset pagination with \`?cursor=\` (following \`next_cursor\`; incompatible with \`offset > 0\`, \`q\`, \`sort\`, or \`order\`) or bulk download \`/api/v1/catalog.jsonl.gz\`.
+- \`GET /api/v1/services\` — Paginated search & filter (\`protocol\`, \`category\`, \`health\`, \`source\`, \`q\`/\`search\`, \`verified\`, \`max_price_usd\`, \`payment_asset\`, \`exclude_templates\`, \`sort\`, \`order\`, \`limit\`, \`offset\`, \`cursor\`, \`l402_format\`, \`lnget_compatible\`). \`offset\` is capped at \`${DEFAULT_MAX_SERVICES_OFFSET}\` (\`1000\` for hybrid \`?q=\`/\`?search=\` without explicit \`?sort=\`). For deep catalog traversal, use keyset pagination with \`?cursor=\` (following \`next_cursor\`; incompatible with \`offset > 0\`, \`q\`, \`sort\`, or \`order\`) or bulk download \`/api/v1/catalog.jsonl.gz\`.
 - \`GET /api/v1/services/:id\` — Full service details, health check history, and \`related_services\`
 - \`GET /api/v1/categories\` — Category tree with per-protocol counts (\`L402\`, \`x402\`, \`MPP\`)
 - \`GET /api/v1/health\` — System health, sync status, and provider counts
@@ -472,7 +472,7 @@ API_DOCS_MD: https://402index.io/api/v1/docs.md
 - GET /api/v1/services/:id/fallbacks — Ranked cross-host and cross-rail fallback candidates for a service. Params: limit
 
 ### Directory, Health & Registration
-- GET /api/v1/services — Search and filter endpoints. Params: protocol, category, health, source, q, payment_asset, exclude_templates, sort, order, limit, offset (<= 10000; <= 1000 for hybrid ?q= without explicit ?sort=), cursor (?cursor= keyset pagination following next_cursor; incompatible with offset > 0, q, sort, order), l402_format, lnget_compatible
+- GET /api/v1/services — Search and filter endpoints. Params: protocol, category, health, source, q, payment_asset, exclude_templates, sort, order, limit, offset (<= ${DEFAULT_MAX_SERVICES_OFFSET}; <= 1000 for hybrid ?q= without explicit ?sort=), cursor (?cursor= keyset pagination following next_cursor; incompatible with offset > 0, q, sort, order), l402_format, lnget_compatible
 - GET /api/v1/services/:id — Full service details with health check history
 - GET /api/v1/categories — Category tree with counts
 - GET /api/v1/health — System health, sync status, provider counts
