@@ -317,6 +317,7 @@ const OFAC_IGNORED_TOKENS = new Set<string>([
   'trading',
   'bank',
   'trust',
+  'fz',
   'fze',
   'fzco',
   'pte',
@@ -542,6 +543,7 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
     sdn_type: string;
     program: string;
     score: number;
+    rankScore: number;
   };
 
   const confirmedScored: ScoredMatch[] = [];
@@ -552,6 +554,7 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
     if (!rec.normName) continue;
 
     let score = 0;
+    let rankScore: number | undefined;
 
     if (rec.normName === normQuery) {
       score = 1;
@@ -584,8 +587,9 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
         const tokenScore = Math.min(0.89, 0.5 * jaccard + 0.5 * coverage);
         score = Math.max(score, tokenScore);
 
-        if (qCoreTokenSet.size >= 2 && overlap < 2) {
-          score = Math.min(score, 0.69);
+        rankScore = score;
+        if (overlap < 2 && (qCoreTokenSet.size >= 2 || rec.coreTokenSet.size >= 2) && score > 0.45) {
+          score = 0.45 + (score - 0.45) * (0.24 / 0.55);
         }
       }
     }
@@ -598,7 +602,8 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
         name: rec.name,
         sdn_type: rec.sdn_type,
         program: rec.program,
-        score: rounded
+        score: rounded,
+        rankScore: rankScore ?? score
       });
     } else if (rounded >= 0.45) {
       potentialScored.push({
@@ -607,13 +612,15 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
         name: rec.name,
         sdn_type: rec.sdn_type,
         program: rec.program,
-        score: rounded
+        score: rounded,
+        rankScore: rankScore ?? score
       });
     }
   }
 
   const sortScored = (a: ScoredMatch, b: ScoredMatch) => {
     if (b.score !== a.score) return b.score - a.score;
+    if (b.rankScore !== a.rankScore) return b.rankScore - a.rankScore;
     if (
       Number.isFinite(a.ent_num_int) &&
       Number.isFinite(b.ent_num_int) &&
