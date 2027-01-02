@@ -382,7 +382,7 @@ function classifyX402Accept(accept) {
   }
 
   const mappedNetwork = accept.network ? mapNetworkToPaymentNetwork(accept.network) : null
-  const usdcCheck = isKnownUSDC(accept.asset)
+  const usdcCheck = isKnownUSDC(accept.asset, accept.network)
   if (usdcCheck.known) {
     const decimals = resolveX402UsdDecimals(accept, 6)
     return {

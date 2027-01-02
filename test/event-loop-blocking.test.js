@@ -409,7 +409,9 @@ describe('payment backfill', () => {
   it('Bazaar CAIP-2 network ids are stored as friendly names at insert time', () => {
     assert.equal(mapNetworkToPaymentNetwork('eip155:8453'), 'Base')
     assert.equal(mapNetworkToPaymentNetwork('eip155:84532'), 'Base Sepolia')
-    assert.equal(mapNetworkToPaymentNetwork('solana'), 'solana')
+    assert.equal(mapNetworkToPaymentNetwork('solana'), 'Solana')
+    assert.equal(mapNetworkToPaymentNetwork('solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'), 'Solana')
+    assert.equal(mapNetworkToPaymentNetwork('unknown'), 'unknown')
     const item = normalizeItem({
       resource: 'https://caip.example.test/x', x402Version: 2, description: 'd',
       accepts: [{ scheme: 'exact', network: 'eip155:8453', amount: '5000', extra: { name: 'USD Coin' } }],

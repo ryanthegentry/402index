@@ -160,6 +160,70 @@ describe('detect-protocol.js — fail-closed MPP extraction & constants (#624)',
     assert.equal(empty.usdPegged, false)
     assert.equal(empty.rawAmount, null)
   })
+
+  it('resolves Solana mainnet USDC in MPP challenges only on Solana mainnet context and guards prototype keys (#699)', () => {
+    const SOLANA_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+
+    const solCaip2 = extractMppPaymentDetails({
+      method: 'solana',
+      intent: 'charge',
+      request: encodeMppReq({
+        amount: '50000',
+        currency: SOLANA_USDC,
+        methodDetails: { network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp' },
+      }),
+    })
+    assert.equal(solCaip2.payment_asset, 'USDC')
+    assert.equal(solCaip2.usdPegged, true)
+    assert.equal(solCaip2.price_usd, 0.05)
+    assert.equal(solCaip2.decimals, 6)
+
+    const solMethodOnly = extractMppPaymentDetails({
+      method: 'solana',
+      intent: 'charge',
+      request: encodeMppReq({
+        amount: '50000',
+        currency: SOLANA_USDC,
+      }),
+    })
+    assert.equal(solMethodOnly.payment_asset, 'USDC')
+    assert.equal(solMethodOnly.usdPegged, true)
+    assert.equal(solMethodOnly.price_usd, 0.05)
+
+    const solDevnet = extractMppPaymentDetails({
+      method: 'solana',
+      intent: 'charge',
+      request: encodeMppReq({
+        amount: '50000',
+        currency: SOLANA_USDC,
+        methodDetails: { network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1' },
+      }),
+    })
+    assert.equal(solDevnet.usdPegged, false)
+    assert.equal(solDevnet.price_usd, null)
+
+    const nonSolMethod = extractMppPaymentDetails({
+      method: 'tempo',
+      intent: 'charge',
+      request: encodeMppReq({
+        amount: '50000',
+        currency: SOLANA_USDC,
+      }),
+    })
+    assert.equal(nonSolMethod.usdPegged, false)
+    assert.equal(nonSolMethod.price_usd, null)
+
+    const protoKey = extractMppPaymentDetails({
+      method: 'tempo',
+      intent: 'charge',
+      request: encodeMppReq({
+        amount: '50000',
+        currency: 'constructor',
+      }),
+    })
+    assert.equal(protoKey.usdPegged, false)
+    assert.equal(protoKey.price_usd, null)
+  })
 })
 
 // ─── 2. x402 extractBonusPricing() ──────────────────────────────────────────
@@ -414,6 +478,111 @@ describe('extractBonusPricing() — x402 fail-closed classification & normalizat
     assert.equal(multi.payment_asset, 'USDC')
     assert.equal(multi.payment_network, 'Base')
     assert.equal(multi.usdPegged, true)
+  })
+
+  it('classifies Circle Solana mainnet USDC in multi-accepts, v1, non-USD SPL, and rejects cross-chain spoofs (#699)', () => {
+    const SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'
+    const SOLANA_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    const CUSTOM_SPL = 'Cv6bw86A111111111111111111111111111111111111'
+    const SOLANA_PAYTO = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin'
+
+    const nonUsdSplEntry = {
+      scheme: 'exact',
+      network: SOLANA_MAINNET,
+      asset: CUSTOM_SPL,
+      amount: '50000',
+      payTo: SOLANA_PAYTO,
+    }
+    const solUsdcEntry = {
+      scheme: 'exact',
+      network: SOLANA_MAINNET,
+      asset: SOLANA_USDC,
+      amount: '50000',
+      payTo: SOLANA_PAYTO,
+    }
+
+    // [non-USD SPL, Solana USDC]
+    const splThenUsdc = extractBonusPricing({
+      protocol: 'x402',
+      details: { accepts: [nonUsdSplEntry, solUsdcEntry] },
+    })
+    assert.equal(splThenUsdc.price_usd, 0.05)
+    assert.equal(splThenUsdc.payment_asset, 'USDC')
+    assert.equal(splThenUsdc.payment_network, 'Solana')
+    assert.equal(splThenUsdc.usdPegged, true)
+
+    // [Solana USDC, non-USD SPL]
+    const usdcThenSpl = extractBonusPricing({
+      protocol: 'x402',
+      details: { accepts: [solUsdcEntry, nonUsdSplEntry] },
+    })
+    assert.equal(usdcThenSpl.price_usd, 0.05)
+    assert.equal(usdcThenSpl.payment_asset, 'USDC')
+    assert.equal(usdcThenSpl.payment_network, 'Solana')
+    assert.equal(usdcThenSpl.usdPegged, true)
+
+    // [non-USD SPL] alone fails closed
+    const splOnly = extractBonusPricing({
+      protocol: 'x402',
+      details: { accepts: [nonUsdSplEntry] },
+    })
+    assert.equal(splOnly.price_usd, null)
+    assert.equal(splOnly.payment_asset, null)
+    assert.equal(splOnly.payment_network, 'Solana')
+    assert.equal(splOnly.usdPegged, false)
+
+    // x402 v1 network: 'solana'
+    const v1Sol = extractBonusPricing({
+      protocol: 'x402',
+      details: {
+        accepts: [{
+          scheme: 'exact',
+          network: 'solana',
+          asset: SOLANA_USDC,
+          maxAmountRequired: '50000',
+          payTo: SOLANA_PAYTO,
+        }],
+      },
+    })
+    assert.equal(v1Sol.price_usd, 0.05)
+    assert.equal(v1Sol.payment_asset, 'USDC')
+    assert.equal(v1Sol.payment_network, 'Solana')
+    assert.equal(v1Sol.usdPegged, true)
+
+    // Cross-chain spoof: eip155:8453 + Solana USDC mint
+    const evmNetSolMint = extractBonusPricing({
+      protocol: 'x402',
+      details: {
+        accepts: [{
+          scheme: 'exact',
+          network: 'eip155:8453',
+          asset: SOLANA_USDC,
+          amount: '50000',
+          payTo: EVM_PAYTO,
+        }],
+      },
+    })
+    assert.equal(evmNetSolMint.price_usd, null)
+    assert.equal(evmNetSolMint.payment_asset, null)
+    assert.equal(evmNetSolMint.usdPegged, false)
+
+    // Cross-chain spoof: Solana network + EVM payTo
+    const solNetEvmPayTo = extractBonusPricing({
+      protocol: 'x402',
+      details: {
+        accepts: [{
+          scheme: 'exact',
+          network: SOLANA_MAINNET,
+          asset: SOLANA_USDC,
+          amount: '50000',
+          payTo: EVM_PAYTO,
+        }],
+      },
+    })
+    assert.equal(solNetEvmPayTo.price_usd, null)
+    assert.equal(solNetEvmPayTo.payment_asset, null)
+    assert.equal(solNetEvmPayTo.payment_network, null)
+    assert.equal(solNetEvmPayTo.usdPegged, false)
   })
 })
 

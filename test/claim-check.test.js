@@ -409,6 +409,85 @@ describe('x402 semantic validation', () => {
     })
     assert.equal(lnBadRes.checks.find(c => c.name === 'challenge_x402').status, 'fail')
   })
+
+  it('evaluates price_consistency for Solana mainnet USDC and marks unknown SPL / devnet not_applicable (#699)', async () => {
+    const SOLANA_MAINNET = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'
+    const SOLANA_DEVNET = 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1'
+    const SOLANA_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    const CUSTOM_SPL = 'Cv6bw86A111111111111111111111111111111111111'
+    const SOLANA_PAYTO = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin'
+
+    // Match: multi-accepts [unknown SPL, Solana mainnet USDC] at $0.05
+    const solMatchHeader = encodeX402Header({
+      x402Version: 2,
+      accepts: [
+        { network: SOLANA_MAINNET, asset: CUSTOM_SPL, payTo: SOLANA_PAYTO, amount: '50000' },
+        { network: SOLANA_MAINNET, asset: SOLANA_USDC, payTo: SOLANA_PAYTO, amount: '50000' },
+      ],
+    })
+    const solMatchRes = await verifyServiceClaims({
+      id: 'svc-x402-sol-match',
+      url: 'https://api.example.com/sol-usdc',
+      protocol: 'x402',
+      http_method: 'GET',
+      price_usd: 0.05,
+    }, {
+      resolveFn: PUBLIC_RESOLVE,
+      fetchFn: async () => makeResponse({ status: 402, headers: { 'PAYMENT-REQUIRED': solMatchHeader } }),
+    })
+    assert.equal(solMatchRes.checks.find(c => c.name === 'challenge_x402').status, 'pass')
+    assert.equal(solMatchRes.checks.find(c => c.name === 'price_consistency').status, 'pass')
+
+    // Mismatch: claims $0.50, Solana USDC asks $0.05
+    const solMismatchRes = await verifyServiceClaims({
+      id: 'svc-x402-sol-mismatch',
+      url: 'https://api.example.com/sol-usdc-mismatch',
+      protocol: 'x402',
+      http_method: 'GET',
+      price_usd: 0.50,
+    }, {
+      resolveFn: PUBLIC_RESOLVE,
+      fetchFn: async () => makeResponse({ status: 402, headers: { 'PAYMENT-REQUIRED': solMatchHeader } }),
+    })
+    assert.equal(solMismatchRes.checks.find(c => c.name === 'challenge_x402').status, 'pass')
+    assert.equal(solMismatchRes.checks.find(c => c.name === 'price_consistency').status, 'fail')
+
+    // Unknown SPL token alone -> not_applicable
+    const unknownSplHeader = encodeX402Header({
+      x402Version: 2,
+      accepts: [{ network: SOLANA_MAINNET, asset: CUSTOM_SPL, payTo: SOLANA_PAYTO, amount: '50000' }],
+    })
+    const unknownSplRes = await verifyServiceClaims({
+      id: 'svc-x402-sol-spl',
+      url: 'https://api.example.com/sol-spl',
+      protocol: 'x402',
+      http_method: 'GET',
+      price_usd: 0.05,
+    }, {
+      resolveFn: PUBLIC_RESOLVE,
+      fetchFn: async () => makeResponse({ status: 402, headers: { 'PAYMENT-REQUIRED': unknownSplHeader } }),
+    })
+    assert.equal(unknownSplRes.checks.find(c => c.name === 'challenge_x402').status, 'pass')
+    assert.equal(unknownSplRes.checks.find(c => c.name === 'price_consistency').status, 'not_applicable')
+
+    // Solana devnet with mainnet USDC mint -> not_applicable
+    const devnetHeader = encodeX402Header({
+      x402Version: 2,
+      accepts: [{ network: SOLANA_DEVNET, asset: SOLANA_USDC, payTo: SOLANA_PAYTO, amount: '50000' }],
+    })
+    const devnetRes = await verifyServiceClaims({
+      id: 'svc-x402-sol-devnet',
+      url: 'https://api.example.com/sol-devnet',
+      protocol: 'x402',
+      http_method: 'GET',
+      price_usd: 0.05,
+    }, {
+      resolveFn: PUBLIC_RESOLVE,
+      fetchFn: async () => makeResponse({ status: 402, headers: { 'PAYMENT-REQUIRED': devnetHeader } }),
+    })
+    assert.equal(devnetRes.checks.find(c => c.name === 'challenge_x402').status, 'pass')
+    assert.equal(devnetRes.checks.find(c => c.name === 'price_consistency').status, 'not_applicable')
+  })
 })
 
 describe('MPP semantic validation and Idempotency-Key', () => {

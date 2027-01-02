@@ -15,14 +15,20 @@ describe('mapNetworkToPaymentNetwork', () => {
     assert.equal(mapNetworkToPaymentNetwork('arbitrum'), 'Arbitrum')
     assert.equal(mapNetworkToPaymentNetwork('optimism'), 'Optimism')
     assert.equal(mapNetworkToPaymentNetwork('polygon'), 'Polygon')
+    assert.equal(mapNetworkToPaymentNetwork('solana'), 'Solana')
+    assert.equal(mapNetworkToPaymentNetwork('solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'), 'Solana')
     assert.equal(mapNetworkToPaymentNetwork('xrpl:0'), 'XRPL')
     assert.equal(mapNetworkToPaymentNetwork('cardano:mainnet'), 'Cardano')
     assert.equal(mapNetworkToPaymentNetwork('nano:mainnet'), 'Nano')
   })
 
   it('passes through unknown networks unchanged', () => {
-    assert.equal(mapNetworkToPaymentNetwork('solana'), 'solana')
     assert.equal(mapNetworkToPaymentNetwork('unknown'), 'unknown')
+    assert.equal(
+      mapNetworkToPaymentNetwork('solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1'),
+      'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1'
+    )
+    assert.equal(mapNetworkToPaymentNetwork('constructor'), 'constructor')
   })
 })
 
