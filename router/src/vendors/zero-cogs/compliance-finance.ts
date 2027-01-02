@@ -8,6 +8,8 @@ import type { ParsedUpstreamResponseMeta, VendorRegistry } from '../registry.js'
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SEC_CIK_RE = /^\d{1,10}$/;
+const SEC_ACCESSION_RE = /^\d+(?:-\d+)+$/;
+const SEC_PRIMARY_DOC_UNSAFE_RE = /[\\?#\x00-\x1f\x7f]/;
 const ALL_ZEROS_RE = /^0+$/;
 const SEC_FORM_RE = /^[A-Za-z0-9/ -]{1,20}$/;
 const SEC_TAXONOMY_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -191,6 +193,40 @@ function normalizeSecCikValue(raw: unknown, fallback?: string): string {
   return fallback ?? '';
 }
 
+function buildSecFilingUrls(
+  cik: string | null | undefined,
+  accessionNumber: string | null,
+  primaryDocument: string | null
+): { document_url: string | null; index_url: string | null } {
+  if (!cik || !SEC_CIK_RE.test(cik)) {
+    return { document_url: null, index_url: null };
+  }
+  const cikInt = Number(cik);
+  if (!Number.isSafeInteger(cikInt) || cikInt <= 0) {
+    return { document_url: null, index_url: null };
+  }
+  if (!accessionNumber || !SEC_ACCESSION_RE.test(accessionNumber)) {
+    return { document_url: null, index_url: null };
+  }
+
+  const accNoDashes = accessionNumber.replace(/-/g, '');
+  const baseDir = `https://www.sec.gov/Archives/edgar/data/${cikInt}/${accNoDashes}`;
+  const index_url = `${baseDir}/${accessionNumber}-index.htm`;
+
+  if (primaryDocument === null || SEC_PRIMARY_DOC_UNSAFE_RE.test(primaryDocument)) {
+    return { document_url: null, index_url };
+  }
+  const segments = primaryDocument.split('/');
+  if (segments.length === 0 || segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return { document_url: null, index_url };
+  }
+  const encodedPath = segments.map((seg) => encodeURIComponent(seg)).join('/');
+  return {
+    document_url: `${baseDir}/${encodedPath}`,
+    index_url
+  };
+}
+
 function compactSecUnits(rawUnits: unknown, maxPointsPerUnit: number): Record<string, unknown[]> {
   if (!isPlainObject(rawUnits)) return {};
   const out: Record<string, unknown[]> = {};
@@ -253,6 +289,74 @@ function extractGleifRecordSummary(record: unknown) {
 // OFAC SDN RFC-4180 CSV Parser & Deterministic Screening Index
 // =========================================================================
 
+const OFAC_IGNORED_TOKENS = new Set<string>([
+  // Corporate / legal suffixes
+  'inc',
+  'incorporated',
+  'corp',
+  'corporation',
+  'llc',
+  'llp',
+  'ltd',
+  'limited',
+  'plc',
+  'sa',
+  'sarl',
+  'gmbh',
+  'ag',
+  'nv',
+  'bv',
+  'co',
+  'company',
+  'holdings',
+  'group',
+  'international',
+  'intl',
+  'enterprises',
+  'services',
+  'trading',
+  'bank',
+  'trust',
+  'fze',
+  'fzco',
+  'pte',
+  'ooo',
+  'zao',
+  'oao',
+  'jsc',
+  'pjsc',
+  'srl',
+  'spa',
+  'oy',
+  'ab',
+  'as',
+  'kk',
+  'cv',
+  'lp',
+  'pc',
+  'pa',
+  // Stopwords
+  'the',
+  'of',
+  'and',
+  'for',
+  'de',
+  'la',
+  'el',
+  'al'
+]);
+
+function extractCoreTokens(tokens: readonly string[]): {
+  coreTokens: string[];
+  usedFallback: boolean;
+} {
+  const filtered = tokens.filter((tok) => !OFAC_IGNORED_TOKENS.has(tok));
+  if (filtered.length > 0) {
+    return { coreTokens: filtered, usedFallback: false };
+  }
+  return { coreTokens: [...tokens], usedFallback: true };
+}
+
 interface OfacSdnRecord {
   readonly ent_num: string;
   readonly ent_num_int: number;
@@ -261,7 +365,11 @@ interface OfacSdnRecord {
   readonly program: string;
   readonly normName: string;
   readonly sortedTokensStr: string;
-  readonly tokenSet: ReadonlySet<string>;
+  readonly coreNormName: string;
+  readonly paddedCoreNorm: string;
+  readonly coreSortedTokensStr: string;
+  readonly coreTokenSet: ReadonlySet<string>;
+  readonly usedFallback: boolean;
 }
 
 function normalizeScreeningText(raw: string): string {
@@ -369,7 +477,11 @@ function parseOfacSdnDataset(
     const normName = normalizeScreeningText(name);
     const tokens = normName ? normName.split(' ') : [];
     const sortedTokensStr = [...tokens].sort().join(' ');
-    const tokenSet = new Set(tokens);
+    const { coreTokens, usedFallback } = extractCoreTokens(tokens);
+    const coreNormName = coreTokens.join(' ');
+    const paddedCoreNorm = ` ${coreNormName} `;
+    const coreSortedTokensStr = [...coreTokens].sort().join(' ');
+    const coreTokenSet = Object.freeze(new Set(coreTokens));
 
     records.push(
       Object.freeze({
@@ -380,7 +492,11 @@ function parseOfacSdnDataset(
         program,
         normName,
         sortedTokensStr,
-        tokenSet
+        coreNormName,
+        paddedCoreNorm,
+        coreSortedTokensStr,
+        coreTokenSet,
+        usedFallback
       })
     );
   }
@@ -406,22 +522,30 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
       query: params.name,
       matched: false,
       match_count: 0,
-      matches: []
+      matches: [],
+      potential_matches: []
     };
   }
 
   const qTokens = normQuery.split(' ');
   const qSorted = [...qTokens].sort().join(' ');
-  const qTokenSet = new Set(qTokens);
+  const { coreTokens: qCoreTokens, usedFallback: queryUsedFallback } = extractCoreTokens(qTokens);
+  const qCoreNorm = qCoreTokens.join(' ');
+  const qPaddedCoreNorm = ` ${qCoreNorm} `;
+  const qCoreSorted = [...qCoreTokens].sort().join(' ');
+  const qCoreTokenSet = new Set(qCoreTokens);
 
-  const scored: {
+  type ScoredMatch = {
     ent_num: string;
     ent_num_int: number;
     name: string;
     sdn_type: string;
     program: string;
     score: number;
-  }[] = [];
+  };
+
+  const confirmedScored: ScoredMatch[] = [];
+  const potentialScored: ScoredMatch[] = [];
 
   for (const rec of records) {
     if (params.type && rec.sdn_type !== params.type) continue;
@@ -433,30 +557,51 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
       score = 1;
     } else if (rec.sortedTokensStr === qSorted) {
       score = 0.95;
-    } else {
-      if (rec.normName.includes(normQuery) || normQuery.includes(rec.normName)) {
-        const ratio =
-          Math.min(normQuery.length, rec.normName.length) /
-          Math.max(normQuery.length, rec.normName.length);
-        score = Math.max(score, 0.65 + 0.27 * ratio);
-      }
+    } else if (!queryUsedFallback && !rec.usedFallback) {
+      if (rec.coreNormName === qCoreNorm) {
+        score = 1;
+      } else if (rec.coreSortedTokensStr === qCoreSorted) {
+        score = 0.95;
+      } else {
+        let overlap = 0;
+        for (const tok of qCoreTokenSet) {
+          if (rec.coreTokenSet.has(tok)) overlap += 1;
+        }
+        if (overlap === 0) continue;
 
-      let overlap = 0;
-      for (const tok of qTokenSet) {
-        if (rec.tokenSet.has(tok)) overlap += 1;
-      }
-      if (overlap > 0) {
-        const union = qTokenSet.size + rec.tokenSet.size - overlap;
+        const qInRec = qCoreNorm.length >= 4 && rec.paddedCoreNorm.includes(qPaddedCoreNorm);
+        const recInQ = rec.coreNormName.length >= 4 && qPaddedCoreNorm.includes(rec.paddedCoreNorm);
+        if (qInRec || recInQ) {
+          const ratio =
+            Math.min(qCoreNorm.length, rec.coreNormName.length) /
+            Math.max(qCoreNorm.length, rec.coreNormName.length);
+          score = Math.max(score, 0.65 + 0.27 * ratio);
+        }
+
+        const union = qCoreTokenSet.size + rec.coreTokenSet.size - overlap;
         const jaccard = overlap / union;
-        const coverage = overlap / qTokenSet.size;
+        const coverage = overlap / qCoreTokenSet.size;
         const tokenScore = Math.min(0.89, 0.5 * jaccard + 0.5 * coverage);
         score = Math.max(score, tokenScore);
+
+        if (qCoreTokenSet.size >= 2 && overlap < 2) {
+          score = Math.min(score, 0.69);
+        }
       }
     }
 
     const rounded = Math.min(1, Math.max(0, Math.round(score * 10_000) / 10_000));
-    if (rounded >= 0.4) {
-      scored.push({
+    if (rounded >= 0.7) {
+      confirmedScored.push({
+        ent_num: rec.ent_num,
+        ent_num_int: rec.ent_num_int,
+        name: rec.name,
+        sdn_type: rec.sdn_type,
+        program: rec.program,
+        score: rounded
+      });
+    } else if (rounded >= 0.45) {
+      potentialScored.push({
         ent_num: rec.ent_num,
         ent_num_int: rec.ent_num_int,
         name: rec.name,
@@ -467,27 +612,38 @@ function queryOfacSdnDataset(dataset: unknown, params: OfacQueryParams) {
     }
   }
 
-  scored.sort((a, b) => {
+  const sortScored = (a: ScoredMatch, b: ScoredMatch) => {
     if (b.score !== a.score) return b.score - a.score;
-    if (Number.isFinite(a.ent_num_int) && Number.isFinite(b.ent_num_int) && a.ent_num_int !== b.ent_num_int) {
+    if (
+      Number.isFinite(a.ent_num_int) &&
+      Number.isFinite(b.ent_num_int) &&
+      a.ent_num_int !== b.ent_num_int
+    ) {
       return a.ent_num_int - b.ent_num_int;
     }
     return a.ent_num < b.ent_num ? -1 : a.ent_num > b.ent_num ? 1 : 0;
-  });
+  };
 
-  const matches = scored.slice(0, params.limit).map((m) => ({
+  confirmedScored.sort(sortScored);
+  potentialScored.sort(sortScored);
+
+  const toMatch = (m: ScoredMatch) => ({
     ent_num: m.ent_num,
     name: m.name,
     sdn_type: m.sdn_type,
     program: m.program,
     score: m.score
-  }));
+  });
+
+  const matches = confirmedScored.slice(0, params.limit).map(toMatch);
+  const potential_matches = potentialScored.slice(0, params.limit).map(toMatch);
 
   return {
     query: params.name,
     matched: matches.length > 0,
     match_count: matches.length,
-    matches
+    matches,
+    potential_matches
   };
 }
 
@@ -550,6 +706,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
         ? recent.primaryDocDescription
         : [];
 
+      const cik = normalizeSecCikValue(data.cik, params?.cik);
       const rowCount = Math.max(accessionNumbers.length, formsArr.length, filingDates.length);
       const allowedForms = params?.forms ? new Set(params.forms.map((f) => f.toUpperCase())) : null;
       const matchedFilings: {
@@ -559,6 +716,8 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
         reportDate: string | null;
         primaryDocument: string | null;
         primaryDocDescription: string | null;
+        document_url: string | null;
+        index_url: string | null;
       }[] = [];
 
       for (let i = 0; i < rowCount; i++) {
@@ -566,13 +725,18 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
         if (allowedForms && (!form || !allowedForms.has(form.toUpperCase()))) {
           continue;
         }
+        const accessionNumber = asNullableString(accessionNumbers[i]);
+        const primaryDocument = asNullableString(primaryDocs[i]);
+        const { document_url, index_url } = buildSecFilingUrls(cik, accessionNumber, primaryDocument);
         matchedFilings.push({
-          accessionNumber: asNullableString(accessionNumbers[i]),
+          accessionNumber,
           form,
           filingDate: asNullableString(filingDates[i]),
           reportDate: asNullableString(reportDates[i]),
-          primaryDocument: asNullableString(primaryDocs[i]),
-          primaryDocDescription: asNullableString(primaryDocDescs[i])
+          primaryDocument,
+          primaryDocDescription: asNullableString(primaryDocDescs[i]),
+          document_url,
+          index_url
         });
       }
 
@@ -580,7 +744,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
       const recentFilings = matchedFilings.slice(0, limit);
 
       return {
-        cik: normalizeSecCikValue(data.cik, params?.cik),
+        cik,
         name: asNullableString(data.name),
         entityType: asNullableString(data.entityType),
         sic: asNullableString(data.sic),
@@ -616,6 +780,7 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
     privacyTier: 'green',
     cacheTtlMs: 3_600_000,
     maxBytes: 20 * 1024 * 1024,
+    acceptedStatuses: [404],
     rateLimit: { bucketKey: 'sec.gov', requestsPerSecond: 8, burst: 4, minIntervalMs: 125 },
     paramsSchema: z.object({
       cik: secCikSchema,
@@ -652,7 +817,19 @@ export function registerComplianceFinanceWrappers(registry: VendorRegistry): voi
         }
       };
     },
-    parseResponse: (_res, bodyText, params) => {
+    parseResponse: (res, bodyText, params) => {
+      if (res.status === 404) {
+        if (params?.taxonomy && params?.tag) {
+          return {
+            found: false,
+            cik: normalizeSecCikValue(undefined, params.cik),
+            taxonomy: params.taxonomy,
+            tag: params.tag,
+            message: 'Issuer does not report this taxonomy/tag; omit tag to list available tags.'
+          };
+        }
+        throw new VendorError('UPSTREAM_HTTP_ERROR', 'Upstream returned HTTP 404', { status: 404 });
+      }
       const data = parseJsonObject(bodyText, 'SEC company facts');
       const limit = params?.limit ?? 25;
       const cik = normalizeSecCikValue(data.cik, params?.cik);

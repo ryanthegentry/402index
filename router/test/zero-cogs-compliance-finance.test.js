@@ -307,7 +307,9 @@ describe('2. SEC EDGAR wrappers (submissions, company-facts, fulltext-search)', 
         filingDate: '2024-11-01',
         reportDate: '2024-09-28',
         primaryDocument: 'a.htm',
-        primaryDocDescription: '10-K'
+        primaryDocDescription: '10-K',
+        document_url: 'https://www.sec.gov/Archives/edgar/data/320193/0001241/a.htm',
+        index_url: 'https://www.sec.gov/Archives/edgar/data/320193/0001241/0001-24-1-index.htm'
       }
     ]);
   });
@@ -1638,5 +1640,323 @@ describe('6. Real SQLite pending_jobs.wrapper_params_json migration & createRout
     const censusFetchUrl = seenUpstreamUrls.find((u) => u.startsWith('https://api.census.gov/'));
     assert.ok(censusFetchUrl);
     assert.equal(new URL(censusFetchUrl).searchParams.get('key'), syntheticKey);
+  });
+});
+
+// =========================================================================
+// 7. Issue #657: OFAC Corporate-Suffix Scoring, SEC Filing URLs & XBRL 404
+// =========================================================================
+
+describe('7. Issue #657: OFAC core-token scoring, SEC EDGAR document_url/index_url, and companyconcept 404', () => {
+  const ISSUE_657_SDN_CSV =
+    [
+      '101,"CONSTELLO INC.","-0-","IRAN","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '102,"VISHNU INC.","-0-","CYBER2","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '103,"OCEAN INC.","-0-","SDGT","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '104,"PATRIOT INC.","-0-","RUSSIA-EO14024","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '105,"CCC INC","-0-","CUBA","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '106,"LAZARUS GROUP","-0-","DPRK3","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '107,"TORNADO CASH","-0-","CYBER2","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '108,"SBERBANK OF RUSSIA","-0-","RUSSIA-EO14024","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '109,"PUBLIC JOINT STOCK COMPANY SBERBANK OF RUSSIA","-0-","RUSSIA-EO14024","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '110,"THE BANK","-0-","IRAN","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"'
+    ].join('\r\n') + '\r\n\x1a';
+
+  test('ofac-sdn-screen strips corporate suffixes/stopwords, tiers potential_matches, guards fallback-only queries, and keeps true SDN hits', async () => {
+    const registry = createVendorRegistry();
+    registerComplianceFinanceWrappers(registry);
+    const spec = registry.get('ofac-sdn-screen');
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS });
+
+    // Precomputed core fields on parsed dataset records (and tokenSet removed)
+    const parsedRecords = spec.datasetCache.parseDataset(
+      { status: 200, headers: {}, url: 'https://sanctionslistservice.ofac.treas.gov/SDN.CSV' },
+      ISSUE_657_SDN_CSV
+    );
+    const constelloRec = parsedRecords.find((r) => r.ent_num === '101');
+    assert.ok(constelloRec);
+    assert.equal(constelloRec.coreNormName, 'constello');
+    assert.equal(constelloRec.paddedCoreNorm, ' constello ');
+    assert.equal(constelloRec.coreSortedTokensStr, 'constello');
+    assert.ok(constelloRec.coreTokenSet instanceof Set && constelloRec.coreTokenSet.has('constello'));
+    assert.equal(constelloRec.usedFallback, false);
+    assert.equal('tokenSet' in constelloRec, false);
+    const theBankRec = parsedRecords.find((r) => r.ent_num === '110');
+    assert.equal(theBankRec.usedFallback, true);
+
+    const fetchImpl = async () =>
+      new Response(ISSUE_657_SDN_CSV, { status: 200, headers: { 'content-type': 'text/csv' } });
+
+    // 1. Corporate-suffix-only queries MUST NOT false-positive
+    for (const cleanName of ['Strategy Inc', 'Apple Inc', 'Stripe LLC']) {
+      const r = await quoteAndRedeem(route, spec, { name: cleanName }, fetchImpl);
+      assert.equal(r.json.matched, false, `Expected matched=false for ${cleanName}`);
+      assert.equal(r.json.match_count, 0, `Expected match_count=0 for ${cleanName}`);
+      assert.deepEqual(r.json.matches, [], `Expected matches=[] for ${cleanName}`);
+      assert.deepEqual(r.json.potential_matches, [], `Expected potential_matches=[] for ${cleanName}`);
+    }
+
+    // 2. Multi-core-token query sharing only 1 core token with a 1-token SDN entry -> potential_matches <= 0.69
+    const rOcean = await quoteAndRedeem(route, spec, { name: 'Blue Ocean Capital LLC' }, fetchImpl);
+    assert.equal(rOcean.json.matched, false);
+    assert.equal(rOcean.json.match_count, 0);
+    assert.deepEqual(rOcean.json.matches, []);
+    assert.equal(rOcean.json.potential_matches.length, 1);
+    assert.equal(rOcean.json.potential_matches[0].name, 'OCEAN INC.');
+    assert.ok(rOcean.json.potential_matches[0].score >= 0.45 && rOcean.json.potential_matches[0].score <= 0.69);
+
+    const rPatriot = await quoteAndRedeem(route, spec, { name: 'Patriot Software Inc' }, fetchImpl);
+    assert.equal(rPatriot.json.matched, false);
+    assert.equal(rPatriot.json.match_count, 0);
+    assert.deepEqual(rPatriot.json.matches, []);
+    assert.equal(rPatriot.json.potential_matches.length, 1);
+    assert.equal(rPatriot.json.potential_matches[0].name, 'PATRIOT INC.');
+    assert.ok(rPatriot.json.potential_matches[0].score >= 0.45 && rPatriot.json.potential_matches[0].score <= 0.69);
+
+    // potential_matches independently bounded by limit
+    const rLimited = await quoteAndRedeem(route, spec, { name: 'Ocean Patriot Capital LLC', limit: 1 }, fetchImpl);
+    assert.equal(rLimited.json.matched, false);
+    assert.equal(rLimited.json.match_count, 0);
+    assert.equal(rLimited.json.potential_matches.length, 1);
+
+    // 3. Fallback-only queries do NOT fuzzy-match unrelated entries; exact "The Bank" matches "THE BANK" at score 1
+    const rTrading = await quoteAndRedeem(route, spec, { name: 'Trading Group LLC' }, fetchImpl);
+    assert.equal(rTrading.json.matched, false);
+    assert.equal(rTrading.json.match_count, 0);
+    assert.deepEqual(rTrading.json.matches, []);
+    assert.deepEqual(rTrading.json.potential_matches, []);
+
+    const rTheBank = await quoteAndRedeem(route, spec, { name: 'The Bank' }, fetchImpl);
+    assert.equal(rTheBank.json.matched, true);
+    assert.equal(rTheBank.json.match_count, 1);
+    assert.equal(rTheBank.json.matches[0].ent_num, '110');
+    assert.equal(rTheBank.json.matches[0].name, 'THE BANK');
+    assert.equal(rTheBank.json.matches[0].score, 1);
+    assert.deepEqual(rTheBank.json.potential_matches, []);
+
+    // 4. True SDN targets qualify as matched: true
+    const rLazarus = await quoteAndRedeem(route, spec, { name: 'Lazarus' }, fetchImpl);
+    assert.equal(rLazarus.json.matched, true);
+    assert.equal(rLazarus.json.matches[0].name, 'LAZARUS GROUP');
+    assert.equal(rLazarus.json.matches[0].score, 1);
+
+    const rTornado = await quoteAndRedeem(route, spec, { name: 'Tornado' }, fetchImpl);
+    assert.equal(rTornado.json.matched, true);
+    assert.equal(rTornado.json.matches[0].name, 'TORNADO CASH');
+    assert.ok(rTornado.json.matches[0].score >= 0.7 && rTornado.json.matches[0].score < 1);
+
+    const rSberbank = await quoteAndRedeem(route, spec, { name: 'Sberbank' }, fetchImpl);
+    assert.equal(rSberbank.json.matched, true);
+    const sberNames = rSberbank.json.matches.map((m) => m.name);
+    assert.ok(sberNames.includes('SBERBANK OF RUSSIA'));
+    assert.ok(sberNames.includes('PUBLIC JOINT STOCK COMPANY SBERBANK OF RUSSIA'));
+    for (const m of rSberbank.json.matches) {
+      assert.ok(m.score >= 0.7 && m.score < 1, `Expected 0.7 <= score < 1 for ${m.name}, got ${m.score}`);
+    }
+
+    // Multi-word exact and reordered targets
+    const rExact = await quoteAndRedeem(route, spec, { name: 'Tornado Cash' }, fetchImpl);
+    assert.equal(rExact.json.matched, true);
+    assert.equal(rExact.json.matches[0].score, 1);
+
+    const rReordered = await quoteAndRedeem(route, spec, { name: 'Cash Tornado' }, fetchImpl);
+    assert.equal(rReordered.json.matched, true);
+    assert.equal(rReordered.json.matches[0].score, 0.95);
+
+    const rCoreReordered = await quoteAndRedeem(route, spec, { name: 'Russia Sberbank' }, fetchImpl);
+    assert.equal(rCoreReordered.json.matched, true);
+    assert.equal(rCoreReordered.json.matches[0].ent_num, '108');
+    assert.equal(rCoreReordered.json.matches[0].score, 0.95);
+  });
+
+  test('sec-edgar-submissions builds validated SEC Archives document_url and index_url and handles XSLT paths, null/unsafe primaryDocument, zero CIK, and omitted params', async () => {
+    const registry = createVendorRegistry();
+    registerComplianceFinanceWrappers(registry);
+    const spec = registry.get('sec-edgar-submissions');
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS });
+
+    const { json } = await quoteAndRedeem(
+      route,
+      spec,
+      { cik: '320193', limit: 10 },
+      async () =>
+        new Response(
+          JSON.stringify({
+            cik: '0000320193',
+            name: 'Apple Inc.',
+            filings: {
+              recent: {
+                accessionNumber: [
+                  '0000320193-24-000123',
+                  '0000320193-24-000124',
+                  '0000320193-24-000125',
+                  '0000320193-24-000126',
+                  '0000320193-24-000127',
+                  '0000320193-24-000128',
+                  '0000320193-24-000129',
+                  'invalid-accession'
+                ],
+                form: ['10-K', '4', '8-K', '8-K', '8-K', '8-K', '8-K', '8-K'],
+                filingDate: ['2024-11-01', '2024-10-20', '2024-10-15', '2024-10-14', '2024-10-13', '2024-10-12', '2024-10-11', '2024-10-10'],
+                reportDate: ['2024-09-28', '2024-10-20', '2024-10-15', '2024-10-14', '2024-10-13', '2024-10-12', '2024-10-11', '2024-10-10'],
+                primaryDocument: [
+                  'aapl-20240928.htm',
+                  'xslF345X05/wk-form4_1700000000.xml',
+                  null,
+                  '../secret.htm',
+                  'a.htm?x=1',
+                  'a.htm#frag',
+                  'dir\\evil.htm',
+                  'good.htm'
+                ],
+                primaryDocDescription: ['10-K', 'FORM 4', '8-K', 'bad1', 'bad2', 'bad3', 'bad4', 'badAcc']
+              }
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    );
+
+    // 0. Standard filing
+    assert.equal(
+      json.recentFilings[0].document_url,
+      'https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm'
+    );
+    assert.equal(
+      json.recentFilings[0].index_url,
+      'https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/0000320193-24-000123-index.htm'
+    );
+
+    // 1. XSLT subdirectory path preserves '/'
+    assert.equal(
+      json.recentFilings[1].document_url,
+      'https://www.sec.gov/Archives/edgar/data/320193/000032019324000124/xslF345X05/wk-form4_1700000000.xml'
+    );
+    assert.equal(
+      json.recentFilings[1].index_url,
+      'https://www.sec.gov/Archives/edgar/data/320193/000032019324000124/0000320193-24-000124-index.htm'
+    );
+
+    // 2. primaryDocument: null -> document_url: null, valid index_url
+    assert.equal(json.recentFilings[2].document_url, null);
+    assert.equal(
+      json.recentFilings[2].index_url,
+      'https://www.sec.gov/Archives/edgar/data/320193/000032019324000125/0000320193-24-000125-index.htm'
+    );
+
+    // 3..6. Unsafe primaryDocument -> document_url: null, valid index_url
+    for (const idx of [3, 4, 5, 6]) {
+      assert.equal(json.recentFilings[idx].document_url, null, `expected null document_url at index ${idx}`);
+      assert.ok(json.recentFilings[idx].index_url?.endsWith('-index.htm'), `expected valid index_url at index ${idx}`);
+    }
+
+    // 7. Invalid accessionNumber -> both null
+    assert.equal(json.recentFilings[7].document_url, null);
+    assert.equal(json.recentFilings[7].index_url, null);
+
+    // Zero data.cik ("0") -> both null
+    const zeroCikRes = await quoteAndRedeem(
+      route,
+      spec,
+      { cik: '320193', limit: 5 },
+      async () =>
+        new Response(
+          JSON.stringify({
+            cik: '0',
+            name: 'Zero CIK Co',
+            filings: {
+              recent: {
+                accessionNumber: ['0000320193-24-000123'],
+                form: ['10-K'],
+                filingDate: ['2024-11-01'],
+                reportDate: ['2024-09-28'],
+                primaryDocument: ['a.htm'],
+                primaryDocDescription: ['10-K']
+              }
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    );
+    assert.equal(zeroCikRes.json.recentFilings[0].document_url, null);
+    assert.equal(zeroCikRes.json.recentFilings[0].index_url, null);
+
+    // Direct spec.parseResponse with missing data.cik and omitted params -> both null
+    const directParsed = spec.parseResponse(
+      { status: 200, headers: {}, url: 'https://data.sec.gov/submissions/CIK0000320193.json' },
+      JSON.stringify({
+        name: 'Missing CIK Co',
+        filings: {
+          recent: {
+            accessionNumber: ['0000320193-24-000123'],
+            form: ['10-K'],
+            filingDate: ['2024-11-01'],
+            reportDate: ['2024-09-28'],
+            primaryDocument: ['a.htm'],
+            primaryDocDescription: ['10-K']
+          }
+        }
+      })
+    );
+    assert.equal(directParsed.recentFilings[0].document_url, null);
+    assert.equal(directParsed.recentFilings[0].index_url, null);
+  });
+
+  test('sec-edgar-company-facts returns structured uncached 200 on /companyconcept/ 404 (XML body) and throws UPSTREAM_HTTP_ERROR 404 (uncached) on /companyfacts/ 404', async () => {
+    const registry = createVendorRegistry();
+    registerComplianceFinanceWrappers(registry);
+    const spec = registry.get('sec-edgar-company-facts');
+    const cache = createVendorCache();
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS, cache });
+
+    let conceptFetches = 0;
+    const conceptFetch = async () => {
+      conceptFetches += 1;
+      return new Response(
+        '<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>',
+        { status: 404, headers: { 'content-type': 'application/xml' } }
+      );
+    };
+
+    const r1 = await quoteAndRedeem(
+      route,
+      spec,
+      { cik: '320193', taxonomy: 'us-gaap', tag: 'NonExistentTag' },
+      conceptFetch
+    );
+    assert.equal(r1.res.status, 200);
+    assert.equal(r1.res.headers.get('x-402index-cache'), 'MISS');
+    assert.deepEqual(r1.json, {
+      found: false,
+      cik: '0000320193',
+      taxonomy: 'us-gaap',
+      tag: 'NonExistentTag',
+      message: 'Issuer does not report this taxonomy/tag; omit tag to list available tags.'
+    });
+    assert.equal(cache.stats().entries, 0, '404 /companyconcept/ response must NOT be cached');
+
+    // Second identical call must re-fetch upstream (proving uncached)
+    const r2 = await quoteAndRedeem(
+      route,
+      spec,
+      { cik: '320193', taxonomy: 'us-gaap', tag: 'NonExistentTag' },
+      conceptFetch
+    );
+    assert.equal(r2.res.status, 200);
+    assert.equal(conceptFetches, 2);
+    assert.equal(cache.stats().entries, 0);
+
+    // /companyfacts/ HTTP 404 (without tag) MUST throw VendorError UPSTREAM_HTTP_ERROR 404 and NOT be cached
+    await assert.rejects(
+      () =>
+        quoteAndRedeem(
+          route,
+          spec,
+          { cik: '320193' },
+          async () => new Response('<html>404 Not Found</html>', { status: 404 })
+        ),
+      (err) => err instanceof VendorError && err.code === 'UPSTREAM_HTTP_ERROR' && err.status === 404
+    );
+    assert.equal(cache.stats().entries, 0);
   });
 });

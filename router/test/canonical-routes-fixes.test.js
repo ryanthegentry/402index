@@ -1284,3 +1284,217 @@ describe('Issue #644: /v1/route/crypto-market evm-rpc-address primary, Blockscou
     assert.equal(bsIdx, evmIdx + 1, `Expected blockscout-address immediately after evm-rpc-address: ${JSON.stringify(fallbackIds)}`);
   });
 });
+
+describe('Issue #657: company-filings filing URLs and compliance-check potential_matches separation', () => {
+  const ISSUE_657_SDN_CSV =
+    [
+      '101,"CONSTELLO INC.","-0-","IRAN","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '103,"OCEAN INC.","-0-","SDGT","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"',
+      '106,"LAZARUS GROUP","-0-","DPRK3","-0-","-0-","-0-","-0-","-0-","-0-","-0-","-0-"'
+    ].join('\r\n') + '\r\n\x1a';
+
+  test('/v1/route/company-filings emits primary_document, document_url, index_url and preserves description for sec-edgar-submissions, and emits nulls for sec-edgar-fulltext-search', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u === 'https://data.sec.gov/submissions/CIK0001050446.json') {
+        return new Response(
+          JSON.stringify({
+            cik: '0001050446',
+            name: 'Strategy Inc',
+            stateOfIncorporation: 'DE',
+            filings: {
+              recent: {
+                accessionNumber: ['0001050446-26-000001', '0001050446-26-000002'],
+                form: ['10-K', '4'],
+                filingDate: ['2026-02-18', '2026-02-20'],
+                primaryDocument: ['mstr-10k.htm', 'xslF345X05/wk-form4_1700000000.xml'],
+                primaryDocDescription: ['Annual Report', 'Form 4 XML']
+              }
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('efts.sec.gov/LATEST/search-index')) {
+        return new Response(
+          JSON.stringify({
+            hits: {
+              total: { value: 1 },
+              hits: [
+                {
+                  _id: '0000789019-26-000010:msft.htm',
+                  _source: {
+                    form: '10-K',
+                    file_date: '2026-07-30',
+                    display_names: ['MICROSOFT CORP (MSFT) (CIK 0000789019)'],
+                    ciks: ['0000789019'],
+                    file_description: 'Annual Report'
+                  }
+                }
+              ]
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS } });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '71'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. sec-edgar-submissions via CIK
+    const subRes = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: '1050446' })
+    });
+    assert.equal(subRes.status, 200);
+    const subBody = await subRes.json();
+    assert.equal(subBody.data.provider_slug, 'sec-edgar-submissions');
+    assert.deepEqual(subBody.data.filings[0], {
+      form: '10-K',
+      filed_at: '2026-02-18',
+      accession_number: '0001050446-26-000001',
+      description: 'Annual Report',
+      primary_document: 'mstr-10k.htm',
+      document_url: 'https://www.sec.gov/Archives/edgar/data/1050446/000105044626000001/mstr-10k.htm',
+      index_url: 'https://www.sec.gov/Archives/edgar/data/1050446/000105044626000001/0001050446-26-000001-index.htm',
+      entity_name: 'Strategy Inc'
+    });
+    assert.equal(subBody.data.filings[1].primary_document, 'xslF345X05/wk-form4_1700000000.xml');
+    assert.equal(
+      subBody.data.filings[1].document_url,
+      'https://www.sec.gov/Archives/edgar/data/1050446/000105044626000002/xslF345X05/wk-form4_1700000000.xml'
+    );
+
+    // 2. sec-edgar-fulltext-search emits null primary_document, document_url, index_url
+    const eftsRes = await fetch(`${router.baseUrl}/v1/route/company-filings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ticker_or_lei: 'MICROSOFT CORPORATION', filing_type: '10-K' })
+    });
+    assert.equal(eftsRes.status, 200);
+    const eftsBody = await eftsRes.json();
+    assert.equal(eftsBody.data.provider_slug, 'sec-edgar-fulltext-search');
+    assert.deepEqual(eftsBody.data.filings[0], {
+      form: '10-K',
+      filed_at: '2026-07-30',
+      accession_number: '0000789019-26-000010:msft.htm',
+      description: 'Annual Report',
+      primary_document: null,
+      document_url: null,
+      index_url: null,
+      entity_name: 'MICROSOFT CORP (MSFT) (CIK 0000789019)'
+    });
+  });
+
+  test('/v1/route/compliance-check separates matched vs potential_matches on OFAC and emits potential_matches: [] on EU VIES and CISA KEV', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://sanctionslistservice.ofac.treas.gov/')) {
+        return new Response(ISSUE_657_SDN_CSV, { status: 200, headers: { 'content-type': 'text/csv' } });
+      }
+      if (u === 'https://ec.europa.eu/taxation_customs/vies/rest-api/check-vat-number') {
+        return new Response(
+          JSON.stringify({
+            valid: true,
+            countryCode: 'DE',
+            vatNumber: '123456789',
+            name: 'Example GmbH',
+            address: 'Berlin',
+            requestDate: '2026-06-15'
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('known_exploited_vulnerabilities.json')) {
+        return new Response(
+          JSON.stringify({
+            title: 'CISA KEV',
+            catalogVersion: '2026.06.15',
+            count: 1,
+            vulnerabilities: [
+              {
+                cveID: 'CVE-2024-0001',
+                vendorProject: 'Acme',
+                product: 'Widget',
+                vulnerabilityName: 'Acme Widget RCE',
+                dateAdded: '2024-01-01',
+                shortDescription: 'Remote code execution',
+                requiredAction: 'Patch',
+                dueDate: '2024-01-21',
+                knownRansomwareCampaignUse: 'Known'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch, nowMs: () => FIXED_NOW_MS } });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '72'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+
+    // 1. "Blue Ocean Capital LLC" -> matched: false, matches: [], normalized potential_matches
+    const oceanRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entity_name_or_vat: 'Blue Ocean Capital LLC', check_type: 'sanctions' })
+    });
+    assert.equal(oceanRes.status, 200);
+    const oceanBody = await oceanRes.json();
+    assert.equal(oceanBody.data.provider_slug, 'ofac-sdn-screen');
+    assert.equal(oceanBody.data.matched, false);
+    assert.deepEqual(oceanBody.data.matches, []);
+    assert.equal(oceanBody.data.potential_matches.length, 1);
+    assert.equal(oceanBody.data.potential_matches[0].id, '103');
+    assert.equal(oceanBody.data.potential_matches[0].name, 'OCEAN INC.');
+    assert.equal(oceanBody.data.potential_matches[0].category, 'entity');
+    assert.equal(oceanBody.data.potential_matches[0].status, 'SDGT');
+    assert.equal(oceanBody.data.potential_matches[0].details.program, 'SDGT');
+    assert.ok(
+      oceanBody.data.potential_matches[0].details.score >= 0.45 &&
+        oceanBody.data.potential_matches[0].details.score <= 0.69
+    );
+
+    // 2. "Strategy Inc" -> matched: false, matches: [], potential_matches: []
+    const stratRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entity_name_or_vat: 'Strategy Inc', check_type: 'sanctions' })
+    });
+    assert.equal(stratRes.status, 200);
+    const stratBody = await stratRes.json();
+    assert.equal(stratBody.data.matched, false);
+    assert.deepEqual(stratBody.data.matches, []);
+    assert.deepEqual(stratBody.data.potential_matches, []);
+
+    // 3. EU VIES emits potential_matches: []
+    const vatRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entity_name_or_vat: 'DE123456789', check_type: 'vat' })
+    });
+    assert.equal(vatRes.status, 200);
+    const vatBody = await vatRes.json();
+    assert.equal(vatBody.data.provider_slug, 'eu-vies-vat-check');
+    assert.equal(vatBody.data.matched, true);
+    assert.deepEqual(vatBody.data.potential_matches, []);
+
+    // 4. CISA KEV emits potential_matches: []
+    const kevRes = await fetch(`${router.baseUrl}/v1/route/compliance-check`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ entity_name_or_vat: 'CVE-2024-0001', check_type: 'kev' })
+    });
+    assert.equal(kevRes.status, 200);
+    const kevBody = await kevRes.json();
+    assert.equal(kevBody.data.provider_slug, 'cisa-kev-search');
+    assert.equal(kevBody.data.matched, true);
+    assert.deepEqual(kevBody.data.potential_matches, []);
+  });
+});

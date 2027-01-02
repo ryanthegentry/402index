@@ -816,6 +816,9 @@ function normalizeCompanyFilingsResponse(
         filed_at: asNullableString(f.filingDate),
         accession_number: asNullableString(f.accessionNumber),
         description: asNullableString(f.primaryDocDescription) ?? asNullableString(f.primaryDocument),
+        primary_document: asNullableString(f.primaryDocument),
+        document_url: asNullableString(f.document_url),
+        index_url: asNullableString(f.index_url),
         entity_name: entityName
       }))
     };
@@ -846,6 +849,9 @@ function normalizeCompanyFilingsResponse(
         filed_at: asNullableString(h.filedAt),
         accession_number: asNullableString(h.id),
         description: asNullableString(h.fileDescription),
+        primary_document: null,
+        document_url: null,
+        index_url: null,
         entity_name: asNullableString(h.entityName)
       }))
     };
@@ -933,7 +939,8 @@ function normalizeComplianceCheckResponse(
               }
             }
           ]
-        : []
+        : [],
+      potential_matches: []
     };
   }
 
@@ -957,28 +964,34 @@ function normalizeComplianceCheckResponse(
           due_date: asNullableString(v.due_date),
           short_description: asNullableString(v.short_description)
         }
-      }))
+      })),
+      potential_matches: []
     };
   }
 
   // ofac-sdn-screen
   const rawMatches = Array.isArray(obj.matches) ? obj.matches.filter(isPlainObject) : [];
+  const rawPotentialMatches = Array.isArray(obj.potential_matches)
+    ? obj.potential_matches.filter(isPlainObject)
+    : [];
+  const mapOfacMatch = (m: Record<string, unknown>) => ({
+    id: asNullableString(m.ent_num),
+    name: asNullableString(m.name),
+    category: asNullableString(m.sdn_type),
+    status: asNullableString(m.program),
+    details: {
+      program: asNullableString(m.program),
+      score: asNullableNumber(m.score)
+    }
+  });
   return {
     query,
     check_type: 'sanctions' as const,
     provider_slug: winningSlug,
-    matched: Boolean(obj.matched ?? rawMatches.length > 0),
+    matched: typeof obj.matched === 'boolean' ? obj.matched : rawMatches.length > 0,
     valid: null,
-    matches: rawMatches.map((m) => ({
-      id: asNullableString(m.ent_num),
-      name: asNullableString(m.name),
-      category: asNullableString(m.sdn_type),
-      status: asNullableString(m.program),
-      details: {
-        program: asNullableString(m.program),
-        score: asNullableNumber(m.score)
-      }
-    }))
+    matches: rawMatches.map(mapOfacMatch),
+    potential_matches: rawPotentialMatches.map(mapOfacMatch)
   };
 }
 
