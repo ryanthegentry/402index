@@ -18,7 +18,7 @@
     "@modelcontextprotocol/node": "^2.0.0",
     "@modelcontextprotocol/server": "^2.0.0",
     "@privy-io/node": "^0.43.0",
-    "better-sqlite3": "^12.10.0",
+    "better-sqlite3": "^13.2.0",
     "express": "^5.2.1",
     "light-bolt11-decoder": "^3.2.0",
     "mppx": "^0.25.0",
