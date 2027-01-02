@@ -57,7 +57,6 @@ import {
 import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
-  catalogRowToCandidate,
   fetchCachedCapabilityRoutes,
   isCandidateSettleableOnActiveRoutes,
   isCanonicalRouteSlug,
