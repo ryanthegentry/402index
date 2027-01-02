@@ -4144,4 +4144,22 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       await stopServer()
     }
   })
+
+  it('Issue #693: coinmarketcap-quotes manifest declares minLength: 1 on symbol/slug/id, oneOf across them, no top-level required, and queryParams.symbol = BTC', () => {
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const cmcQuotes = manifests.find(m => m.slug === 'coinmarketcap-quotes')
+    assert.ok(cmcQuotes, 'Missing curated manifest: coinmarketcap-quotes')
+    const schema = JSON.parse(cmcQuotes.input_schema)
+
+    assert.equal(schema.properties?.symbol?.minLength, 1)
+    assert.equal(schema.properties?.slug?.minLength, 1)
+    assert.equal(schema.properties?.id?.minLength, 1)
+    assert.deepEqual(schema.oneOf, [
+      { required: ['symbol'] },
+      { required: ['slug'] },
+      { required: ['id'] },
+    ])
+    assert.equal(schema.required, undefined, 'coinmarketcap-quotes must not declare top-level required')
+    assert.deepEqual(schema.queryParams, { symbol: 'BTC' })
+  })
 })

@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { buildUpstreamRequest, assertSafeUpstreamUrl, RequestBuildError } from '../dist/request-builder.js';
+import {
+  buildUpstreamRequest,
+  assertSafeUpstreamUrl,
+  RequestBuildError,
+  validateJsonSchema,
+  MAX_COMBINATOR_BRANCHES,
+  MAX_SCHEMA_EVAL_STEPS
+} from '../dist/request-builder.js';
 import { buildRoutes } from '../dist/routes/index.js';
 import { openRouterDb } from '../dist/db.js';
 import { loadConfig } from '../dist/config.js';
@@ -1172,6 +1179,190 @@ describe('4. invoke integration: input+params mutual exclusion, per-candidate fa
         () => buildUpstreamRequest(endpoint, { params: payload }, { resolveDns: PUBLIC_DNS }),
         (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR',
         `expected VALIDATION_ERROR for ${label}`
+      );
+    }
+  });
+});
+
+describe('5. Issue #693: validateJsonSchema minProperties, anyOf, oneOf, DoS budgets & coinmarketcap-quotes', () => {
+  test('enforces minProperties on defined own enumerable keys and ignores non-numeric/NaN minProperties', () => {
+    assert.throws(
+      () => validateJsonSchema({}, { type: 'object', minProperties: 1 }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () => validateJsonSchema({ a: undefined }, { type: 'object', minProperties: 1 }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () => validateJsonSchema({ a: 'ok', b: undefined }, { type: 'object', minProperties: 2 }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+
+    assert.doesNotThrow(() => validateJsonSchema({ a: 'ok' }, { type: 'object', minProperties: 1 }));
+    assert.doesNotThrow(() => validateJsonSchema({ a: null, b: '' }, { type: 'object', minProperties: 2 }));
+    assert.doesNotThrow(() => validateJsonSchema({}, { type: 'object', minProperties: Number.NaN }));
+    assert.doesNotThrow(() => validateJsonSchema({}, { type: 'object', minProperties: '3' }));
+  });
+
+  test('evaluates anyOf and oneOf across scalar, array, object values and boolean sub-schemas', () => {
+    // Scalar-or-array zero-COGS wrapper shape (e.g. sec-edgar forms / usgs sites)
+    const scalarOrStringArray = {
+      oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }]
+    };
+    assert.doesNotThrow(() => validateJsonSchema('10-K', scalarOrStringArray));
+    assert.doesNotThrow(() => validateJsonSchema(['10-K', '10-Q'], scalarOrStringArray));
+    assert.throws(
+      () => validateJsonSchema(42, scalarOrStringArray),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () => validateJsonSchema([123], scalarOrStringArray),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+
+    // anyOf on scalars and objects
+    const anyOfScalar = { anyOf: [{ type: 'number', minimum: 10 }, { type: 'string', minLength: 2 }] };
+    assert.doesNotThrow(() => validateJsonSchema(15, anyOfScalar));
+    assert.doesNotThrow(() => validateJsonSchema('ok', anyOfScalar));
+    assert.throws(
+      () => validateJsonSchema(5, anyOfScalar),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () => validateJsonSchema('x', anyOfScalar),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+
+    // oneOf rejects zero matches and multiple matches with distinct messages
+    const oneOfOverlap = { oneOf: [{ required: ['a'] }, { required: ['b'] }] };
+    assert.doesNotThrow(() => validateJsonSchema({ a: 1 }, oneOfOverlap));
+    assert.throws(
+      () => validateJsonSchema({}, oneOfOverlap),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR' && /0|none/i.test(err.message)
+    );
+    assert.throws(
+      () => validateJsonSchema({ a: 1, b: 2 }, oneOfOverlap),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR' && /2|multiple/i.test(err.message)
+    );
+
+    // Boolean sub-schemas (true / false)
+    assert.doesNotThrow(() => validateJsonSchema('anything', { anyOf: [false, true] }));
+    assert.throws(
+      () => validateJsonSchema('anything', { anyOf: [false, false] }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.doesNotThrow(() => validateJsonSchema(null, { oneOf: [true, false] }));
+    assert.throws(
+      () => validateJsonSchema(null, { oneOf: [true, true] }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () => validateJsonSchema(false, { oneOf: [false] }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+  });
+
+  test('fails closed on malformed, empty, oversized combinators, depth exhaustion, and step-budget DoS fan-out', () => {
+    assert.equal(MAX_COMBINATOR_BRANCHES, 32);
+    assert.equal(MAX_SCHEMA_EVAL_STEPS, 4096);
+
+    const malformedSchemas = [
+      { anyOf: [] },
+      { oneOf: [] },
+      { anyOf: {} },
+      { oneOf: {} },
+      { anyOf: null },
+      { oneOf: 'string' },
+      { oneOf: [null] },
+      { anyOf: [{ type: 'string' }, 123] },
+      { oneOf: [{ type: 'string' }, ['nested-arr']] },
+      { anyOf: Array.from({ length: MAX_COMBINATOR_BRANCHES + 1 }, () => ({ type: 'string' })) },
+      { oneOf: Array.from({ length: MAX_COMBINATOR_BRANCHES + 1 }, () => ({ type: 'number' })) }
+    ];
+    for (const badSchema of malformedSchemas) {
+      assert.throws(
+        () => validateJsonSchema('hello', badSchema),
+        (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR',
+        `expected fail-closed VALIDATION_ERROR for ${JSON.stringify(badSchema).slice(0, 80)}`
+      );
+    }
+
+    // Depth-exceeded inside anyOf/oneOf must propagate fatally even when another branch matches
+    let deepBranch = { type: 'string' };
+    for (let i = 0; i < 18; i++) {
+      deepBranch = { anyOf: [deepBranch] };
+    }
+    assert.throws(
+      () => validateJsonSchema('x', { anyOf: [deepBranch, { type: 'string' }] }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () => validateJsonSchema('x', { oneOf: [{ type: 'string' }, deepBranch] }),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+
+    // Adversarial array/object x combinator fan-out exceeding MAX_SCHEMA_EVAL_STEPS fails closed quickly (< 200ms)
+    let nestedComb = { anyOf: Array.from({ length: 16 }, (_, i) => ({ const: `miss-${i}` })) };
+    for (let i = 0; i < 4; i++) {
+      nestedComb = { oneOf: [nestedComb, nestedComb, nestedComb, nestedComb] };
+    }
+    const fanoutSchema = {
+      type: 'array',
+      items: nestedComb
+    };
+    const t0 = Date.now();
+    assert.throws(
+      () => validateJsonSchema(['a', 'b', 'c', 'd'], fanoutSchema),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.ok(Date.now() - t0 < 200, 'step-budget exhaustion must fail closed in < 200ms');
+  });
+
+  test('buildUpstreamRequest enforces coinmarketcap-quotes schema (oneOf + minLength: 1)', async () => {
+    const cmcEndpoint = {
+      url: 'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest',
+      httpMethod: 'GET',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          symbol: { type: 'string', minLength: 1 },
+          slug: { type: 'string', minLength: 1 },
+          id: { type: 'string', minLength: 1 }
+        },
+        oneOf: [{ required: ['symbol'] }, { required: ['slug'] }, { required: ['id'] }],
+        queryParams: { symbol: 'BTC' }
+      }
+    };
+
+    const bySymbol = await buildUpstreamRequest(cmcEndpoint, { params: { symbol: 'BTC' } }, { resolveDns: PUBLIC_DNS });
+    assert.equal(
+      bySymbol.url,
+      'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest?symbol=BTC'
+    );
+    const bySlug = await buildUpstreamRequest(cmcEndpoint, { params: { slug: 'bitcoin' } }, { resolveDns: PUBLIC_DNS });
+    assert.equal(
+      bySlug.url,
+      'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest?slug=bitcoin'
+    );
+    const byId = await buildUpstreamRequest(cmcEndpoint, { params: { id: '1' } }, { resolveDns: PUBLIC_DNS });
+    assert.equal(
+      byId.url,
+      'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest?id=1'
+    );
+
+    const invalidCmcPayloads = [
+      {},
+      { symbol: 'BTC', slug: 'bitcoin' },
+      { symbol: '' },
+      { slug: '' },
+      { id: '' }
+    ];
+    for (const badParams of invalidCmcPayloads) {
+      await assert.rejects(
+        () => buildUpstreamRequest(cmcEndpoint, { params: badParams }, { resolveDns: PUBLIC_DNS }),
+        (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR',
+        `expected VALIDATION_ERROR for coinmarketcap-quotes params ${JSON.stringify(badParams)}`
       );
     }
   });

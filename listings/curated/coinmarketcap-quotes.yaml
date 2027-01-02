@@ -20,13 +20,23 @@ input_schema:
   properties:
     symbol:
       type: string
+      minLength: 1
       description: Cryptocurrency ticker symbol (e.g. BTC, ETH). Mutually exclusive with slug and id; prefer slug or id for colliding ticker symbols such as AERO.
     slug:
       type: string
+      minLength: 1
       description: CoinMarketCap cryptocurrency URL slug (e.g. bitcoin, aerodrome-finance). Mutually exclusive with symbol and id; preferred over symbol when tickers collide.
     id:
       type: string
+      minLength: 1
       description: CoinMarketCap numeric cryptocurrency ID (e.g. "1" for Bitcoin). Mutually exclusive with symbol and slug; preferred over symbol when tickers collide.
+  oneOf:
+    - required:
+        - symbol
+    - required:
+        - slug
+    - required:
+        - id
   queryParams:
     symbol: BTC
 fallback_for:
