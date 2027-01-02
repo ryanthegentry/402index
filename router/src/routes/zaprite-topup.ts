@@ -16,6 +16,10 @@ import {
   ZapriteUpstreamError,
   type ZapriteService
 } from '../billing/zaprite.js';
+import {
+  recordRequestTelemetry,
+  reenterRequestTelemetryMiddleware
+} from '../access-log.js';
 
 const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
 const HEX64_RE = /^[0-9a-f]{64}$/i;
@@ -166,9 +170,11 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
     res.setHeader('Cache-Control', 'no-store');
     const e = err as { type?: string; status?: number };
     if (e?.type === 'entity.too.large' || e?.status === 413) {
+      recordRequestTelemetry({ errorCode: 'PAYLOAD_TOO_LARGE' }, res);
       res.status(413).json({ ok: false, error: 'Webhook payload too large' });
       return;
     }
+    recordRequestTelemetry({ errorCode: 'INVALID_WEBHOOK_PAYLOAD' }, res);
     res.status(400).json({ ok: false, error: 'Invalid webhook payload' });
   };
 
@@ -178,6 +184,7 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
       res.setHeader('Cache-Control', 'no-store');
       const expectedToken = config.zapriteWebhookToken.trim();
       if (config.zapriteTopupEnabled !== true || expectedToken.length === 0) {
+        recordRequestTelemetry({ errorCode: 'FEATURE_DISABLED' }, res);
         res.status(503).json({ ok: false, error: 'Zaprite webhooks are not enabled' });
         return;
       }
@@ -185,6 +192,7 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
       const nowMs = currentNowMs();
       const ipLimit = ipLimiter.check(extractClientIp(req), nowMs);
       if (!ipLimit.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
@@ -192,6 +200,7 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
 
       const providedToken = typeof req.params.token === 'string' ? req.params.token : '';
       if (!providedToken || !constantTimeSecretEqual(providedToken, expectedToken)) {
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.status(401).json({ ok: false, error: 'Unauthorized' });
         return;
       }
@@ -200,10 +209,12 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
     },
     rawBodyParser,
     rawBodyErrorHandler,
+    reenterRequestTelemetryMiddleware,
     async (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
 
       if (!Buffer.isBuffer(req.body)) {
+        recordRequestTelemetry({ errorCode: 'INVALID_WEBHOOK_PAYLOAD' }, res);
         res.status(400).json({ ok: false, error: 'Missing raw JSON webhook body' });
         return;
       }
@@ -213,17 +224,20 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
         const sigHeaderName = config.zapriteWebhookSignatureHeader.toLowerCase();
         const rawSig = req.headers[sigHeaderName];
         if (Array.isArray(rawSig) || typeof rawSig !== 'string') {
+          recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
           res.status(401).json({ ok: false, error: 'Missing or invalid webhook signature' });
           return;
         }
         const trimmedSig = rawSig.trim().replace(/^sha256=/i, '');
         if (!HEX64_RE.test(trimmedSig)) {
+          recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
           res.status(401).json({ ok: false, error: 'Invalid webhook signature format' });
           return;
         }
         const providedBuf = Buffer.from(trimmedSig, 'hex');
         const expectedBuf = createHmac('sha256', hmacSecret).update(req.body).digest();
         if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+          recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
           res.status(401).json({ ok: false, error: 'Invalid webhook signature' });
           return;
         }
@@ -233,10 +247,12 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
       try {
         parsed = JSON.parse(req.body.toString('utf8'));
       } catch {
+        recordRequestTelemetry({ errorCode: 'INVALID_JSON' }, res);
         res.status(400).json({ ok: false, error: 'Invalid JSON body' });
         return;
       }
       if (!isPlainObject(parsed)) {
+        recordRequestTelemetry({ errorCode: 'INVALID_WEBHOOK_PAYLOAD' }, res);
         res.status(400).json({ ok: false, error: 'Webhook payload must be a JSON object' });
         return;
       }
@@ -245,6 +261,7 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
       const orderId = asNonEmptyString(parsed.orderId);
       const orgId = asNonEmptyString(parsed.orgId);
       if (!eventType || !orderId || !orgId) {
+        recordRequestTelemetry({ errorCode: 'INVALID_WEBHOOK_PAYLOAD' }, res);
         res.status(400).json({
           ok: false,
           error: 'Webhook payload must include non-empty eventType, orderId, and orgId'
@@ -284,10 +301,12 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
         res.status(200).json({ ok: true, status: synced.order.status });
       } catch (err) {
         if (err instanceof ZapriteOrderMismatchError) {
+          recordRequestTelemetry({ errorCode: 'ZAPRITE_ORDER_MISMATCH' }, res);
           res.status(200).json({ ok: true, ignored: true, error: 'ZAPRITE_ORDER_MISMATCH' });
           return;
         }
         if (err instanceof ZapriteUpstreamError) {
+          recordRequestTelemetry({ errorCode: err.code }, res);
           res.status(err.status).json({
             ok: false,
             error: err.code,
@@ -295,6 +314,7 @@ export function createZapriteWebhooksRouter(deps: ZapriteWebhooksRouterDeps): Ro
           });
           return;
         }
+        recordRequestTelemetry({ errorCode: 'ZAPRITE_UPSTREAM_ERROR' }, res);
         res.status(502).json({
           ok: false,
           error: 'ZAPRITE_UPSTREAM_ERROR',
@@ -342,6 +362,7 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
     res.setHeader('Cache-Control', 'no-store');
 
     if (config.zapriteTopupEnabled !== true) {
+      recordRequestTelemetry({ errorCode: 'FEATURE_DISABLED' }, res);
       res.status(403).json({ ok: false, error: 'FEATURE_DISABLED' });
       return null;
     }
@@ -349,24 +370,27 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
     const nowMs = currentNowMs();
     const ipLimit = ipLimiter.check(extractClientIp(req), nowMs);
     if (!ipLimit.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
     }
 
-    // Strict Bearer auth accepting ONLY 402a_* account tokens and vk_*.<macaroon> tokens
+    // Strict Bearer auth permitting ONLY 402a_* master account tokens.
+    // Valid delegated vk_*.<macaroon> tokens are verified first and rejected with 403 FORBIDDEN.
     const authHeader = req.headers.authorization;
     const bearerMatch =
       typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
     const rawToken = bearerMatch ? bearerMatch[1].trim() : '';
     if (!rawToken || rawToken.startsWith('402r_')) {
+      recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
       res.setHeader('WWW-Authenticate', 'Bearer');
       res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
       return null;
     }
 
     let accountId: string;
-    let vkId: string | null = null;
+    const vkId: string | null = null;
 
     if (rawToken.startsWith('402a_')) {
       try {
@@ -374,9 +398,11 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
         accountId = account.account_id;
       } catch (err) {
         if (err instanceof AccountsError && err.code === 'ACCOUNT_FROZEN') {
+          recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
           res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
           return null;
         }
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return null;
@@ -396,23 +422,27 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
         resolved.authKind !== 'vk_macaroon' ||
         !ACCOUNT_ID_RE.test(resolved.principal)
       ) {
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return null;
       }
       const acct = stmtGetAccount.get(resolved.principal) as AccountRow | undefined;
       if (!acct) {
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.setHeader('WWW-Authenticate', 'Bearer');
         res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
         return null;
       }
-      if (acct.frozen_at_ms !== null) {
-        res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
-        return null;
-      }
-      accountId = acct.account_id;
-      vkId = resolved.vkId;
+      recordRequestTelemetry({ errorCode: 'FORBIDDEN' }, res);
+      res.status(403).json({
+        ok: false,
+        error: 'FORBIDDEN',
+        detail: 'Zaprite top-up requires a master account token (402a_); delegated vk_ keys are not permitted'
+      });
+      return null;
     } else {
+      recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
       res.setHeader('WWW-Authenticate', 'Bearer');
       res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
       return null;
@@ -420,6 +450,7 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
 
     const acctLimit = accountLimiter.check(accountId, nowMs);
     if (!acctLimit.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -428,10 +459,12 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
     try {
       const killStatus = await spendCapStore.isKilled({ principal: accountId, vkId });
       if (killStatus.killed) {
+        recordRequestTelemetry({ errorCode: 'ACCOUNT_KILLED' }, res);
         res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
         return null;
       }
     } catch (err) {
+      recordRequestTelemetry({ errorCode: 'INTERNAL_ERROR' }, res);
       res.status(500).json({
         ok: false,
         error: sanitizeBackupText((err as Error)?.message || String(err), secretEnv)
@@ -445,6 +478,7 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
   function handleZapriteError(res: Response, err: unknown): void {
     if (res.headersSent || res.writableEnded) return;
     if (err instanceof ZapriteBillingError) {
+      recordRequestTelemetry({ errorCode: err.code }, res);
       res.status(err.status).json({
         ok: false,
         error: err.code,
@@ -452,6 +486,7 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
       });
       return;
     }
+    recordRequestTelemetry({ errorCode: 'INTERNAL_ERROR' }, res);
     res.status(500).json({
       ok: false,
       error: 'INTERNAL_ERROR',
@@ -467,6 +502,7 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
 
     const rawIdem = req.headers['idempotency-key'];
     if (Array.isArray(rawIdem)) {
+      recordRequestTelemetry({ errorCode: 'INVALID_IDEMPOTENCY_KEY' }, res);
       res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
       return;
     }
@@ -510,6 +546,7 @@ export function createZapriteTopupRouter(deps: ZapriteTopupRouterDeps): Router {
         nowMs: auth.nowMs
       });
       if (!result) {
+        recordRequestTelemetry({ errorCode: 'ORDER_NOT_FOUND' }, res);
         res.status(404).json({ ok: false, error: 'ORDER_NOT_FOUND' });
         return;
       }

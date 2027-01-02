@@ -287,7 +287,8 @@ test('buildResticEnv builds allowlist-only env without secrets or HOME and rejec
     HOME: '/root',
     ROUTER_STATE_KEY: 'ab'.repeat(32),
     STRIPE_SECRET_KEY: 'test-stripe-key',
-    GOLEM_HTTP_API_KEY: 'test-golem-key',
+    BREEZ_API_KEY: 'test-breez-api-key',
+    BREEZ_MNEMONIC: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
     ROUTER_ADMIN_SECRET: 'test-admin-secret',
     RESTIC_REPOSITORY: 's3:https://storage.example/bucket',
     RESTIC_PASSWORD: 'test-restic-pass',
@@ -309,7 +310,8 @@ test('buildResticEnv builds allowlist-only env without secrets or HOME and rejec
   assert.equal('HOME' in env, false);
   assert.equal('ROUTER_STATE_KEY' in env, false);
   assert.equal('STRIPE_SECRET_KEY' in env, false);
-  assert.equal('GOLEM_HTTP_API_KEY' in env, false);
+  assert.equal('BREEZ_API_KEY' in env, false);
+  assert.equal('BREEZ_MNEMONIC' in env, false);
   assert.equal('ROUTER_ADMIN_SECRET' in env, false);
 
   assert.throws(() => buildResticEnv({}, { cacheDir: '/data/restic-cache' }), /\/tmp/);
@@ -328,7 +330,8 @@ test('sanitizeBackupText redacts all router + backup secrets, repo host/bucket/u
     ROUTER_ADMIN_SECRET: 'test-admin-secret',
     ROUTER_STATE_KEY: 'cd'.repeat(32),
     STRIPE_SECRET_KEY: 'test-stripe-key',
-    GOLEM_HTTP_API_KEY: 'test-golem-key'
+    BREEZ_API_KEY: 'test-breez-api-key',
+    BREEZ_MNEMONIC: '  abandon   abandon\tabandon abandon abandon abandon abandon abandon abandon abandon abandon   about  '
   };
 
   const raw = [
@@ -339,7 +342,9 @@ test('sanitizeBackupText redacts all router + backup secrets, repo host/bucket/u
     `admin=${secrets.ROUTER_ADMIN_SECRET}`,
     `state=${secrets.ROUTER_STATE_KEY}`,
     `stripe=${secrets.STRIPE_SECRET_KEY}`,
-    `golem=${secrets.GOLEM_HTTP_API_KEY}`,
+    `breez_key=${secrets.BREEZ_API_KEY}`,
+    `breez_raw=${secrets.BREEZ_MNEMONIC}`,
+    'breez_collapsed=abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
     'repo=https://storage.example.internal/my-secret-bucket/router',
     'url=https://otheruser:otherpass@s3.example.test/obj?X-Amz-Signature=deadbeef&X-Amz-Credential=cred123&Signature=sig123&AWSAccessKeyId=key123',
     'Authorization: Bearer some-token-value',
@@ -355,7 +360,9 @@ test('sanitizeBackupText redacts all router + backup secrets, repo host/bucket/u
     'test-admin-secret',
     'cd'.repeat(32),
     'test-stripe-key',
-    'test-golem-key',
+    'test-breez-api-key',
+    'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+    'abandon   abandon',
     'storage.example.internal',
     'my-secret-bucket',
     'user1:pass1',

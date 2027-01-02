@@ -13,6 +13,7 @@ export interface StatePayload {
   serviceId: string;
   argsDigest: string;
   quotedSats: number;
+  quotedFeeSats?: number;
   quotedUsd: number;
   paymentIntentId: string;
   issuedAt: number;
@@ -113,6 +114,14 @@ function isStatePayload(value: unknown): value is StatePayload {
     p.toolSchemaHash !== undefined &&
     p.toolSchemaHash !== null &&
     typeof p.toolSchemaHash !== 'string'
+  ) {
+    return false;
+  }
+  if (
+    p.quotedFeeSats !== undefined &&
+    (typeof p.quotedFeeSats !== 'number' ||
+      !Number.isSafeInteger(p.quotedFeeSats) ||
+      p.quotedFeeSats < 0)
   ) {
     return false;
   }

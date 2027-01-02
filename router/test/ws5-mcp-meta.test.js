@@ -11,6 +11,7 @@ import { issueToken, issueVerificationKey, revokeVerificationKey } from '../dist
 import { verifyReceiptProof } from '../dist/receipts.js';
 import { createAdapterRegistry } from '../dist/settlement/index.js';
 import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
+import { createVendorRegistry } from '../dist/vendors/registry.js';
 import { CANONICAL_ROUTE_CATALOG } from '../dist/routes/canonical-routes.js';
 import { openRouterDb } from '../dist/db.js';
 import { createGuards } from '../dist/guards.js';
@@ -600,7 +601,7 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
         return new Response(
           JSON.stringify({
             service_id: 'svc-exa-fail',
-            fallbacks: [{ id: 'svc-parallel-ok', name: 'Parallel Search', url: 'https://parallel-ok.example/search', hops: 1 }]
+            fallbacks: [{ id: 'svc-parallel-ok', name: 'Parallel Search', url: 'https://parallel-ok.example/search', health_status: 'healthy', hops: 1 }]
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
         );
@@ -855,9 +856,13 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     assert.equal(cmRes.status, 200);
     assert.ok(!cmRes.body.result.isError, JSON.stringify(cmRes.body));
     const cmSc = cmRes.body.result.structuredContent;
+    const cmMeta = cmRes.body.result._meta['io.402index/receipt'];
     assert.equal(cmSc.canonical_route, 'crypto-market');
+    assert.equal(Object.hasOwn(cmSc, 'data'), true);
     assert.equal(cmSc.data.price_usd, 95432.5);
-    assert.deepEqual(cmSc, cmRes.body.result._meta['io.402index/receipt']);
+    assert.equal(Object.hasOwn(cmMeta, 'data'), false, 'Path 1 _meta receipt must omit data');
+    const { data: _cmData, ...cmScWithoutData } = cmSc;
+    assert.deepEqual(cmMeta, cmScWithoutData);
     assert.ok(cmSc.receipt && cmSc.receipt.receipt_seq >= 1);
     const cmProof = zeroRouter.receiptStore.getProof(cmSc.receipt.receipt_seq);
     assert.equal(verifyReceiptProof(cmProof).valid, true);
@@ -1276,6 +1281,2720 @@ describe('WS5-2 4-Tool Stateless Meta-Router MCP (/mcp)', () => {
     assert.ok(
       router.routerDb.prepare('SELECT COUNT(*) AS n FROM degraded_candidates WHERE service_id = ?').get('svc-broken-quote').n >= 1,
       'executeDirectLedgerCall must record quote-stage 5xx in degraded_candidates'
+    );
+  });
+
+  test('invoke Paths 2 (service_id) and 3 (capability) populate structuredContent.data matching _meta across JSON, falsy JSON, and plain text', async (t) => {
+    let nextBody = JSON.stringify({ answer: 42 });
+    let nextContentType = 'application/json';
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/api/v1/services/svc-data-check/fallbacks')) {
+        return new Response(JSON.stringify({ service_id: 'svc-data-check', fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services/svc-data-check')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-data-check',
+            name: 'Data Check API',
+            url: 'https://data-check.example/run',
+            protocol: 'x402',
+            http_method: 'POST',
+            capabilities: JSON.stringify(['custom-data']),
+            supply_tier: 'tier1_curated',
+            health_status: 'healthy',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/custom-data/routes') || u.includes('/api/v2/discover')) {
+        const row = {
+          id: 'svc-data-check',
+          name: 'Data Check API',
+          url: 'https://data-check.example/run',
+          protocol: 'x402',
+          rails: ['x402'],
+          http_method: 'POST',
+          capabilities: ['custom-data'],
+          supply_tier: 'tier1_curated',
+          health_status: 'healthy',
+          price_usd: 0.01
+        };
+        return new Response(JSON.stringify({ routes: [row], candidates: [row] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://data-check.example/run') {
+        const hasPay = Boolean(init?.headers && new Headers(init.headers).get('payment-signature'));
+        if (!hasPay) {
+          return new Response(JSON.stringify({ error: 'payment required' }), {
+            status: 402,
+            headers: { 'payment-required': makeX402ChallengeHeader(10_000) }
+          });
+        }
+        return new Response(nextBody, {
+          status: 200,
+          headers: { 'content-type': nextContentType }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, {
+      accountId: 'acct_' + '61'.repeat(16),
+      paidMicros: 50_000_000
+    });
+
+    const cases = [
+      { label: 'json-object', body: JSON.stringify({ answer: 42, ok: true }), contentType: 'application/json', expected: { answer: 42, ok: true } },
+      { label: 'json-array', body: JSON.stringify([1, 'two', true]), contentType: 'application/json', expected: [1, 'two', true] },
+      { label: 'json-null', body: 'null', contentType: 'application/json', expected: null },
+      { label: 'json-false', body: 'false', contentType: 'application/json', expected: false },
+      { label: 'json-zero', body: '0', contentType: 'application/json', expected: 0 },
+      { label: 'json-empty-string', body: '""', contentType: 'application/json', expected: '' },
+      { label: 'plain-text', body: 'plain text payload', contentType: 'text/plain', expected: 'plain text payload' }
+    ];
+
+    for (const c of cases) {
+      nextBody = c.body;
+      nextContentType = c.contentType;
+
+      // Path 2: direct service_id
+      const p2 = await mcp2026CallTool(
+        router.baseUrl,
+        'invoke',
+        { service_id: 'svc-data-check', params: { case: c.label } },
+        { token: user.token }
+      );
+      assert.equal(p2.status, 200);
+      assert.ok(!p2.body.result.isError, `Path 2 ${c.label}: ${JSON.stringify(p2.body)}`);
+      const sc2 = p2.body.result.structuredContent;
+      const meta2 = p2.body.result._meta['io.402index/receipt'];
+      assert.equal(sc2.service_id, 'svc-data-check');
+      assert.equal(Object.hasOwn(sc2, 'data'), true, `Path 2 ${c.label} must include data`);
+      assert.deepEqual(sc2.data, c.expected, `Path 2 ${c.label} data mismatch`);
+      assert.equal(Object.hasOwn(meta2, 'data'), false, `Path 2 ${c.label} _meta must omit data`);
+      const { data: _d2, ...sc2WithoutData } = sc2;
+      assert.deepEqual(meta2, sc2WithoutData, `Path 2 ${c.label} _meta metadata parity`);
+      assert.equal(p2.body.result.content[0].text, c.body, `Path 2 ${c.label} content[0].text verbatim`);
+
+      // Path 3: account-backed capability
+      const p3 = await mcp2026CallTool(
+        router.baseUrl,
+        'invoke',
+        { capability: 'custom-data', params: { case: c.label } },
+        { token: user.token }
+      );
+      assert.equal(p3.status, 200);
+      assert.ok(!p3.body.result.isError, `Path 3 ${c.label}: ${JSON.stringify(p3.body)}`);
+      const sc3 = p3.body.result.structuredContent;
+      const meta3 = p3.body.result._meta['io.402index/receipt'];
+      assert.equal(sc3.service_id, 'svc-data-check');
+      assert.equal(Object.hasOwn(sc3, 'data'), true, `Path 3 ${c.label} must include data`);
+      assert.deepEqual(sc3.data, c.expected, `Path 3 ${c.label} data mismatch`);
+      assert.equal(Object.hasOwn(meta3, 'data'), false, `Path 3 ${c.label} _meta must omit data`);
+      const { data: _d3, ...sc3WithoutData } = sc3;
+      assert.deepEqual(meta3, sc3WithoutData, `Path 3 ${c.label} _meta metadata parity`);
+      assert.equal(p3.body.result.content[0].text, c.body, `Path 3 ${c.label} content[0].text verbatim`);
+    }
+  });
+
+  test('discover uses word-boundary scoring for "X API", deduplicates rejected local wrappers by id/wrapper_slug, rejects cross-field phrases, and preserves semantic upstream hits on single-word queries', async (t) => {
+    const fetchImpl = async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname.includes('/api/v2/discover')) {
+        const q = u.searchParams.get('q') ?? '';
+        if (q === 'X API') {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  id: 'svc-forex-api',
+                  name: 'Forex API',
+                  provider: 'FX Data',
+                  description: 'Real-time currency exchange rates via Forex API',
+                  url: 'https://forex.example/rates',
+                  protocol: 'x402',
+                  capabilities: ['finance-pricing'],
+                  supply_tier: 'verified',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'svc-index-api',
+                  name: 'Index API',
+                  provider: 'Index Provider',
+                  description: 'Market index snapshots via Index API',
+                  url: 'https://index.example/feed',
+                  protocol: 'x402',
+                  capabilities: ['finance-pricing'],
+                  supply_tier: 'verified',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'svc-cross-field-x',
+                  name: 'Project X',
+                  provider: 'Demo Corp',
+                  description: 'API for unrelated demos',
+                  url: 'https://cross.example/demo',
+                  protocol: 'x402',
+                  capabilities: ['utilities'],
+                  supply_tier: 'verified',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'wayback-cdx',
+                  name: 'Wayback Machine CDX Snapshot Index',
+                  provider: 'Internet Archive Wayback Machine',
+                  description: 'Query historical web capture timestamps from the Wayback Machine CDX API.',
+                  url: 'https://web.archive.org/cdx',
+                  protocol: 'reseller',
+                  capabilities: ['web-monitoring'],
+                  supply_tier: 'tier1_curated',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                },
+                {
+                  id: 'svc-dir-wayback-dup',
+                  wrapper_slug: 'wayback-cdx',
+                  name: 'Wayback Machine CDX Directory Row',
+                  provider: 'Internet Archive',
+                  description: 'Directory mirror of Wayback Machine CDX API.',
+                  url: 'https://web.archive.org/cdx-dup',
+                  protocol: 'reseller',
+                  capabilities: ['web-monitoring'],
+                  supply_tier: 'tier1_curated',
+                  verified: true,
+                  price_usd: 0.01,
+                  health_status: 'healthy'
+                }
+              ]
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (q === 'search') {
+          const candidates = Array.from({ length: 15 }, (_, i) => ({
+            id: `svc-semantic-${i + 1}`,
+            name: `Vector Finder ${i + 1}`,
+            provider: 'Semantic Labs',
+            description: `Neural retrieval engine number ${i + 1}`,
+            url: `https://semantic-${i + 1}.example/query`,
+            protocol: 'x402',
+            capabilities: ['retrieval'],
+            supply_tier: 'verified',
+            verified: true,
+            price_usd: 0.01,
+            health_status: 'healthy'
+          }));
+          return new Response(JSON.stringify({ candidates }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+      }
+      return new Response(JSON.stringify({ candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_X_READ: 'test-x-read-token'
+      },
+      overrides: { fetchImpl }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '62'.repeat(16) });
+
+    // 1. Multi-word "X API" query
+    const rX = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'X API', limit: 15 }, { token: user.token });
+    assert.equal(rX.status, 200);
+    assert.ok(!rX.body.result.isError, JSON.stringify(rX.body));
+    const scX = rX.body.result.structuredContent;
+    const idsX = scX.services.map((s) => s.id);
+    assert.deepEqual(
+      idsX.slice(0, 3),
+      ['x-search-recent', 'x-post-lookup', 'x-user-lookup'],
+      `X wrappers must rank top 3 ahead of non-X/cross-field rows, got: ${JSON.stringify(idsX)}`
+    );
+    assert.equal(idsX.includes('wayback-cdx'), false, 'wayback-cdx must be excluded');
+    assert.equal(idsX.includes('svc-dir-wayback-dup'), false, 'upstream row with local wrapper_slug must be deduplicated');
+    assert.equal(
+      scX.canonical_routes.some((cr) => cr.slug === 'web-scrape'),
+      false,
+      'web-scrape must be excluded from canonical_routes for "X API"'
+    );
+    assert.ok(idsX.includes('svc-forex-api'), 'semantic upstream hits must not be dropped');
+    assert.ok(idsX.includes('svc-index-api'), 'semantic upstream hits must not be dropped');
+    assert.ok(
+      idsX.indexOf('x-user-lookup') < idsX.indexOf('svc-cross-field-x'),
+      'cross-field "Project X" / "API" must not get phrase bonus ahead of X wrappers'
+    );
+
+    // 2. Single-word "search" query with limit=15 must NOT crowd out semantic upstream directory hits
+    const rSearch = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'search', limit: 15 },
+      { token: user.token }
+    );
+    assert.equal(rSearch.status, 200);
+    assert.ok(!rSearch.body.result.isError, JSON.stringify(rSearch.body));
+    const idsSearch = rSearch.body.result.structuredContent.services.map((s) => s.id);
+    assert.equal(idsSearch.length, 15);
+    const semanticCount = idsSearch.filter((id) => id.startsWith('svc-semantic-')).length;
+    assert.ok(
+      semanticCount >= 12,
+      `single-word local matches must not crowd out semantic upstream results (got ${semanticCount}/15 semantic: ${JSON.stringify(idsSearch)})`
+    );
+  });
+
+  test('discover and describe_and_quote (Modes A, B, C) exclude degraded, down, unhealthy, unknown, missing health_status, and quarantined rows while preserving include_unverified for healthy rows', async (t) => {
+    const unhealthyFixtures = [
+      { id: 'svc-degraded', health_status: 'degraded', supply_tier: 'verified', verified: true },
+      { id: 'svc-down', health_status: 'down', supply_tier: 'verified', verified: true },
+      { id: 'svc-unhealthy', health_status: 'unhealthy', supply_tier: 'verified', verified: true },
+      { id: 'svc-unknown', health_status: 'unknown', supply_tier: 'verified', verified: true },
+      { id: 'svc-null-health', health_status: null, supply_tier: 'verified', verified: true },
+      { id: 'svc-missing-health', supply_tier: 'verified', verified: true },
+      { id: 'svc-quarantined', health_status: 'healthy', supply_tier: 'quarantined', verified: true }
+    ].map((f, idx) => ({
+      name: `Bad Service ${idx}`,
+      url: `https://bad-${idx}.example/search`,
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      price_usd: 0.01,
+      outcomes_count: 999,
+      delivery_verified: true,
+      ...f
+    }));
+
+    const healthyFallback = {
+      id: 'svc-healthy-fb',
+      name: 'Healthy Fallback',
+      url: 'https://healthy-fb.example/search',
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      supply_tier: 'tier1_curated',
+      verified: true,
+      health_status: 'healthy',
+      price_usd: 0.02,
+      hops: 1,
+      priority: 1
+    };
+
+    const healthyPrimary = {
+      id: 'svc-healthy-primary',
+      name: 'Healthy Primary',
+      url: 'https://healthy-primary.example/search',
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      supply_tier: 'tier1_curated',
+      verified: true,
+      health_status: 'healthy',
+      price_usd: 0.01,
+      delivery_verified: true,
+      outcomes_count: 42,
+      latency_p50_ms: 120,
+      fallbacks: [...unhealthyFixtures, healthyFallback]
+    };
+
+    const healthyUnverified = {
+      id: 'svc-healthy-unverified',
+      name: 'Healthy Unverified',
+      url: 'https://healthy-unverified.example/search',
+      protocol: 'x402',
+      rails: ['x402'],
+      http_method: 'POST',
+      capabilities: ['web-search'],
+      supply_tier: 'standard',
+      verified: false,
+      health_status: 'healthy',
+      price_usd: 0.01
+    };
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [...unhealthyFixtures, healthyPrimary, healthyUnverified]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-healthy-primary/fallbacks')) {
+        return new Response(
+          JSON.stringify({
+            service_id: 'svc-healthy-primary',
+            fallbacks: [...unhealthyFixtures, healthyFallback]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-healthy-primary')) {
+        return new Response(JSON.stringify(healthyPrimary), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({ candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '63'.repeat(16) });
+    const badIds = new Set(unhealthyFixtures.map((f) => f.id));
+
+    // 1. discover with include_unverified: true excludes all unhealthy/excluded rows while keeping healthy unverified
+    const dRes = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { capability: 'web-search', include_unverified: true, limit: 20 },
+      { token: user.token }
+    );
+    assert.equal(dRes.status, 200);
+    assert.ok(!dRes.body.result.isError, JSON.stringify(dRes.body));
+    const dIds = dRes.body.result.structuredContent.services.map((s) => s.id);
+    assert.deepEqual(dIds, ['svc-healthy-primary', 'svc-healthy-unverified']);
+
+    // 2. describe_and_quote Mode A (route) skips unhealthy primary rows for telemetry and filters fallbacks
+    const modeA = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'web-search' },
+      { token: user.token }
+    );
+    assert.equal(modeA.status, 200);
+    assert.ok(!modeA.body.result.isError, JSON.stringify(modeA.body));
+    const scA = modeA.body.result.structuredContent;
+    assert.equal(scA.telemetry.outcomes_count, 42, 'Mode A telemetry must come from healthy primary, not degraded row');
+    assert.deepEqual(
+      scA.fallback_chain.map((f) => f.id),
+      ['svc-healthy-fb'],
+      'Mode A fallback_chain must exclude unhealthy/excluded rows'
+    );
+
+    // 3. describe_and_quote Mode B (service_id) filters unhealthy/excluded rows out of fallback_chain
+    const modeB = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-healthy-primary' },
+      { token: user.token }
+    );
+    assert.equal(modeB.status, 200);
+    assert.ok(!modeB.body.result.isError, JSON.stringify(modeB.body));
+    assert.deepEqual(
+      modeB.body.result.structuredContent.fallback_chain.map((f) => f.id),
+      ['svc-healthy-fb'],
+      'Mode B fallback_chain must exclude unhealthy/excluded rows'
+    );
+
+    // 4. describe_and_quote Mode C (capability) filters unhealthy/excluded rows out of primary and nested fallbacks
+    const modeC = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { capability: 'web-search' },
+      { token: user.token }
+    );
+    assert.equal(modeC.status, 200);
+    assert.ok(!modeC.body.result.isError, JSON.stringify(modeC.body));
+    const scC = modeC.body.result.structuredContent;
+    assert.equal(scC.target.service_id, 'svc-healthy-primary');
+    assert.deepEqual(
+      scC.fallback_chain.map((f) => f.id),
+      ['svc-healthy-fb'],
+      'Mode C fallback_chain must exclude unhealthy/excluded rows'
+    );
+    for (const badId of badIds) {
+      assert.equal(scA.fallback_chain.some((f) => f.id === badId), false);
+      assert.equal(modeB.body.result.structuredContent.fallback_chain.some((f) => f.id === badId), false);
+      assert.equal(scC.fallback_chain.some((f) => f.id === badId), false);
+    }
+  });
+
+  test('MCP invoke returns CANDIDATE_DEGRADED for exact and wildcard degraded_candidates rows', async (t) => {
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register({
+      slug: 'mcp-degraded-local',
+      name: 'MCP Degraded Local',
+      provider: 'Local',
+      description: 'Degraded test wrapper',
+      capability: 'data-api',
+      upstreamBaseUrl: 'https://local.degraded.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://local.degraded.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+    const router = await startTestRouter(t, {
+      overrides: {
+        vendorRegistry,
+        fetchImpl: async () => new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+    });
+
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'd1'.repeat(16) });
+    const futureExp = '2099-01-01 00:00:00';
+
+    // Exact route 'saas-reseller' degraded
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('mcp-degraded-local', 'saas-reseller', 'upstream 502', futureExp);
+
+    const exactRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'mcp-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(exactRes.body.result.isError, true);
+    assert.match(exactRes.body.result.content[0].text, /^CANDIDATE_DEGRADED:/);
+    assert.match(exactRes.body.result.content[0].text, /mcp-degraded-local/);
+    assert.match(exactRes.body.result.content[0].text, /saas-reseller/);
+
+    // Wildcard '*' route degraded
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('mcp-degraded-local', '*', 'wildcard cooldown', futureExp);
+
+    const wildRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'mcp-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(wildRes.body.result.isError, true);
+    assert.match(wildRes.body.result.content[0].text, /^CANDIDATE_DEGRADED:/);
+    assert.match(wildRes.body.result.content[0].text, /mcp-degraded-local/);
+    assert.match(wildRes.body.result.content[0].text, /\*/);
+  });
+
+  test('MCP capability invoke skips >4 schema-incompatible directory and local rows, falls back to local wrapper #6, returns VALIDATION_ERROR on total mismatch, and preserves VALIDATION_ERROR for zero-PII when only yellow local exists', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/financial-filings/routes')) {
+        // 5 incompatible directory candidates: 4 non-reseller JSON schema + 1 reseller Zod schema
+        return new Response(
+          JSON.stringify({
+            capability: 'financial-filings',
+            routes: [
+              ...Array.from({ length: 4 }, (_, i) => ({
+                id: `dir-x402-incompat-${i + 1}`,
+                name: `Dir X402 Incompat ${i + 1}`,
+                url: `https://incompat-${i + 1}.example/v1/run`,
+                protocol: 'x402',
+                rails: ['x402'],
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green',
+                input_schema: {
+                  type: 'object',
+                  properties: { required_dir_key: { type: 'string' } },
+                  required: ['required_dir_key']
+                }
+              })),
+              {
+                id: 'dir-reseller-incompat',
+                name: 'Dir Reseller Incompat',
+                url: 'https://local-incompat-1.example/v1/run',
+                protocol: 'reseller',
+                rails: ['reseller'],
+                health_status: 'healthy',
+                http_method: 'GET',
+                price_usd: 0.005,
+                resale_tier: 'zero_cogs_public',
+                wrapper_slug: 'local-cap-incompat-1',
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/fact-verification/routes')) {
+        return new Response(
+          JSON.stringify({
+            capability: 'fact-verification',
+            routes: [{
+              id: 'dir-green-incompat',
+              name: 'Dir Green Incompat',
+              url: 'https://green-incompat.example/v1/run',
+              protocol: 'x402',
+              rails: ['x402'],
+              health_status: 'healthy',
+              http_method: 'POST',
+              price_usd: 0.01,
+              capabilities: ['fact-verification'],
+              privacy_tier: 'green',
+              input_schema: {
+                type: 'object',
+                properties: { strictly_required: { type: 'string' } },
+                required: ['strictly_required']
+              }
+            }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://local-match-6.example/')) {
+        return new Response(JSON.stringify({ matched: 'wrapper-6', ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const vendorRegistry = createVendorRegistry();
+    // Register 5 incompatible local wrappers + 1 matching wrapper (#6) under financial-filings
+    for (let i = 1; i <= 5; i++) {
+      vendorRegistry.register({
+        slug: `local-cap-incompat-${i}`,
+        name: `Local Incompat ${i}`,
+        provider: 'Local',
+        description: 'Requires other param',
+        capability: 'financial-filings',
+        upstreamBaseUrl: `https://local-incompat-${i}.example`,
+        httpMethod: 'GET',
+        paramsSchema: z.object({ other_param: z.string().min(1) }),
+        inputSchema: { type: 'object', properties: { other_param: { type: 'string' } }, required: ['other_param'] },
+        priceUsd: 0.005,
+        cogsUsd: 0,
+        resaleTier: 'zero_cogs_public',
+        privacyTier: 'green',
+        rateLimit: { requestsPerSecond: 10, burst: 10 },
+        buildRequest: ({ other_param }) => ({ url: `https://local-incompat-${i}.example/q?o=${encodeURIComponent(other_param)}` }),
+        parseResponse: (_m, txt) => JSON.parse(txt)
+      });
+    }
+    vendorRegistry.register({
+      slug: 'local-cap-match-6',
+      name: 'Local Match 6',
+      provider: 'Local',
+      description: 'Accepts target_slug',
+      capability: 'financial-filings',
+      upstreamBaseUrl: 'https://local-match-6.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ target_slug: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { target_slug: { type: 'string' } }, required: ['target_slug'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ target_slug }) => ({ url: `https://local-match-6.example/q?t=${encodeURIComponent(target_slug)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+
+    // Register a yellow-only local wrapper under fact-verification
+    vendorRegistry.register({
+      slug: 'local-yellow-wrapper',
+      name: 'Local Yellow Wrapper',
+      provider: 'Local',
+      description: 'Yellow privacy tier local wrapper',
+      capability: 'fact-verification',
+      upstreamBaseUrl: 'https://local-yellow.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'yellow',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://local-yellow.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+
+    const router = await startTestRouter(t, {
+      overrides: { fetchImpl: mockFetch, registry: makeTestRegistry(), vendorRegistry }
+    });
+
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + 'd2'.repeat(16) });
+    const zeroPiiUser = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'd3'.repeat(16),
+      stripeCustomerId: null
+    });
+
+    // 1. Falls back past 5 incompatible directory rows + 5 incompatible local wrappers -> reaches wrapper #6
+    const okRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'financial-filings', params: { target_slug: 'hello' }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.ok(!okRes.body.result.isError, JSON.stringify(okRes.body));
+    assert.equal(okRes.body.result.structuredContent.service_id, 'local-cap-match-6');
+
+    // 2. When no directory or local wrapper matches params -> returns VALIDATION_ERROR
+    const badRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'financial-filings', params: { totally_unknown: 123 }, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(badRes.body.result.isError, true);
+    assert.match(badRes.body.result.content[0].text, /^VALIDATION_ERROR:/);
+
+    // 3. Zero-PII caller preserves VALIDATION_ERROR when only local wrapper is yellow
+    const zeroPiiRes = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { capability: 'fact-verification', params: { q: 'anything' }, max_price_usd: 0.1 },
+      { token: zeroPiiUser.token }
+    );
+    assert.equal(zeroPiiRes.body.result.isError, true);
+    assert.match(
+      zeroPiiRes.body.result.content[0].text,
+      /^VALIDATION_ERROR:/,
+      'zero-PII caller must not have directory VALIDATION_ERROR overwritten by yellow local PRIVACY_TIER_DENIED'
+    );
+  });
+
+  test('account_status supports receipts_limit up to 100, consistent before_seq pagination across inverted sl.id/mr.seq, and fail-closed receipt_seq Ed25519 proof retrieval', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_AUTH_MODE: 'required' }
+    });
+
+    const tenantA = seedAccountAndKey(router, {
+      accountId: 'acct_' + '71'.repeat(16),
+      paidMicros: 5_000_000
+    });
+    const tenantARotated = issueVerificationKey(router.routerDb, tenantA.accountId, {
+      encryptionKeyHex: router.cfg.stateKeyHex
+    });
+    const tenantB = seedAccountAndKey(router, {
+      accountId: 'acct_' + '72'.repeat(16),
+      paidMicros: 5_000_000
+    });
+
+    const ledger = createLedger(router.routerDb, { receiptStore: router.receiptStore });
+
+    const seedReceipt = (principal, vkId, serviceId, delivered = true) => {
+      const lid = ledger.recordSettlement({
+        principal,
+        vkId,
+        serviceId,
+        upstream: `https://${serviceId}.example/v1/run`,
+        rail: 'x402',
+        network: 'eip155:8453',
+        route: 'direct-x402',
+        adapter: 'mock-x402',
+        quotedSats: 0,
+        settledSats: 0,
+        feeSats: 0,
+        chargedUsd: 0.01,
+        cogsUsd: 0.009,
+        btcUsd: null,
+        paymentIntent: `ledger:${serviceId}`,
+        jobNonce: null
+      });
+      const summary = ledger.recordDelivery(lid, {
+        delivered,
+        latencyMs: 40,
+        failureReason: delivered ? undefined : 'upstream returned 502'
+      });
+      return { ledgerId: lid, seq: summary.receipt_seq, summary };
+    };
+
+    const tenantASeqs = [];
+
+    // Seed first receipt under Tenant A's original key (which will later be revoked)
+    const firstRevokedKeyReceipt = seedReceipt(tenantA.accountId, tenantA.vkId, 'svc-a-01');
+    tenantASeqs.push(firstRevokedKeyReceipt.seq);
+
+    // Interleave Tenant B receipt
+    const tenantBReceipt = seedReceipt(tenantB.accountId, tenantB.vkId, 'svc-b-01');
+
+    // Seed a legacy receipt with buyer_vk_id = null on Tenant A's principal
+    const legacyNullVkReceipt = seedReceipt(tenantA.accountId, null, 'svc-a-legacy-null-vk');
+    tenantASeqs.push(legacyNullVkReceipt.seq);
+
+    // Seed 22 more normal Tenant A receipts + 1 more Tenant B receipt
+    for (let i = 2; i <= 23; i++) {
+      const r = seedReceipt(tenantA.accountId, tenantARotated.vkId, `svc-a-${String(i).padStart(2, '0')}`);
+      tenantASeqs.push(r.seq);
+      if (i === 12) {
+        seedReceipt(tenantB.accountId, tenantB.vkId, 'svc-b-02');
+      }
+    }
+
+    // Explicitly seed an out-of-order pair for Tenant A where sl.id and mr.seq are inverted:
+    // sl_early.id < sl_late.id while mr_early.seq > mr_late.seq
+    const lidEarly = ledger.recordSettlement({
+      principal: tenantA.accountId,
+      vkId: tenantARotated.vkId,
+      serviceId: 'svc-a-inverted-early-settled',
+      upstream: 'https://inverted-early.example/v1/run',
+      rail: 'x402',
+      network: 'eip155:8453',
+      route: 'direct-x402',
+      adapter: 'mock-x402',
+      quotedSats: 0,
+      settledSats: 0,
+      feeSats: 0,
+      chargedUsd: 0.01,
+      cogsUsd: 0.009,
+      btcUsd: null,
+      paymentIntent: 'ledger:inv-early',
+      jobNonce: null
+    });
+    const lidLate = ledger.recordSettlement({
+      principal: tenantA.accountId,
+      vkId: tenantARotated.vkId,
+      serviceId: 'svc-a-inverted-late-settled',
+      upstream: 'https://inverted-late.example/v1/run',
+      rail: 'x402',
+      network: 'eip155:8453',
+      route: 'direct-x402',
+      adapter: 'mock-x402',
+      quotedSats: 0,
+      settledSats: 0,
+      feeSats: 0,
+      chargedUsd: 0.01,
+      cogsUsd: 0.009,
+      btcUsd: null,
+      paymentIntent: 'ledger:inv-late',
+      jobNonce: null
+    });
+    assert.ok(lidEarly < lidLate, 'expected sl_early.id < sl_late.id');
+    const mrLate = ledger.recordDelivery(lidLate, { delivered: true, latencyMs: 30 });
+    const mrEarly = ledger.recordDelivery(lidEarly, { delivered: true, latencyMs: 80 });
+    assert.ok(mrEarly.receipt_seq > mrLate.receipt_seq, 'expected mr_early.seq > mr_late.seq');
+    tenantASeqs.push(mrLate.receipt_seq, mrEarly.receipt_seq);
+
+    // Seed 2 more Tenant A receipts after the inverted pair (total = 28 Tenant A receipts)
+    tenantASeqs.push(seedReceipt(tenantA.accountId, tenantARotated.vkId, 'svc-a-26').seq);
+    tenantASeqs.push(seedReceipt(tenantA.accountId, tenantARotated.vkId, 'svc-a-27').seq);
+    const expectedDescSeqs = [...tenantASeqs].sort((a, b) => b - a);
+    assert.ok(expectedDescSeqs.length >= 25, `expected >= 25 Tenant A receipts, got ${expectedDescSeqs.length}`);
+
+    // Revoke Tenant A's original key so we verify rotated key access to receipts created under revoked key
+    assert.equal(revokeVerificationKey(router.routerDb, tenantA.vkId), true);
+
+    // 1. receipts_limit: 25 returns 25 rows, omits receipt_proof from structuredContent and content[0].text
+    const lim25 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 25 },
+      { token: tenantARotated.token }
+    );
+    assert.equal(lim25.status, 200);
+    assert.ok(!lim25.body.result.isError, JSON.stringify(lim25.body));
+    const sc25 = lim25.body.result.structuredContent;
+    const text25 = JSON.parse(lim25.body.result.content[0].text);
+    assert.equal(sc25.recent_receipts.length, 25);
+    assert.equal(Object.hasOwn(sc25, 'receipt_proof'), false, 'omitting receipt_seq must omit receipt_proof in structuredContent');
+    assert.equal(Object.hasOwn(text25, 'receipt_proof'), false, 'omitting receipt_seq must omit receipt_proof in content[0].text');
+    assert.deepEqual(
+      sc25.recent_receipts.map((r) => r.receipt_seq),
+      expectedDescSeqs.slice(0, 25)
+    );
+
+    // 2. receipts_limit: 100 succeeds and returns all Tenant A receipts in strict mr.seq DESC order
+    const lim100 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 100 },
+      { token: tenantARotated.token }
+    );
+    assert.equal(lim100.status, 200);
+    assert.ok(!lim100.body.result.isError, JSON.stringify(lim100.body));
+    assert.deepEqual(
+      lim100.body.result.structuredContent.recent_receipts.map((r) => r.receipt_seq),
+      expectedDescSeqs
+    );
+
+    // 3. receipts_limit: 101 fails schema validation
+    const lim101 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 101 },
+      { token: tenantARotated.token }
+    );
+    assert.ok(
+      Boolean(lim101.body.error) || lim101.body.result?.isError === true,
+      `receipts_limit=101 must fail validation, got: ${JSON.stringify(lim101.body)}`
+    );
+
+    // 4. Paginate with before_seq using page size 3 (explicitly straddling the inverted sl.id/mr.seq pair)
+    const walkedSeqs = [];
+    let cursor = undefined;
+    for (let page = 0; page < 20; page++) {
+      const args = cursor === undefined ? { receipts_limit: 3 } : { receipts_limit: 3, before_seq: cursor };
+      const res = await mcp2026CallTool(router.baseUrl, 'account_status', args, { token: tenantARotated.token });
+      assert.equal(res.status, 200);
+      assert.ok(!res.body.result.isError, JSON.stringify(res.body));
+      const rows = res.body.result.structuredContent.recent_receipts;
+      if (rows.length === 0) break;
+      for (const r of rows) {
+        walkedSeqs.push(r.receipt_seq);
+      }
+      cursor = rows[rows.length - 1].receipt_seq;
+    }
+    assert.deepEqual(
+      walkedSeqs,
+      expectedDescSeqs,
+      'before_seq pagination must walk every Tenant A receipt in strict descending mr.seq order with zero skips/dups/leakage'
+    );
+    assert.equal(walkedSeqs.includes(tenantBReceipt.seq), false, 'Tenant B receipt must never leak into Tenant A pages');
+
+    // 5. account_status({ receipt_seq, receipts_limit: 0 }) returns full verifiable ReceiptProofResponse
+    //    for an earlier receipt (tree_size > seq, proof.length >= 1), including under a revoked same-account key!
+    const proofRes = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: firstRevokedKeyReceipt.seq, receipts_limit: 0 },
+      { token: tenantARotated.token }
+    );
+    assert.equal(proofRes.status, 200);
+    assert.ok(!proofRes.body.result.isError, JSON.stringify(proofRes.body));
+    const proofSc = proofRes.body.result.structuredContent;
+    const proofText = JSON.parse(proofRes.body.result.content[0].text);
+    assert.equal(proofSc.recent_receipts.length, 0);
+    assert.ok(proofSc.receipt_proof, 'structuredContent must include receipt_proof');
+    assert.ok(proofText.receipt_proof, 'content[0].text must include receipt_proof');
+    assert.deepEqual(proofSc.receipt_proof, proofText.receipt_proof);
+    assert.equal(proofSc.receipt_proof.seq, firstRevokedKeyReceipt.seq);
+    assert.ok(proofSc.receipt_proof.tree_size > proofSc.receipt_proof.seq, 'tree_size must exceed seq on multi-receipt tree');
+    assert.ok(Array.isArray(proofSc.receipt_proof.proof) && proofSc.receipt_proof.proof.length >= 1);
+    assert.equal(verifyReceiptProof(proofSc.receipt_proof).valid, true);
+    assert.equal(verifyReceiptProof(proofText.receipt_proof).valid, true);
+
+    // 6. Fail-closed identical NOT_FOUND for foreign receipt, nonexistent seq, and legacy buyer_vk_id = null receipt
+    for (const [label, targetSeq] of [
+      ['foreign Tenant B receipt', tenantBReceipt.seq],
+      ['nonexistent receipt seq', 999_999],
+      ['legacy buyer_vk_id=null receipt', legacyNullVkReceipt.seq]
+    ]) {
+      const denied = await mcp2026CallTool(
+        router.baseUrl,
+        'account_status',
+        { receipt_seq: targetSeq },
+        { token: tenantARotated.token }
+      );
+      assert.equal(denied.status, 200);
+      assert.equal(denied.body.result.isError, true, `${label} must return isError: true`);
+      assert.equal(denied.body.result.structuredContent, undefined, `${label} must omit structuredContent`);
+      assert.equal(denied.body.result.content[0].text, 'NOT_FOUND: Receipt not found', `${label} must return identical NOT_FOUND text`);
+    }
+
+    // 7. Unexpected getProof() exception returns sanitized INTERNAL_ERROR with zero secret leakage
+    router.routerDb
+      .prepare('UPDATE merkle_receipts SET public_key_id = ? WHERE seq = (SELECT MAX(seq) FROM merkle_receipts)')
+      .run(`missing-key-${MESH_SECRET}`);
+    const errRes = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: firstRevokedKeyReceipt.seq },
+      { token: tenantARotated.token }
+    );
+    assert.equal(errRes.status, 200);
+    assert.equal(errRes.body.result.isError, true);
+    assert.equal(errRes.body.result.structuredContent, undefined);
+    assert.match(errRes.body.result.content[0].text, /^INTERNAL_ERROR:/);
+    assert.equal(
+      errRes.body.result.content[0].text.includes(MESH_SECRET),
+      false,
+      'INTERNAL_ERROR must sanitize configured secrets'
+    );
+
+    // 8. ROUTER_RECEIPTS_ENABLED=false (receiptStore === null) returns SERVICE_UNAVAILABLE
+    const disabledRouter = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_RECEIPTS_ENABLED: 'false'
+      }
+    });
+    const disabledUser = seedAccountAndKey(disabledRouter, {
+      accountId: 'acct_' + '73'.repeat(16),
+      paidMicros: 1_000_000
+    });
+    const unavailRes = await mcp2026CallTool(
+      disabledRouter.baseUrl,
+      'account_status',
+      { receipt_seq: 1 },
+      { token: disabledUser.token }
+    );
+    assert.equal(unavailRes.status, 200);
+    assert.equal(unavailRes.body.result.isError, true);
+    assert.equal(unavailRes.body.result.structuredContent, undefined);
+    assert.equal(unavailRes.body.result.content[0].text, 'SERVICE_UNAVAILABLE: Merkle receipts are disabled');
+  });
+
+  test('MCP describe_and_quote and invoke support top-level JSON array params for curated array-schema POST services while failing closed on canonical routes and reseller wrappers (#647)', async (t) => {
+    const arrayInputSchema = {
+      type: 'array',
+      minItems: 1,
+      items: {
+        type: 'object',
+        required: ['token'],
+        properties: { token: { type: 'string' } }
+      }
+    };
+    const seenUpstreamBodies = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/api/v1/services/svc-array-post/fallbacks')) {
+        return new Response(JSON.stringify({ service_id: 'svc-array-post', fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services/svc-array-post')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-array-post',
+            name: 'Batch Token Prices',
+            url: 'https://batch-prices.example/v1/prices',
+            protocol: 'x402',
+            rails: ['x402'],
+            http_method: 'POST',
+            capabilities: JSON.stringify(['finance-pricing']),
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            price_usd: 0.01,
+            input_schema: JSON.stringify(arrayInputSchema)
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://batch-prices.example/v1/prices') {
+        seenUpstreamBodies.push({
+          method: init?.method,
+          body: init?.body,
+          hasPayment: Boolean(init?.headers?.['payment-signature'] || init?.headers?.['PAYMENT-SIGNATURE'])
+        });
+        const hdrs = init?.headers ?? {};
+        const paid = Boolean(hdrs['payment-signature'] || hdrs['PAYMENT-SIGNATURE']);
+        if (!paid) {
+          return new Response(JSON.stringify({ error: 'payment required' }), {
+            status: 402,
+            headers: { 'payment-required': makeX402ChallengeHeader(10_000) }
+          });
+        }
+        return new Response(JSON.stringify({ prices: [{ token: 'eth', usd: 3500 }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user = seedAccountAndKey(router, {
+      accountId: 'acct_' + '74'.repeat(16),
+      paidMicros: 5_000_000
+    });
+
+    const arrParams = [{ token: 'eth' }];
+
+    // 1. describe_and_quote accepts top-level array params for curated array-schema POST service
+    const dqOk = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-array-post', params: arrParams },
+      { token: user.token }
+    );
+    assert.equal(dqOk.status, 200);
+    assert.ok(!dqOk.body.error, JSON.stringify(dqOk.body));
+    assert.ok(!dqOk.body.result?.isError, JSON.stringify(dqOk.body));
+    assert.equal(dqOk.body.result.structuredContent.quote.firm, true);
+    assert.equal(dqOk.body.result.structuredContent.quote.service_id, 'svc-array-post');
+    assert.equal(seenUpstreamBodies[0].body, JSON.stringify(arrParams));
+
+    // 2. invoke accepts top-level array params and forwards JSON array body upstream
+    const invOk = await mcp2026CallTool(
+      router.baseUrl,
+      'invoke',
+      { service_id: 'svc-array-post', params: arrParams, max_price_usd: 0.1 },
+      { token: user.token }
+    );
+    assert.equal(invOk.status, 200);
+    assert.ok(!invOk.body.error, JSON.stringify(invOk.body));
+    assert.ok(!invOk.body.result?.isError, JSON.stringify(invOk.body));
+    assert.deepEqual(invOk.body.result.structuredContent.data, { prices: [{ token: 'eth', usd: 3500 }] });
+    assert.equal(seenUpstreamBodies[seenUpstreamBodies.length - 1].body, JSON.stringify(arrParams));
+
+    const balAfterValidInvoke = router.billingLedger.getBalance(user.accountId).totalMicros;
+    const ledgerCountBeforeFailClosed = router.routerDb
+      .prepare('SELECT COUNT(*) AS c FROM spend_ledger')
+      .get().c;
+
+    // 3. Array params fail cleanly with isError: true + VALIDATION_ERROR and zero billing on canonical routes & reseller wrappers
+    for (const [label, tool, args] of [
+      ['describe_and_quote route doc-parse', 'describe_and_quote', { route: 'doc-parse', params: arrParams }],
+      ['invoke route doc-parse', 'invoke', { route: 'doc-parse', params: arrParams }],
+      ['invoke capability company-filings', 'invoke', { capability: 'company-filings', params: arrParams }],
+      ['invoke service_id mempool-fees', 'invoke', { service_id: 'mempool-fees', params: arrParams }]
+    ]) {
+      const res = await mcp2026CallTool(router.baseUrl, tool, args, { token: user.token });
+      assert.equal(res.status, 200, `${label}: HTTP 200`);
+      assert.equal(res.body.error, undefined, `${label}: must not be JSON-RPC schema error, got ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.result?.isError, true, `${label}: expected isError: true, got ${JSON.stringify(res.body)}`);
+      assert.match(
+        res.body.result?.content?.[0]?.text ?? '',
+        /VALIDATION_ERROR/,
+        `${label}: expected VALIDATION_ERROR, got ${JSON.stringify(res.body)}`
+      );
+    }
+
+    // 4. describe_and_quote({ service_id: 'mempool-fees', params: [...] }) returns quote.firm === false
+    const dqReseller = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'mempool-fees', params: arrParams },
+      { token: user.token }
+    );
+    assert.equal(dqReseller.status, 200);
+    assert.ok(!dqReseller.body.error, JSON.stringify(dqReseller.body));
+    assert.ok(!dqReseller.body.result?.isError, JSON.stringify(dqReseller.body));
+    assert.equal(dqReseller.body.result.structuredContent.quote.firm, false);
+
+    // Zero additional billing or spend_ledger rows from any of the rejected array calls
+    assert.equal(router.billingLedger.getBalance(user.accountId).totalMicros, balAfterValidInvoke);
+    assert.equal(
+      router.routerDb.prepare('SELECT COUNT(*) AS c FROM spend_ledger').get().c,
+      ledgerCountBeforeFailClosed
+    );
+  });
+
+  test('describe_and_quote({ route: "doc-parse" }) computes dynamic spread-aware min_price_usd across configured backends and preserves it on !qRes.ok (#647)', async (t) => {
+    // 1. Only VENDOR_KEY_MISTRAL_OCR configured (default spreadBps=500 -> $0.015)
+    const rMistralOnly = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      }
+    });
+    const u1 = seedAccountAndKey(rMistralOnly, { accountId: 'acct_' + '75'.repeat(16) });
+    const dq1 = await mcp2026CallTool(
+      rMistralOnly.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u1.token }
+    );
+    assert.equal(dq1.status, 200);
+    assert.ok(!dq1.body.result?.isError, JSON.stringify(dq1.body));
+    assert.equal(dq1.body.result.structuredContent.quote.min_price_usd, 0.015);
+    assert.equal(dq1.body.result.structuredContent.fallback_chain.length, 1);
+    assert.equal(dq1.body.result.structuredContent.fallback_chain[0].id, 'mistral-ocr');
+    assert.equal(dq1.body.result.structuredContent.fallback_chain[0].price_usd, 0.015);
+
+    // 2. Under-budget failed live quote (!qRes.ok) preserves min_price_usd === 0.015
+    const dqUnderBudget = await mcp2026CallTool(
+      rMistralOnly.baseUrl,
+      'describe_and_quote',
+      {
+        route: 'doc-parse',
+        params: { document_url: 'https://example.com/a.pdf' },
+        max_price_usd: 0.01
+      },
+      { token: u1.token }
+    );
+    assert.equal(dqUnderBudget.status, 200);
+    assert.ok(!dqUnderBudget.body.result?.isError, JSON.stringify(dqUnderBudget.body));
+    assert.equal(dqUnderBudget.body.result.structuredContent.quote.firm, false);
+    assert.equal(dqUnderBudget.body.result.structuredContent.quote.min_price_usd, 0.015);
+    assert.ok(dqUnderBudget.body.result.structuredContent.quote.quote_error);
+
+    // 3. Spread-adjusted pricing when spreadBps exceeds spec.priceUsd (cogsUsd=0.01, spreadBps=10000 -> 0.02)
+    const rHighSpread = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key',
+        ROUTER_SPREAD_BPS: '10000'
+      }
+    });
+    const u2 = seedAccountAndKey(rHighSpread, { accountId: 'acct_' + '76'.repeat(16) });
+    const dqSpread = await mcp2026CallTool(
+      rHighSpread.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u2.token }
+    );
+    assert.equal(dqSpread.status, 200);
+    assert.ok(!dqSpread.body.result?.isError, JSON.stringify(dqSpread.body));
+    assert.equal(dqSpread.body.result.structuredContent.quote.min_price_usd, 0.02);
+    assert.equal(dqSpread.body.result.structuredContent.fallback_chain[0].price_usd, 0.02);
+
+    // 4. Both VENDOR_KEY_MISTRAL_OCR and DOCLING_BASE_URL configured -> min_price_usd === 0.005
+    const rWithDocling = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key',
+        DOCLING_BASE_URL: 'http://docling.railway.internal:5001'
+      }
+    });
+    const u3 = seedAccountAndKey(rWithDocling, { accountId: 'acct_' + '77'.repeat(16) });
+    const dqDocling = await mcp2026CallTool(
+      rWithDocling.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u3.token }
+    );
+    assert.equal(dqDocling.status, 200);
+    assert.ok(!dqDocling.body.result?.isError, JSON.stringify(dqDocling.body));
+    assert.equal(dqDocling.body.result.structuredContent.quote.min_price_usd, 0.005);
+
+    // 5. Zero OCR backends configured -> falls back to catalog entry min_price_usd === 0.005
+    const rNone = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required'
+      }
+    });
+    const u4 = seedAccountAndKey(rNone, { accountId: 'acct_' + '78'.repeat(16) });
+    const dqNone = await mcp2026CallTool(
+      rNone.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: u4.token }
+    );
+    assert.equal(dqNone.status, 200);
+    assert.ok(!dqNone.body.result?.isError, JSON.stringify(dqNone.body));
+    assert.equal(dqNone.body.result.structuredContent.quote.min_price_usd, 0.005);
+    assert.deepEqual(dqNone.body.result.structuredContent.fallback_chain, []);
+  });
+
+  test('account_status({ receipt_seq }) enforces mixed v1 + v2 tenant ownership and never leaks raw buyer_vk_id in v2 receipt_proof', async (t) => {
+    const { createPrivateKey, generateKeyPairSync, sign } = await import('node:crypto');
+    const { canonicalJson, hashLeaf } = await import('../dist/receipts.js');
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const signingKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_RECEIPTS_ENABLED: 'true',
+        ROUTER_RECEIPT_SIGNING_KEY: signingKeyPem
+      }
+    });
+    const tenantA = seedAccountAndKey(router, { accountId: 'acct_' + '79'.repeat(16), paidMicros: 1_000_000 });
+    const tenantB = seedAccountAndKey(router, { accountId: 'acct_' + '80'.repeat(16), paidMicros: 1_000_000 });
+
+    // Seed legacy v1 row (seq=1) owned by tenantA.vkId
+    const v1Payload = {
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.01,
+      delivered: true,
+      latency_ms: 40,
+      ledger_id: 701,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-01 00:00:00',
+      service_id: 'svc-mcp-v1-legacy',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://v1.example.com/mcp',
+      upstream_payment_proof: 'bb'.repeat(32)
+    };
+    const v1Json = canonicalJson(v1Payload);
+    const v1Leaf = hashLeaf(v1Json).toString('hex');
+    const v1Sth = canonicalJson({
+      public_key_id: router.receiptStore.publicKeyId,
+      tree_root: v1Leaf,
+      tree_size: 1
+    });
+    const v1Sig = sign(null, Buffer.from(v1Sth, 'utf8'), createPrivateKey(signingKeyPem)).toString('base64');
+    router.routerDb.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (0, 0, ?)').run(v1Leaf);
+    router.routerDb.prepare(`
+      INSERT INTO merkle_receipts
+        (seq, ledger_id, buyer_vk_id, service_id, leaf_hash, tree_root, signature, public_key_id, payload_json, created_at)
+      VALUES (1, 701, ?, 'svc-mcp-v1-legacy', ?, ?, ?, ?, ?, '2026-12-01 00:00:00')
+    `).run(tenantA.vkId, v1Leaf, v1Leaf, v1Sig, router.receiptStore.publicKeyId, v1Json);
+
+    // Append keyed v2 (seq=2) and non-keyed v2 (seq=3)
+    const v2Keyed = router.receiptStore.append({
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.02,
+      delivered: true,
+      latency_ms: 45,
+      ledger_id: 702,
+      loss_sats: 0,
+      rail: 'x402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:00:00',
+      service_id: 'svc-mcp-v2-keyed',
+      tool_schema_hash: 'cc'.repeat(32),
+      upstream: 'https://v2.example.com/mcp',
+      upstream_payment_proof: 'dd'.repeat(32)
+    });
+    const v2Null = router.receiptStore.append({
+      buyer_vk_id: null,
+      charged_usd: 0.03,
+      delivered: true,
+      latency_ms: 50,
+      ledger_id: 703,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:01:00',
+      service_id: 'svc-mcp-v2-null',
+      tool_schema_hash: 'ee'.repeat(32),
+      upstream: 'https://v2.example.com/mcp-null',
+      upstream_payment_proof: 'ff'.repeat(32)
+    });
+
+    // Owner succeeds for both v1 and v2
+    const v1Res = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: 1, receipts_limit: 0 },
+      { token: tenantA.token }
+    );
+    assert.equal(v1Res.status, 200);
+    assert.ok(!v1Res.body.result.isError);
+    const v1Proof = v1Res.body.result.structuredContent.receipt_proof;
+    assert.equal(v1Proof.verification.spec, '402index-merkle-receipt-v1');
+    assert.equal(verifyReceiptProof(v1Proof).valid, true);
+
+    const v2Res = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: v2Keyed.receipt_seq, receipts_limit: 0 },
+      { token: tenantA.token }
+    );
+    assert.equal(v2Res.status, 200);
+    assert.ok(!v2Res.body.result.isError);
+    const v2Proof = v2Res.body.result.structuredContent.receipt_proof;
+    assert.equal(v2Proof.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(verifyReceiptProof(v2Proof).valid, true);
+    assert.equal(JSON.stringify(v2Proof).includes(tenantA.vkId), false, 'v2 MCP receipt_proof must never leak raw buyer_vk_id');
+
+    // Foreign tenant and non-keyed v2 fail closed with identical NOT_FOUND
+    for (const [token, targetSeq] of [
+      [tenantB.token, 1],
+      [tenantB.token, v2Keyed.receipt_seq],
+      [tenantA.token, v2Null.receipt_seq]
+    ]) {
+      const denied = await mcp2026CallTool(
+        router.baseUrl,
+        'account_status',
+        { receipt_seq: targetSeq, receipts_limit: 0 },
+        { token }
+      );
+      assert.equal(denied.status, 200);
+      assert.equal(denied.body.result.isError, true);
+      assert.equal(denied.body.result.structuredContent, undefined);
+      assert.equal(denied.body.result.content[0].text, 'NOT_FOUND: Receipt not found');
+    }
+  });
+
+  test('MCP discover aligns dynamic canonical pricing/descriptions, deep-freezes catalog, handles edge prices & 404 enrichment, and guards lazy btcUsd (#662)', async (t) => {
+    // 1. CANONICAL_ROUTE_CATALOG must be deep-frozen
+    assert.throws(() => {
+      CANONICAL_ROUTE_CATALOG[0].min_price_usd = 999;
+    }, TypeError);
+    assert.throws(() => {
+      CANONICAL_ROUTE_CATALOG[0].capabilities.push('mutated');
+    }, TypeError);
+    assert.throws(() => {
+      CANONICAL_ROUTE_CATALOG[0].input_schema.properties.mutated = true;
+    }, TypeError);
+
+    let btcUsdCalls = 0;
+    let rejectBtcUsd = false;
+    let vendorProbeCalls = 0;
+    const seenUrls = [];
+    let mode = 'standard';
+
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.startsWith('https://vendor-probe.example/')) {
+        vendorProbeCalls += 1;
+        return new Response('should never probe during discover', { status: 402 });
+      }
+      if (mode === 'enrichment-404') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (mode === 'sats-only-btc-fail') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  id: 'svc-l402-sats-only',
+                  name: 'L402 Search',
+                  url: 'https://vendor-probe.example/l402',
+                  protocol: 'L402',
+                  rails: ['L402'],
+                  capabilities: ['web-search'],
+                  supply_tier: 'tier1_curated',
+                  verified: true,
+                  health_status: 'healthy',
+                  price_usd: null,
+                  price_sats: 100
+                }
+              ]
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (u.includes('/api/v2/discover')) {
+        const parsed = new URL(u);
+        const maxP = parsed.searchParams.get('max_price_usd');
+        // Simulate upstream returning 0 rows when max_price_usd=0.01 (below $0.02 live provider)
+        if (maxP !== null && Number(maxP) < 0.02) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-exa-live',
+                name: 'Exa Search',
+                url: 'https://vendor-probe.example/exa',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.02
+              },
+              {
+                id: 'svc-edge-zero',
+                name: 'Zero Price Search',
+                url: 'https://vendor-probe.example/zero',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0
+              },
+              {
+                id: 'svc-edge-submicro',
+                name: 'Submicro Search',
+                url: 'https://vendor-probe.example/submicro',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 1e-9
+              },
+              {
+                id: 'svc-edge-null',
+                name: 'Null Price Search',
+                url: 'https://vendor-probe.example/null',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: null
+              },
+              {
+                id: 'svc-edge-huge',
+                name: 'Huge Price Search',
+                url: 'https://vendor-probe.example/huge',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 1e30
+              },
+              {
+                id: 'svc-l402-unsettleable',
+                name: 'Cheap L402 Only',
+                url: 'https://vendor-probe.example/l402-only',
+                protocol: 'L402',
+                rails: ['L402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.001
+              },
+              {
+                id: 'svc-untrusted-scrape',
+                name: 'X API Scraper',
+                url: 'https://vendor-probe.example/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.04
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        assert.equal(new URL(u).searchParams.get('max_price_usd'), null, 'optional enrichment must never forward max_price_usd');
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-exa-live',
+                name: 'Exa Search',
+                url: 'https://vendor-probe.example/exa',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.02
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/web-scraping/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-untrusted-scrape',
+                name: 'X API Scraper',
+                url: 'https://vendor-probe.example/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                verified: true,
+                health_status: 'healthy',
+                price_usd: 0.04
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: {
+        fetchImpl,
+        registry: makeTestRegistry(),
+        btcUsd: async () => {
+          btcUsdCalls += 1;
+          if (rejectBtcUsd) throw new Error('CoinGecko 503');
+          return 100_000;
+        }
+      }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '91'.repeat(16) });
+
+    // Standard discover: dynamic prices & active provider descriptions
+    const d1 = await mcp2026CallTool(router.baseUrl, 'discover', { limit: 20 }, { token: user.token });
+    assert.equal(d1.status, 200);
+    assert.ok(!d1.body.result.isError, JSON.stringify(d1.body));
+    const sc1 = d1.body.result.structuredContent;
+    assert.equal(sc1.degraded, false);
+    const bySlug = Object.fromEntries(sc1.canonical_routes.map((cr) => [cr.slug, cr]));
+
+    assert.equal(bySlug['doc-parse'].min_price_usd, 0.015);
+    assert.match(bySlug['doc-parse'].description, /Mistral OCR/);
+    assert.doesNotMatch(bySlug['doc-parse'].description, /Reducto|Mathpix|Docling/);
+
+    assert.match(bySlug['crypto-market'].description, /evm-rpc-address/);
+
+    // Spread-adjusted min_price_usd: $0.02 * 1.05 = 0.021; ignores 0, 1e-9, null, 1e30, and unsettleable L402 $0.001
+    assert.equal(bySlug['web-search'].min_price_usd, 0.021);
+    assert.match(bySlug['web-search'].description, /Exa/);
+    assert.doesNotMatch(bySlug['web-search'].description, /Brave Search/);
+
+    // web-scrape: $0.04 * 1.05 = 0.042; must NOT inject untrusted "X API Scraper" name
+    assert.equal(bySlug['web-scrape'].min_price_usd, 0.042);
+    assert.doesNotMatch(bySlug['web-scrape'].description, /X API/);
+    assert.doesNotMatch(bySlug['web-scrape'].description, /Firecrawl|Apify/);
+
+    // Static catalog entry remains unmutated
+    assert.equal(CANONICAL_ROUTE_CATALOG.find((e) => e.slug === 'doc-parse').min_price_usd, 0.005);
+    assert.equal(btcUsdCalls, 0, 'btcUsd() must not be called when positive price_usd rows exist');
+    assert.equal(vendorProbeCalls, 0, 'discover must never make live 402 probes');
+
+    // q="X API" still excludes web-scrape
+    const dX = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'X API', limit: 20 }, { token: user.token });
+    assert.equal(dX.body.result.structuredContent.canonical_routes.some((cr) => cr.slug === 'web-scrape'), false);
+
+    // max_price_usd: 0.01 excludes doc-parse ($0.015) AND web-search ($0.021) even when primary returns 0 rows
+    const dBudget = await mcp2026CallTool(router.baseUrl, 'discover', { max_price_usd: 0.01, limit: 20 }, { token: user.token });
+    assert.equal(dBudget.status, 200);
+    const budgetSlugs = new Set(dBudget.body.result.structuredContent.canonical_routes.map((cr) => cr.slug));
+    assert.equal(budgetSlugs.has('doc-parse'), false, 'doc-parse ($0.015) must be excluded by max_price_usd=0.01');
+    assert.equal(budgetSlugs.has('web-search'), false, 'web-search ($0.021) must be excluded by max_price_usd=0.01 via enrichment');
+    assert.equal(budgetSlugs.has('web-scrape'), false, 'web-scrape ($0.042) must be excluded by max_price_usd=0.01');
+    assert.equal(dBudget.body.result.structuredContent.degraded, false);
+
+    // Optional capability enrichment 404 keeps degraded: false
+    const router404 = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry() }
+    });
+    const user404 = seedAccountAndKey(router404, { accountId: 'acct_' + '92'.repeat(16) });
+    mode = 'enrichment-404';
+    const d404 = await mcp2026CallTool(router404.baseUrl, 'discover', { limit: 20 }, { token: user404.token });
+    assert.equal(d404.status, 200);
+    assert.equal(d404.body.result.structuredContent.degraded, false);
+    assert.equal(d404.body.result.structuredContent.canonical_routes.length, 6);
+
+    // CoinGecko btcUsd() rejection on sats-only row must not fail discover
+    const routerBtcFail = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-l402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: {
+        fetchImpl,
+        btcUsd: async () => {
+          btcUsdCalls += 1;
+          throw new Error('CoinGecko 503');
+        }
+      }
+    });
+    const userBtc = seedAccountAndKey(routerBtcFail, { accountId: 'acct_' + '93'.repeat(16) });
+    mode = 'sats-only-btc-fail';
+    const dBtcFail = await mcp2026CallTool(routerBtcFail.baseUrl, 'discover', { limit: 20 }, { token: userBtc.token });
+    assert.equal(dBtcFail.status, 200);
+    assert.ok(!dBtcFail.body.result.isError, JSON.stringify(dBtcFail.body));
+    assert.equal(dBtcFail.body.result.structuredContent.degraded, false);
+    assert.equal(vendorProbeCalls, 0);
+  });
+
+  test('describe_and_quote Mode A replaces fallback_chain with runnable plan.candidatesOverride & dynamic target.description; Mode B enforces isWholesaleSpecConfigured + spread; Mode C enforces active routes + spread (#662)', async (t) => {
+    const fetchImpl = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-scraping/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-locus-scrape',
+                name: 'Locus Scrape Proxy',
+                url: 'https://api.paywithlocus.com/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.03
+              },
+              {
+                id: 'svc-incompat-scrape',
+                name: 'Incompat Scrape',
+                url: 'https://incompat.example/scrape',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.005,
+                input_schema: {
+                  type: 'object',
+                  properties: { special_token: { type: 'string' } },
+                  required: ['special_token']
+                }
+              },
+              {
+                id: 'svc-direct-exa-scrape',
+                name: 'Exa Direct Scrape',
+                url: 'https://api.exa.ai/contents',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02
+              },
+              {
+                id: 'svc-l402-only-scrape',
+                name: 'L402 Only Scrape',
+                url: 'https://l402-only.example/scrape',
+                protocol: 'L402',
+                rails: ['L402'],
+                http_method: 'POST',
+                capabilities: ['web-scraping'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.001
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-dir-post/fallbacks')) {
+        return new Response(
+          JSON.stringify({
+            service_id: 'svc-dir-post',
+            fallbacks: [
+              {
+                id: 'svc-dir-post-fb',
+                name: 'Dir Post Fallback',
+                url: 'https://dir-post-fb.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-api'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.04,
+                hops: 1
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/services/svc-dir-post')) {
+        return new Response(
+          JSON.stringify({
+            id: 'svc-dir-post',
+            name: 'Dir Post Service',
+            url: 'https://dir-post.example/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            http_method: 'POST',
+            capabilities: ['data-api'],
+            supply_tier: 'tier1_curated',
+            health_status: 'healthy',
+            price_usd: 0.02
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/enrichment/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-enrich-l402-only',
+                name: 'L402 Only Enrich',
+                url: 'https://enrich-l402.example/run',
+                protocol: 'L402',
+                rails: ['L402'],
+                http_method: 'POST',
+                capabilities: ['enrichment'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.005
+              },
+              {
+                id: 'svc-enrich-degraded',
+                name: 'Degraded Enrich',
+                url: 'https://enrich-deg.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['enrichment'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.006
+              },
+              {
+                id: 'svc-enrich-x402-ok',
+                name: 'Active x402 Enrich',
+                url: 'https://enrich-ok.example/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                http_method: 'POST',
+                capabilities: ['enrichment'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02,
+                fallbacks: [
+                  {
+                    id: 'svc-enrich-fb-l402',
+                    name: 'L402 Fallback',
+                    url: 'https://enrich-fb-l402.example/run',
+                    protocol: 'L402',
+                    rails: ['L402'],
+                    http_method: 'POST',
+                    capabilities: ['enrichment'],
+                    supply_tier: 'tier1_curated',
+                    health_status: 'healthy',
+                    price_usd: 0.01
+                  },
+                  {
+                    id: 'svc-enrich-fb-ok',
+                    name: 'x402 Fallback',
+                    url: 'https://enrich-fb-ok.example/run',
+                    protocol: 'x402',
+                    rails: ['x402'],
+                    http_method: 'POST',
+                    capabilities: ['enrichment'],
+                    supply_tier: 'tier1_curated',
+                    health_status: 'healthy',
+                    price_usd: 0.04
+                  }
+                ]
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://api.exa.ai/contents') || u.startsWith('https://api.paywithlocus.com/scrape')) {
+        return new Response('upstream error', { status: 500 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    // Custom vendorRegistry with an unconfigured commercial_wholesale spec to verify Mode B fail-closed
+    const customReg = createVendorRegistry();
+    const { createDefaultZeroCogsRegistry } = await import('../dist/vendors/zero-cogs/index.js');
+    const { registerPaidGreenWrappers } = await import('../dist/vendors/paid-green/index.js');
+    const defaultReg = createDefaultZeroCogsRegistry();
+    for (const s of defaultReg.list()) customReg.register(s);
+    registerPaidGreenWrappers(customReg, {
+      vendorKeys: { VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key' }
+    });
+    customReg.register({
+      slug: 'unconfigured-wholesale-test',
+      name: 'Unconfigured Wholesale',
+      provider: 'TestProvider',
+      description: 'Should fail closed when key missing',
+      capability: 'utilities',
+      upstreamBaseUrl: 'https://unconf.example.org',
+      httpMethod: 'GET',
+      paramsSchema: z.object({}),
+      inputSchema: { type: 'object', properties: {} },
+      priceUsd: 0.05,
+      cogsUsd: 0.02,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: { mode: 'header', envVar: 'VENDOR_KEY_MISSING_TEST', headerName: 'Authorization', scheme: 'Bearer' },
+      rateLimit: { requestsPerSecond: 5 },
+      maxRedirects: 0,
+      buildRequest: () => ({ url: 'https://unconf.example.org/run' }),
+      parseResponse: (_r, txt) => JSON.parse(txt)
+    });
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: { fetchImpl, registry: makeTestRegistry(), vendorRegistry: customReg }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '94'.repeat(16) });
+
+    // Seed degraded candidate on direct-x402 for Mode C test
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('svc-enrich-degraded', 'direct-x402', 'upstream 503', '2099-01-01 00:00:00');
+
+    // 1. Mode A company-filings with SEC CIK -> narrows fallback_chain to SEC wrappers only, non-null buyer price_usd
+    const dqSec = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'company-filings', params: { ticker_or_lei: '0000320193' } },
+      { token: user.token }
+    );
+    assert.equal(dqSec.status, 200);
+    assert.ok(!dqSec.body.result.isError, JSON.stringify(dqSec.body));
+    const secChain = dqSec.body.result.structuredContent.fallback_chain;
+    assert.deepEqual(
+      secChain.map((f) => f.id),
+      ['sec-edgar-submissions', 'sec-edgar-fulltext-search']
+    );
+    for (const f of secChain) {
+      assert.equal(typeof f.price_usd, 'number');
+      assert.ok(f.price_usd > 0);
+    }
+
+    // 2. Mode A compliance-check with VAT -> narrows fallback_chain to eu-vies-vat-check only
+    const dqVat = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'compliance-check', params: { entity_name_or_vat: 'DE123456789', check_type: 'vat' } },
+      { token: user.token }
+    );
+    assert.equal(dqVat.status, 200);
+    assert.ok(!dqVat.body.result.isError, JSON.stringify(dqVat.body));
+    const vatChain = dqVat.body.result.structuredContent.fallback_chain;
+    assert.deepEqual(vatChain.map((f) => f.id), ['eu-vies-vat-check']);
+    assert.equal(typeof vatChain[0].price_usd, 'number');
+    assert.ok(vatChain[0].price_usd > 0);
+
+    // 3. Mode A doc-parse uses dynamic target.description
+    const dqDoc = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'doc-parse' },
+      { token: user.token }
+    );
+    assert.match(dqDoc.body.result.structuredContent.target.description, /Mistral OCR/);
+    assert.doesNotMatch(dqDoc.body.result.structuredContent.target.description, /Reducto|Mathpix|Docling/);
+
+    // 4. Mode A web-scrape with params -> filters incompatible resolveCandidateRequest & unsettleable MPP, ranks non-Locus Exa first, spread-adjusted prices, recomputes min_price_usd on !qRes.ok
+    const dqScrape = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { route: 'web-scrape', params: { url: 'https://example.org' } },
+      { token: user.token }
+    );
+    assert.equal(dqScrape.status, 200);
+    assert.ok(!dqScrape.body.result.isError, JSON.stringify(dqScrape.body));
+    const scScrape = dqScrape.body.result.structuredContent;
+    assert.deepEqual(
+      scScrape.fallback_chain.map((f) => f.id),
+      ['svc-direct-exa-scrape', 'svc-locus-scrape']
+    );
+    assert.equal(scScrape.fallback_chain[0].price_usd, 0.021);
+    assert.equal(scScrape.fallback_chain[1].price_usd, 0.0315);
+    assert.equal(scScrape.quote.firm, false);
+    assert.equal(scScrape.quote.min_price_usd, 0.021, '!qRes.ok must reflect runnable plan min_price_usd (excluding $0.005 incompatible candidate)');
+    assert.match(scScrape.target.description, /Exa/);
+    assert.doesNotMatch(scScrape.target.description, /Firecrawl|Apify/);
+
+    // 5. Mode B unconfigured wholesale spec fails closed with SERVICE_UNAVAILABLE
+    const dqUnconf = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'unconfigured-wholesale-test' },
+      { token: user.token }
+    );
+    assert.equal(dqUnconf.status, 200);
+    assert.equal(dqUnconf.body.result.isError, true);
+    assert.match(dqUnconf.body.result.content[0].text, /SERVICE_UNAVAILABLE/);
+
+    // 6. Mode B directory POST without params -> non-firm quote.price_usd and fallback_chain[*].price_usd include 5% buyer spread
+    const dqDirPost = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { service_id: 'svc-dir-post' },
+      { token: user.token }
+    );
+    assert.equal(dqDirPost.status, 200);
+    assert.ok(!dqDirPost.body.result.isError, JSON.stringify(dqDirPost.body));
+    const scDirPost = dqDirPost.body.result.structuredContent;
+    assert.equal(scDirPost.quote.firm, false);
+    assert.equal(scDirPost.quote.price_usd, 0.021);
+    assert.equal(scDirPost.fallback_chain[0].price_usd, 0.042);
+
+    // 7. Mode C capability -> filters unsettleable MPP & degraded candidates from primary and fallbacks, applies buyer spread
+    const dqCap = await mcp2026CallTool(
+      router.baseUrl,
+      'describe_and_quote',
+      { capability: 'enrichment' },
+      { token: user.token }
+    );
+    assert.equal(dqCap.status, 200);
+    assert.ok(!dqCap.body.result.isError, JSON.stringify(dqCap.body));
+    const scCap = dqCap.body.result.structuredContent;
+    assert.equal(scCap.target.service_id, 'svc-enrich-x402-ok');
+    assert.equal(scCap.quote.firm, false);
+    assert.equal(scCap.quote.price_usd, 0.021);
+    assert.deepEqual(
+      scCap.fallback_chain.map((f) => f.id),
+      ['svc-enrich-fb-ok']
+    );
+    assert.equal(scCap.fallback_chain[0].price_usd, 0.042);
+  });
+
+  test('ROUTER_MCP_DISCOVER_TIMEOUT_MS config validation, 2000ms default discover success, typed degraded metadata, and synchronous stale-if-error cache (#661)', async (t) => {
+    // 1. Config defaults & validation
+    const {
+      DEFAULT_MCP_DISCOVER_TIMEOUT_MS,
+      MIN_MCP_DISCOVER_TIMEOUT_MS,
+      MAX_MCP_DISCOVER_TIMEOUT_MS
+    } = await import('../dist/config.js');
+    assert.equal(DEFAULT_MCP_DISCOVER_TIMEOUT_MS, 3_500);
+    assert.equal(MIN_MCP_DISCOVER_TIMEOUT_MS, 100);
+    assert.equal(MAX_MCP_DISCOVER_TIMEOUT_MS, 5_000);
+    const cfgDefault = loadConfig({ ROUTER_STATE_KEY: STATE_KEY });
+    assert.equal(cfgDefault.mcpDiscoverTimeoutMs, 3_500);
+    assert.equal(
+      loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: '4500' }).mcpDiscoverTimeoutMs,
+      4_500
+    );
+    assert.equal(
+      loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: '5000' }).mcpDiscoverTimeoutMs,
+      5_000
+    );
+    assert.equal(
+      loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: '100' }).mcpDiscoverTimeoutMs,
+      100
+    );
+    for (const bad of ['50', '5001', 'abc', '-100', '3.5']) {
+      assert.throws(
+        () => loadConfig({ ROUTER_STATE_KEY: STATE_KEY, ROUTER_MCP_DISCOVER_TIMEOUT_MS: bad }),
+        /ROUTER_MCP_DISCOVER_TIMEOUT_MS/,
+        `expected ROUTER_MCP_DISCOVER_TIMEOUT_MS=${bad} to throw`
+      );
+    }
+
+    // 2. Simulated 2000ms directory delay succeeds cleanly under default 3500ms timeout
+    const delayedFetch = async (_url, init) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(
+            new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    id: 'svc-slow-ok',
+                    name: 'Slow OK Directory Service',
+                    url: 'https://slow-ok.example/api',
+                    protocol: 'x402',
+                    capabilities: ['data-api'],
+                    supply_tier: 'verified',
+                    verified: true,
+                    price_usd: 0.01,
+                    health_status: 'healthy'
+                  }
+                ]
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            )
+          );
+        }, 2_000);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    const slowRouter = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl: delayedFetch }
+    });
+    const slowUser = seedAccountAndKey(slowRouter, { accountId: 'acct_' + '81'.repeat(16) });
+    const rDelayed = await mcp2026CallTool(
+      slowRouter.baseUrl,
+      'discover',
+      { q: 'Slow OK', limit: 10 },
+      { token: slowUser.token }
+    );
+    assert.equal(rDelayed.status, 200);
+    assert.ok(!rDelayed.body.result.isError, JSON.stringify(rDelayed.body));
+    const scDelayed = rDelayed.body.result.structuredContent;
+    assert.equal(scDelayed.degraded, false);
+    assert.equal(Object.hasOwn(scDelayed, 'stale'), false, 'fresh response must omit stale');
+    assert.equal(Object.hasOwn(scDelayed, 'degraded_reason'), false, 'fresh response must omit degraded_reason');
+    assert.equal(Object.hasOwn(scDelayed, 'retryable'), false, 'fresh response must omit retryable');
+    assert.ok(scDelayed.services.some((s) => s.id === 'svc-slow-ok'));
+
+    // 3. Cold failure classification + synchronous stale-if-error across 1-hop & 2-hop paths
+    let now = 1_750_000_000_000;
+    let mode = 'normal';
+    const seenUrls = [];
+    const resilienceFetch = async (url, init) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (mode === 'timeout') {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      }
+      if (mode === '503') {
+        return new Response(JSON.stringify({ error: 'service unavailable' }), { status: 503 });
+      }
+      if (mode === '402') {
+        return new Response(JSON.stringify({ error: 'payment required' }), { status: 402 });
+      }
+      if (mode === 'invalid_json') {
+        return new Response('<html>not valid json</html>', {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-hop2-route',
+                name: 'Hop2 Route Search',
+                url: 'https://hop2-route.example/q',
+                protocol: 'x402',
+                capabilities: ['web-search'],
+                supply_tier: 'verified',
+                verified: true,
+                price_usd: 0.01,
+                health_status: 'healthy'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/image-gen/routes')) {
+        return new Response(JSON.stringify({ routes: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v2/discover') && u.includes('capability=image-gen')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-hop2-fallback',
+                name: 'Hop2 Discover Fallback Image',
+                url: 'https://hop2-fb.example/img',
+                protocol: 'x402',
+                capabilities: ['image-gen'],
+                supply_tier: 'verified',
+                verified: true,
+                price_usd: 0.02,
+                health_status: 'healthy'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v2/discover')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-hop1-cached',
+                name: 'Hop1 Cached API',
+                url: 'https://hop1.example/api',
+                protocol: 'x402',
+                capabilities: ['data-api'],
+                supply_tier: 'verified',
+                verified: true,
+                price_usd: 0.01,
+                health_status: 'healthy'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ candidates: [] }), { status: 200 });
+    };
+
+    const resRouter = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1'
+      },
+      overrides: { fetchImpl: resilienceFetch, nowMs: () => now, mcpDiscoverTimeoutMs: 120 }
+    });
+    const resUser = seedAccountAndKey(resRouter, { accountId: 'acct_' + '82'.repeat(16) });
+
+    // Cold failures (no cache): timeout, 503, 402, HTTP 200 invalid JSON
+    mode = 'timeout';
+    const coldTimeout = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-timeout' },
+      { token: resUser.token }
+    );
+    assert.equal(coldTimeout.body.result.structuredContent.degraded, true);
+    assert.equal(coldTimeout.body.result.structuredContent.degraded_reason, 'directory_timeout');
+    assert.equal(coldTimeout.body.result.structuredContent.retryable, true);
+    assert.equal(Object.hasOwn(coldTimeout.body.result.structuredContent, 'stale'), false);
+
+    mode = '503';
+    const cold503 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-503' },
+      { token: resUser.token }
+    );
+    assert.equal(cold503.body.result.structuredContent.degraded, true);
+    assert.equal(cold503.body.result.structuredContent.degraded_reason, 'directory_error');
+    assert.equal(cold503.body.result.structuredContent.retryable, true);
+
+    mode = '402';
+    const cold402 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-402' },
+      { token: resUser.token }
+    );
+    assert.equal(cold402.body.result.structuredContent.degraded, true);
+    assert.equal(cold402.body.result.structuredContent.degraded_reason, 'directory_error');
+    assert.equal(cold402.body.result.structuredContent.retryable, false);
+
+    mode = 'invalid_json';
+    const coldBadJson = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { q: 'cold-invalid-json' },
+      { token: resUser.token }
+    );
+    assert.equal(coldBadJson.body.result.structuredContent.degraded, true);
+    assert.equal(coldBadJson.body.result.structuredContent.degraded_reason, 'directory_error');
+    assert.equal(coldBadJson.body.result.structuredContent.retryable, false);
+
+    // Populate caches at t = 0 across (a) q 1-hop, (b) capability 2-hop /routes hit, (c) capability 2-hop /routes=[] -> /v2/discover hit
+    mode = 'normal';
+    const warm1 = await mcp2026CallTool(resRouter.baseUrl, 'discover', { q: 'Hop1' }, { token: resUser.token });
+    assert.equal(warm1.body.result.structuredContent.degraded, false);
+    assert.equal(Object.hasOwn(warm1.body.result.structuredContent, 'stale'), false);
+    assert.ok(warm1.body.result.structuredContent.services.some((s) => s.id === 'svc-hop1-cached'));
+
+    const warm2 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { capability: 'web-search' },
+      { token: resUser.token }
+    );
+    assert.equal(warm2.body.result.structuredContent.degraded, false);
+    assert.ok(warm2.body.result.structuredContent.services.some((s) => s.id === 'svc-hop2-route'));
+
+    const warm3 = await mcp2026CallTool(
+      resRouter.baseUrl,
+      'discover',
+      { capability: 'image-gen' },
+      { token: resUser.token }
+    );
+    assert.equal(warm3.body.result.structuredContent.degraded, false);
+    assert.ok(warm3.body.result.structuredContent.services.some((s) => s.id === 'svc-hop2-fallback'));
+
+    // Advance clock +45_000ms (past 30s fresh, within 600s stale)
+    now += 45_000;
+
+    // Non-transient failures (402, invalid_json) must NOT fall back to stale cache
+    for (const nonTransient of ['402', 'invalid_json']) {
+      mode = nonTransient;
+      const rNt = await mcp2026CallTool(resRouter.baseUrl, 'discover', { q: 'Hop1' }, { token: resUser.token });
+      assert.equal(rNt.body.result.structuredContent.degraded, true, `${nonTransient} must degrade without stale fallback`);
+      assert.equal(rNt.body.result.structuredContent.degraded_reason, 'directory_error');
+      assert.equal(rNt.body.result.structuredContent.retryable, false);
+      assert.equal(Object.hasOwn(rNt.body.result.structuredContent, 'stale'), false);
+    }
+
+    // Transient failures (timeout and 503) serve stale cache synchronously across all 3 paths
+    for (const transientMode of ['timeout', '503']) {
+      mode = transientMode;
+
+      // (a) 1-hop q
+      const s1 = await mcp2026CallTool(resRouter.baseUrl, 'discover', { q: 'Hop1' }, { token: resUser.token });
+      const sc1 = s1.body.result.structuredContent;
+      assert.equal(sc1.degraded, false, `1-hop ${transientMode} must serve stale with degraded: false`);
+      assert.equal(sc1.stale, true);
+      assert.equal(Object.hasOwn(sc1, 'degraded_reason'), false);
+      assert.equal(Object.hasOwn(sc1, 'retryable'), false);
+      assert.ok(sc1.services.some((s) => s.id === 'svc-hop1-cached'));
+
+      // (b) 2-hop /routes hit
+      seenUrls.length = 0;
+      const s2 = await mcp2026CallTool(
+        resRouter.baseUrl,
+        'discover',
+        { capability: 'web-search' },
+        { token: resUser.token }
+      );
+      const sc2 = s2.body.result.structuredContent;
+      assert.equal(sc2.degraded, false, `2-hop routes ${transientMode} must serve stale`);
+      assert.equal(sc2.stale, true);
+      assert.equal(Object.hasOwn(sc2, 'degraded_reason'), false);
+      assert.equal(Object.hasOwn(sc2, 'retryable'), false);
+      assert.ok(sc2.services.some((s) => s.id === 'svc-hop2-route'));
+      assert.equal(
+        seenUrls.some((u) => u.includes('/api/v2/discover')),
+        false,
+        `2-hop transient /routes ${transientMode} must NOT issue a live /v2/discover call`
+      );
+
+      // (c) 2-hop /routes=[] -> /v2/discover hit
+      seenUrls.length = 0;
+      const s3 = await mcp2026CallTool(
+        resRouter.baseUrl,
+        'discover',
+        { capability: 'image-gen' },
+        { token: resUser.token }
+      );
+      const sc3 = s3.body.result.structuredContent;
+      assert.equal(sc3.degraded, false, `2-hop fallback ${transientMode} must serve stale from /v2/discover cache`);
+      assert.equal(sc3.stale, true);
+      assert.equal(Object.hasOwn(sc3, 'degraded_reason'), false);
+      assert.equal(Object.hasOwn(sc3, 'retryable'), false);
+      assert.ok(sc3.services.some((s) => s.id === 'svc-hop2-fallback'));
+      assert.equal(
+        seenUrls.some((u) => u.includes('/api/v2/discover')),
+        false,
+        `2-hop transient /routes ${transientMode} must NOT issue a live /v2/discover call when falling back to stale cache`
+      );
+    }
+
+    // Advance clock past 600_000ms stale TTL -> timeout now returns truly degraded
+    now += 600_000;
+    mode = 'timeout';
+    for (const args of [{ q: 'Hop1' }, { capability: 'web-search' }, { capability: 'image-gen' }]) {
+      const expired = await mcp2026CallTool(resRouter.baseUrl, 'discover', args, { token: resUser.token });
+      const scExp = expired.body.result.structuredContent;
+      assert.equal(scExp.degraded, true);
+      assert.equal(scExp.degraded_reason, 'directory_timeout');
+      assert.equal(scExp.retryable, true);
+      assert.equal(Object.hasOwn(scExp, 'stale'), false);
+    }
+  });
+
+  test('account_status recent_receipts rows omit signature, tree_root, and public_key_id while preserving all other fields and top-level receipt_proof (#661)', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_AUTH_MODE: 'required' }
+    });
+    const tenant = seedAccountAndKey(router, {
+      accountId: 'acct_' + '83'.repeat(16),
+      paidMicros: 5_000_000
+    });
+    const ledger = createLedger(router.routerDb, { receiptStore: router.receiptStore });
+
+    const seqs = [];
+    for (let i = 1; i <= 6; i++) {
+      const lid = ledger.recordSettlement({
+        principal: tenant.accountId,
+        vkId: tenant.vkId,
+        serviceId: `svc-slim-${i}`,
+        upstream: `https://slim-${i}.example/v1/run`,
+        rail: 'x402',
+        network: 'eip155:8453',
+        route: 'direct-x402',
+        adapter: 'mock-x402',
+        quotedSats: 0,
+        settledSats: 0,
+        feeSats: 0,
+        chargedUsd: 0.01,
+        cogsUsd: 0.009,
+        btcUsd: null,
+        paymentIntent: `ledger:slim-${i}`,
+        jobNonce: null
+      });
+      const summary = ledger.recordDelivery(lid, { delivered: true, latencyMs: 25 + i });
+      seqs.push(summary.receipt_seq);
+    }
+
+    const expectedKeys = [
+      'ledger_id',
+      'receipt_seq',
+      'buyer_vk_id',
+      'service_id',
+      'upstream',
+      'rail',
+      'route',
+      'charged_usd',
+      'delivered',
+      'loss_sats',
+      'latency_ms',
+      'failure_reason',
+      'resolved_at',
+      'created_at',
+      'leaf_hash'
+    ].sort();
+
+    const assertSlimRows = (rows, label) => {
+      assert.ok(rows.length > 0, `${label}: expected non-empty recent_receipts`);
+      for (const row of rows) {
+        assert.equal(Object.hasOwn(row, 'signature'), false, `${label}: must omit signature`);
+        assert.equal(Object.hasOwn(row, 'tree_root'), false, `${label}: must omit tree_root`);
+        assert.equal(Object.hasOwn(row, 'public_key_id'), false, `${label}: must omit public_key_id`);
+        assert.deepEqual(Object.keys(row).sort(), expectedKeys, `${label}: exact preserved keys`);
+        assert.equal(row.buyer_vk_id, tenant.vkId);
+        assert.match(row.leaf_hash, /^[0-9a-f]{64}$/);
+      }
+    };
+
+    // 1. receipts_limit: 100
+    const r100 = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 100 },
+      { token: tenant.token }
+    );
+    assert.equal(r100.status, 200);
+    assert.ok(!r100.body.result.isError);
+    assertSlimRows(r100.body.result.structuredContent.recent_receipts, 'limit=100 structuredContent');
+    assertSlimRows(JSON.parse(r100.body.result.content[0].text).recent_receipts, 'limit=100 content[0].text');
+
+    // 2. receipts_limit: 3 with before_seq pagination
+    const rPage = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 3, before_seq: seqs[seqs.length - 1] },
+      { token: tenant.token }
+    );
+    assert.equal(rPage.status, 200);
+    assert.ok(!rPage.body.result.isError);
+    assert.equal(rPage.body.result.structuredContent.recent_receipts.length, 3);
+    assertSlimRows(rPage.body.result.structuredContent.recent_receipts, 'before_seq page');
+
+    // 3. Combined receipt_seq + receipts_limit: recent_receipts stays slim, top-level receipt_proof carries full proof
+    const rCombined = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipt_seq: seqs[2], receipts_limit: 10 },
+      { token: tenant.token }
+    );
+    assert.equal(rCombined.status, 200);
+    assert.ok(!rCombined.body.result.isError);
+    const scCombined = rCombined.body.result.structuredContent;
+    assertSlimRows(scCombined.recent_receipts, 'combined receipt_seq + receipts_limit');
+    assert.ok(scCombined.receipt_proof, 'top-level receipt_proof must be present');
+    assert.equal(scCombined.receipt_proof.seq, seqs[2]);
+    assert.equal(verifyReceiptProof(scCombined.receipt_proof).valid, true);
+  });
+
+  test('discover plural stemming, CVE vulnerability security wrappers across 0/14/20 upstream candidates, and stemmer safety (#661)', async (t) => {
+    let upstreamCount = 0;
+    const fetchImpl = async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname.includes('/api/v2/discover') && u.searchParams.get('q') === 'CVE vulnerability') {
+        const candidates = Array.from({ length: upstreamCount }, (_, i) => ({
+          id: `svc-sec-dir-${i + 1}`,
+          name: `Security Scanner ${i + 1}`,
+          provider: 'SecVendor',
+          description: `Automated security audit feed number ${i + 1}`,
+          url: `https://sec-${i + 1}.example/scan`,
+          protocol: 'x402',
+          capabilities: ['ai-security'],
+          supply_tier: 'verified',
+          verified: true,
+          price_usd: 0.01,
+          health_status: 'healthy'
+        }));
+        return new Response(JSON.stringify({ candidates }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({ candidates: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_INDEX_API_BASE: 'https://catalog.test/api/v1',
+        VENDOR_KEY_GOOGLE_PLACES: 'test-google-places-key'
+      },
+      overrides: { fetchImpl }
+    });
+    const user = seedAccountAndKey(router, { accountId: 'acct_' + '84'.repeat(16) });
+
+    // 1. CVE vulnerability across 0, 14, and 20 verified healthy upstream directory candidates
+    for (const count of [0, 14, 20]) {
+      upstreamCount = count;
+      // Clear discover cache by using a fresh router or varying limit/params? Wait: same URL caches!
+      // Use separate max_price_usd per iteration so the upstream URL key is distinct while keeping all wrappers eligible.
+      const res = await mcp2026CallTool(
+        router.baseUrl,
+        'discover',
+        { q: 'CVE vulnerability', limit: 15, max_price_usd: 1 + count },
+        { token: user.token }
+      );
+      assert.equal(res.status, 200);
+      assert.ok(!res.body.result.isError, JSON.stringify(res.body));
+      const ids = res.body.result.structuredContent.services.map((s) => s.id);
+      assert.ok(ids.includes('nvd-cve'), `count=${count}: expected nvd-cve in ${JSON.stringify(ids)}`);
+      assert.ok(ids.includes('cisa-kev-search'), `count=${count}: expected cisa-kev-search in ${JSON.stringify(ids)}`);
+      assert.ok(ids.includes('epss-score'), `count=${count}: expected epss-score in ${JSON.stringify(ids)}`);
+      assert.ok(ids.includes('osv-vuln-detail'), `count=${count}: expected osv-vuln-detail in ${JSON.stringify(ids)}`);
+    }
+
+    // 2. Stemmer safety: 'news' does NOT match "Google Places Text Search (New)" (google-places-search)
+    const rGooglePlaces = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'google places', limit: 15 },
+      { token: user.token }
+    );
+    assert.ok(
+      rGooglePlaces.body.result.structuredContent.services.some((s) => s.id === 'google-places-search'),
+      'sanity check: google-places-search must be registered when VENDOR_KEY_GOOGLE_PLACES is set'
+    );
+    const rNews = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'news', limit: 50 },
+      { token: user.token }
+    );
+    assert.equal(rNews.status, 200);
+    assert.ok(!rNews.body.result.isError);
+    const newsIds = rNews.body.result.structuredContent.services.map((s) => s.id);
+    assert.equal(
+      newsIds.includes('google-places-search'),
+      false,
+      `q="news" must NOT match google-places-search, got ${JSON.stringify(newsIds)}`
+    );
+
+    // 3. Stemmer safety: 'vies' matches eu-vies-vat-check without matching 'view'/'overview' wrappers
+    const rVies = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'vies', limit: 50 },
+      { token: user.token }
+    );
+    assert.equal(rVies.status, 200);
+    assert.ok(!rVies.body.result.isError);
+    const viesIds = rVies.body.result.structuredContent.services.map((s) => s.id);
+    assert.ok(viesIds.includes('eu-vies-vat-check'), `q="vies" must match eu-vies-vat-check, got ${JSON.stringify(viesIds)}`);
+    for (const svc of rVies.body.result.structuredContent.services) {
+      const blob = `${svc.id} ${svc.name} ${svc.provider ?? ''} ${svc.description}`.toLowerCase();
+      assert.match(blob, /\bvies/, `q="vies" must not match non-vies wrapper ${svc.id}`);
+    }
+
+    // 4. Plural 'addresses' matches address wrappers (evm-rpc-address / mempool-address)
+    const rAddr = await mcp2026CallTool(
+      router.baseUrl,
+      'discover',
+      { q: 'addresses', limit: 50 },
+      { token: user.token }
+    );
+    assert.equal(rAddr.status, 200);
+    assert.ok(!rAddr.body.result.isError);
+    const addrIds = rAddr.body.result.structuredContent.services.map((s) => s.id);
+    assert.ok(
+      addrIds.includes('evm-rpc-address') && addrIds.includes('mempool-address'),
+      `q="addresses" must match evm-rpc-address and mempool-address, got ${JSON.stringify(addrIds)}`
+    );
+
+    // 5. Words ending in ss/us/is remain intact ('epss', 'cvss', 'status', 'goplus')
+    const { tokenizeDiscoverWords } = await import('../dist/discover-helpers.js');
+    assert.deepEqual(tokenizeDiscoverWords('epss cvss status goplus whois news vies'), [
+      'epss',
+      'cvss',
+      'status',
+      'goplus',
+      'whois',
+      'news',
+      'vies'
+    ]);
+    assert.deepEqual(tokenizeDiscoverWords('vulnerabilities advisories addresses searches indexes CVEs scores'), [
+      'vulnerability',
+      'advisory',
+      'address',
+      'search',
+      'index',
+      'cve',
+      'score'
+    ]);
+
+    const rEpss = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'epss', limit: 15 }, { token: user.token });
+    assert.ok(rEpss.body.result.structuredContent.services.some((s) => s.id === 'epss-score'));
+    const rCvss = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'cvss', limit: 15 }, { token: user.token });
+    assert.ok(rCvss.body.result.structuredContent.services.some((s) => s.id === 'nvd-cve'));
+    const rStatus = await mcp2026CallTool(router.baseUrl, 'discover', { q: 'status', limit: 50 }, { token: user.token });
+    assert.ok(rStatus.body.result.structuredContent.services.some((s) => s.id === 'nvd-cve'));
+  });
+
+  test('Issue #664: account_status recent_receipts uses idx_spend_ledger_principal_receipt_seq_id (no SCAN / no TEMP B-TREE) and preserves ordering for inverted seq, NULL receipt_seq, and legacy buyer_vk_id IS NULL', async (t) => {
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_AUTH_MODE: 'required',
+        ROUTER_RECEIPTS_ENABLED: 'true'
+      }
+    });
+
+    // Capture exact SQL prepared by registerMetaRouterTools (via McpServer probe on routerDb)
+    const { registerMetaRouterTools } = await import('../dist/mcp-meta.js');
+    const capturedSqls = [];
+    const origPrepare = router.routerDb.prepare.bind(router.routerDb);
+    router.routerDb.prepare = (sql) => {
+      capturedSqls.push(String(sql));
+      return origPrepare(sql);
+    };
+    try {
+      const dummyServer = { registerTool: () => {} };
+      registerMetaRouterTools(dummyServer, {
+        routerDb: router.routerDb,
+        config: router.cfg,
+        routes: [],
+        fetchImpl: fetch,
+        resolveDns: PUBLIC_DNS,
+        btcUsd: async () => 100_000,
+        billingLedger: router.billingLedger,
+        receiptStore: router.receiptStore
+      });
+    } finally {
+      router.routerDb.prepare = origPrepare;
+    }
+
+    const recentSqls = capturedSqls.filter((s) => s.includes('FROM spend_ledger sl') && s.includes('LEFT JOIN merkle_receipts mr'));
+    assert.equal(recentSqls.length, 2, `Expected 2 recent receipt prepared statements, got ${recentSqls.length}`);
+    for (const sql of recentSqls) {
+      const isBeforeSeq = sql.includes('< ?');
+      const params = isBeforeSeq ? ['acct_plan', 10, 10] : ['acct_plan', 10];
+      const planText = router.routerDb.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((r) => r.detail).join('\n');
+      assert.match(planText, /idx_spend_ledger_principal_receipt_seq_id/, `Expected composite index on query:\n${sql}\nGot plan:\n${planText}`);
+      assert.doesNotMatch(planText, /\bSCAN\b/, `Must have zero SCAN:\n${planText}`);
+      assert.doesNotMatch(planText, /USE TEMP B-TREE FOR ORDER BY/, `Must have zero TEMP B-TREE:\n${planText}`);
+    }
+
+    const triggers = router.routerDb.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get().c;
+    assert.equal(triggers, 0, 'router.db must have 0 triggers');
+
+    // Seed account and spend_ledger rows exercising:
+    // - inverted sl.id vs mr.seq (id1 -> seq 3, id2 -> seq 1, id3 -> seq 2 with buyer_vk_id = NULL)
+    // - two unreceipted rows (id4, id5 with receipt_seq IS NULL) -> sorted after receipted rows by sl.id DESC
+    const tenant = seedAccountAndKey(router, { accountId: 'acct_' + '81'.repeat(16), paidMicros: 1_000_000 });
+    const insertLedger = router.routerDb.prepare(`
+      INSERT INTO spend_ledger (sats, principal, vk_id, service_id, upstream, rail, route, charged_usd, delivered, loss_sats, latency_ms, resolved_at)
+      VALUES (10, ?, ?, ?, ?, 'l402', 'direct', 0.01, 1, 0, 50, '2026-12-30 12:00:00')
+    `);
+    const id1 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-1', 'https://s1.example/a').lastInsertRowid);
+    const id2 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-2', 'https://s2.example/a').lastInsertRowid);
+    const id3 = Number(insertLedger.run(tenant.accountId, null, 'svc-3-legacy', 'https://s3.example/a').lastInsertRowid);
+    const id4 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-4-unreceipted', 'https://s4.example/a').lastInsertRowid);
+    const id5 = Number(insertLedger.run(tenant.accountId, tenant.vkId, 'svc-5-unreceipted', 'https://s5.example/a').lastInsertRowid);
+
+    // Append receipts in inverted order relative to sl.id: id2->seq 1, id3(null vk)->seq 2, id1->seq 3
+    router.receiptStore.append({
+      ledger_id: id2,
+      buyer_vk_id: tenant.vkId,
+      service_id: 'svc-2',
+      delivered: true,
+      resolved_at: '2026-12-30 12:00:01'
+    });
+    router.receiptStore.append({
+      ledger_id: id3,
+      buyer_vk_id: null,
+      service_id: 'svc-3-legacy',
+      delivered: true,
+      resolved_at: '2026-12-30 12:00:02'
+    });
+    router.receiptStore.append({
+      ledger_id: id1,
+      buyer_vk_id: tenant.vkId,
+      service_id: 'svc-1',
+      delivered: true,
+      resolved_at: '2026-12-30 12:00:03'
+    });
+
+    // Initial page: seq 3 (id1), seq 2 (id3, buyer_vk_id=null), seq 1 (id2), then NULL seq ordered by sl.id DESC (id5, id4)
+    const initialRes = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 10 },
+      { token: tenant.token }
+    );
+    assert.equal(initialRes.status, 200);
+    assert.ok(!initialRes.body.result.isError);
+    const initial = initialRes.body.result.structuredContent.recent_receipts;
+    assert.deepEqual(
+      initial.map((r) => ({ ledger_id: r.ledger_id, receipt_seq: r.receipt_seq, buyer_vk_id: r.buyer_vk_id })),
+      [
+        { ledger_id: id1, receipt_seq: 3, buyer_vk_id: tenant.vkId },
+        { ledger_id: id3, receipt_seq: 2, buyer_vk_id: null },
+        { ledger_id: id2, receipt_seq: 1, buyer_vk_id: tenant.vkId },
+        { ledger_id: id5, receipt_seq: null, buyer_vk_id: tenant.vkId },
+        { ledger_id: id4, receipt_seq: null, buyer_vk_id: tenant.vkId }
+      ]
+    );
+    // Verify receipted rows joined merkle_receipts metadata cleanly
+    assert.ok(initial[0].leaf_hash);
+    assert.ok(initial[1].leaf_hash);
+    assert.equal(initial[3].leaf_hash, null);
+
+    // before_seq=3 returns strictly seq < 3 (seq 2, seq 1) and excludes receipt_seq IS NULL rows
+    const page2Res = await mcp2026CallTool(
+      router.baseUrl,
+      'account_status',
+      { receipts_limit: 10, before_seq: 3 },
+      { token: tenant.token }
+    );
+    assert.equal(page2Res.status, 200);
+    assert.ok(!page2Res.body.result.isError);
+    const page2 = page2Res.body.result.structuredContent.recent_receipts;
+    assert.deepEqual(
+      page2.map((r) => ({ ledger_id: r.ledger_id, receipt_seq: r.receipt_seq, buyer_vk_id: r.buyer_vk_id })),
+      [
+        { ledger_id: id3, receipt_seq: 2, buyer_vk_id: null },
+        { ledger_id: id2, receipt_seq: 1, buyer_vk_id: tenant.vkId }
+      ]
     );
   });
 });

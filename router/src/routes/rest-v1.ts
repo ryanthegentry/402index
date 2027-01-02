@@ -9,23 +9,38 @@ import { AccountsError, type AccountsService } from '../accounts.js';
 import type { ReceiptStore } from '../receipts.js';
 import { canonicalJson } from '../receipts.js';
 import { authContext, resolveToken, type AuthPrincipal } from '../auth.js';
+import { loadActiveDegradedRoutes } from '../db.js';
+import { recordRequestTelemetry } from '../access-log.js';
 import { secretEnvFromConfig } from '../backup.js';
 import { PRIVACY_TIER_RANK, parseStrictPrivacyTier, type PrivacyTier } from '../macaroon.js';
 import {
   buildAnonymizedUpstreamHeaders,
   sanitizePrivacyErrorText,
+  stripUrlQueryAndFragment,
   UNIFORM_ROUTER_USER_AGENT
 } from '../privacy/headers.js';
-import { loadDegradedRoutesForService } from '../db.js';
 import { microsToUsd } from '../spend-caps.js';
-import { isWaveASettleableCatalogRow, resolveApiBases, toCapabilitySlug } from '../quote.js';
+import { isWaveASettleableCatalogRow, resolveApiBases, toCapabilitySlug, type Candidate } from '../quote.js';
+import {
+  isExcludedCatalogRow,
+  isHealthyEligibleCatalogRow,
+  mergeDiscoverServices,
+  scoreLocalDiscoverMatch,
+  tokenizeDiscoverQuery,
+  tokenizeDiscoverWords
+} from '../discover-helpers.js';
+import {
+  catalogRowToCandidate,
+  fetchServiceWithFallbacks,
+  validateServiceId
+} from '../service-lookup.js';
 import {
   isPrivacyTierAllowed,
   normalizePrivacyTier,
   type VendorRegistry
 } from '../vendors/registry.js';
 import { serializeZeroCogsCatalog } from '../vendors/zero-cogs/index.js';
-import { serializeWholesaleCatalog } from '../vendors/paid-green/index.js';
+import { isWholesaleSpecConfigured, serializeWholesaleCatalog } from '../vendors/paid-green/index.js';
 import { createSaasResellerRoute } from './saas-reseller.js';
 import type { Route } from './index.js';
 import {
@@ -33,6 +48,8 @@ import {
   checkCandidateCaveats,
   executeDirectLedgerCall,
   isZeroPiiAccount,
+  parseErrorCodeAndStatus,
+  parseResponseData,
   quoteDirectCandidates,
   type AttributionInfo,
   type InvokeDeps
@@ -40,12 +57,18 @@ import {
 import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
+  fetchCachedCapabilityRoutes,
+  isCandidateSettleableOnActiveRoutes,
   isCanonicalRouteSlug,
   planCanonicalRoute,
+  resolveCanonicalRouteCatalogEntries,
+  resolveLazyBtcUsd,
+  ZERO_COGS_CANONICAL_FALLBACKS,
   type CanonicalRouteCatalogEntry,
   type CanonicalRoutePlan,
   type CanonicalRouteSlug
 } from './canonical-routes.js';
+import { filterSettleableRoutes } from '../settlement/index.js';
 
 export interface RestV1RateLimitConfig {
   maxRequests: number;
@@ -83,64 +106,6 @@ const DISCOVER_UPSTREAM_TIMEOUT_MS = 5_000;
 const DISCOVER_UPSTREAM_MAX_BYTES = 512 * 1024;
 const ALLOWED_DISCOVER_QUERY_KEYS = new Set(['q', 'capability', 'protocol', 'max_price_usd', 'limit', 'privacy_tier']);
 const ALLOWED_DISCOVER_PROTOCOLS = new Set(['l402', 'x402', 'mpp', 'reseller']);
-const EXCLUDED_DISCOVER_TIERS = new Set(['quarantined', 'template', 'rejected', 'disabled']);
-
-function isTruthyFlag(val: unknown): boolean {
-  return val === true || val === 1;
-}
-
-function isExcludedDiscoverRow(row: Record<string, unknown>): boolean {
-  const tier = typeof row.supply_tier === 'string' ? row.supply_tier.trim().toLowerCase() : null;
-  if (tier && EXCLUDED_DISCOVER_TIERS.has(tier)) return true;
-  if (isTruthyFlag(row.is_template) || isTruthyFlag(row.is_demo) || isTruthyFlag(row.provider_deleted)) {
-    return true;
-  }
-  if (
-    typeof row.status === 'string' &&
-    row.status.trim().length > 0 &&
-    row.status.trim().toLowerCase() !== 'active'
-  ) {
-    return true;
-  }
-  if (row.health_status === 'down' || row.health_status === 'unhealthy') {
-    return true;
-  }
-  return false;
-}
-
-function tokenizeDiscoverQuery(q: string): string[] {
-  return [...new Set(q.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))];
-}
-
-function scoreLocalDiscoverMatch(
-  qLower: string,
-  qSlug: string,
-  qTokens: string[],
-  item: { slug: string; capabilities: string[]; hay: string }
-): number {
-  if (qTokens.length === 0) return 1;
-  const slugLower = item.slug.toLowerCase();
-  const exactMatch =
-    slugLower === qLower ||
-    (qSlug.length > 0 && slugLower === qSlug) ||
-    item.capabilities.some((c) => {
-      const cl = c.toLowerCase();
-      return cl === qLower || (qSlug.length > 0 && cl === qSlug);
-    });
-  const phraseMatch = item.hay.includes(qLower);
-  const idCapHay = `${slugLower} ${item.capabilities.join(' ').toLowerCase()}`;
-  let matchedTokens = 0;
-  let idCapHits = 0;
-  for (const tok of qTokens) {
-    if (item.hay.includes(tok)) {
-      matchedTokens += 1;
-      if (idCapHay.includes(tok)) idCapHits += 1;
-    }
-  }
-  const threshold = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length / 2);
-  if (!exactMatch && !phraseMatch && matchedTokens < threshold) return 0;
-  return (exactMatch ? 100 : 0) + (phraseMatch ? 50 : 0) + matchedTokens * 10 + idCapHits * 5;
-}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -486,6 +451,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       : IDEMPOTENCY_IN_FLIGHT_LEASE_MS;
 
   const extraRoutes = [saasResellerRoute];
+  const effectiveRoutes: Route[] = [
+    ...invokeDeps.routes,
+    ...(invokeDeps.routes.some((r) => r.name === saasResellerRoute.name) ? [] : [saasResellerRoute])
+  ];
+  const getActiveRoutes = (): Route[] => filterSettleableRoutes(effectiveRoutes, invokeDeps.registry);
   const effectiveRouteNames = [
     ...new Set([...invokeDeps.routes.map((r) => r.name), saasResellerRoute.name])
   ];
@@ -581,11 +551,18 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           if (existing.request_hash !== params.requestHash) {
             return { outcome: 'conflict', error: 'IDEMPOTENCY_CONFLICT' };
           }
-          if (existing.status === 'completed' && existing.status_code !== null && existing.response_json !== null) {
+          if (existing.status === 'completed' && existing.status_code !== null) {
+            if (existing.response_json !== null) {
+              return {
+                outcome: 'replay',
+                statusCode: existing.status_code,
+                responseJson: existing.response_json
+              };
+            }
             return {
               outcome: 'replay',
-              statusCode: existing.status_code,
-              responseJson: existing.response_json
+              statusCode: 200,
+              responseJson: JSON.stringify({ ok: true, payload_redacted: true, data: null })
             };
           }
           return { outcome: 'conflict', error: 'IDEMPOTENCY_IN_FLIGHT' };
@@ -621,6 +598,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
   }
 
   function sendUnauthorized(res: Response): null {
+    recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
     res.setHeader('WWW-Authenticate', 'Bearer');
     res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
     return null;
@@ -638,6 +616,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!hasBearerShape) {
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -648,6 +627,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     // 2. Bearer-shaped requests: read-only peek on authIpLimiter before token verification
     const authPeek = authIpLimiter.peek(clientIp, nowMs);
     if (!authPeek.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -683,6 +663,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       // Failed auth charges ONLY unauthIpLimiter (never authIpLimiter)
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -693,12 +674,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     // 4. Valid auth charges authIpLimiter (higher bounded NAT ceiling)
     const authIpCheck = authIpLimiter.check(clientIp, nowMs);
     if (!authIpCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
     }
 
     if (account.frozen_at_ms !== null) {
+      recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
       res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
       return null;
     }
@@ -706,12 +689,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     // 5. Post-auth per-key and per-account rate limits
     const vkCheck = vkLimiter.check(resolved!.vkId!, nowMs);
     if (!vkCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(vkCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
     }
     const acctCheck = accountLimiter.check(account.account_id, nowMs);
     if (!acctCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(acctCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -721,10 +706,15 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     try {
       const ks = await spendCapStore.isKilled({ principal: account.account_id, vkId: resolved!.vkId! });
       if (ks.killed) {
+        recordRequestTelemetry({ errorCode: 'ACCOUNT_KILLED' }, res);
         res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
         return null;
       }
     } catch (err) {
+      recordRequestTelemetry(
+        { errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
@@ -760,6 +750,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!hasBearerShape) {
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -769,6 +760,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const authPeek = authIpLimiter.peek(clientIp, nowMs);
     if (!authPeek.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -779,6 +771,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     if (!rawToken.startsWith('402a_')) {
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -794,15 +787,18 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (err instanceof AccountsError && err.code === 'ACCOUNT_FROZEN') {
         const authIpCheck = authIpLimiter.check(clientIp, nowMs);
         if (!authIpCheck.allowed) {
+          recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
           res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
           res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
           return null;
         }
+        recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
         res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
         return null;
       }
       const unauthCheck = unauthIpLimiter.check(clientIp, nowMs);
       if (!unauthCheck.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthCheck.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return null;
@@ -812,6 +808,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const authIpCheck = authIpLimiter.check(clientIp, nowMs);
     if (!authIpCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authIpCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -819,6 +816,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const acctCheck = accountLimiter.check(accountId, nowMs);
     if (!acctCheck.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(acctCheck.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return null;
@@ -827,10 +825,15 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     try {
       const ks = await spendCapStore.isKilled({ principal: accountId, vkId: null });
       if (ks.killed) {
+        recordRequestTelemetry({ errorCode: 'ACCOUNT_KILLED' }, res);
         res.status(403).json({ ok: false, error: 'ACCOUNT_KILLED' });
         return null;
       }
     } catch (err) {
+      recordRequestTelemetry(
+        { errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)
@@ -874,6 +877,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
   function handleRestAccountError(res: Response, err: unknown): void {
     if (res.headersSent || res.writableEnded) return;
     if (err instanceof StripeBillingError) {
+      recordRequestTelemetry({ errorCode: err.code, errorSummary: err.message }, res);
       res.status(err.status).json({ ok: false, code: err.code, error: err.message });
       return;
     }
@@ -881,9 +885,14 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (err.retryAfterSec !== undefined) {
         res.setHeader('Retry-After', String(err.retryAfterSec));
       }
+      recordRequestTelemetry({ errorCode: err.code, errorSummary: err.message }, res);
       res.status(err.status).json({ ok: false, code: err.code, error: err.message });
       return;
     }
+    recordRequestTelemetry(
+      { errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+      res
+    );
     res.status(500).json({
       ok: false,
       error: 'INTERNAL_ERROR',
@@ -898,11 +907,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const raw = req.headers['idempotency-key'];
     if (raw === undefined) return { ok: true, key: null };
     if (Array.isArray(raw)) {
+      recordRequestTelemetry({ errorCode: 'INVALID_IDEMPOTENCY_KEY' }, res);
       res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
       return { ok: false };
     }
     const trimmed = raw.trim();
     if (!IDEMPOTENCY_KEY_RE.test(trimmed)) {
+      recordRequestTelemetry({ errorCode: 'INVALID_IDEMPOTENCY_KEY' }, res);
       res.status(400).json({ ok: false, error: 'INVALID_IDEMPOTENCY_KEY' });
       return { ok: false };
     }
@@ -925,6 +936,108 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     return false;
   }
 
+  async function resolveServiceIdCandidate(
+    serviceId: string,
+    ctx: AuthedRestContext
+  ): Promise<
+    | { ok: true; candidate: Candidate }
+    | { ok: false; code: string; status: number; error: string }
+  > {
+    const nowMs = currentNowMs();
+    const zeroPii = isZeroPiiAccount(db, ctx.accountId);
+    const localSpec = vendorRegistry.get(serviceId);
+    if (localSpec) {
+      const caveat = checkCandidateCaveats(ctx.auth, [localSpec.capability], 'tier1_curated', localSpec.privacyTier);
+      if (!caveat.ok) {
+        const { code, status } = parseErrorCodeAndStatus(caveat.code);
+        return { ok: false, code, status, error: `${caveat.code}: ${caveat.message}` };
+      }
+      if (!isPrivacyTierAllowed(zeroPii, localSpec.privacyTier)) {
+        return {
+          ok: false,
+          code: 'PRIVACY_TIER_DENIED',
+          status: 403,
+          error: `PRIVACY_TIER_DENIED: service "${localSpec.slug}" privacy_tier "${localSpec.privacyTier}" is blocked for zero-PII accounts`
+        };
+      }
+      return {
+        ok: true,
+        candidate: buildZeroCogsCandidate(localSpec, loadActiveDegradedRoutes(db, localSpec.slug, nowMs))
+      };
+    }
+
+    const fetched = await fetchServiceWithFallbacks({
+      serviceId,
+      indexApiBase: config.indexApiBase,
+      fetchImpl: invokeDeps.fetchImpl,
+      timeoutMs: DISCOVER_UPSTREAM_TIMEOUT_MS,
+      privacyTier: ctx.auth.privacyTier
+    });
+    if (!fetched.ok) {
+      const { code, status } = parseErrorCodeAndStatus(fetched.code);
+      return { ok: false, code, status, error: `${fetched.code}: ${fetched.message}` };
+    }
+    if (isExcludedCatalogRow(fetched.row)) {
+      return {
+        ok: false,
+        code: 'SERVICE_UNAVAILABLE',
+        status: 503,
+        error: `SERVICE_UNAVAILABLE: service "${serviceId}" is quarantined, template, demo, or inactive`
+      };
+    }
+    if (fetched.row.health_status !== 'healthy') {
+      return {
+        ok: false,
+        code: 'SERVICE_UNHEALTHY',
+        status: 503,
+        error: `SERVICE_UNHEALTHY: service "${serviceId}" is not healthy`
+      };
+    }
+    const candidate = catalogRowToCandidate(fetched.row, db, nowMs);
+    if (!candidate) {
+      return {
+        ok: false,
+        code: 'SERVICE_UNAVAILABLE',
+        status: 503,
+        error: `SERVICE_UNAVAILABLE: service "${serviceId}" is not eligible for invocation`
+      };
+    }
+    const caveat = checkCandidateCaveats(ctx.auth, candidate.capabilities, candidate.supplyTier, candidate.privacyTier);
+    if (!caveat.ok) {
+      const { code, status } = parseErrorCodeAndStatus(caveat.code);
+      return { ok: false, code, status, error: `${caveat.code}: ${caveat.message}` };
+    }
+    if (!isPrivacyTierAllowed(zeroPii, candidate.privacyTier)) {
+      return {
+        ok: false,
+        code: 'PRIVACY_TIER_DENIED',
+        status: 403,
+        error: `PRIVACY_TIER_DENIED: service "${candidate.id}" privacy_tier "${candidate.privacyTier}" is blocked for zero-PII accounts`
+      };
+    }
+
+    if (fetched.fallbacks.length > 0) {
+      const fbCandidates: Candidate[] = [];
+      for (const fbRow of fetched.fallbacks) {
+        if (isExcludedCatalogRow(fbRow) || fbRow.health_status !== 'healthy') continue;
+        const fbCand = catalogRowToCandidate(fbRow, db, nowMs, true);
+        if (
+          fbCand &&
+          fbCand.id !== candidate.id &&
+          checkCandidateCaveats(ctx.auth, fbCand.capabilities, fbCand.supplyTier, fbCand.privacyTier).ok &&
+          isPrivacyTierAllowed(zeroPii, fbCand.privacyTier)
+        ) {
+          fbCandidates.push(fbCand);
+        }
+      }
+      if (fbCandidates.length > 0) {
+        candidate.fallbacks = fbCandidates;
+      }
+    }
+
+    return { ok: true, candidate };
+  }
+
   const router = express.Router();
 
   // =========================================================================
@@ -936,36 +1049,80 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const body = req.body as unknown;
     if (!isPlainObject(body)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
       return;
     }
-    const capability = typeof body.capability === 'string' ? body.capability.trim() : '';
-    if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+    const hasCapability = body.capability !== undefined;
+    const hasServiceId = body.service_id !== undefined;
+    if (hasCapability === hasServiceId) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({
         ok: false,
         error: 'VALIDATION_ERROR',
-        detail: 'capability must be a non-empty capability or wrapper slug (not a URL)'
+        detail: 'provide exactly one of capability or service_id'
       });
       return;
     }
+    let capability = '';
+    let serviceId: string | null = null;
+    if (hasCapability) {
+      capability = typeof body.capability === 'string' ? body.capability.trim() : '';
+      if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'capability must be a non-empty capability or wrapper slug (not a URL)'
+        });
+        return;
+      }
+    } else {
+      if (typeof body.service_id !== 'string') {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'service_id must be a non-empty string'
+        });
+        return;
+      }
+      const validId = validateServiceId(body.service_id);
+      if (!validId.ok) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: validId.error
+        });
+        return;
+      }
+      serviceId = validId.value;
+    }
     if (body.input !== undefined && typeof body.input !== 'string') {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'input must be a string' });
       return;
     }
-    if (body.params !== undefined && !isPlainObject(body.params)) {
-      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object' });
+    if (body.params !== undefined && !isPlainObject(body.params) && !Array.isArray(body.params)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object or array' });
       return;
     }
     if (body.input !== undefined && body.params !== undefined) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'provide either input or params, not both' });
       return;
     }
     const inputVal = typeof body.input === 'string' ? body.input : undefined;
-    const paramsVal = isPlainObject(body.params) ? body.params : undefined;
+    const paramsVal: Record<string, unknown> | unknown[] | undefined =
+      isPlainObject(body.params) || Array.isArray(body.params) ? body.params : undefined;
+    const objParams = isPlainObject(paramsVal) ? paramsVal : null;
     const hasExplicitMaxPrice = body.max_price_usd !== undefined;
     let maxPriceUsd = 1.0;
     if (hasExplicitMaxPrice) {
       if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
         res.status(400).json({
           ok: false,
           error: 'VALIDATION_ERROR',
@@ -977,22 +1134,26 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     // Resolve canonical slug dispatch (matching mcp-meta.ts) BEFORE claiming Idempotency-Key
-    const lowerCap = capability.toLowerCase();
     let canonicalSlug: CanonicalRouteSlug | null = null;
-    if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
-      canonicalSlug = lowerCap;
-    } else if (lowerCap === 'web-search' && paramsVal && typeof paramsVal.query === 'string') {
-      canonicalSlug = 'web-search';
-    } else if (lowerCap === 'web-scrape' && paramsVal && typeof paramsVal.url === 'string') {
-      canonicalSlug = 'web-scrape';
-    } else if (lowerCap === 'doc-parse' && paramsVal && typeof paramsVal.document_url === 'string') {
-      canonicalSlug = 'doc-parse';
+    if (hasCapability) {
+      const lowerCap = capability.toLowerCase();
+      if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
+        canonicalSlug = lowerCap;
+      } else if (lowerCap === 'web-search' && objParams && typeof objParams.query === 'string') {
+        canonicalSlug = 'web-search';
+      } else if (lowerCap === 'web-scrape' && objParams && typeof objParams.url === 'string') {
+        canonicalSlug = 'web-scrape';
+      } else if (lowerCap === 'doc-parse' && objParams && typeof objParams.document_url === 'string') {
+        canonicalSlug = 'doc-parse';
+      }
     }
 
     let canonicalPlan: CanonicalRoutePlan | null = null;
     let canonicalBody: Record<string, unknown> | null = null;
     if (canonicalSlug !== null) {
+      recordRequestTelemetry({ routeOrService: canonicalSlug }, res);
       if (inputVal !== undefined) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
         res.status(400).json({
           ok: false,
           error: 'VALIDATION_ERROR',
@@ -1000,7 +1161,16 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         });
         return;
       }
-      const rawCanonicalParams = paramsVal ?? {};
+      if (Array.isArray(paramsVal)) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'canonical routes require a JSON object for params, not an array'
+        });
+        return;
+      }
+      const rawCanonicalParams = objParams ?? {};
       const paramMax =
         typeof rawCanonicalParams.max_price_usd === 'number' && Number.isFinite(rawCanonicalParams.max_price_usd)
           ? rawCanonicalParams.max_price_usd
@@ -1018,6 +1188,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         nowMs: ctx.nowMs
       });
       if (!planRes.ok) {
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: planRes.code, errorSummary: planRes.error },
+          res
+        );
         res.status(planRes.status).json({
           ok: false,
           error: planRes.code,
@@ -1026,6 +1200,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
       canonicalPlan = planRes;
+    } else if (serviceId !== null) {
+      recordRequestTelemetry({ routeOrService: serviceId }, res);
+    } else {
+      const matchedSpec = vendorRegistry.get(capability);
+      if (matchedSpec) {
+        recordRequestTelemetry({ routeOrService: matchedSpec.slug }, res);
+      }
     }
 
     const idemParsed = parseOptionalIdempotencyKey(req, res);
@@ -1052,6 +1233,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
       if (claim.outcome === 'conflict') {
+        recordRequestTelemetry({ errorCode: claim.error }, res);
         res.status(409).json({ ok: false, error: claim.error });
         return;
       }
@@ -1060,6 +1242,41 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     try {
+      let effectiveCapability = capability;
+      let resolvedServiceCandidate: Candidate | null = null;
+
+      if (serviceId !== null) {
+        const resolved = await resolveServiceIdCandidate(serviceId, ctx);
+        if (!resolved.ok) {
+          if (idemClaimToken && idemKey) {
+            stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
+            idemClaimToken = null;
+          }
+          recordAppAttribution(db, {
+            accountId: ctx.accountId,
+            vkId: ctx.vkId,
+            surface: 'rest',
+            route: '/v1/invoke',
+            attribution: ctx.attribution,
+            delivered: false,
+            chargedMicros: 0,
+            nowMs: currentNowMs()
+          });
+          recordRequestTelemetry(
+            { isInvokeError: true, errorCode: resolved.code, errorSummary: resolved.error },
+            res
+          );
+          res.status(resolved.status).json({
+            ok: false,
+            error: resolved.code,
+            detail: sanitizePrivacyErrorText(resolved.error, secretEnv)
+          });
+          return;
+        }
+        resolvedServiceCandidate = resolved.candidate;
+        effectiveCapability = resolved.candidate.capabilities?.[0] ?? serviceId;
+      }
+
       const execResult = await authContext.run(ctx.auth, () =>
         attributionContext.run(ctx.attribution, async () => {
           if (canonicalPlan && canonicalBody) {
@@ -1076,10 +1293,22 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
               attribution: ctx.attribution
             });
           }
+          if (resolvedServiceCandidate) {
+            return executeDirectLedgerCall(invokeDeps, {
+              capability: effectiveCapability,
+              ...(inputVal !== undefined ? { input: inputVal } : {}),
+              ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+              maxPriceUsd,
+              auth: ctx.auth,
+              candidatesOverride: [resolvedServiceCandidate],
+              extraRoutes,
+              attribution: ctx.attribution
+            });
+          }
           // Direct wrapper slug lookup on in-process registry, else live discovery
           const directSpec = vendorRegistry.get(capability);
           const candidatesOverride = directSpec
-            ? [buildZeroCogsCandidate(directSpec, loadDegradedRoutesForService(db, directSpec.slug, currentNowMs()))]
+            ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(db, directSpec.slug, currentNowMs()))]
             : undefined;
 
           const res1 = await executeDirectLedgerCall(invokeDeps, {
@@ -1094,17 +1323,30 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           });
           if (
             !res1.ok &&
-            (res1.code === 'NO_CANDIDATES' || res1.code === 'PRIVACY_TIER_FORBIDDEN') &&
-            !candidatesOverride
+            (res1.code === 'NO_CANDIDATES' ||
+              res1.code === 'PRIVACY_TIER_FORBIDDEN' ||
+              res1.code === 'VALIDATION_ERROR') &&
+            !candidatesOverride &&
+            !Array.isArray(paramsVal)
           ) {
-            const localSpecs = vendorRegistry.findByCapability(capability);
-            const fallbackSpecs =
-              res1.code === 'PRIVACY_TIER_FORBIDDEN'
-                ? localSpecs.filter(
-                    (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
-                  )
-                : localSpecs;
+            const localSpecs = vendorRegistry
+              .findByCapability(capability)
+              .filter((s) => isWholesaleSpecConfigured(s, config.vendorKeys));
+            let fallbackSpecs = localSpecs;
+            if (res1.code === 'PRIVACY_TIER_FORBIDDEN') {
+              fallbackSpecs = localSpecs.filter(
+                (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+              );
+            } else if (res1.code === 'VALIDATION_ERROR') {
+              const zeroPii = isZeroPiiAccount(db, ctx.auth.principal);
+              fallbackSpecs = localSpecs.filter(
+                (s) =>
+                  checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok &&
+                  isPrivacyTierAllowed(zeroPii, s.privacyTier)
+              );
+            }
             if (fallbackSpecs.length > 0) {
+              const fallbackNowMs = currentNowMs();
               return executeDirectLedgerCall(invokeDeps, {
                 capability,
                 ...(inputVal !== undefined ? { input: inputVal } : {}),
@@ -1112,7 +1354,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
                 maxPriceUsd,
                 auth: ctx.auth,
                 candidatesOverride: fallbackSpecs.map((s) =>
-                  buildZeroCogsCandidate(s, loadDegradedRoutesForService(db, s.slug, currentNowMs()))
+                  buildZeroCogsCandidate(s, loadActiveDegradedRoutes(db, s.slug, fallbackNowMs))
                 ),
                 extraRoutes,
                 attribution: ctx.attribution
@@ -1139,6 +1381,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
           idemClaimToken = null;
         }
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: execResult.code, errorSummary: execResult.error },
+          res
+        );
         res.status(execResult.status).json({
           ok: false,
           error: execResult.code,
@@ -1148,21 +1394,20 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
 
-      let parsedData: unknown;
-      if (canonicalPlan) {
-        parsedData = canonicalPlan.normalizeResponse(execResult.text, execResult.serviceId);
-      } else {
-        parsedData = execResult.text;
-        try {
-          parsedData = JSON.parse(execResult.text);
-        } catch {
-          // non-JSON text stays string
-        }
-      }
+      const parsedData: unknown = canonicalPlan
+        ? canonicalPlan.normalizeResponse(execResult.text, execResult.serviceId)
+        : parseResponseData(execResult.text);
+
+      const billingSummary = {
+        charged_usd: execResult.chargedUsd,
+        charged_micros: execResult.chargedMicros,
+        paid_sats: execResult.paidSats,
+        latency_ms: execResult.latencyMs
+      };
 
       const payload: Record<string, unknown> = {
         ok: true,
-        capability,
+        capability: effectiveCapability,
         provider: {
           service_id: execResult.serviceId,
           upstream: execResult.upstream,
@@ -1171,20 +1416,32 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         },
         data: parsedData,
         raw_text: execResult.text,
-        billing: {
-          charged_usd: execResult.chargedUsd,
-          charged_micros: execResult.chargedMicros,
-          paid_sats: execResult.paidSats,
-          latency_ms: execResult.latencyMs
-        },
+        billing: billingSummary,
         ...(execResult.receipt ? { receipt: execResult.receipt } : {})
       };
 
       const jsonStr = JSON.stringify(payload);
       if (idemClaimToken && idemKey) {
+        const storedJsonStr =
+          ctx.auth.privacyTier === 'green'
+            ? JSON.stringify({
+                ok: true,
+                capability: effectiveCapability,
+                provider: {
+                  service_id: execResult.serviceId,
+                  upstream: stripUrlQueryAndFragment(execResult.upstream),
+                  rail: execResult.rail,
+                  route: execResult.route
+                },
+                data: null,
+                payload_redacted: true,
+                billing: billingSummary,
+                ...(execResult.receipt ? { receipt: execResult.receipt } : {})
+              })
+            : jsonStr;
         stmtCompleteIdem.run(
           200,
-          jsonStr,
+          storedJsonStr,
           currentNowMs() + IDEMPOTENCY_TTL_MS,
           ctx.accountId,
           idemRoute,
@@ -1203,6 +1460,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         }
       }
       if (res.headersSent || res.writableEnded) return;
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
@@ -1225,9 +1486,11 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const rawSlug = String(req.params.capability || '').trim().toLowerCase();
     if (!isCanonicalRouteSlug(rawSlug)) {
+      recordRequestTelemetry({ errorCode: 'UNKNOWN_CANONICAL_ROUTE' }, res);
       res.status(404).json({ ok: false, error: 'UNKNOWN_CANONICAL_ROUTE' });
       return;
     }
+    recordRequestTelemetry({ routeOrService: rawSlug }, res);
 
     const plan = await planCanonicalRoute(rawSlug, req.body, {
       deps: invokeDeps,
@@ -1237,6 +1500,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       nowMs: ctx.nowMs
     });
     if (!plan.ok) {
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: plan.code, errorSummary: plan.error },
+        res
+      );
       res.status(plan.status).json({
         ok: false,
         error: plan.code,
@@ -1269,6 +1536,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         return;
       }
       if (claim.outcome === 'conflict') {
+        recordRequestTelemetry({ errorCode: claim.error }, res);
         res.status(409).json({ ok: false, error: claim.error });
         return;
       }
@@ -1310,6 +1578,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           stmtDeleteInFlightIdem.run(ctx.accountId, idemRoute, idemKey, idemClaimToken);
           idemClaimToken = null;
         }
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: execResult.code, errorSummary: execResult.error },
+          res
+        );
         res.status(execResult.status).json({
           ok: false,
           error: execResult.code,
@@ -1320,6 +1592,12 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       }
 
       const normalizedData = plan.normalizeResponse(execResult.text, execResult.serviceId);
+      const billingSummary = {
+        charged_usd: execResult.chargedUsd,
+        charged_micros: execResult.chargedMicros,
+        paid_sats: execResult.paidSats,
+        latency_ms: execResult.latencyMs
+      };
       const payload: Record<string, unknown> = {
         ok: true,
         route: rawSlug,
@@ -1330,20 +1608,32 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
           route: execResult.route
         },
         data: normalizedData,
-        billing: {
-          charged_usd: execResult.chargedUsd,
-          charged_micros: execResult.chargedMicros,
-          paid_sats: execResult.paidSats,
-          latency_ms: execResult.latencyMs
-        },
+        billing: billingSummary,
         ...(execResult.receipt ? { receipt: execResult.receipt } : {})
       };
 
       const jsonStr = JSON.stringify(payload);
       if (idemClaimToken && idemKey) {
+        const storedJsonStr =
+          ctx.auth.privacyTier === 'green'
+            ? JSON.stringify({
+                ok: true,
+                route: rawSlug,
+                provider: {
+                  service_id: execResult.serviceId,
+                  upstream: stripUrlQueryAndFragment(execResult.upstream),
+                  rail: execResult.rail,
+                  route: execResult.route
+                },
+                data: null,
+                payload_redacted: true,
+                billing: billingSummary,
+                ...(execResult.receipt ? { receipt: execResult.receipt } : {})
+              })
+            : jsonStr;
         stmtCompleteIdem.run(
           200,
-          jsonStr,
+          storedJsonStr,
           currentNowMs() + IDEMPOTENCY_TTL_MS,
           ctx.accountId,
           idemRoute,
@@ -1362,6 +1652,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         }
       }
       if (res.headersSent || res.writableEnded) return;
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
@@ -1465,29 +1759,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const qLower = q.toLowerCase();
     const qSlug = q ? toCapabilitySlug(q) : '';
+    const qSeq = q ? tokenizeDiscoverWords(q) : [];
     const qTokens = q ? tokenizeDiscoverQuery(q) : [];
+    const discoverDeadlineWall = Date.now() + DISCOVER_UPSTREAM_TIMEOUT_MS;
+    const nowMs = currentNowMs();
+    const activeRoutes = getActiveRoutes();
 
-    // 1. Filter & score canonical routes by query + caveats
-    const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
-    for (let idx = 0; idx < CANONICAL_ROUTE_CATALOG.length; idx++) {
-      const cr = CANONICAL_ROUTE_CATALOG[idx];
-      if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) continue;
-      if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) continue;
-      if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
-      if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
-      const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
-      const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
-        slug: cr.slug,
-        capabilities: cr.capabilities,
-        hay
-      });
-      if (score <= 0) continue;
-      scoredCanonicalRoutes.push({ item: cr, score, idx });
-    }
-    scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
-    const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
-
-    // 2. Local $0-COGS + active commercial wholesale catalog (scored and kept separate from directory results)
+    // 1. Local $0-COGS + active commercial wholesale catalog (scored and kept separate from directory results)
     type RestDiscoverService = {
       id: string;
       name: string;
@@ -1511,8 +1789,8 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       ...localCatalog.wrappers.map((w) => ({ w, source: 'zero-cogs' as const })),
       ...wholesaleCatalog.wrappers.map((w) => ({ w, source: 'wholesale' as const }))
     ];
+    const localIds = new Set(combinedLocal.map(({ w }) => w.slug));
     const scoredLocalServices: { item: RestDiscoverService; score: number; idx: number }[] = [];
-    const localIds = new Set<string>();
 
     for (let idx = 0; idx < combinedLocal.length; idx++) {
       const { w, source } = combinedLocal[idx];
@@ -1522,14 +1800,12 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
       if (protocolFilter && protocolFilter !== 'reseller') continue;
       if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
-      const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
-      const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+      const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
         slug: w.slug,
         capabilities: caps,
-        hay
+        fields: [w.name, w.provider, w.description]
       });
       if (score <= 0) continue;
-      localIds.add(w.slug);
       scoredLocalServices.push({
         item: {
           id: w.slug,
@@ -1549,10 +1825,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
     }
     scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
-    const localServices = scoredLocalServices.map((s) => s.item);
 
-    // 3. Bounded upstream index discovery with headroom, hygiene filtering, and semantic preservation
+    // 2. Bounded upstream index discovery with headroom, hygiene filtering, and semantic preservation
     const upstreamServices: RestDiscoverService[] = [];
+    let rawUpstreamRows: Record<string, unknown>[] = [];
     let degraded = false;
     if (protocolFilter !== 'reseller') {
       try {
@@ -1569,11 +1845,20 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         if (!upstreamRes.ok) {
           degraded = true;
         } else {
+          rawUpstreamRows = upstreamRes.candidates;
           const seenUpstreamIds = new Set<string>();
           for (const row of upstreamRes.candidates) {
-            const id = typeof row.id === 'string' ? row.id : '';
-            if (!id || localIds.has(id) || seenUpstreamIds.has(id)) continue;
-            if (isExcludedDiscoverRow(row)) continue;
+            const id = typeof row.id === 'string' ? row.id.trim() : '';
+            const wrapperSlug = typeof row.wrapper_slug === 'string' ? row.wrapper_slug.trim() : '';
+            if (
+              !id ||
+              localIds.has(id) ||
+              (wrapperSlug.length > 0 && localIds.has(wrapperSlug)) ||
+              seenUpstreamIds.has(id)
+            ) {
+              continue;
+            }
+            if (!isHealthyEligibleCatalogRow(row)) continue;
             if (!isWaveASettleableCatalogRow(row)) continue;
             const caps = Array.isArray(row.capabilities)
               ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
@@ -1611,23 +1896,159 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       }
     }
 
-    const total = localServices.length + upstreamServices.length;
-    let sliced: RestDiscoverService[];
-    if (localServices.length === 0) {
-      sliced = upstreamServices.slice(0, limit);
-    } else if (upstreamServices.length === 0) {
-      sliced = localServices.slice(0, limit);
-    } else if (total <= limit) {
-      sliced = [...upstreamServices, ...localServices];
-    } else {
-      const targetLocal = Math.min(
-        localServices.length,
-        limit >= 3 ? Math.max(1, Math.floor(limit / 3)) : Math.floor(limit / 2)
-      );
-      const dirTake = Math.min(upstreamServices.length, limit - targetLocal);
-      const localTake = Math.min(localServices.length, limit - dirTake);
-      sliced = [...upstreamServices.slice(0, dirTake), ...localServices.slice(0, localTake)];
+    // 3. Dynamic canonical routes (reuse primary rows, enrich missing eligible directory routes within capped deadline)
+    const directoryRowsByCapability = new Map<string, Record<string, unknown>[]>();
+    for (const row of rawUpstreamRows) {
+      const caps = Array.isArray(row.capabilities)
+        ? row.capabilities.filter((c): c is string => typeof c === 'string').map(toCapabilitySlug).filter(Boolean)
+        : [];
+      const matchedCaps =
+        caps.length > 0
+          ? caps.filter((c) => c === 'web-search' || c === 'web-scraping')
+          : capabilityFilter === 'web-search' || capabilityFilter === 'web-scraping'
+            ? [capabilityFilter]
+            : [];
+      for (const cap of matchedCaps) {
+        const list = directoryRowsByCapability.get(cap) ?? [];
+        list.push(row);
+        directoryRowsByCapability.set(cap, list);
+      }
     }
+
+    if (protocolFilter !== 'reseller' && !degraded) {
+      const missingCaps: string[] = [];
+      for (const cr of CANONICAL_ROUTE_CATALOG) {
+        if (ZERO_COGS_CANONICAL_FALLBACKS[cr.slug]) continue;
+        if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) {
+          continue;
+        }
+        if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) {
+          continue;
+        }
+        if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+        const baseScore = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+          slug: cr.slug,
+          capabilities: cr.capabilities,
+          fields: [cr.name, cr.description]
+        });
+        if (baseScore <= 0) continue;
+        const cap = cr.capabilities[0];
+        if ((directoryRowsByCapability.get(cap)?.length ?? 0) === 0) {
+          missingCaps.push(cap);
+        }
+      }
+      const remainingEnrichMs = Math.min(Math.max(0, discoverDeadlineWall - Date.now()), 1_500);
+      if (missingCaps.length > 0 && remainingEnrichMs > 0) {
+        const enrichDeadlineWall = Date.now() + remainingEnrichMs;
+        const enriched = await Promise.all(
+          missingCaps.map(async (cap) => ({
+            cap,
+            rows: await fetchCachedCapabilityRoutes(db, {
+              fetchImpl: invokeDeps.fetchImpl,
+              indexApiBase: config.indexApiBase,
+              capability: cap,
+              privacyTier: effectivePrivacyTier,
+              timeoutMs: Math.max(0, enrichDeadlineWall - Date.now()),
+              nowMs
+            })
+          }))
+        );
+        for (const { cap, rows } of enriched) {
+          if (rows) {
+            directoryRowsByCapability.set(cap, rows);
+          }
+        }
+      }
+    }
+
+    const settleableDirRowsForBtc: Record<string, unknown>[] = [];
+    for (const [cap, rows] of directoryRowsByCapability) {
+      for (const r of rows) {
+        const candidatesToCheck = [
+          r,
+          ...(Array.isArray(r.fallbacks) ? r.fallbacks.filter(isPlainObject) : [])
+        ];
+        for (const item of candidatesToCheck) {
+          if (!isHealthyEligibleCatalogRow(item)) continue;
+          const cand = catalogRowToCandidate(item, db, nowMs);
+          if (!cand) continue;
+          if (Array.isArray(cand.capabilities) && cand.capabilities.length > 0 && !cand.capabilities.includes(cap)) {
+            continue;
+          }
+          if (!checkCandidateCaveats(effectiveDiscoverAuth, cand.capabilities, cand.supplyTier, cand.privacyTier).ok) {
+            continue;
+          }
+          if (!isPrivacyTierAllowed(zeroPii, cand.privacyTier)) continue;
+          if (!isCandidateSettleableOnActiveRoutes(cand, activeRoutes)) continue;
+          settleableDirRowsForBtc.push(item);
+        }
+      }
+    }
+    const btcUsdForPricing = await resolveLazyBtcUsd(
+      invokeDeps.btcUsd,
+      settleableDirRowsForBtc,
+      Math.min(Math.max(0, discoverDeadlineWall - Date.now()), 1_500),
+      vendorRegistry
+    );
+
+    const resolvedCanonicalCatalog = resolveCanonicalRouteCatalogEntries({
+      routerDb: db,
+      vendorRegistry,
+      vendorKeys: config.vendorKeys,
+      spreadBps: config.spreadBps,
+      zeroCogsFeeMicros: config.zeroCogsFeeMicros,
+      btcUsd: btcUsdForPricing,
+      auth: effectiveDiscoverAuth,
+      zeroPii,
+      activeRoutes,
+      nowMs,
+      directoryRowsByCapability
+    });
+
+    const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
+    for (let idx = 0; idx < resolvedCanonicalCatalog.length; idx++) {
+      const cr = resolvedCanonicalCatalog[idx];
+      if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) continue;
+      if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) continue;
+      if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+      if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
+      const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+        slug: cr.slug,
+        capabilities: cr.capabilities,
+        fields: [cr.name, cr.description]
+      });
+      if (score <= 0) continue;
+      scoredCanonicalRoutes.push({ item: cr, score, idx });
+    }
+    scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
+
+    const total = scoredLocalServices.length + upstreamServices.length;
+    const sliced = mergeDiscoverServices({
+      upstream: upstreamServices,
+      local: scoredLocalServices,
+      limit,
+      hasQuery: qSeq.length > 0,
+      scoreUpstream: (item) =>
+        scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+          slug: item.id,
+          capabilities: item.capabilities,
+          fields: [item.name, item.provider, item.description]
+        }),
+      blendRest: (up, loc, rem) => {
+        if (rem <= 0) return [];
+        if (loc.length === 0) return up.slice(0, rem);
+        if (up.length === 0) return loc.slice(0, rem);
+        if (up.length + loc.length <= rem) return [...up, ...loc];
+        const targetLocal = Math.min(
+          loc.length,
+          rem >= 3 ? Math.max(1, Math.floor(rem / 3)) : Math.floor(rem / 2)
+        );
+        const dirTake = Math.min(up.length, rem - targetLocal);
+        const localTake = Math.min(loc.length, rem - dirTake);
+        return [...up.slice(0, dirTake), ...loc.slice(0, localTake)];
+      }
+    });
 
     recordAppAttribution(db, {
       accountId: ctx.accountId,
@@ -1658,36 +2079,80 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
     const body = req.body as unknown;
     if (!isPlainObject(body)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
       return;
     }
-    const capability = typeof body.capability === 'string' ? body.capability.trim() : '';
-    if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+    const hasCapability = body.capability !== undefined;
+    const hasServiceId = body.service_id !== undefined;
+    if (hasCapability === hasServiceId) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({
         ok: false,
         error: 'VALIDATION_ERROR',
-        detail: 'capability must be a non-empty canonical route, capability, or wrapper slug'
+        detail: 'provide exactly one of capability or service_id'
       });
       return;
     }
+    let capability = '';
+    let serviceId: string | null = null;
+    if (hasCapability) {
+      capability = typeof body.capability === 'string' ? body.capability.trim() : '';
+      if (!capability || capability.length > 128 || URL_SHAPED_CAPABILITY_RE.test(capability)) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'capability must be a non-empty canonical route, capability, or wrapper slug'
+        });
+        return;
+      }
+    } else {
+      if (typeof body.service_id !== 'string') {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: 'service_id must be a non-empty string'
+        });
+        return;
+      }
+      const validId = validateServiceId(body.service_id);
+      if (!validId.ok) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+        res.status(400).json({
+          ok: false,
+          error: 'VALIDATION_ERROR',
+          detail: validId.error
+        });
+        return;
+      }
+      serviceId = validId.value;
+    }
     if (body.input !== undefined && typeof body.input !== 'string') {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'input must be a string' });
       return;
     }
-    if (body.params !== undefined && !isPlainObject(body.params)) {
-      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object' });
+    if (body.params !== undefined && !isPlainObject(body.params) && !Array.isArray(body.params)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+      res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'params must be a JSON object or array' });
       return;
     }
     if (body.input !== undefined && body.params !== undefined) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'provide either input or params, not both' });
       return;
     }
     const inputVal = typeof body.input === 'string' ? body.input : undefined;
-    const paramsVal = isPlainObject(body.params) ? body.params : undefined;
+    const paramsVal: Record<string, unknown> | unknown[] | undefined =
+      isPlainObject(body.params) || Array.isArray(body.params) ? body.params : undefined;
+    const objParams = isPlainObject(paramsVal) ? paramsVal : null;
     const hasExplicitMaxPrice = body.max_price_usd !== undefined;
     let maxPriceUsd = 1.0;
     if (hasExplicitMaxPrice) {
       if (typeof body.max_price_usd !== 'number' || !Number.isFinite(body.max_price_usd) || body.max_price_usd <= 0 || body.max_price_usd > 1000) {
+        recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
         res.status(400).json({
           ok: false,
           error: 'VALIDATION_ERROR',
@@ -1699,108 +2164,179 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     try {
-      const lowerCap = capability.toLowerCase();
-      let canonicalSlug: CanonicalRouteSlug | null = null;
-      if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
-        canonicalSlug = lowerCap;
-      } else if (lowerCap === 'web-search' && paramsVal && typeof paramsVal.query === 'string') {
-        canonicalSlug = 'web-search';
-      } else if (lowerCap === 'web-scrape' && paramsVal && typeof paramsVal.url === 'string') {
-        canonicalSlug = 'web-scrape';
-      } else if (lowerCap === 'doc-parse' && paramsVal && typeof paramsVal.document_url === 'string') {
-        canonicalSlug = 'doc-parse';
-      }
-
+      let effectiveCapability = capability;
       let quoteRes;
 
-      if (canonicalSlug !== null) {
-        if (inputVal !== undefined) {
-          res.status(400).json({
+      if (serviceId !== null) {
+        recordRequestTelemetry({ routeOrService: serviceId }, res);
+        const resolved = await resolveServiceIdCandidate(serviceId, ctx);
+        if (!resolved.ok) {
+          recordAppAttribution(db, {
+            accountId: ctx.accountId,
+            vkId: ctx.vkId,
+            surface: 'rest',
+            route: '/v1/quote',
+            attribution: ctx.attribution,
+            delivered: false,
+            chargedMicros: 0,
+            nowMs: currentNowMs()
+          });
+          recordRequestTelemetry(
+            { isInvokeError: true, errorCode: resolved.code, errorSummary: resolved.error },
+            res
+          );
+          res.status(resolved.status).json({
             ok: false,
-            error: 'VALIDATION_ERROR',
-            detail: 'canonical routes require structured params, not raw input'
+            error: resolved.code,
+            detail: sanitizePrivacyErrorText(resolved.error, secretEnv)
           });
           return;
         }
-        const rawCanonicalParams = paramsVal ?? {};
-        const paramMax =
-          typeof rawCanonicalParams.max_price_usd === 'number' && Number.isFinite(rawCanonicalParams.max_price_usd)
-            ? rawCanonicalParams.max_price_usd
-            : undefined;
-        const canonicalBody: Record<string, unknown> = { ...rawCanonicalParams };
-        if (hasExplicitMaxPrice) {
-          canonicalBody.max_price_usd =
-            paramMax !== undefined ? Math.min(maxPriceUsd, paramMax) : maxPriceUsd;
-        }
-        const plan = await planCanonicalRoute(canonicalSlug, canonicalBody, {
-          deps: invokeDeps,
-          vendorRegistry,
-          routeNames: effectiveRouteNames,
-          auth: ctx.auth,
-          nowMs: ctx.nowMs
-        });
-        if (!plan.ok) {
-          res.status(plan.status).json({
-            ok: false,
-            error: plan.code,
-            detail: sanitizePrivacyErrorText(plan.error, secretEnv)
-          });
-          return;
-        }
+        effectiveCapability = resolved.candidate.capabilities?.[0] ?? serviceId;
         quoteRes = await authContext.run(ctx.auth, () =>
           quoteDirectCandidates(invokeDeps, {
-            capability: plan.capability,
-            params: canonicalBody,
-            maxPriceUsd: plan.maxPriceUsd,
-            auth: ctx.auth,
-            candidatesOverride: plan.candidatesOverride,
-            resolveCandidateRequest: plan.resolveCandidateRequest,
-            extraRoutes
-          })
-        );
-      } else {
-        const directSpec = vendorRegistry.get(capability);
-        const candidatesOverride = directSpec
-          ? [buildZeroCogsCandidate(directSpec, loadDegradedRoutesForService(db, directSpec.slug, currentNowMs()))]
-          : undefined;
-        quoteRes = await authContext.run(ctx.auth, async () => {
-          const q1 = await quoteDirectCandidates(invokeDeps, {
-            capability,
+            capability: effectiveCapability,
             ...(inputVal !== undefined ? { input: inputVal } : {}),
             ...(paramsVal !== undefined ? { params: paramsVal } : {}),
             maxPriceUsd,
             auth: ctx.auth,
-            candidatesOverride,
+            candidatesOverride: [resolved.candidate],
             extraRoutes
-          });
-          if (
-            !q1.ok &&
-            (q1.code === 'NO_CANDIDATES' || q1.code === 'PRIVACY_TIER_FORBIDDEN') &&
-            !candidatesOverride
-          ) {
-            const localSpecs = vendorRegistry.findByCapability(capability);
-            const fallbackSpecs =
-              q1.code === 'PRIVACY_TIER_FORBIDDEN'
-                ? localSpecs.filter(
-                    (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
-                  )
-                : localSpecs;
-            if (fallbackSpecs.length > 0) {
-              return quoteDirectCandidates(invokeDeps, {
-                capability,
-                ...(inputVal !== undefined ? { input: inputVal } : {}),
-                ...(paramsVal !== undefined ? { params: paramsVal } : {}),
-                maxPriceUsd,
-                auth: ctx.auth,
-                candidatesOverride: fallbackSpecs.map((s) =>
-                  buildZeroCogsCandidate(s, loadDegradedRoutesForService(db, s.slug, currentNowMs()))
-                ),
-                extraRoutes
-              });
-            }
+          })
+        );
+      } else {
+        const lowerCap = capability.toLowerCase();
+        let canonicalSlug: CanonicalRouteSlug | null = null;
+        if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
+          canonicalSlug = lowerCap;
+        } else if (lowerCap === 'web-search' && objParams && typeof objParams.query === 'string') {
+          canonicalSlug = 'web-search';
+        } else if (lowerCap === 'web-scrape' && objParams && typeof objParams.url === 'string') {
+          canonicalSlug = 'web-scrape';
+        } else if (lowerCap === 'doc-parse' && objParams && typeof objParams.document_url === 'string') {
+          canonicalSlug = 'doc-parse';
+        }
+
+        if (canonicalSlug !== null) {
+          recordRequestTelemetry({ routeOrService: canonicalSlug }, res);
+          if (inputVal !== undefined) {
+            recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+            res.status(400).json({
+              ok: false,
+              error: 'VALIDATION_ERROR',
+              detail: 'canonical routes require structured params, not raw input'
+            });
+            return;
           }
-          return q1;
-        });
+          if (Array.isArray(paramsVal)) {
+            recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
+            res.status(400).json({
+              ok: false,
+              error: 'VALIDATION_ERROR',
+              detail: 'canonical routes require a JSON object for params, not an array'
+            });
+            return;
+          }
+          const rawCanonicalParams = objParams ?? {};
+          const paramMax =
+            typeof rawCanonicalParams.max_price_usd === 'number' && Number.isFinite(rawCanonicalParams.max_price_usd)
+              ? rawCanonicalParams.max_price_usd
+              : undefined;
+          const canonicalBody: Record<string, unknown> = { ...rawCanonicalParams };
+          if (hasExplicitMaxPrice) {
+            canonicalBody.max_price_usd =
+              paramMax !== undefined ? Math.min(maxPriceUsd, paramMax) : maxPriceUsd;
+          }
+          const plan = await planCanonicalRoute(canonicalSlug, canonicalBody, {
+            deps: invokeDeps,
+            vendorRegistry,
+            routeNames: effectiveRouteNames,
+            auth: ctx.auth,
+            nowMs: ctx.nowMs
+          });
+          if (!plan.ok) {
+            recordRequestTelemetry(
+              { isInvokeError: true, errorCode: plan.code, errorSummary: plan.error },
+              res
+            );
+            res.status(plan.status).json({
+              ok: false,
+              error: plan.code,
+              detail: sanitizePrivacyErrorText(plan.error, secretEnv)
+            });
+            return;
+          }
+          quoteRes = await authContext.run(ctx.auth, () =>
+            quoteDirectCandidates(invokeDeps, {
+              capability: plan.capability,
+              params: canonicalBody,
+              maxPriceUsd: plan.maxPriceUsd,
+              auth: ctx.auth,
+              candidatesOverride: plan.candidatesOverride,
+              resolveCandidateRequest: plan.resolveCandidateRequest,
+              extraRoutes
+            })
+          );
+        } else {
+          const directSpec = vendorRegistry.get(capability);
+          if (directSpec) {
+            recordRequestTelemetry({ routeOrService: directSpec.slug }, res);
+          }
+          const candidatesOverride = directSpec
+            ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(db, directSpec.slug, currentNowMs()))]
+            : undefined;
+          quoteRes = await authContext.run(ctx.auth, async () => {
+            const q1 = await quoteDirectCandidates(invokeDeps, {
+              capability,
+              ...(inputVal !== undefined ? { input: inputVal } : {}),
+              ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+              maxPriceUsd,
+              auth: ctx.auth,
+              candidatesOverride,
+              extraRoutes
+            });
+            if (
+              !q1.ok &&
+              (q1.code === 'NO_CANDIDATES' ||
+                q1.code === 'PRIVACY_TIER_FORBIDDEN' ||
+                q1.code === 'VALIDATION_ERROR') &&
+              !candidatesOverride &&
+              !Array.isArray(paramsVal)
+            ) {
+              const localSpecs = vendorRegistry
+                .findByCapability(capability)
+                .filter((s) => isWholesaleSpecConfigured(s, config.vendorKeys));
+              let fallbackSpecs = localSpecs;
+              if (q1.code === 'PRIVACY_TIER_FORBIDDEN') {
+                fallbackSpecs = localSpecs.filter(
+                  (s) => checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+                );
+              } else if (q1.code === 'VALIDATION_ERROR') {
+                const zeroPii = isZeroPiiAccount(db, ctx.auth.principal);
+                fallbackSpecs = localSpecs.filter(
+                  (s) =>
+                    checkCandidateCaveats(ctx.auth, [s.capability], 'tier1_curated', s.privacyTier).ok &&
+                    isPrivacyTierAllowed(zeroPii, s.privacyTier)
+                );
+              }
+              if (fallbackSpecs.length > 0) {
+                const fallbackNowMs = currentNowMs();
+                return quoteDirectCandidates(invokeDeps, {
+                  capability,
+                  ...(inputVal !== undefined ? { input: inputVal } : {}),
+                  ...(paramsVal !== undefined ? { params: paramsVal } : {}),
+                  maxPriceUsd,
+                  auth: ctx.auth,
+                  candidatesOverride: fallbackSpecs.map((s) =>
+                    buildZeroCogsCandidate(s, loadActiveDegradedRoutes(db, s.slug, fallbackNowMs))
+                  ),
+                  extraRoutes
+                });
+              }
+            }
+            return q1;
+          });
+        }
       }
 
       recordAppAttribution(db, {
@@ -1815,6 +2351,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
 
       if (!quoteRes.ok) {
+        recordRequestTelemetry(
+          { isInvokeError: true, errorCode: quoteRes.code, errorSummary: quoteRes.error },
+          res
+        );
         res.status(quoteRes.status).json({
           ok: false,
           error: quoteRes.code,
@@ -1825,7 +2365,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
 
       res.status(200).json({
         ok: true,
-        capability,
+        capability: effectiveCapability,
         service_id: quoteRes.serviceId,
         upstream: quoteRes.upstream,
         rail: quoteRes.rail,
@@ -1838,6 +2378,10 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
       });
     } catch (err) {
       if (res.headersSent || res.writableEnded) return;
+      recordRequestTelemetry(
+        { isInvokeError: true, errorCode: 'INTERNAL_ERROR', errorSummary: (err as Error)?.message || String(err) },
+        res
+      );
       res.status(500).json({
         ok: false,
         error: 'INTERNAL_ERROR',
@@ -1927,18 +2471,13 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     }
 
     try {
-      const proof = receiptStore.getProof(seq);
-      if (!proof) {
+      const result = receiptStore.getProofWithOwner(seq);
+      if (!result || !result.buyerVkId) {
         res.status(404).json({ ok: false, error: 'Receipt not found' });
         return;
       }
 
-      const buyerVkId = proof.payload.buyer_vk_id;
-      if (!buyerVkId) {
-        res.status(404).json({ ok: false, error: 'Receipt not found' });
-        return;
-      }
-      const ownerRow = stmtGetVkOwner.get(buyerVkId) as { principal: string } | undefined;
+      const ownerRow = stmtGetVkOwner.get(result.buyerVkId) as { principal: string } | undefined;
       if (!ownerRow || ownerRow.principal !== ctx.accountId) {
         res.status(404).json({ ok: false, error: 'Receipt not found' });
         return;
@@ -1955,7 +2494,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
         nowMs: currentNowMs()
       });
 
-      res.status(200).json(proof);
+      res.status(200).json(result.proof);
     } catch (err) {
       if (res.headersSent || res.writableEnded) return;
       res.status(500).json({
@@ -1974,6 +2513,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const clientIp = extractClientIp(req);
     const ipLimit = accountCreateIpLimiter.check(clientIp, nowMs);
     if (!ipLimit.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -2049,6 +2589,7 @@ export function createRestV1Router(deps: RestV1RouterDeps): Router {
     const ctx = await authenticateAccountTokenRequest(req, res);
     if (!ctx) return;
     if (!isPlainObject(req.body)) {
+      recordRequestTelemetry({ errorCode: 'VALIDATION_ERROR' }, res);
       res.status(400).json({ ok: false, error: 'VALIDATION_ERROR', detail: 'Request body must be a JSON object' });
       return;
     }

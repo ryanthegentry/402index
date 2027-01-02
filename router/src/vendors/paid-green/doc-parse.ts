@@ -52,7 +52,11 @@ function httpsUrlString(field: string) {
     }, `${field} must be a valid https: URL without userinfo`);
 }
 
-function pageRangeSchema(maxSpan: number) {
+const DEFAULT_MISTRAL_PAGES = Object.freeze([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+const DEFAULT_REDUCTO_PAGE_RANGE = Object.freeze({ start: 1, end: 10 });
+const DEFAULT_MATHPIX_PAGE_RANGES = '1-10';
+
+function pageRangeSchema(maxSpan: number, maxSpanMessage?: string) {
   return z
     .object({
       start: z.number().int().min(1).max(10_000),
@@ -60,7 +64,10 @@ function pageRangeSchema(maxSpan: number) {
     })
     .strict()
     .refine((r) => r.end >= r.start, 'page_range.end must be >= page_range.start')
-    .refine((r) => r.end - r.start + 1 <= maxSpan, `page_range span must be <= ${maxSpan} pages`);
+    .refine(
+      (r) => r.end - r.start + 1 <= maxSpan,
+      maxSpanMessage ?? `page_range span must be <= ${maxSpan} pages`
+    );
 }
 
 function isValidMathpixPageRanges(raw: string, maxPages: number): boolean {
@@ -109,7 +116,8 @@ export function registerDocParseWrappers(
       slug: 'mistral-ocr',
       name: 'Mistral OCR Document Parser',
       provider: 'Mistral AI',
-      description: 'Extract structured markdown, pages, and tables from PDF/image URLs using mistral-ocr-latest (<= 10 pages).',
+      description:
+        'Extract structured markdown, pages, and tables from PDF/image URLs using mistral-ocr-latest (flat-price cap: <= 10 pages; defaults to pages 0-9 when omitted).',
       capability: 'doc-parse',
       upstreamBaseUrl: 'https://api.mistral.ai',
       httpMethod: 'POST',
@@ -126,8 +134,16 @@ export function registerDocParseWrappers(
       paramsSchema: z
         .object({
           document_url: httpsUrlString('document_url'),
-          pages: z.array(z.number().int().min(0).max(9_999)).min(1).max(10).optional(),
-          include_image_base64: z.boolean().optional().default(false)
+          pages: z
+            .array(z.number().int().min(0).max(9_999))
+            .min(1, 'pages must contain at least 1 page index')
+            .max(
+              10,
+              'pages must contain <= 10 pages (flat-price limit; split larger documents into <= 10-page batches)'
+            )
+            .optional(),
+          include_image_base64: z.boolean().optional().default(false),
+          include_page_markdown: z.boolean().optional().default(false)
         })
         .strict(),
       inputSchema: {
@@ -140,9 +156,17 @@ export function registerDocParseWrappers(
             type: 'array',
             minItems: 1,
             maxItems: 10,
-            items: { type: 'integer', minimum: 0 }
+            items: { type: 'integer', minimum: 0 },
+            description:
+              'Optional 0-indexed page numbers (max 10 pages flat-price limit; defaults to [0..9] when omitted)'
           },
-          include_image_base64: { type: 'boolean', default: false }
+          include_image_base64: { type: 'boolean', default: false },
+          include_page_markdown: {
+            type: 'boolean',
+            default: false,
+            description:
+              'Include resolved per-page markdown inside pages[] items (omitted by default to avoid duplicating top-level markdown)'
+          }
         }
       },
       buildRequest(params) {
@@ -156,12 +180,13 @@ export function registerDocParseWrappers(
               type: 'document_url',
               document_url: params.document_url
             },
-            ...(params.pages ? { pages: params.pages } : {}),
+            pages: params.pages ?? [...DEFAULT_MISTRAL_PAGES],
+            table_format: 'markdown',
             include_image_base64: false
           })
         };
       },
-      parseResponse(_res, bodyText) {
+      parseResponse(_res, bodyText, params) {
         const data = parseJsonObject(bodyText, 'mistral-ocr');
         if (data.error || data.object === 'error' || !Array.isArray(data.pages)) {
           const msg =
@@ -172,13 +197,42 @@ export function registerDocParseWrappers(
                 : 'Mistral OCR returned error response';
           throw new VendorError('UPSTREAM_HTTP_ERROR', msg);
         }
-        const pages = data.pages.filter(isPlainObject).map((p, idx) => ({
-          index: typeof p.index === 'number' ? p.index : idx,
-          markdown: typeof p.markdown === 'string' ? p.markdown : '',
-          tables: Array.isArray(p.tables) ? p.tables : []
-        }));
-        const tables = pages.flatMap((p) => p.tables);
-        const markdown = pages.map((p) => p.markdown).filter(Boolean).join('\n\n');
+        const includePageMarkdown = params?.include_page_markdown === true;
+        const tables: Record<string, unknown>[] = [];
+        const resolvedPageMarkdowns: string[] = [];
+
+        const pages = data.pages.filter(isPlainObject).map((p, idx) => {
+          const pageIndex = typeof p.index === 'number' ? p.index : idx;
+          let resolvedPageMd = typeof p.markdown === 'string' ? p.markdown : '';
+          const rawTables = Array.isArray(p.tables) ? p.tables.filter(isPlainObject) : [];
+          const tableIds: string[] = [];
+
+          for (let tIdx = 0; tIdx < rawTables.length; tIdx++) {
+            const t = rawTables[tIdx];
+            const hasId = typeof t.id === 'string' && t.id.trim().length > 0;
+            const tableId = hasId ? (t.id as string) : `table-${pageIndex}-${tIdx}`;
+            tableIds.push(tableId);
+            tables.push({ ...t, page_index: pageIndex });
+
+            if (hasId && typeof t.content === 'string') {
+              const placeholder = `[${t.id}](${t.id})`;
+              resolvedPageMd = resolvedPageMd.split(placeholder).join(t.content);
+            }
+          }
+
+          if (resolvedPageMd) {
+            resolvedPageMarkdowns.push(resolvedPageMd);
+          }
+
+          return {
+            index: pageIndex,
+            tables: tableIds,
+            ...(isPlainObject(p.dimensions) ? { dimensions: p.dimensions } : {}),
+            ...(includePageMarkdown ? { markdown: resolvedPageMd } : {})
+          };
+        });
+
+        const markdown = resolvedPageMarkdowns.join('\n\n');
         return {
           provider_slug: 'mistral-ocr',
           markdown,
@@ -202,7 +256,8 @@ export function registerDocParseWrappers(
       slug: 'reducto-parse',
       name: 'Reducto Document Parser',
       provider: 'Reducto',
-      description: 'Layout-aware PDF/document parsing to markdown, chunks, and tables (page_range span <= 10).',
+      description:
+        'Layout-aware PDF/document parsing to markdown, chunks, and tables (flat-price cap: <= 10 pages; defaults to pages 1-10 when page_range is omitted).',
       capability: 'doc-parse',
       upstreamBaseUrl: 'https://platform.reducto.ai',
       httpMethod: 'POST',
@@ -219,7 +274,10 @@ export function registerDocParseWrappers(
       paramsSchema: z
         .object({
           document_url: httpsUrlString('document_url'),
-          page_range: pageRangeSchema(10).optional()
+          page_range: pageRangeSchema(
+            10,
+            'page_range span must be <= 10 pages (flat-price limit; split larger documents into <= 10-page batches)'
+          ).optional()
         })
         .strict(),
       inputSchema: {
@@ -235,7 +293,9 @@ export function registerDocParseWrappers(
             properties: {
               start: { type: 'integer', minimum: 1 },
               end: { type: 'integer', minimum: 1 }
-            }
+            },
+            description:
+              'Optional 1-indexed page range (max 10 pages flat-price limit; defaults to { start: 1, end: 10 } when omitted)'
           }
         }
       },
@@ -246,7 +306,7 @@ export function registerDocParseWrappers(
           headers: { ...JSON_POST_HEADERS },
           body: JSON.stringify({
             document_url: params.document_url,
-            ...(params.page_range ? { options: { page_range: params.page_range } } : {})
+            options: { page_range: params.page_range ?? { ...DEFAULT_REDUCTO_PAGE_RANGE } }
           })
         };
       },
@@ -312,7 +372,8 @@ export function registerDocParseWrappers(
       slug: 'mathpix-ocr',
       name: 'Mathpix Scientific & Document OCR',
       provider: 'Mathpix',
-      description: 'OCR for scientific PDFs, equations, tables, and documents (page_ranges span <= 10).',
+      description:
+        'OCR for scientific PDFs, equations, tables, and documents (flat-price cap: <= 10 pages; defaults to "1-10" when page_ranges is omitted).',
       capability: 'doc-parse',
       upstreamBaseUrl: 'https://api.mathpix.com',
       httpMethod: 'POST',
@@ -332,7 +393,10 @@ export function registerDocParseWrappers(
           page_ranges: z
             .string()
             .trim()
-            .refine((s) => isValidMathpixPageRanges(s, 10), 'page_ranges must be valid range(s) spanning <= 10 pages')
+            .refine(
+              (s) => isValidMathpixPageRanges(s, 10),
+              'page_ranges must be valid range(s) spanning <= 10 pages (flat-price limit; split larger documents into <= 10-page batches)'
+            )
             .optional()
         })
         .strict(),
@@ -342,7 +406,12 @@ export function registerDocParseWrappers(
         required: ['document_url'],
         properties: {
           document_url: { type: 'string', format: 'uri', minLength: 1, maxLength: 2048 },
-          page_ranges: { type: 'string', maxLength: 64, description: 'e.g. "1-5" or "1,3,5" (max 10 pages)' }
+          page_ranges: {
+            type: 'string',
+            maxLength: 64,
+            description:
+              'Optional page range(s) e.g. "1-5" or "1,3,5" (max 10 pages flat-price limit; defaults to "1-10" when omitted)'
+          }
         }
       },
       buildRequest(params) {
@@ -353,7 +422,7 @@ export function registerDocParseWrappers(
           body: JSON.stringify({
             src: params.document_url,
             formats: ['text', 'data'],
-            ...(params.page_ranges ? { page_ranges: params.page_ranges } : {})
+            page_ranges: params.page_ranges ?? DEFAULT_MATHPIX_PAGE_RANGES
           })
         };
       },

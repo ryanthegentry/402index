@@ -1081,7 +1081,7 @@ export function registerWeatherSecurityDomainWrappers(
     slug: 'cisa-kev-search',
     name: 'CISA Known Exploited Vulnerabilities Search',
     provider: 'CISA',
-    description: 'Search the CISA Known Exploited Vulnerabilities (KEV) catalog with 6h shared feed caching.',
+    description: 'Search the CISA Known Exploited Vulnerabilities (KEV) catalog by CVE ID, vendor, or product with 6h shared feed caching.',
     capability: 'ai-security',
     upstreamBaseUrl: 'https://www.cisa.gov',
     httpMethod: 'GET',

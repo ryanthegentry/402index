@@ -2304,3 +2304,368 @@ describe('graph-rebuilding short-TTL cache, protocol index plan, and per-DB dist
     }
   })
 })
+
+describe('Issue #664: healthy-only fallback filtering across SQLite and LadybugDB graph modes', () => {
+  function seedFallbackHealthFixture() {
+    const testDb = createFullTestSqliteDb()
+    testDb.exec('ALTER TABLE services ADD COLUMN privacy_tier TEXT')
+    testDb.exec('ALTER TABLE services ADD COLUMN supply_tier TEXT')
+
+    const insertWithPrivacy = (overrides) => {
+      const id = insertSvc(testDb, overrides)
+      if (overrides.privacy_tier !== undefined) {
+        testDb.prepare('UPDATE services SET privacy_tier = ? WHERE id = ?').run(overrides.privacy_tier, id)
+      }
+      if (overrides.supply_tier !== undefined) {
+        testDb.prepare('UPDATE services SET supply_tier = ? WHERE id = ?').run(overrides.supply_tier, id)
+      }
+      return id
+    }
+
+    // Primary service (unhealthy primary route must STILL appear as primary in getCapabilityRoutes)
+    insertWithPrivacy({
+      id: 'fh-primary',
+      name: 'Primary Price Oracle',
+      url: 'https://primary.fh.example/price',
+      protocol: 'L402',
+      category: 'finance/pricing',
+      health_status: 'degraded',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+
+    // 1-hop fallback_edges targets: 1 healthy green, 1 degraded green, 1 down green, 1 unknown green, 1 healthy yellow
+    insertWithPrivacy({
+      id: 'fh-1hop-healthy-green',
+      name: '1-Hop Healthy Green',
+      url: 'https://fb1-healthy-green.fh.example/price',
+      protocol: 'L402',
+      category: 'finance/pricing',
+      health_status: 'healthy',
+      privacy_tier: 'green',
+      price_usd: 0.02,
+    })
+    insertWithPrivacy({
+      id: 'fh-1hop-degraded-green',
+      name: '1-Hop Degraded Green',
+      url: 'https://fb1-degraded-green.fh.example/price',
+      protocol: 'L402',
+      category: 'finance/pricing',
+      health_status: 'degraded',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+    insertWithPrivacy({
+      id: 'fh-1hop-down-green',
+      name: '1-Hop Down Green',
+      url: 'https://fb1-down-green.fh.example/price',
+      protocol: 'L402',
+      category: 'finance/pricing',
+      health_status: 'down',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+    insertWithPrivacy({
+      id: 'fh-1hop-unknown-green',
+      name: '1-Hop Unknown Green',
+      url: 'https://fb1-unknown-green.fh.example/price',
+      protocol: 'L402',
+      category: 'finance/pricing',
+      health_status: 'unknown',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+    insertWithPrivacy({
+      id: 'fh-1hop-healthy-yellow',
+      name: '1-Hop Healthy Yellow',
+      url: 'https://fb1-healthy-yellow.fh.example/price',
+      protocol: 'x402',
+      category: 'finance/pricing',
+      health_status: 'healthy',
+      privacy_tier: 'yellow',
+      price_usd: 0.02,
+    })
+
+    // 2-hop targets behind the DOWN intermediate node fh-1hop-down-green:
+    // - fh-2hop-healthy-green MUST be returned (proving mid is NOT filtered to healthy)
+    // - fh-2hop-degraded-green, fh-2hop-down-green, fh-2hop-unknown-green MUST be excluded
+    insertWithPrivacy({
+      id: 'fh-2hop-healthy-green',
+      name: '2-Hop Healthy Green',
+      url: 'https://fb2-healthy-green.fh.example/price',
+      protocol: 'MPP',
+      category: 'finance/pricing',
+      health_status: 'healthy',
+      privacy_tier: 'green',
+      price_usd: 0.03,
+    })
+    insertWithPrivacy({
+      id: 'fh-2hop-degraded-green',
+      name: '2-Hop Degraded Green',
+      url: 'https://fb2-degraded-green.fh.example/price',
+      protocol: 'MPP',
+      category: 'finance/pricing',
+      health_status: 'degraded',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+    insertWithPrivacy({
+      id: 'fh-2hop-down-green',
+      name: '2-Hop Down Green',
+      url: 'https://fb2-down-green.fh.example/price',
+      protocol: 'MPP',
+      category: 'finance/pricing',
+      health_status: 'down',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+    insertWithPrivacy({
+      id: 'fh-2hop-unknown-green',
+      name: '2-Hop Unknown Green',
+      url: 'https://fb2-unknown-green.fh.example/price',
+      protocol: 'MPP',
+      category: 'finance/pricing',
+      health_status: 'unknown',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+
+    // Exact-URL siblings of fh-primary: 1 healthy green, 1 down green, 1 degraded green, 1 unknown green
+    insertWithPrivacy({
+      id: 'fh-exact-healthy-green',
+      name: 'Exact URL Healthy Green',
+      url: 'https://primary.fh.example/price',
+      protocol: 'x402',
+      category: 'finance/pricing',
+      health_status: 'healthy',
+      privacy_tier: 'green',
+      price_usd: 0.02,
+    })
+    insertWithPrivacy({
+      id: 'fh-exact-down-green',
+      name: 'Exact URL Down Green',
+      url: 'https://primary.fh.example/price',
+      protocol: 'MPP',
+      category: 'finance/pricing',
+      health_status: 'down',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+    insertWithPrivacy({
+      id: 'fh-exact-degraded-green',
+      name: 'Exact URL Degraded Green',
+      url: 'https://primary.fh.example/price',
+      protocol: 'both',
+      category: 'finance/pricing',
+      health_status: 'degraded',
+      privacy_tier: 'green',
+      price_usd: 0.01,
+    })
+
+    // Stale-graph candidate: starts healthy at LadybugDB sync time, later marked down in SQLite
+    insertWithPrivacy({
+      id: 'fh-stale-becomes-down',
+      name: 'Stale Graph Candidate',
+      url: 'https://stale-down.fh.example/price',
+      protocol: 'L402',
+      category: 'finance/pricing',
+      health_status: 'healthy',
+      privacy_tier: 'green',
+      price_usd: 0.015,
+    })
+
+    testDb.prepare(`
+      INSERT INTO fallback_edges (from_service_id, to_service_id, capability_slug, priority, source)
+      VALUES
+        ('fh-primary', 'fh-1hop-degraded-green', 'finance-pricing', 1, 'explicit'),
+        ('fh-primary', 'fh-1hop-down-green', 'finance-pricing', 2, 'explicit'),
+        ('fh-primary', 'fh-1hop-unknown-green', 'finance-pricing', 3, 'explicit'),
+        ('fh-primary', 'fh-stale-becomes-down', 'finance-pricing', 4, 'explicit'),
+        ('fh-primary', 'fh-1hop-healthy-yellow', 'finance-pricing', 5, 'explicit'),
+        ('fh-primary', 'fh-1hop-healthy-green', 'finance-pricing', 6, 'explicit'),
+        ('fh-1hop-down-green', 'fh-2hop-degraded-green', 'finance-pricing', 1, 'explicit'),
+        ('fh-1hop-down-green', 'fh-2hop-down-green', 'finance-pricing', 2, 'explicit'),
+        ('fh-1hop-down-green', 'fh-2hop-unknown-green', 'finance-pricing', 3, 'explicit'),
+        ('fh-1hop-down-green', 'fh-2hop-healthy-green', 'finance-pricing', 4, 'explicit')
+    `).run()
+
+    return testDb
+  }
+
+  it('excludes degraded/down/unknown 1-hop, 2-hop, and exact_url fallbacks while preserving healthy 2-hop via down mid, unfiltered primaries, and green privacyTier in sqlite-fallback mode', async () => {
+    const testDb = seedFallbackHealthFixture()
+    try {
+      const env = { GRAPH_SEARCH_ENABLED: 'false', DISCOVERY_CACHE_TTL_MS: '0' }
+      const excludedIds = [
+        'fh-1hop-degraded-green',
+        'fh-1hop-down-green',
+        'fh-1hop-unknown-green',
+        'fh-2hop-degraded-green',
+        'fh-2hop-down-green',
+        'fh-2hop-unknown-green',
+        'fh-exact-down-green',
+        'fh-exact-degraded-green',
+      ]
+
+      // 1. getServiceFallbacks (unfiltered privacyTier)
+      const fbAll = await getServiceFallbacks({ graphStore: null, db: testDb, serviceId: 'fh-primary', limit: 20, env })
+      assert.equal(fbAll.source, 'sqlite-fallback')
+      const fbAllIds = fbAll.fallbacks.map(f => f.id)
+      for (const badId of excludedIds) {
+        assert.equal(fbAllIds.includes(badId), false, `[sqlite getServiceFallbacks] must exclude unhealthy ${badId}`)
+      }
+      assert.ok(fbAllIds.includes('fh-1hop-healthy-green'), '[sqlite getServiceFallbacks] must include healthy 1-hop')
+      assert.ok(fbAllIds.includes('fh-exact-healthy-green'), '[sqlite getServiceFallbacks] must include healthy exact_url sibling')
+      assert.ok(fbAllIds.includes('fh-2hop-healthy-green'), '[sqlite getServiceFallbacks] must include healthy 2-hop via down mid')
+      assert.ok(fbAll.fallbacks.every(f => f.health_status === 'healthy'), 'all fallbacks must be healthy')
+
+      // 2. getServiceFallbacks with privacyTier='green'
+      const fbGreen = await getServiceFallbacks({
+        graphStore: null,
+        db: testDb,
+        serviceId: 'fh-primary',
+        privacyTier: 'green',
+        limit: 20,
+        env,
+      })
+      const fbGreenIds = fbGreen.fallbacks.map(f => f.id)
+      assert.ok(fbGreenIds.includes('fh-1hop-healthy-green'), '[sqlite green] must not starve healthy green 1-hop')
+      assert.ok(fbGreenIds.includes('fh-2hop-healthy-green'), '[sqlite green] must include healthy green 2-hop via down mid')
+      assert.ok(fbGreenIds.includes('fh-exact-healthy-green'), '[sqlite green] must include healthy green exact_url')
+      assert.equal(fbGreenIds.includes('fh-1hop-healthy-yellow'), false, '[sqlite green] must exclude yellow fallback')
+      assert.ok(fbGreen.fallbacks.every(f => f.health_status === 'healthy' && f.privacy_tier === 'green'))
+
+      // 3. getCapabilityRoutes: primary route stays unfiltered on health_status, fallbacks are healthy-only
+      const routesAll = await getCapabilityRoutes({ graphStore: null, db: testDb, slug: 'finance-pricing', limit: 50, env })
+      assert.equal(routesAll.source, 'sqlite-fallback')
+      const primaryRoute = routesAll.routes.find(r => r.id === 'fh-primary')
+      assert.ok(primaryRoute, '[sqlite getCapabilityRoutes] must keep degraded primary route unfiltered')
+      for (const badId of excludedIds) {
+        assert.equal(
+          primaryRoute.fallbacks.some(f => f.id === badId),
+          false,
+          `[sqlite getCapabilityRoutes] must exclude unhealthy fallback ${badId}`
+        )
+      }
+      assert.ok(primaryRoute.fallbacks.every(f => f.health_status === 'healthy'))
+
+      // 4. getCapabilityRoutes with privacyTier='green'
+      const routesGreen = await getCapabilityRoutes({
+        graphStore: null,
+        db: testDb,
+        slug: 'finance-pricing',
+        privacyTier: 'green',
+        limit: 50,
+        env,
+      })
+      const greenPrimary = routesGreen.routes.find(r => r.id === 'fh-primary')
+      assert.ok(greenPrimary, '[sqlite green getCapabilityRoutes] must keep green primary route')
+      assert.ok(greenPrimary.fallbacks.some(f => f.id === 'fh-1hop-healthy-green'), '[sqlite green getCapabilityRoutes] must include healthy green fallback')
+      assert.equal(greenPrimary.fallbacks.some(f => f.id === 'fh-1hop-healthy-yellow'), false)
+      assert.ok(greenPrimary.fallbacks.every(f => f.health_status === 'healthy' && f.privacy_tier === 'green'))
+    } finally {
+      testDb.close()
+    }
+  })
+
+  it('excludes unhealthy and stale-graph fallbacks while preserving healthy 2-hop via down mid, unfiltered primaries, and green privacyTier in real :memory: LadybugDB', async (t) => {
+    if (!assertLadybugOrSkip(t)) return
+    const testDb = seedFallbackHealthFixture()
+    const store = createGraphStore({ dbPath: ':memory:', env: { GRAPH_ENABLED: 'true' } })
+    try {
+      await store.applySchema()
+      const syncRes = await syncGraphOnce({
+        database: testDb,
+        graphStore: store,
+        forceFull: true,
+        env: { GRAPH_ENABLED: 'true' },
+      })
+      assert.equal(syncRes.ok, true)
+
+      // Mutate SQLite ONLY (without re-syncing LadybugDB) to test stale-graph leakage prevention
+      testDb.prepare("UPDATE services SET health_status = 'down' WHERE id = 'fh-stale-becomes-down'").run()
+
+      const env = { GRAPH_SEARCH_ENABLED: 'true', DISCOVERY_CACHE_TTL_MS: '0' }
+      const excludedIds = [
+        'fh-1hop-degraded-green',
+        'fh-1hop-down-green',
+        'fh-1hop-unknown-green',
+        'fh-2hop-degraded-green',
+        'fh-2hop-down-green',
+        'fh-2hop-unknown-green',
+        'fh-exact-down-green',
+        'fh-exact-degraded-green',
+        'fh-stale-becomes-down',
+      ]
+
+      // 1. getServiceFallbacks (unfiltered privacyTier)
+      const fbAll = await getServiceFallbacks({ graphStore: store, db: testDb, serviceId: 'fh-primary', limit: 20, env })
+      assert.equal(fbAll.source, 'graph')
+      assert.equal(fbAll.degraded_reason, null)
+      const fbAllIds = fbAll.fallbacks.map(f => f.id)
+      for (const badId of excludedIds) {
+        assert.equal(fbAllIds.includes(badId), false, `[graph getServiceFallbacks] must exclude ${badId}`)
+      }
+      assert.ok(fbAllIds.includes('fh-1hop-healthy-green'), '[graph getServiceFallbacks] must include healthy 1-hop')
+      assert.ok(fbAllIds.includes('fh-exact-healthy-green'), '[graph getServiceFallbacks] must include healthy exact_url sibling')
+      assert.ok(fbAllIds.includes('fh-2hop-healthy-green'), '[graph getServiceFallbacks] must include healthy 2-hop via down mid')
+      assert.ok(fbAll.fallbacks.every(f => f.health_status === 'healthy'))
+
+      // 2. getServiceFallbacks with privacyTier='green'
+      const fbGreen = await getServiceFallbacks({
+        graphStore: store,
+        db: testDb,
+        serviceId: 'fh-primary',
+        privacyTier: 'green',
+        limit: 20,
+        env,
+      })
+      assert.equal(fbGreen.source, 'graph')
+      const fbGreenIds = fbGreen.fallbacks.map(f => f.id)
+      assert.ok(fbGreenIds.includes('fh-1hop-healthy-green'), '[graph green] must include healthy green 1-hop')
+      assert.ok(fbGreenIds.includes('fh-2hop-healthy-green'), '[graph green] must include healthy green 2-hop via down mid')
+      assert.ok(fbGreenIds.includes('fh-exact-healthy-green'), '[graph green] must include healthy green exact_url')
+      assert.equal(fbGreenIds.includes('fh-stale-becomes-down'), false, '[graph green] must exclude stale-graph down row')
+      assert.equal(fbGreenIds.includes('fh-1hop-healthy-yellow'), false, '[graph green] must exclude yellow row')
+      assert.ok(fbGreen.fallbacks.every(f => f.health_status === 'healthy' && f.privacy_tier === 'green'))
+
+      // 3. getCapabilityRoutes (unfiltered privacyTier)
+      const routesAll = await getCapabilityRoutes({ graphStore: store, db: testDb, slug: 'finance-pricing', limit: 50, env })
+      assert.equal(routesAll.source, 'graph')
+      assert.equal(routesAll.degraded_reason, null)
+      const primaryRoute = routesAll.routes.find(r => r.id === 'fh-primary')
+      assert.ok(primaryRoute, '[graph getCapabilityRoutes] must keep degraded primary route unfiltered')
+      for (const badId of excludedIds) {
+        assert.equal(
+          primaryRoute.fallbacks.some(f => f.id === badId),
+          false,
+          `[graph getCapabilityRoutes] must exclude ${badId}`
+        )
+      }
+      assert.ok(primaryRoute.fallbacks.some(f => f.id === 'fh-1hop-healthy-green'), '[graph getCapabilityRoutes] must include healthy 1-hop')
+      assert.ok(primaryRoute.fallbacks.some(f => f.id === 'fh-2hop-healthy-green'), '[graph getCapabilityRoutes] must include healthy 2-hop via down mid')
+      assert.ok(primaryRoute.fallbacks.every(f => f.health_status === 'healthy'))
+
+      // 4. getCapabilityRoutes with privacyTier='green'
+      const routesGreen = await getCapabilityRoutes({
+        graphStore: store,
+        db: testDb,
+        slug: 'finance-pricing',
+        privacyTier: 'green',
+        limit: 50,
+        env,
+      })
+      assert.equal(routesGreen.source, 'graph')
+      const greenPrimary = routesGreen.routes.find(r => r.id === 'fh-primary')
+      assert.ok(greenPrimary)
+      assert.ok(greenPrimary.fallbacks.some(f => f.id === 'fh-1hop-healthy-green'))
+      assert.ok(greenPrimary.fallbacks.some(f => f.id === 'fh-2hop-healthy-green'))
+      assert.equal(greenPrimary.fallbacks.some(f => f.id === 'fh-stale-becomes-down'), false)
+      assert.equal(greenPrimary.fallbacks.some(f => f.id === 'fh-1hop-healthy-yellow'), false)
+      assert.ok(greenPrimary.fallbacks.every(f => f.health_status === 'healthy' && f.privacy_tier === 'green'))
+    } finally {
+      if (!store.closed) await store.close()
+      testDb.close()
+    }
+  })
+})

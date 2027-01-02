@@ -5,7 +5,7 @@
   "description": "Settlement router PoC — card in, crypto out (MCP 2026-07-28 MRTR)",
   "type": "module",
   "engines": {
-    "node": ">=20.11"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc",
@@ -13,6 +13,7 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
+    "@breeztech/breez-sdk-spark": "^0.32.0",
     "@modelcontextprotocol/express": "^2.0.0",
     "@modelcontextprotocol/node": "^2.0.0",
     "@modelcontextprotocol/server": "^2.0.0",

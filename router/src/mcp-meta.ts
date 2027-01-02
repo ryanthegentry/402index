@@ -2,30 +2,60 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/server';
 import type { Database } from 'better-sqlite3';
 import { authContext, isCredentialRevoked, type AuthPrincipal } from './auth.js';
+import { clearRequestTelemetryError, recordRequestTelemetry } from './access-log.js';
+import { secretEnvFromConfig } from './backup.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
-import { formatChargedUsd } from './billing/pricing.js';
-import { loadDegradedRoutesForService } from './db.js';
-import { PRIVACY_TIER_RANK, type PrivacyTier } from './macaroon.js';
-import { buildAnonymizedUpstreamHeaders, UNIFORM_ROUTER_USER_AGENT } from './privacy/headers.js';
+import { DEFAULT_ZERO_COGS_FEE_MICROS, formatChargedUsd } from './billing/pricing.js';
+import { DEFAULT_MCP_DISCOVER_TIMEOUT_MS, MAX_MCP_DISCOVER_TIMEOUT_MS } from './config.js';
+import { loadActiveDegradedRoutes } from './db.js';
 import {
-  isWaveASettleableCandidate,
+  isHealthyEligibleCatalogRow,
+  mergeDiscoverServices,
+  scoreLocalDiscoverMatch,
+  tokenizeDiscoverQuery,
+  tokenizeDiscoverWords
+} from './discover-helpers.js';
+import { PRIVACY_TIER_RANK, type PrivacyTier } from './macaroon.js';
+import { sanitizePrivacyErrorText } from './privacy/headers.js';
+import { resolveApiBases, toCapabilitySlug, type Candidate } from './quote.js';
+import {
+  asNullableNumber,
+  asNullableString,
+  buildTelemetryFromRow,
+  catalogRowToCandidate,
+  fetchBoundedJson,
+  fetchServiceWithFallbacks,
+  isPlainObject,
+  isTruthyFlag,
   isWaveASettleableCatalogRow,
-  resolveApiBases,
-  toCapabilitySlug,
-  type Candidate
-} from './quote.js';
+  normalizeCapabilitiesList,
+  normalizeRailsList,
+  normalizeSupplyTier,
+  parseBoundedInputSchema,
+  validateServiceId
+} from './service-lookup.js';
+import type { ReceiptProofResponse } from './receipts.js';
 import {
   buildZeroCogsCandidate,
   CANONICAL_ROUTE_CATALOG,
   CANONICAL_ROUTE_SLUGS,
-  isCanonicalRouteSlug,
+  computeCatalogBuyerPriceUsd,
+  computeWrapperBuyerPriceUsd,
+  fetchCachedCapabilityRoutes,
+  isCandidateSettleableOnActiveRoutes,
   planCanonicalRoute,
+  rankNonLocusFirst,
+  resolveCanonicalRouteCatalogEntries,
+  resolveLazyBtcUsd,
+  ZERO_COGS_CANONICAL_FALLBACKS,
   type CanonicalRouteCatalogEntry,
-  type CanonicalRouteSlug
+  type CanonicalRouteSlug,
+  type CatalogBuyerPriceOptions
 } from './routes/canonical-routes.js';
 import type { Route } from './routes/index.js';
 import { recordAppAttribution } from './routes/rest-v1.js';
 import { createSaasResellerRoute } from './routes/saas-reseller.js';
+import { filterSettleableRoutes } from './settlement/index.js';
 import { microsToUsd, SqliteSpendCapStore, usdToMicros, type SpendCapStore } from './spend-caps.js';
 import {
   attributionContext,
@@ -36,6 +66,7 @@ import {
   isTokenExpired,
   isZeroPiiAccount,
   killSwitchMessage,
+  parseResponseData,
   principalOf,
   quoteDirectCandidates,
   receiptSchema,
@@ -58,63 +89,21 @@ import {
 } from './vendors/paid-green/index.js';
 
 const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
-const SERVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const FORBIDDEN_URL_SCHEME_RE = /^(?:https?|ftp|file|data|javascript|vbscript):/i;
 const URL_SHAPED_CAPABILITY_RE = /(?:^[a-z][a-z0-9+.-]*:\/\/)|:\/\//i;
 
-const DEFAULT_DISCOVER_TIMEOUT_MS = 1_400;
-const UPSTREAM_MAX_BYTES = 512 * 1024;
+const DEFAULT_DISCOVER_TIMEOUT_MS = DEFAULT_MCP_DISCOVER_TIMEOUT_MS;
 const DISCOVER_CACHE_TTL_MS = 30_000;
+const DISCOVER_CACHE_STALE_TTL_MS = 600_000;
 const DISCOVER_CACHE_MAX_ENTRIES = 256;
-const MAX_INPUT_SCHEMA_BYTES = 32 * 1024;
+
+type DiscoverDegradedReason = 'directory_timeout' | 'directory_error';
 
 const CURATED_VERIFIED_TIERS = new Set(['tier1_curated', 'curated', 'verified']);
-const EXCLUDED_TIERS = new Set(['quarantined', 'template', 'rejected', 'disabled']);
-
-function tokenizeDiscoverQuery(q: string): string[] {
-  return [...new Set(q.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean))];
-}
-
-function scoreLocalDiscoverMatch(
-  qLower: string,
-  qSlug: string,
-  qTokens: string[],
-  item: { slug: string; capabilities: string[]; hay: string }
-): number {
-  if (qTokens.length === 0) return 1;
-  const slugLower = item.slug.toLowerCase();
-  const exactMatch =
-    slugLower === qLower ||
-    (qSlug.length > 0 && slugLower === qSlug) ||
-    item.capabilities.some((c) => {
-      const cl = c.toLowerCase();
-      return cl === qLower || (qSlug.length > 0 && cl === qSlug);
-    });
-  const phraseMatch = item.hay.includes(qLower);
-  const idCapHay = `${slugLower} ${item.capabilities.join(' ').toLowerCase()}`;
-  let matchedTokens = 0;
-  let idCapHits = 0;
-  for (const tok of qTokens) {
-    if (item.hay.includes(tok)) {
-      matchedTokens += 1;
-      if (idCapHay.includes(tok)) idCapHits += 1;
-    }
-  }
-  const threshold = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length / 2);
-  if (!exactMatch && !phraseMatch && matchedTokens < threshold) return 0;
-  return (exactMatch ? 100 : 0) + (phraseMatch ? 50 : 0) + matchedTokens * 10 + idCapHits * 5;
-}
-
-const ZERO_COGS_CANONICAL_FALLBACKS: Partial<Record<CanonicalRouteSlug, readonly string[]>> = {
-  'company-filings': ['sec-edgar-submissions', 'sec-edgar-fulltext-search', 'gleif-lei-lookup', 'gleif-lei-search', 'fr-annuaire-entreprises'],
-  'compliance-check': ['ofac-sdn-screen', 'eu-vies-vat-check', 'cisa-kev-search'],
-  'crypto-market': ['hyperliquid-mids', 'hyperliquid-perp-meta', 'hyperliquid-candles', 'mempool-fees', 'mempool-address', 'blockscout-address'],
-  'doc-parse': ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse']
-};
 
 interface DiscoverCacheEntry {
   rows: Record<string, unknown>[];
-  expiresAt: number;
+  freshUntil: number;
+  staleUntil: number;
 }
 
 const discoverCachesByDb = new WeakMap<Database, Map<string, DiscoverCacheEntry>>();
@@ -128,11 +117,19 @@ function getDiscoverCache(db: Database): Map<string, DiscoverCacheEntry> {
   return cache;
 }
 
-function getCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Record<string, unknown>[] | null {
+function getFreshCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Record<string, unknown>[] | null {
   const cache = getDiscoverCache(db);
   const entry = cache.get(urlKey);
   if (!entry) return null;
-  if (nowMs >= entry.expiresAt) {
+  if (nowMs < entry.freshUntil) return entry.rows;
+  return null;
+}
+
+function getStaleCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Record<string, unknown>[] | null {
+  const cache = getDiscoverCache(db);
+  const entry = cache.get(urlKey);
+  if (!entry) return null;
+  if (nowMs >= entry.staleUntil) {
     cache.delete(urlKey);
     return null;
   }
@@ -141,124 +138,22 @@ function getCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Rec
 
 function setCachedDiscoverRows(db: Database, urlKey: string, rows: Record<string, unknown>[], nowMs: number): void {
   const cache = getDiscoverCache(db);
-  if (!cache.has(urlKey) && cache.size >= DISCOVER_CACHE_MAX_ENTRIES) {
+  if (cache.has(urlKey)) {
+    cache.delete(urlKey);
+  } else if (cache.size >= DISCOVER_CACHE_MAX_ENTRIES) {
     for (const [k, v] of cache) {
-      if (nowMs >= v.expiresAt) cache.delete(k);
+      if (nowMs >= v.staleUntil) cache.delete(k);
     }
     if (cache.size >= DISCOVER_CACHE_MAX_ENTRIES) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
   }
-  cache.set(urlKey, { rows, expiresAt: nowMs + DISCOVER_CACHE_TTL_MS });
-}
-
-function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return val !== null && typeof val === 'object' && !Array.isArray(val);
-}
-
-function asNullableNumber(val: unknown): number | null {
-  if (typeof val === 'number' && Number.isFinite(val)) return val;
-  return null;
-}
-
-function asNullableString(val: unknown): string | null {
-  if (typeof val !== 'string') return null;
-  const trimmed = val.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function isTruthyFlag(val: unknown): boolean {
-  return val === true || val === 1;
-}
-
-function normalizeCapabilitiesList(raw: unknown): string[] {
-  let items: unknown[] = [];
-  if (Array.isArray(raw)) {
-    items = raw;
-  } else if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (trimmed.startsWith('[')) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) items = parsed;
-      } catch {
-        items = [];
-      }
-    } else if (trimmed.length > 0) {
-      items = trimmed.split(',');
-    }
-  }
-  const slugs = new Set<string>();
-  for (const item of items) {
-    if (typeof item !== 'string') continue;
-    const slug = toCapabilitySlug(item);
-    if (slug) slugs.add(slug);
-  }
-  return [...slugs];
-}
-
-function normalizeRailsList(row: Record<string, unknown>): string[] {
-  if (Array.isArray(row.rails) && row.rails.length > 0) {
-    const out: string[] = [];
-    for (const r of row.rails) {
-      if (typeof r !== 'string') continue;
-      const t = r.trim();
-      if (!t) continue;
-      if (t.toLowerCase() === 'both') {
-        out.push('L402', 'x402');
-      } else {
-        out.push(t);
-      }
-    }
-    if (out.length > 0) return out;
-  }
-  if (typeof row.protocol === 'string') {
-    const p = row.protocol.trim();
-    if (!p) return [];
-    if (p.toLowerCase() === 'both') return ['L402', 'x402'];
-    return [p];
-  }
-  return [];
-}
-
-function parseBoundedInputSchema(raw: unknown): Record<string, unknown> | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > MAX_INPUT_SCHEMA_BYTES) return null;
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      return isPlainObject(parsed) ? parsed : null;
-    } catch {
-      return null;
-    }
-  }
-  if (isPlainObject(raw)) {
-    try {
-      return Buffer.byteLength(JSON.stringify(raw), 'utf8') <= MAX_INPUT_SCHEMA_BYTES ? raw : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function normalizeSupplyTier(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim().toLowerCase();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function isExcludedCatalogRow(row: Record<string, unknown>): boolean {
-  const tier = normalizeSupplyTier(row.supply_tier);
-  if (tier && EXCLUDED_TIERS.has(tier)) return true;
-  if (isTruthyFlag(row.is_template) || isTruthyFlag(row.is_demo)) return true;
-  if (isTruthyFlag(row.provider_deleted)) return true;
-  if (typeof row.status === 'string' && row.status.trim().length > 0 && row.status.trim().toLowerCase() !== 'active') {
-    return true;
-  }
-  return false;
+  cache.set(urlKey, {
+    rows,
+    freshUntil: nowMs + DISCOVER_CACHE_TTL_MS,
+    staleUntil: nowMs + DISCOVER_CACHE_STALE_TTL_MS
+  });
 }
 
 function isCuratedOrVerifiedRow(row: Record<string, unknown>): boolean {
@@ -270,217 +165,50 @@ function isCuratedOrVerifiedRow(row: Record<string, unknown>): boolean {
   return false;
 }
 
-function validateServiceId(raw: string): { ok: true; value: string } | { ok: false; error: string } {
-  const trimmed = raw.trim();
-  if (
-    trimmed.length === 0 ||
-    trimmed !== raw ||
-    !SERVICE_ID_RE.test(trimmed) ||
-    trimmed.includes('..') ||
-    FORBIDDEN_URL_SCHEME_RE.test(trimmed)
-  ) {
-    return {
-      ok: false,
-      error: 'VALIDATION_ERROR: service_id must match /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/ without traversal or URL schemes'
-    };
-  }
-  return { ok: true, value: trimmed };
-}
-
-async function fetchBoundedJson(
-  fetchImpl: typeof fetch,
-  url: string,
-  timeoutMs: number
-): Promise<{ ok: true; status: number; body: unknown } | { ok: false; status: number | null; reason: string }> {
-  if (timeoutMs <= 0) {
-    return { ok: false, status: null, reason: 'timeout' };
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
-  try {
-    const res = await fetchImpl(url, {
-      method: 'GET',
-      headers: buildAnonymizedUpstreamHeaders({
-        headers: { Accept: 'application/json' },
-        userAgent: UNIFORM_ROUTER_USER_AGENT
-      }),
-      redirect: 'manual',
-      signal: controller.signal
-    });
-    if (res.status < 200 || res.status >= 300) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, status: res.status, reason: `http_${res.status}` };
-    }
-    const cl = res.headers.get('content-length');
-    if (cl && Number.isFinite(Number(cl)) && Number(cl) > UPSTREAM_MAX_BYTES) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, status: res.status, reason: 'body_too_large' };
-    }
-
-    let text: string;
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
-          total += chunk.byteLength;
-          if (total > UPSTREAM_MAX_BYTES) {
-            await reader.cancel().catch(() => {});
-            return { ok: false, status: res.status, reason: 'body_too_large' };
-          }
-          chunks.push(chunk);
-        }
-      } finally {
-        try {
-          reader.releaseLock();
-        } catch {
-          // ignore
-        }
-      }
-      text = Buffer.concat(chunks).toString('utf8');
-    } else {
-      text = await res.text();
-      if (Buffer.byteLength(text, 'utf8') > UPSTREAM_MAX_BYTES) {
-        return { ok: false, status: res.status, reason: 'body_too_large' };
-      }
-    }
-
-    const parsed: unknown = JSON.parse(text);
-    return { ok: true, status: res.status, body: parsed };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, status: null, reason: msg };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function buildTelemetryFromRow(row: Record<string, unknown> | null): {
-  delivery_verified: boolean | null;
-  delivery_rate: number | null;
-  outcomes_count: number;
-  loss_sats: number;
-  latency_p50_ms: number | null;
-  reliability_score: number | null;
-} {
-  if (!row) {
-    return {
-      delivery_verified: null,
-      delivery_rate: null,
-      outcomes_count: 0,
-      loss_sats: 0,
-      latency_p50_ms: null,
-      reliability_score: null
-    };
-  }
-  const deliveryVerified =
-    typeof row.delivery_verified === 'boolean'
-      ? row.delivery_verified
-      : row.delivery_verified === 1
-        ? true
-        : row.delivery_verified === 0
-          ? false
-          : null;
-  return {
-    delivery_verified: deliveryVerified,
-    delivery_rate: asNullableNumber(row.delivery_rate),
-    outcomes_count: Math.max(0, Math.trunc(asNullableNumber(row.outcomes_count) ?? 0)),
-    loss_sats: Math.max(0, Math.trunc(asNullableNumber(row.loss_sats) ?? 0)),
-    latency_p50_ms: asNullableNumber(row.latency_p50_ms),
-    reliability_score: asNullableNumber(row.reliability_score)
-  };
-}
-
-function catalogRowToCandidate(
+function fallbackDescriptorFromRow(
   row: Record<string, unknown>,
-  db: Database,
-  nowMs: number,
-  fallback = false
-): Candidate | null {
-  const id = asNullableString(row.id);
-  const url = asNullableString(row.url);
-  if (!id || !url) return null;
-  if (isExcludedCatalogRow(row)) return null;
-  if (row.health_status !== 'healthy') return null;
-
-  const rails = normalizeRailsList(row);
-  const priceSats = Math.max(0, Math.trunc(asNullableNumber(row.price_sats) ?? 0));
-  const degradedRoutes = loadDegradedRoutesForService(db, id, nowMs);
-  const resaleTier = normalizeSupplyTier(row.resale_tier);
-  const wrapperSlug = asNullableString(row.wrapper_slug);
-  const paymentNetwork = asNullableString(row.payment_network);
-  const paymentAsset = asNullableString(row.payment_asset);
-  const mppIntent = asNullableString(row.mpp_intent);
-
-  const candidate: Candidate = {
-    id,
-    name: asNullableString(row.name) ?? url,
-    url,
-    priceSats,
-    latencyMs: asNullableNumber(row.latency_p50_ms),
-    httpMethod: asNullableString(row.http_method) ?? 'GET',
-    score: asNullableNumber(row.authority_score) ?? 0,
-    fallback,
-    degradedRoutes,
-    belowCatalogFloor: false,
-    protocol: asNullableString(row.protocol) ?? undefined,
-    rails,
-    ...(paymentNetwork !== null ? { paymentNetwork } : {}),
-    ...(paymentAsset !== null ? { paymentAsset } : {}),
-    ...(mppIntent !== null ? { mppIntent } : {}),
-    deliveryRate: asNullableNumber(row.delivery_rate),
-    deliveryVerified: isTruthyFlag(row.delivery_verified),
-    capabilities: normalizeCapabilitiesList(row.capabilities),
-    supplyTier: normalizeSupplyTier(row.supply_tier),
-    privacyTier: normalizePrivacyTier(row.privacy_tier),
-    inputSchema: parseBoundedInputSchema(row.input_schema),
-    ...(resaleTier ? { resaleTier } : {}),
-    ...(wrapperSlug ? { wrapperSlug } : {})
-  };
-  if (!isWaveASettleableCandidate(candidate)) return null;
-  return candidate;
-}
-
-function fallbackDescriptorFromRow(row: Record<string, unknown>, idx: number) {
+  idx: number,
+  priceOpts: CatalogBuyerPriceOptions = {}
+) {
   return {
     id: asNullableString(row.id) ?? `fallback-${idx}`,
     name: asNullableString(row.name) ?? asNullableString(row.id) ?? 'unknown',
     url: asNullableString(row.url),
     protocol: asNullableString(row.protocol),
-    price_usd: asNullableNumber(row.price_usd),
+    price_usd: computeCatalogBuyerPriceUsd(row, priceOpts),
     hops: asNullableNumber(row.hops) ?? idx + 1,
     priority: asNullableNumber(row.priority) ?? idx + 1
   };
 }
 
-function fallbackDescriptorFromSpec(spec: VendorWrapperSpec, idx: number, spreadBps?: number) {
-  const buyerPriceUsd =
-    spec.resaleTier === 'commercial_wholesale'
-      ? microsToUsd(computeWholesaleBuyerPriceMicros(spec, spreadBps))
-      : spec.priceUsd;
+function fallbackDescriptorFromSpec(
+  spec: VendorWrapperSpec,
+  idx: number,
+  spreadBps?: number,
+  zeroCogsFeeMicros: number = DEFAULT_ZERO_COGS_FEE_MICROS
+) {
   return {
     id: spec.slug,
     name: spec.name,
     url: spec.upstreamBaseUrl,
     protocol: 'reseller',
-    price_usd: buyerPriceUsd,
+    price_usd: computeWrapperBuyerPriceUsd(spec, spreadBps, zeroCogsFeeMicros),
     hops: idx + 1,
     priority: idx + 1
   };
 }
 
-function fallbackDescriptorFromCandidate(c: Candidate, idx: number) {
+function fallbackDescriptorFromCandidate(
+  c: Candidate,
+  idx: number,
+  priceOpts: CatalogBuyerPriceOptions = {}
+) {
   return {
     id: c.id,
     name: c.name,
     url: c.url,
     protocol: c.protocol ?? c.rails?.[0] ?? null,
-    price_usd: null as number | null,
+    price_usd: computeCatalogBuyerPriceUsd(c, priceOpts),
     hops: idx + 1,
     priority: idx + 1
   };
@@ -510,7 +238,7 @@ const describeAndQuoteInputSchema = z
     capability: z.string().max(128).optional(),
     service_id: z.string().max(128).optional(),
     input: z.string().optional(),
-    params: z.record(z.string(), z.unknown()).optional(),
+    params: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional(),
     max_price_usd: z.number().finite().positive().max(1000).optional()
   })
   .strict();
@@ -523,7 +251,7 @@ const metaInvokeInputSchema = z
     service_id: z.string().max(128).optional(),
     route: z.enum(CANONICAL_ROUTE_SLUGS).optional(),
     input: z.string().optional(),
-    params: z.record(z.string(), z.unknown()).optional(),
+    params: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional(),
     max_price_usd: z.number().finite().positive().max(1000).optional()
   })
   .strict();
@@ -532,7 +260,9 @@ type MetaInvokeArgs = z.infer<typeof metaInvokeInputSchema>;
 
 const accountStatusInputSchema = z
   .object({
-    receipts_limit: z.number().int().min(0).max(20).optional().default(10)
+    receipts_limit: z.number().int().min(0).max(100).optional().default(10),
+    before_seq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+    receipt_seq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional()
   })
   .strict();
 
@@ -583,19 +313,60 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       nowMs: deps.nowMs
     });
   const extraRoutes = [saasResellerRoute];
+  const effectiveRoutes: Route[] = [
+    ...deps.routes,
+    ...(deps.routes.some((r) => r.name === saasResellerRoute.name) ? [] : [saasResellerRoute])
+  ];
+  const getActiveRoutes = (): Route[] => filterSettleableRoutes(effectiveRoutes, deps.registry);
   const effectiveRouteNames = [
     ...new Set([...deps.routes.map((r) => r.name), saasResellerRoute.name])
   ];
+  const rawDiscoverTimeoutMs = deps.mcpDiscoverTimeoutMs ?? deps.config.mcpDiscoverTimeoutMs;
   const discoverTimeoutMs =
-    typeof deps.mcpDiscoverTimeoutMs === 'number' &&
-    Number.isFinite(deps.mcpDiscoverTimeoutMs) &&
-    deps.mcpDiscoverTimeoutMs > 0
-      ? Math.min(1_499, deps.mcpDiscoverTimeoutMs)
+    typeof rawDiscoverTimeoutMs === 'number' &&
+    Number.isFinite(rawDiscoverTimeoutMs) &&
+    rawDiscoverTimeoutMs > 0
+      ? Math.min(MAX_MCP_DISCOVER_TIMEOUT_MS, rawDiscoverTimeoutMs)
       : DEFAULT_DISCOVER_TIMEOUT_MS;
 
   const currentNowMs = () => (deps.nowMs ? deps.nowMs() : Date.now());
+  const secretEnv = secretEnvFromConfig(deps.config);
   const stmtGetAccount = deps.routerDb.prepare(
     'SELECT account_id, frozen_at_ms FROM accounts WHERE account_id = ?'
+  );
+  const stmtGetVkOwner = deps.routerDb.prepare(
+    'SELECT principal FROM verification_keys WHERE vk_id = ?'
+  );
+  const recentReceiptsSelectCols = `
+    SELECT
+      sl.id AS ledger_id,
+      sl.vk_id AS buyer_vk_id,
+      sl.service_id,
+      sl.upstream,
+      sl.rail,
+      sl.route,
+      sl.charged_usd,
+      sl.delivered,
+      sl.loss_sats,
+      sl.latency_ms,
+      sl.failure_reason,
+      sl.resolved_at,
+      sl.created_at,
+      mr.seq AS receipt_seq,
+      mr.leaf_hash
+    FROM spend_ledger sl
+    LEFT JOIN merkle_receipts mr ON mr.seq = sl.receipt_seq`;
+  const stmtListRecentReceipts = deps.routerDb.prepare(
+    `${recentReceiptsSelectCols}
+     WHERE sl.principal = ?
+     ORDER BY sl.receipt_seq DESC, sl.id DESC
+     LIMIT ?`
+  );
+  const stmtListRecentReceiptsBeforeSeq = deps.routerDb.prepare(
+    `${recentReceiptsSelectCols}
+     WHERE sl.principal = ? AND sl.receipt_seq IS NOT NULL AND sl.receipt_seq < ?
+     ORDER BY sl.receipt_seq DESC, sl.id DESC
+     LIMIT ?`
   );
 
   const effectiveDeps: InvokeDeps = {
@@ -719,11 +490,13 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     privacyTier?: PrivacyTier | null;
     limit?: number;
     timeoutMs: number;
-  }): Promise<{ ok: true; rows: Record<string, unknown>[] } | { ok: false }> {
+  }): Promise<
+    | { ok: true; rows: Record<string, unknown>[]; stale: boolean }
+    | { ok: false; degradedReason: DiscoverDegradedReason; retryable: boolean }
+  > {
     const { v1Base, v2Base } = resolveApiBases(deps.config.indexApiBase);
     const startWall = Date.now();
     const deadlineWall = startWall + params.timeoutMs;
-    const nowMs = currentNowMs();
     const protoParam =
       params.protocol && params.protocol !== 'reseller' ? params.protocol : '';
     const maxPriceParam =
@@ -736,17 +509,39 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     const readCachedOrFetch = async (
       url: string,
       extract: (body: Record<string, unknown>) => Record<string, unknown>[] | null
-    ): Promise<{ ok: true; rows: Record<string, unknown>[] } | { ok: false; status: number | null }> => {
-      const cached = getCachedDiscoverRows(deps.routerDb, url, nowMs);
+    ): Promise<
+      | { ok: true; rows: Record<string, unknown>[] }
+      | {
+          ok: false;
+          status: number | null;
+          isTransient: boolean;
+          degradedReason: DiscoverDegradedReason;
+        }
+    > => {
+      const cached = getFreshCachedDiscoverRows(deps.routerDb, url, currentNowMs());
       if (cached) return { ok: true, rows: cached };
 
       const remaining = deadlineWall - Date.now();
       const fetched = await fetchBoundedJson(deps.fetchImpl, url, remaining);
-      if (!fetched.ok) return { ok: false, status: fetched.status };
-      if (!isPlainObject(fetched.body)) return { ok: false, status: fetched.status };
+      if (!fetched.ok) {
+        const isTransient =
+          fetched.timedOut === true ||
+          fetched.status === null ||
+          fetched.status === 429 ||
+          (fetched.status >= 500 && fetched.status <= 599);
+        const degradedReason: DiscoverDegradedReason = fetched.timedOut
+          ? 'directory_timeout'
+          : 'directory_error';
+        return { ok: false, status: fetched.status, isTransient, degradedReason };
+      }
+      if (!isPlainObject(fetched.body)) {
+        return { ok: false, status: fetched.status, isTransient: false, degradedReason: 'directory_error' };
+      }
       const rows = extract(fetched.body);
-      if (!rows) return { ok: false, status: fetched.status };
-      setCachedDiscoverRows(deps.routerDb, url, rows, nowMs);
+      if (!rows) {
+        return { ok: false, status: fetched.status, isTransient: false, degradedReason: 'directory_error' };
+      }
+      setCachedDiscoverRows(deps.routerDb, url, rows, currentNowMs());
       return { ok: true, rows };
     };
 
@@ -756,27 +551,61 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       if (protoParam) routesUrl.searchParams.set('protocol', protoParam);
       if (maxPriceParam) routesUrl.searchParams.set('max_price_usd', maxPriceParam);
       if (privacyParam) routesUrl.searchParams.set('privacy_tier', privacyParam);
-      const routesRes = await readCachedOrFetch(routesUrl.toString(), (body) =>
-        Array.isArray(body.routes) ? body.routes.filter(isPlainObject) : null
-      );
-      if (routesRes.ok && routesRes.rows.length > 0) {
-        return { ok: true, rows: routesRes.rows };
-      }
-      // Fall back to /v2/discover only on empty routes or 404; immediately degrade on timeout/402/429/5xx
-      const shouldFallback = (routesRes.ok && routesRes.rows.length === 0) || (!routesRes.ok && routesRes.status === 404);
-      if (!shouldFallback) {
-        return { ok: false };
-      }
+      const routesUrlStr = routesUrl.toString();
+
       const discoverUrl = new URL(`${v2Base}/discover`);
       discoverUrl.searchParams.set('capability', params.capabilitySlug);
       if (protoParam) discoverUrl.searchParams.set('protocol', protoParam);
       if (maxPriceParam) discoverUrl.searchParams.set('max_price_usd', maxPriceParam);
       if (privacyParam) discoverUrl.searchParams.set('privacy_tier', privacyParam);
       discoverUrl.searchParams.set('limit', limitParam);
-      const fallbackRes = await readCachedOrFetch(discoverUrl.toString(), (body) =>
+      const discoverUrlStr = discoverUrl.toString();
+
+      const routesRes = await readCachedOrFetch(routesUrlStr, (body) =>
+        Array.isArray(body.routes) ? body.routes.filter(isPlainObject) : null
+      );
+      if (routesRes.ok && routesRes.rows.length > 0) {
+        return { ok: true, rows: routesRes.rows, stale: false };
+      }
+      if (!routesRes.ok && routesRes.status !== 404) {
+        if (routesRes.isTransient) {
+          const staleNowMs = currentNowMs();
+          const staleRoutes = getStaleCachedDiscoverRows(deps.routerDb, routesUrlStr, staleNowMs);
+          if (staleRoutes && staleRoutes.length > 0) {
+            return { ok: true, rows: staleRoutes, stale: true };
+          }
+          const staleDiscover = getStaleCachedDiscoverRows(deps.routerDb, discoverUrlStr, staleNowMs);
+          if (staleDiscover) {
+            return { ok: true, rows: staleDiscover, stale: true };
+          }
+          if (staleRoutes) {
+            return { ok: true, rows: staleRoutes, stale: true };
+          }
+        }
+        return {
+          ok: false,
+          degradedReason: routesRes.degradedReason,
+          retryable: routesRes.isTransient
+        };
+      }
+
+      const fallbackRes = await readCachedOrFetch(discoverUrlStr, (body) =>
         Array.isArray(body.candidates) ? body.candidates.filter(isPlainObject) : null
       );
-      return fallbackRes.ok ? { ok: true, rows: fallbackRes.rows } : { ok: false };
+      if (fallbackRes.ok) {
+        return { ok: true, rows: fallbackRes.rows, stale: false };
+      }
+      if (fallbackRes.isTransient) {
+        const staleDiscover = getStaleCachedDiscoverRows(deps.routerDb, discoverUrlStr, currentNowMs());
+        if (staleDiscover) {
+          return { ok: true, rows: staleDiscover, stale: true };
+        }
+      }
+      return {
+        ok: false,
+        degradedReason: fallbackRes.degradedReason,
+        retryable: fallbackRes.isTransient
+      };
     }
 
     const discoverUrl = new URL(`${v2Base}/discover`);
@@ -785,67 +614,38 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     if (maxPriceParam) discoverUrl.searchParams.set('max_price_usd', maxPriceParam);
     if (privacyParam) discoverUrl.searchParams.set('privacy_tier', privacyParam);
     discoverUrl.searchParams.set('limit', limitParam);
-    const discoverRes = await readCachedOrFetch(discoverUrl.toString(), (body) =>
+    const discoverUrlStr = discoverUrl.toString();
+    const discoverRes = await readCachedOrFetch(discoverUrlStr, (body) =>
       Array.isArray(body.candidates) ? body.candidates.filter(isPlainObject) : null
     );
-    return discoverRes.ok ? { ok: true, rows: discoverRes.rows } : { ok: false };
+    if (discoverRes.ok) {
+      return { ok: true, rows: discoverRes.rows, stale: false };
+    }
+    if (discoverRes.isTransient) {
+      const staleRows = getStaleCachedDiscoverRows(deps.routerDb, discoverUrlStr, currentNowMs());
+      if (staleRows) {
+        return { ok: true, rows: staleRows, stale: true };
+      }
+    }
+    return {
+      ok: false,
+      degradedReason: discoverRes.degradedReason,
+      retryable: discoverRes.isTransient
+    };
   }
 
-  async function fetchServiceWithFallbacks(
+  const lookupServiceWithFallbacks = (
     serviceId: string,
     timeoutMs: number,
     privacyTier?: PrivacyTier | null
-  ): Promise<
-    | { ok: true; row: Record<string, unknown>; fallbacks: Record<string, unknown>[] }
-    | { ok: false; code: string; message: string }
-  > {
-    const { v1Base } = resolveApiBases(deps.config.indexApiBase);
-    const deadlineWall = Date.now() + timeoutMs;
-    const svcUrl = `${v1Base}/services/${encodeURIComponent(serviceId)}`;
-    const svcRes = await fetchBoundedJson(deps.fetchImpl, svcUrl, deadlineWall - Date.now());
-    if (!svcRes.ok) {
-      if (svcRes.status === 404) {
-        return { ok: false, code: 'SERVICE_NOT_FOUND', message: `Service "${serviceId}" not found` };
-      }
-      return {
-        ok: false,
-        code: 'UPSTREAM_FAILED',
-        message: `Failed to fetch service "${serviceId}" (${svcRes.reason})`
-      };
-    }
-    if (!isPlainObject(svcRes.body)) {
-      return { ok: false, code: 'UPSTREAM_FAILED', message: `Malformed service response for "${serviceId}"` };
-    }
-    const row = svcRes.body;
-    if (isExcludedCatalogRow(row)) {
-      return {
-        ok: false,
-        code: 'SERVICE_UNAVAILABLE',
-        message: `Service "${serviceId}" is quarantined, template, demo, or inactive`
-      };
-    }
-    if (row.health_status !== 'healthy') {
-      return {
-        ok: false,
-        code: 'SERVICE_UNHEALTHY',
-        message: `Service "${serviceId}" is not healthy (status: ${String(row.health_status ?? 'unknown')})`
-      };
-    }
-
-    let fallbacks: Record<string, unknown>[] = [];
-    const rem = deadlineWall - Date.now();
-    if (rem > 25) {
-      const fbUrl = new URL(`${v1Base}/services/${encodeURIComponent(serviceId)}/fallbacks`);
-      fbUrl.searchParams.set('limit', '5');
-      if (privacyTier) fbUrl.searchParams.set('privacy_tier', privacyTier);
-      const fbRes = await fetchBoundedJson(deps.fetchImpl, fbUrl.toString(), rem);
-      if (fbRes.ok && isPlainObject(fbRes.body) && Array.isArray(fbRes.body.fallbacks)) {
-        fallbacks = fbRes.body.fallbacks.filter(isPlainObject);
-      }
-    }
-
-    return { ok: true, row, fallbacks };
-  }
+  ) =>
+    fetchServiceWithFallbacks({
+      serviceId,
+      indexApiBase: deps.config.indexApiBase,
+      fetchImpl: deps.fetchImpl,
+      timeoutMs,
+      privacyTier
+    });
 
   function makeReadOnlyQuoteAuth(auth: AuthPrincipal | undefined, mcpReq: McpReqSurface): AuthPrincipal {
     if (auth) return auth;
@@ -922,31 +722,13 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           : args.max_price_usd ?? null;
 
       const qSlug = q ? toCapabilitySlug(q) : '';
+      const qSeq = q ? tokenizeDiscoverWords(q) : [];
       const qTokens = q ? tokenizeDiscoverQuery(q) : [];
+      const discoverDeadlineWall = Date.now() + discoverTimeoutMs;
+      const nowMs = currentNowMs();
+      const activeRoutes = getActiveRoutes();
 
-      // 1. Eligible canonical routes (always surfaced with input_schema)
-      const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
-      for (let idx = 0; idx < CANONICAL_ROUTE_CATALOG.length; idx++) {
-        const cr = CANONICAL_ROUTE_CATALOG[idx];
-        if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) continue;
-        if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) {
-          continue;
-        }
-        if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
-        if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
-        const hay = `${cr.slug} ${cr.name} ${cr.description} ${cr.capabilities.join(' ')}`.toLowerCase();
-        const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
-          slug: cr.slug,
-          capabilities: cr.capabilities,
-          hay
-        });
-        if (score <= 0) continue;
-        scoredCanonicalRoutes.push({ item: cr, score, idx });
-      }
-      scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
-      const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
-
-      // 2. Eligible in-process $0-COGS + active commercial wholesale wrappers
+      // 1. Eligible in-process $0-COGS + active commercial wholesale wrappers
       const zeroPii = isZeroPiiAccount(deps.routerDb, auth?.principal ?? principalOf(mcpReq));
       const localCatalog = serializeZeroCogsCatalog(vendorRegistry);
       const wholesaleCatalog = serializeWholesaleCatalog(vendorRegistry, deps.config.vendorKeys, {
@@ -976,8 +758,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         ...localCatalog.wrappers.map((w) => ({ w, source: 'zero-cogs' as const })),
         ...wholesaleCatalog.wrappers.map((w) => ({ w, source: 'wholesale' as const }))
       ];
+      const localIds = new Set(combinedLocal.map(({ w }) => w.slug));
       const scoredLocalServices: { item: DiscoveredServiceItem; score: number; idx: number }[] = [];
-      const localIds = new Set<string>();
       for (let idx = 0; idx < combinedLocal.length; idx++) {
         const { w, source } = combinedLocal[idx];
         const caps = [w.capability];
@@ -986,14 +768,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         if (capabilityFilter && w.capability !== capabilityFilter && w.slug !== capabilityFilter) continue;
         if (protocolFilter && protocolFilter !== 'reseller') continue;
         if (effectiveMaxPrice !== null && w.price_usd > effectiveMaxPrice) continue;
-        const hay = `${w.slug} ${w.name} ${w.provider} ${w.description} ${w.capability}`.toLowerCase();
-        const score = scoreLocalDiscoverMatch(qLower, qSlug, qTokens, {
+        const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
           slug: w.slug,
           capabilities: caps,
-          hay
+          fields: [w.name, w.provider, w.description]
         });
         if (score <= 0) continue;
-        localIds.add(w.slug);
         scoredLocalServices.push({
           item: {
             id: w.slug,
@@ -1019,11 +799,14 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         });
       }
       scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
-      const localServices = scoredLocalServices.map((s) => s.item);
 
-      // 3. Bounded upstream discovery (<1.5s, 512 KiB cap, 30s cache)
+      // 2. Bounded upstream discovery (configurable timeout up to 5s, 512 KiB cap, 30s fresh / 10m stale cache) BEFORE resolving dynamic canonical routes
       const upstreamServices: DiscoveredServiceItem[] = [];
+      let rawUpstreamRows: Record<string, unknown>[] = [];
       let degraded = false;
+      let stale = false;
+      let degradedReason: DiscoverDegradedReason | undefined;
+      let retryable: boolean | undefined;
       if (protocolFilter !== 'reseller') {
         try {
           const upstream = await fetchUpstreamDiscoverRows({
@@ -1032,17 +815,28 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             protocol: protocolFilter || undefined,
             maxPriceUsd: effectiveMaxPrice,
             privacyTier: effectivePrivacyTier,
-            timeoutMs: discoverTimeoutMs
+            timeoutMs: Math.max(0, discoverDeadlineWall - Date.now())
           });
           if (!upstream.ok) {
             degraded = true;
+            degradedReason = upstream.degradedReason;
+            retryable = upstream.retryable;
           } else {
+            rawUpstreamRows = upstream.rows;
+            stale = upstream.stale;
             const seenUpstream = new Set<string>();
             for (const row of upstream.rows) {
               const id = asNullableString(row.id);
-              if (!id || localIds.has(id) || seenUpstream.has(id)) continue;
-              if (isExcludedCatalogRow(row)) continue;
-              if (row.health_status === 'down' || row.health_status === 'unhealthy') continue;
+              const wrapperSlug = asNullableString(row.wrapper_slug);
+              if (
+                !id ||
+                localIds.has(id) ||
+                (wrapperSlug !== null && localIds.has(wrapperSlug)) ||
+                seenUpstream.has(id)
+              ) {
+                continue;
+              }
+              if (!isHealthyEligibleCatalogRow(row)) continue;
               if (!includeUnverified && !isCuratedOrVerifiedRow(row)) continue;
               if (!isWaveASettleableCatalogRow(row)) continue;
 
@@ -1091,33 +885,176 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           }
         } catch {
           degraded = true;
+          stale = false;
+          degradedReason = 'directory_error';
+          retryable = true;
         }
       }
 
-      // Apply limit strictly AFTER filtering; preserve both directory & $0-COGS visibility
-      const total = upstreamServices.length + localServices.length;
-      let sliced: DiscoveredServiceItem[];
-      if (upstreamServices.length === 0) {
-        sliced = localServices.slice(0, limit);
-      } else if (localServices.length === 0) {
-        sliced = upstreamServices.slice(0, limit);
-      } else if (upstreamServices.length + localServices.length <= limit) {
-        sliced = [...upstreamServices, ...localServices];
-      } else if (limit >= 5 && upstreamServices.length >= limit) {
-        const reservedLocal = Math.min(localServices.length, 3);
-        sliced = [
-          ...upstreamServices.slice(0, limit - reservedLocal),
-          ...localServices.slice(0, reservedLocal)
-        ];
-      } else {
-        sliced = [...upstreamServices, ...localServices].slice(0, limit);
+      // 3. Dynamic canonical routes (reuse primary rows, enrich missing eligible directory routes within deadline)
+      const directoryRowsByCapability = new Map<string, Record<string, unknown>[]>();
+      for (const row of rawUpstreamRows) {
+        const caps = normalizeCapabilitiesList(row.capabilities);
+        const matchedCaps =
+          caps.length > 0
+            ? caps.filter((c) => c === 'web-search' || c === 'web-scraping')
+            : capabilityFilter === 'web-search' || capabilityFilter === 'web-scraping'
+              ? [capabilityFilter]
+              : [];
+        for (const cap of matchedCaps) {
+          const list = directoryRowsByCapability.get(cap) ?? [];
+          list.push(row);
+          directoryRowsByCapability.set(cap, list);
+        }
       }
+
+      if (protocolFilter !== 'reseller' && !degraded) {
+        const missingCaps: string[] = [];
+        for (const cr of CANONICAL_ROUTE_CATALOG) {
+          if (ZERO_COGS_CANONICAL_FALLBACKS[cr.slug]) continue;
+          if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) {
+            continue;
+          }
+          if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) {
+            continue;
+          }
+          if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+          const baseScore = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+            slug: cr.slug,
+            capabilities: cr.capabilities,
+            fields: [cr.name, cr.description]
+          });
+          if (baseScore <= 0) continue;
+          const cap = cr.capabilities[0];
+          if ((directoryRowsByCapability.get(cap)?.length ?? 0) === 0) {
+            missingCaps.push(cap);
+          }
+        }
+        const remainingEnrichMs = discoverDeadlineWall - Date.now();
+        if (missingCaps.length > 0 && remainingEnrichMs > 0) {
+          const enriched = await Promise.all(
+            missingCaps.map(async (cap) => ({
+              cap,
+              rows: await fetchCachedCapabilityRoutes(deps.routerDb, {
+                fetchImpl: deps.fetchImpl,
+                indexApiBase: deps.config.indexApiBase,
+                capability: cap,
+                privacyTier: effectivePrivacyTier,
+                timeoutMs: Math.max(0, discoverDeadlineWall - Date.now()),
+                nowMs
+              })
+            }))
+          );
+          for (const { cap, rows } of enriched) {
+            if (rows) {
+              directoryRowsByCapability.set(cap, rows);
+            }
+          }
+        }
+      }
+
+      // Lazy, deadline-bounded btcUsd lookup only when an eligible settleable directory row needs it
+      const settleableDirRowsForBtc: Record<string, unknown>[] = [];
+      for (const [cap, rows] of directoryRowsByCapability) {
+        for (const r of rows) {
+          const candidatesToCheck = [
+            r,
+            ...(Array.isArray(r.fallbacks) ? r.fallbacks.filter(isPlainObject) : [])
+          ];
+          for (const item of candidatesToCheck) {
+            if (!isHealthyEligibleCatalogRow(item)) continue;
+            const cand = catalogRowToCandidate(item, deps.routerDb, nowMs);
+            if (!cand) continue;
+            if (Array.isArray(cand.capabilities) && cand.capabilities.length > 0 && !cand.capabilities.includes(cap)) {
+              continue;
+            }
+            if (!checkCandidateCaveats(effectiveDiscoverAuth, cand.capabilities, cand.supplyTier, cand.privacyTier).ok) {
+              continue;
+            }
+            if (!isPrivacyTierAllowed(zeroPii, cand.privacyTier)) continue;
+            if (!isCandidateSettleableOnActiveRoutes(cand, activeRoutes)) continue;
+            settleableDirRowsForBtc.push(item);
+          }
+        }
+      }
+      const btcUsdForPricing = await resolveLazyBtcUsd(
+        deps.btcUsd,
+        settleableDirRowsForBtc,
+        Math.max(0, discoverDeadlineWall - Date.now()),
+        vendorRegistry
+      );
+
+      const resolvedCanonicalCatalog = resolveCanonicalRouteCatalogEntries({
+        routerDb: deps.routerDb,
+        vendorRegistry,
+        vendorKeys: deps.config.vendorKeys,
+        spreadBps: deps.config.spreadBps,
+        zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros,
+        btcUsd: btcUsdForPricing,
+        auth: effectiveDiscoverAuth,
+        zeroPii,
+        activeRoutes,
+        nowMs,
+        directoryRowsByCapability
+      });
+
+      const scoredCanonicalRoutes: { item: CanonicalRouteCatalogEntry; score: number; idx: number }[] = [];
+      for (let idx = 0; idx < resolvedCanonicalCatalog.length; idx++) {
+        const cr = resolvedCanonicalCatalog[idx];
+        if (!checkCandidateCaveats(effectiveDiscoverAuth, cr.capabilities, cr.supply_tier, cr.privacy_tier).ok) continue;
+        if (capabilityFilter && !cr.capabilities.includes(capabilityFilter) && cr.slug !== capabilityFilter) {
+          continue;
+        }
+        if (protocolFilter && !cr.protocols.some((p) => p.toLowerCase() === protocolFilter)) continue;
+        if (effectiveMaxPrice !== null && cr.min_price_usd > effectiveMaxPrice) continue;
+        const score = scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+          slug: cr.slug,
+          capabilities: cr.capabilities,
+          fields: [cr.name, cr.description]
+        });
+        if (score <= 0) continue;
+        scoredCanonicalRoutes.push({ item: cr, score, idx });
+      }
+      scoredCanonicalRoutes.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      const canonicalRoutes = scoredCanonicalRoutes.map((s) => s.item);
+
+      // Apply limit strictly AFTER filtering; preserve both directory & $0-COGS visibility
+      const total = upstreamServices.length + scoredLocalServices.length;
+      const sliced = mergeDiscoverServices({
+        upstream: upstreamServices,
+        local: scoredLocalServices,
+        limit,
+        hasQuery: qSeq.length > 0,
+        scoreUpstream: (item) =>
+          scoreLocalDiscoverMatch(qLower, qSlug, qSeq, qTokens, {
+            slug: item.id,
+            capabilities: item.capabilities,
+            fields: [item.name, item.provider, item.description]
+          }),
+        blendRest: (up, loc, rem) => {
+          if (rem <= 0) return [];
+          if (up.length === 0) return loc.slice(0, rem);
+          if (loc.length === 0) return up.slice(0, rem);
+          if (up.length + loc.length <= rem) return [...up, ...loc];
+          if (rem >= 5) {
+            const localCap = qTokens.length >= 2 ? Math.min(5, Math.max(3, Math.floor(rem / 3))) : 3;
+            const reservedLocal = Math.min(loc.length, localCap);
+            const dirTake = Math.min(up.length, rem - reservedLocal);
+            const localTake = Math.min(loc.length, rem - dirTake);
+            return [...up.slice(0, dirTake), ...loc.slice(0, localTake)];
+          }
+          return [...up, ...loc].slice(0, rem);
+        }
+      });
 
       const payload = {
         canonical_routes: canonicalRoutes,
         services: sliced,
         total,
-        degraded
+        degraded,
+        ...(stale ? { stale: true } : {}),
+        ...(degraded && degradedReason !== undefined ? { degraded_reason: degradedReason } : {}),
+        ...(degraded && retryable !== undefined ? { retryable } : {})
       };
 
       recordToolAttribution(auth, 'discover', false, 0);
@@ -1178,17 +1115,20 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
       // Mode A: Canonical route
       if (args.route !== undefined) {
+        recordRequestTelemetry({ routeOrService: args.route });
         const entry = CANONICAL_ROUTE_CATALOG.find((e) => e.slug === args.route) as CanonicalRouteCatalogEntry;
         const caveat = checkCandidateCaveats(auth, entry.capabilities, entry.supply_tier, entry.privacy_tier);
         if (!caveat.ok) return errResult(`${caveat.code}: ${caveat.message}`);
+        if (args.params !== undefined && !isPlainObject(args.params)) {
+          return errResult('VALIDATION_ERROR: canonical routes require a JSON object for params, not an array');
+        }
 
+        const activeRoutes = getActiveRoutes();
+        const dqDeadlineWall = Date.now() + discoverTimeoutMs;
         let telemetry = buildTelemetryFromRow(null);
         let fallbackChain: Record<string, unknown>[] = [];
-        let quote: Record<string, unknown> = {
-          firm: false,
-          min_price_usd: entry.min_price_usd,
-          protocols: entry.protocols
-        };
+        let btcUsdForPricing = 0;
+        const directoryRowsByCapability = new Map<string, Record<string, unknown>[]>();
 
         const zeroCogsSlugs = ZERO_COGS_CANONICAL_FALLBACKS[entry.slug];
         if (!zeroCogsSlugs) {
@@ -1202,37 +1142,95 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           if (!upstream.ok) {
             degraded = true;
           } else {
-            const settleableRows = upstream.rows.filter(
-              (r) => isWaveASettleableCatalogRow(r) && isRowAllowedByPolicy(r)
-            );
-            if (settleableRows.length > 0) {
-              const firstRow = settleableRows[0];
+            directoryRowsByCapability.set(entry.capabilities[0], upstream.rows);
+            const rowByCandidate = new Map<Candidate, Record<string, unknown>>();
+            const settleableCandidates: Candidate[] = [];
+            const rowsForBtc: Record<string, unknown>[] = [];
+            for (const r of upstream.rows) {
+              if (!isHealthyEligibleCatalogRow(r) || !isWaveASettleableCatalogRow(r) || !isRowAllowedByPolicy(r)) {
+                continue;
+              }
+              const cand = catalogRowToCandidate(r, deps.routerDb, nowMs);
+              if (!cand || !isCandidateSettleableOnActiveRoutes(cand, activeRoutes)) continue;
+              rowByCandidate.set(cand, r);
+              settleableCandidates.push(cand);
+              rowsForBtc.push(r);
+            }
+            const rankedCandidates = rankNonLocusFirst(settleableCandidates);
+            const rankedRows = rankedCandidates.map((c) => rowByCandidate.get(c)!);
+            if (rankedRows.length > 0) {
+              const firstRow = rankedRows[0];
               telemetry = buildTelemetryFromRow(firstRow);
               const rawFbs = Array.isArray(firstRow.fallbacks)
-                ? firstRow.fallbacks.filter(
-                    (fb): fb is Record<string, unknown> =>
-                      isPlainObject(fb) && isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb)
-                  )
+                ? firstRow.fallbacks.filter((fb): fb is Record<string, unknown> => {
+                    if (
+                      !isPlainObject(fb) ||
+                      !isHealthyEligibleCatalogRow(fb) ||
+                      !isWaveASettleableCatalogRow(fb) ||
+                      !isRowAllowedByPolicy(fb)
+                    ) {
+                      return false;
+                    }
+                    const fbCand = catalogRowToCandidate(fb, deps.routerDb, nowMs);
+                    return fbCand !== null && isCandidateSettleableOnActiveRoutes(fbCand, activeRoutes);
+                  })
                 : [];
+              btcUsdForPricing = await resolveLazyBtcUsd(
+                deps.btcUsd,
+                [...rowsForBtc, ...rawFbs],
+                Math.max(0, dqDeadlineWall - Date.now()),
+                vendorRegistry
+              );
+              const priceOpts: CatalogBuyerPriceOptions = {
+                spreadBps: deps.config.spreadBps,
+                zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros,
+                btcUsd: btcUsdForPricing,
+                vendorRegistry
+              };
               if (rawFbs.length > 0) {
-                fallbackChain = rawFbs.map((fb, idx) => fallbackDescriptorFromRow(fb, idx));
+                fallbackChain = rawFbs.map((fb, idx) => fallbackDescriptorFromRow(fb, idx, priceOpts));
               } else {
-                fallbackChain = settleableRows.slice(1, 6).map((r, idx) => fallbackDescriptorFromRow(r, idx));
+                fallbackChain = rankedRows.slice(1, 6).map((r, idx) => fallbackDescriptorFromRow(r, idx, priceOpts));
               }
             }
           }
         } else {
           const specs = zeroCogsSlugs
             .map((s) => vendorRegistry.get(s))
-            .filter(
-              (s): s is VendorWrapperSpec =>
-                Boolean(s) &&
-                isWholesaleSpecConfigured(s!, deps.config.vendorKeys) &&
-                checkCandidateCaveats(auth, [s!.capability], 'tier1_curated', s!.privacyTier).ok &&
-                isPrivacyTierAllowed(zeroPii, s!.privacyTier)
-            );
-          fallbackChain = specs.map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
+            .filter((s): s is VendorWrapperSpec => {
+              if (!s) return false;
+              if (!isWholesaleSpecConfigured(s, deps.config.vendorKeys)) return false;
+              if (!checkCandidateCaveats(auth, [s.capability], 'tier1_curated', s.privacyTier).ok) return false;
+              if (!isPrivacyTierAllowed(zeroPii, s.privacyTier)) return false;
+              const deg = loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs);
+              return !deg.includes('*') && !deg.includes('saas-reseller');
+            });
+          fallbackChain = specs.map((s, idx) =>
+            fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps, deps.config.zeroCogsFeeMicros)
+          );
         }
+
+        const resolvedEntry = resolveCanonicalRouteCatalogEntries({
+          routerDb: deps.routerDb,
+          vendorRegistry,
+          vendorKeys: deps.config.vendorKeys,
+          spreadBps: deps.config.spreadBps,
+          zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros,
+          btcUsd: btcUsdForPricing,
+          auth,
+          zeroPii,
+          activeRoutes,
+          nowMs,
+          directoryRowsByCapability,
+          slugs: [entry.slug]
+        })[0];
+
+        let effectiveMinPriceUsd = resolvedEntry.min_price_usd;
+        let quote: Record<string, unknown> = {
+          firm: false,
+          min_price_usd: effectiveMinPriceUsd,
+          protocols: resolvedEntry.protocols
+        };
 
         if (args.params !== undefined) {
           const canonicalBody = {
@@ -1252,8 +1250,38 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             }
             degraded = true;
           } else {
-            if (fallbackChain.length === 0 && plan.candidatesOverride.length > 0) {
-              fallbackChain = plan.candidatesOverride.map((c, idx) => fallbackDescriptorFromCandidate(c, idx));
+            const runnableCandidates: Candidate[] = [];
+            for (const c of plan.candidatesOverride) {
+              if (!checkCandidateCaveats(auth, c.capabilities, c.supplyTier, c.privacyTier).ok) continue;
+              if (!isPrivacyTierAllowed(zeroPii, c.privacyTier)) continue;
+              if (!isCandidateSettleableOnActiveRoutes(c, activeRoutes)) continue;
+              const resolvedReq = await plan.resolveCandidateRequest(c);
+              if (resolvedReq === null) continue;
+              runnableCandidates.push(c);
+            }
+            if (btcUsdForPricing <= 0 && runnableCandidates.length > 0) {
+              btcUsdForPricing = await resolveLazyBtcUsd(
+                deps.btcUsd,
+                runnableCandidates,
+                Math.max(250, dqDeadlineWall - Date.now()),
+                vendorRegistry
+              );
+            }
+            const planPriceOpts: CatalogBuyerPriceOptions = {
+              spreadBps: deps.config.spreadBps,
+              zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros,
+              btcUsd: btcUsdForPricing,
+              vendorRegistry
+            };
+            fallbackChain = runnableCandidates.map((c, idx) =>
+              fallbackDescriptorFromCandidate(c, idx, planPriceOpts)
+            );
+            const runnablePrices = runnableCandidates
+              .map((c) => computeCatalogBuyerPriceUsd(c, planPriceOpts))
+              .filter((p): p is number => p !== null && Number.isFinite(p) && p > 0);
+            if (runnablePrices.length > 0) {
+              effectiveMinPriceUsd = Math.min(...runnablePrices);
+              quote.min_price_usd = effectiveMinPriceUsd;
             }
             const qRes = await quoteDirectCandidates(effectiveDeps, {
               capability: plan.capability,
@@ -1281,10 +1309,15 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             } else if (qRes.code === 'PRIVACY_TIER_FORBIDDEN') {
               return errResult(`${qRes.code}: ${qRes.error}`);
             } else {
+              recordRequestTelemetry({
+                isInvokeError: true,
+                errorCode: qRes.code,
+                errorSummary: qRes.error
+              });
               quote = {
                 firm: false,
-                min_price_usd: entry.min_price_usd,
-                protocols: entry.protocols,
+                min_price_usd: effectiveMinPriceUsd,
+                protocols: resolvedEntry.protocols,
                 quote_error: qRes.code
               };
             }
@@ -1294,15 +1327,15 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         const payload = {
           target: {
             kind: 'canonical_route',
-            route: entry.slug,
-            path: entry.path,
-            name: entry.name,
-            description: entry.description,
-            capabilities: entry.capabilities,
-            supply_tier: entry.supply_tier,
-            protocols: entry.protocols
+            route: resolvedEntry.slug,
+            path: resolvedEntry.path,
+            name: resolvedEntry.name,
+            description: resolvedEntry.description,
+            capabilities: resolvedEntry.capabilities,
+            supply_tier: resolvedEntry.supply_tier,
+            protocols: resolvedEntry.protocols
           },
-          input_schema: entry.input_schema,
+          input_schema: resolvedEntry.input_schema,
           quote,
           telemetry,
           fallback_chain: fallbackChain,
@@ -1321,9 +1354,13 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         const validId = validateServiceId(args.service_id);
         if (!validId.ok) return errResult(validId.error);
         const serviceId = validId.value;
+        recordRequestTelemetry({ routeOrService: serviceId });
 
         const localSpec = vendorRegistry.get(serviceId);
         if (localSpec) {
+          if (!isWholesaleSpecConfigured(localSpec, deps.config.vendorKeys)) {
+            return errResult(`SERVICE_UNAVAILABLE: service "${localSpec.slug}" is not configured`);
+          }
           const caveat = checkCandidateCaveats(auth, [localSpec.capability], 'tier1_curated', localSpec.privacyTier);
           if (!caveat.ok) return errResult(`${caveat.code}: ${caveat.message}`);
           if (!isPrivacyTierAllowed(zeroPii, localSpec.privacyTier)) {
@@ -1332,7 +1369,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             );
           }
 
-          const candidate = buildZeroCogsCandidate(localSpec, loadDegradedRoutesForService(deps.routerDb, localSpec.slug, nowMs));
+          const candidate = buildZeroCogsCandidate(localSpec, loadActiveDegradedRoutes(deps.routerDb, localSpec.slug, nowMs));
           const qRes = await quoteDirectCandidates(effectiveDeps, {
             capability: localSpec.capability,
             ...(args.input !== undefined ? { input: args.input } : {}),
@@ -1348,6 +1385,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             localSpec.resaleTier === 'commercial_wholesale'
               ? computeWholesaleBuyerPriceMicros(localSpec, deps.config.spreadBps)
               : usdToMicros(localSpec.priceUsd, { allowZero: true }) || deps.config.zeroCogsFeeMicros;
+          if (!qRes.ok) {
+            clearRequestTelemetryError();
+          }
           const quote = qRes.ok
             ? {
                 firm: true,
@@ -1378,7 +1418,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
                 isPrivacyTierAllowed(zeroPii, s.privacyTier)
             )
             .slice(0, 5)
-            .map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
+            .map((s, idx) =>
+              fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps, deps.config.zeroCogsFeeMicros)
+            );
 
           const payload = {
             target: {
@@ -1405,7 +1447,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           };
         }
 
-        const fetched = await fetchServiceWithFallbacks(serviceId, discoverTimeoutMs, auth?.privacyTier ?? null);
+        const dqDeadlineWall = Date.now() + discoverTimeoutMs;
+        const fetched = await lookupServiceWithFallbacks(serviceId, discoverTimeoutMs, auth?.privacyTier ?? null);
         if (!fetched.ok) return errResult(`${fetched.code}: ${fetched.message}`);
 
         const candidate = catalogRowToCandidate(fetched.row, deps.routerDb, nowMs);
@@ -1420,13 +1463,29 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           );
         }
 
+        const filteredFallbacks = fetched.fallbacks.filter(
+          (fb) => isHealthyEligibleCatalogRow(fb) && isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb)
+        );
+        const btcUsdForPricing = await resolveLazyBtcUsd(
+          deps.btcUsd,
+          [fetched.row, ...filteredFallbacks],
+          Math.max(0, dqDeadlineWall - Date.now()),
+          vendorRegistry
+        );
+        const priceOpts: CatalogBuyerPriceOptions = {
+          spreadBps: deps.config.spreadBps,
+          zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros,
+          btcUsd: btcUsdForPricing,
+          vendorRegistry
+        };
+
         const shouldLiveQuote =
           args.params !== undefined ||
           args.input !== undefined ||
           (candidate.httpMethod || 'GET').toUpperCase() === 'GET';
         let quote: Record<string, unknown> = {
           firm: false,
-          price_usd: asNullableNumber(fetched.row.price_usd),
+          price_usd: computeCatalogBuyerPriceUsd(fetched.row, priceOpts),
           price_sats: asNullableNumber(fetched.row.price_sats),
           protocol: candidate.protocol ?? null
         };
@@ -1457,6 +1516,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           } else if (qRes.code === 'PRIVACY_TIER_FORBIDDEN') {
             return errResult(`${qRes.code}: ${qRes.error}`);
           } else {
+            recordRequestTelemetry({
+              isInvokeError: true,
+              errorCode: qRes.code,
+              errorSummary: qRes.error
+            });
             quote = {
               ...quote,
               quote_error: qRes.code
@@ -1477,9 +1541,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           input_schema: candidate.inputSchema ?? null,
           quote,
           telemetry: buildTelemetryFromRow(fetched.row),
-          fallback_chain: fetched.fallbacks
-            .filter((fb) => isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb))
-            .map((fb, idx) => fallbackDescriptorFromRow(fb, idx)),
+          fallback_chain: filteredFallbacks.map((fb, idx) => fallbackDescriptorFromRow(fb, idx, priceOpts)),
           degraded: false
         };
 
@@ -1500,6 +1562,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         return errResult('VALIDATION_ERROR: capability must be a valid capability slug');
       }
 
+      const activeRoutes = getActiveRoutes();
+      const dqDeadlineWall = Date.now() + discoverTimeoutMs;
       const upstream = await fetchUpstreamDiscoverRows({
         capabilitySlug: capSlug,
         q: '',
@@ -1517,7 +1581,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         degraded = true;
       } else {
         const eligibleRows = upstream.rows.filter((r) => {
-          if (isExcludedCatalogRow(r) || r.health_status !== 'healthy') return false;
+          if (!isHealthyEligibleCatalogRow(r)) return false;
           if (!isWaveASettleableCatalogRow(r)) return false;
           const caps = normalizeCapabilitiesList(r.capabilities);
           const tier = normalizeSupplyTier(r.supply_tier);
@@ -1527,24 +1591,46 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
             if (caveat.code === 'PRIVACY_TIER_FORBIDDEN') hadPrivacyBlockedCandidate = true;
             return false;
           }
-          return isPrivacyTierAllowed(zeroPii, privacyTier);
+          if (!isPrivacyTierAllowed(zeroPii, privacyTier)) return false;
+          const cand = catalogRowToCandidate(r, deps.routerDb, nowMs);
+          return cand !== null && isCandidateSettleableOnActiveRoutes(cand, activeRoutes);
         });
         if (eligibleRows.length > 0) {
           topRow = eligibleRows[0];
           inputSchema = parseBoundedInputSchema(topRow.input_schema);
           const rawFbs = Array.isArray(topRow.fallbacks)
-            ? topRow.fallbacks.filter(
-                (fb): fb is Record<string, unknown> =>
-                  isPlainObject(fb) && isWaveASettleableCatalogRow(fb) && isRowAllowedByPolicy(fb)
-              )
+            ? topRow.fallbacks.filter((fb): fb is Record<string, unknown> => {
+                if (
+                  !isPlainObject(fb) ||
+                  !isHealthyEligibleCatalogRow(fb) ||
+                  !isWaveASettleableCatalogRow(fb) ||
+                  !isRowAllowedByPolicy(fb)
+                ) {
+                  return false;
+                }
+                const fbCand = catalogRowToCandidate(fb, deps.routerDb, nowMs);
+                return fbCand !== null && isCandidateSettleableOnActiveRoutes(fbCand, activeRoutes);
+              })
             : [];
-          fallbackChain =
-            rawFbs.length > 0
-              ? rawFbs.map((fb, idx) => fallbackDescriptorFromRow(fb, idx))
-              : eligibleRows.slice(1, 6).map((r, idx) => fallbackDescriptorFromRow(r, idx));
+          const selectedFallbackRows = rawFbs.length > 0 ? rawFbs : eligibleRows.slice(1, 6);
+          const btcUsdForPricing = await resolveLazyBtcUsd(
+            deps.btcUsd,
+            [topRow, ...selectedFallbackRows],
+            Math.max(0, dqDeadlineWall - Date.now()),
+            vendorRegistry
+          );
+          const priceOpts: CatalogBuyerPriceOptions = {
+            spreadBps: deps.config.spreadBps,
+            zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros,
+            btcUsd: btcUsdForPricing,
+            vendorRegistry
+          };
+          fallbackChain = selectedFallbackRows.map((fb, idx) =>
+            fallbackDescriptorFromRow(fb, idx, priceOpts)
+          );
           quote = {
             firm: false,
-            price_usd: asNullableNumber(topRow.price_usd),
+            price_usd: computeCatalogBuyerPriceUsd(topRow, priceOpts),
             price_sats: asNullableNumber(topRow.price_sats),
             protocol: asNullableString(topRow.protocol)
           };
@@ -1575,7 +1661,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           if (
             unfiltered.ok &&
             unfiltered.rows.some(
-              (r) => !isExcludedCatalogRow(r) && r.health_status === 'healthy' && isWaveASettleableCatalogRow(r)
+              (r) => isHealthyEligibleCatalogRow(r) && isWaveASettleableCatalogRow(r)
             )
           ) {
             hadPrivacyBlockedCandidate = true;
@@ -1590,13 +1676,16 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         inputSchema = structuredClone(eligibleLocal[0].inputSchema);
         fallbackChain = eligibleLocal
           .slice(1, 6)
-          .map((s, idx) => fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps));
+          .map((s, idx) =>
+            fallbackDescriptorFromSpec(s, idx, deps.config.spreadBps, deps.config.zeroCogsFeeMicros)
+          );
         quote = {
           firm: false,
-          price_usd:
-            eligibleLocal[0].resaleTier === 'commercial_wholesale'
-              ? microsToUsd(computeWholesaleBuyerPriceMicros(eligibleLocal[0], deps.config.spreadBps))
-              : eligibleLocal[0].priceUsd,
+          price_usd: computeWrapperBuyerPriceUsd(
+            eligibleLocal[0],
+            deps.config.spreadBps,
+            deps.config.zeroCogsFeeMicros
+          ),
           protocol: 'reseller'
         };
       }
@@ -1604,8 +1693,13 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       const topCandidate = topRow ? catalogRowToCandidate(topRow, deps.routerDb, nowMs) : null;
       const fallbackLocalCandidates =
         !topCandidate && eligibleLocal.length > 0
-          ? eligibleLocal.map((s) => buildZeroCogsCandidate(s, loadDegradedRoutesForService(deps.routerDb, s.slug, nowMs)))
+          ? eligibleLocal.map((s) => buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs)))
           : undefined;
+      if (topCandidate) {
+        recordRequestTelemetry({ routeOrService: topCandidate.id });
+      } else if (eligibleLocal.length > 0) {
+        recordRequestTelemetry({ routeOrService: eligibleLocal[0].slug });
+      }
       const shouldLiveQuote =
         args.params !== undefined ||
         args.input !== undefined ||
@@ -1638,6 +1732,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           };
         } else if (qRes.code === 'PRIVACY_TIER_FORBIDDEN') {
           return errResult(`${qRes.code}: ${qRes.error}`);
+        } else {
+          clearRequestTelemetryError();
         }
       }
 
@@ -1703,13 +1799,14 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         canonicalSlug = args.route;
       } else if (typeof rawState !== 'string' && typeof args.capability === 'string') {
         const lowerCap = args.capability.trim().toLowerCase();
+        const objParams = isPlainObject(args.params) ? args.params : null;
         if (lowerCap === 'company-filings' || lowerCap === 'compliance-check' || lowerCap === 'crypto-market') {
           canonicalSlug = lowerCap;
-        } else if (lowerCap === 'web-search' && typeof args.params?.query === 'string') {
+        } else if (lowerCap === 'web-search' && typeof objParams?.query === 'string') {
           canonicalSlug = 'web-search';
-        } else if (lowerCap === 'web-scrape' && typeof args.params?.url === 'string') {
+        } else if (lowerCap === 'web-scrape' && typeof objParams?.url === 'string') {
           canonicalSlug = 'web-scrape';
-        } else if (lowerCap === 'doc-parse' && typeof args.params?.document_url === 'string') {
+        } else if (lowerCap === 'doc-parse' && typeof objParams?.document_url === 'string') {
           canonicalSlug = 'doc-parse';
         }
       }
@@ -1728,6 +1825,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
       // Path 1: Canonical route execution
       if (canonicalSlug !== null) {
+        recordRequestTelemetry({ routeOrService: canonicalSlug });
         const guardErr = await enforceCommonAccessGuards(auth, mcpReq);
         if (guardErr) return guardErr;
 
@@ -1737,8 +1835,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         if (args.input !== undefined) {
           return errResult('VALIDATION_ERROR: canonical routes require structured params, not raw input');
         }
+        if (args.params !== undefined && !isPlainObject(args.params)) {
+          return errResult('VALIDATION_ERROR: canonical routes require a JSON object for params, not an array');
+        }
 
-        const rawParams = args.params ?? {};
+        const rawParams: Record<string, unknown> = args.params ?? {};
         const paramMax =
           typeof rawParams.max_price_usd === 'number' && Number.isFinite(rawParams.max_price_usd)
             ? rawParams.max_price_usd
@@ -1786,7 +1887,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         }
 
         const normalizedData = plan.normalizeResponse(execResult.text, execResult.serviceId);
-        const receipt = {
+        const receiptMeta = {
           upstream: execResult.upstream,
           rail: execResult.rail,
           route: execResult.route,
@@ -1799,7 +1900,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           stage_timings: execResult.stageTimings,
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
           service_id: execResult.serviceId,
-          canonical_route: canonicalSlug,
+          canonical_route: canonicalSlug
+        };
+        const receipt = {
+          ...receiptMeta,
           data: normalizedData
         };
         const host = new URL(execResult.upstream).host;
@@ -1814,7 +1918,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ],
           structuredContent: receipt,
           _meta: {
-            'io.402index/receipt': receipt,
+            'io.402index/receipt': receiptMeta,
             'io.402index/serviceId': execResult.serviceId,
             'io.402index/chargedMicros': execResult.chargedMicros
           }
@@ -1828,6 +1932,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         const validId = validateServiceId(args.service_id);
         if (!validId.ok) return errResult(validId.error);
         const serviceId = validId.value;
+        recordRequestTelemetry({ routeOrService: serviceId });
 
         const guardErr = await enforceCommonAccessGuards(auth, mcpReq);
         if (guardErr) return guardErr;
@@ -1839,13 +1944,14 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         let candidate: Candidate | null = null;
         const localSpec = vendorRegistry.get(serviceId);
         if (localSpec) {
-          candidate = buildZeroCogsCandidate(localSpec, loadDegradedRoutesForService(deps.routerDb, localSpec.slug, nowMs));
+          candidate = buildZeroCogsCandidate(localSpec, loadActiveDegradedRoutes(deps.routerDb, localSpec.slug, nowMs));
         } else {
-          const fetched = await fetchServiceWithFallbacks(serviceId, discoverTimeoutMs, authCheck.auth.privacyTier);
+          const fetched = await lookupServiceWithFallbacks(serviceId, discoverTimeoutMs, authCheck.auth.privacyTier);
           if (!fetched.ok) {
             recordToolAttribution(authCheck.auth, 'invoke', false, 0);
             return errResult(`${fetched.code}: ${fetched.message}`);
           }
+          const zeroPii = isZeroPiiAccount(deps.routerDb, authCheck.auth.principal);
           candidate = catalogRowToCandidate(fetched.row, deps.routerDb, nowMs);
           if (candidate && fetched.fallbacks.length > 0) {
             const fbCandidates: Candidate[] = [];
@@ -1854,7 +1960,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               if (
                 fbCand &&
                 fbCand.id !== candidate.id &&
-                checkCandidateCaveats(authCheck.auth, fbCand.capabilities, fbCand.supplyTier, fbCand.privacyTier).ok
+                checkCandidateCaveats(authCheck.auth, fbCand.capabilities, fbCand.supplyTier, fbCand.privacyTier).ok &&
+                isPrivacyTierAllowed(zeroPii, fbCand.privacyTier)
               ) {
                 fbCandidates.push(fbCand);
               }
@@ -1891,7 +1998,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           return execFailureToErrResult(execResult);
         }
 
-        const receipt = {
+        const receiptMeta = {
           upstream: execResult.upstream,
           rail: execResult.rail,
           route: execResult.route,
@@ -1905,6 +2012,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
           service_id: execResult.serviceId
         };
+        const receipt = {
+          ...receiptMeta,
+          data: parseResponseData(execResult.text)
+        };
         const host = new URL(execResult.upstream).host;
         const receiptLine =
           `Receipt: charged ${formatChargedUsd(execResult.chargedMicros)} for ${execResult.paidSats} sats to ` +
@@ -1917,7 +2028,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ],
           structuredContent: receipt,
           _meta: {
-            'io.402index/receipt': receipt,
+            'io.402index/receipt': receiptMeta,
             'io.402index/serviceId': execResult.serviceId,
             'io.402index/chargedMicros': execResult.chargedMicros
           }
@@ -1945,8 +2056,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
 
         const nowMs = currentNowMs();
         const directSpec = vendorRegistry.get(rawCapability);
+        if (directSpec) {
+          recordRequestTelemetry({ routeOrService: directSpec.slug });
+        }
         const candidatesOverride = directSpec
-          ? [buildZeroCogsCandidate(directSpec, loadDegradedRoutesForService(deps.routerDb, directSpec.slug, nowMs))]
+          ? [buildZeroCogsCandidate(directSpec, loadActiveDegradedRoutes(deps.routerDb, directSpec.slug, nowMs))]
           : undefined;
         const attribution = getAttribution();
 
@@ -1962,16 +2076,27 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         });
         if (
           !execResult.ok &&
-          (execResult.code === 'NO_CANDIDATES' || execResult.code === 'PRIVACY_TIER_FORBIDDEN') &&
+          (execResult.code === 'NO_CANDIDATES' ||
+            execResult.code === 'PRIVACY_TIER_FORBIDDEN' ||
+            execResult.code === 'VALIDATION_ERROR') &&
           !candidatesOverride
         ) {
-          const localSpecs = vendorRegistry.findByCapability(rawCapability);
-          const fallbackSpecs =
-            execResult.code === 'PRIVACY_TIER_FORBIDDEN'
-              ? localSpecs.filter(
-                  (s) => checkCandidateCaveats(authCheck.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
-                )
-              : localSpecs;
+          const localSpecs = vendorRegistry
+            .findByCapability(rawCapability)
+            .filter((s) => isWholesaleSpecConfigured(s, deps.config.vendorKeys));
+          let fallbackSpecs = localSpecs;
+          if (execResult.code === 'PRIVACY_TIER_FORBIDDEN') {
+            fallbackSpecs = localSpecs.filter(
+              (s) => checkCandidateCaveats(authCheck.auth, [s.capability], 'tier1_curated', s.privacyTier).ok
+            );
+          } else if (execResult.code === 'VALIDATION_ERROR') {
+            const zeroPii = isZeroPiiAccount(deps.routerDb, authCheck.auth.principal);
+            fallbackSpecs = localSpecs.filter(
+              (s) =>
+                checkCandidateCaveats(authCheck.auth, [s.capability], 'tier1_curated', s.privacyTier).ok &&
+                isPrivacyTierAllowed(zeroPii, s.privacyTier)
+            );
+          }
           if (fallbackSpecs.length > 0) {
             execResult = await executeDirectLedgerCall(effectiveDeps, {
               capability: rawCapability,
@@ -1980,7 +2105,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               maxPriceUsd: effectiveMaxPriceUsd,
               auth: authCheck.auth,
               candidatesOverride: fallbackSpecs.map((s) =>
-                buildZeroCogsCandidate(s, loadDegradedRoutesForService(deps.routerDb, s.slug, nowMs))
+                buildZeroCogsCandidate(s, loadActiveDegradedRoutes(deps.routerDb, s.slug, nowMs))
               ),
               extraRoutes,
               attribution
@@ -1999,7 +2124,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           return execFailureToErrResult(execResult);
         }
 
-        const receipt = {
+        const receiptMeta = {
           upstream: execResult.upstream,
           rail: execResult.rail,
           route: execResult.route,
@@ -2013,6 +2138,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
           service_id: execResult.serviceId
         };
+        const receipt = {
+          ...receiptMeta,
+          data: parseResponseData(execResult.text)
+        };
         const host = new URL(execResult.upstream).host;
         const receiptLine =
           `Receipt: charged ${formatChargedUsd(execResult.chargedMicros)} for ${execResult.paidSats} sats to ` +
@@ -2025,7 +2154,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ],
           structuredContent: receipt,
           _meta: {
-            'io.402index/receipt': receipt,
+            'io.402index/receipt': receiptMeta,
             'io.402index/serviceId': execResult.serviceId,
             'io.402index/chargedMicros': execResult.chargedMicros
           }
@@ -2065,8 +2194,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     {
       description:
         'Check your 402index account balances (paid, paid trial, zero-COGS trial), active API key caveats ' +
-        '(including privacy_tier=green zero-PII enforcement), live 24h spend-cap state, and recent tenant-scoped ' +
-        'Ed25519 delivery receipts.',
+        '(including privacy_tier=green zero-PII enforcement), live 24h spend-cap state, recent tenant-scoped ' +
+        'delivery receipts (up to 100 per page via before_seq; list rows omit per-row signature/tree_root/public_key_id), ' +
+        'and full Ed25519/Merkle inclusion proofs via receipt_seq.',
       inputSchema: accountStatusInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -2083,6 +2213,30 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       const authCheck = requireLedgerVkAuth(auth, true);
       if (!authCheck.ok) return authCheck.res;
       const verifiedAuth = authCheck.auth;
+
+      let receiptProof: ReceiptProofResponse | undefined;
+      if (args.receipt_seq !== undefined) {
+        if (!deps.receiptStore) {
+          return errResult('SERVICE_UNAVAILABLE: Merkle receipts are disabled');
+        }
+        let result: { proof: ReceiptProofResponse; buyerVkId: string | null } | null;
+        try {
+          result = deps.receiptStore.getProofWithOwner(args.receipt_seq);
+        } catch (err) {
+          return errResult(
+            `INTERNAL_ERROR: ${sanitizePrivacyErrorText((err as Error)?.message || String(err), secretEnv)}`
+          );
+        }
+        if (!result || !result.buyerVkId) {
+          return errResult('NOT_FOUND: Receipt not found');
+        }
+        const ownerRow = stmtGetVkOwner.get(result.buyerVkId) as { principal: string } | undefined;
+        if (!ownerRow || ownerRow.principal !== verifiedAuth.principal) {
+          return errResult('NOT_FOUND: Receipt not found');
+        }
+        receiptProof = result.proof;
+      }
+
       const nowMs = currentNowMs();
 
       const bal = billingLedger.getBalance(verifiedAuth.principal, { nowMs }) ?? {
@@ -2100,37 +2254,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         nowMs
       });
 
-      const receiptsLimit = Math.max(0, Math.min(20, Math.trunc(args.receipts_limit)));
-      const recentReceipts =
+      const receiptsLimit = Math.max(0, Math.min(100, Math.trunc(args.receipts_limit)));
+      const recentReceiptRows =
         receiptsLimit > 0
-          ? (deps.routerDb
-              .prepare(
-                `SELECT
-                   sl.id AS ledger_id,
-                   sl.vk_id AS buyer_vk_id,
-                   sl.service_id,
-                   sl.upstream,
-                   sl.rail,
-                   sl.route,
-                   sl.charged_usd,
-                   sl.delivered,
-                   sl.loss_sats,
-                   sl.latency_ms,
-                   sl.failure_reason,
-                   sl.resolved_at,
-                   sl.created_at,
-                   mr.seq AS receipt_seq,
-                   mr.leaf_hash,
-                   mr.tree_root,
-                   mr.signature,
-                   mr.public_key_id
-                 FROM spend_ledger sl
-                 LEFT JOIN merkle_receipts mr ON mr.ledger_id = sl.id
-                 WHERE sl.principal = ?
-                 ORDER BY sl.id DESC
-                 LIMIT ?`
-              )
-              .all(verifiedAuth.principal, receiptsLimit) as {
+          ? ((args.before_seq !== undefined
+              ? stmtListRecentReceiptsBeforeSeq.all(verifiedAuth.principal, args.before_seq, receiptsLimit)
+              : stmtListRecentReceipts.all(verifiedAuth.principal, receiptsLimit)) as {
               ledger_id: number;
               buyer_vk_id: string | null;
               service_id: string | null;
@@ -2146,30 +2275,25 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               created_at: string;
               receipt_seq: number | null;
               leaf_hash: string | null;
-              tree_root: string | null;
-              signature: string | null;
-              public_key_id: string | null;
-            }[]).map((row) => ({
-              ledger_id: row.ledger_id,
-              receipt_seq: row.receipt_seq,
-              buyer_vk_id: row.buyer_vk_id,
-              service_id: row.service_id,
-              upstream: row.upstream,
-              rail: row.rail,
-              route: row.route,
-              charged_usd: row.charged_usd,
-              delivered: row.delivered === null ? null : row.delivered === 1,
-              loss_sats: row.loss_sats,
-              latency_ms: row.latency_ms,
-              failure_reason: row.failure_reason,
-              resolved_at: row.resolved_at,
-              created_at: row.created_at,
-              leaf_hash: row.leaf_hash,
-              tree_root: row.tree_root,
-              signature: row.signature,
-              public_key_id: row.public_key_id
-            }))
+            }[])
           : [];
+      const recentReceipts = recentReceiptRows.map((row) => ({
+        ledger_id: row.ledger_id,
+        receipt_seq: row.receipt_seq,
+        buyer_vk_id: row.buyer_vk_id,
+        service_id: row.service_id,
+        upstream: row.upstream,
+        rail: row.rail,
+        route: row.route,
+        charged_usd: row.charged_usd,
+        delivered: row.delivered === null ? null : row.delivered === 1,
+        loss_sats: row.loss_sats,
+        latency_ms: row.latency_ms,
+        failure_reason: row.failure_reason,
+        resolved_at: row.resolved_at,
+        created_at: row.created_at,
+        leaf_hash: row.leaf_hash
+      }));
 
       const payload = {
         account_id: verifiedAuth.principal,
@@ -2200,7 +2324,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           principal: spendSummary.principal_summary ?? null,
           key: spendSummary.vk_summary ?? null
         },
-        recent_receipts: recentReceipts
+        recent_receipts: recentReceipts,
+        ...(receiptProof !== undefined ? { receipt_proof: receiptProof } : {})
       };
 
       recordToolAttribution(verifiedAuth, 'account_status', false, 0);

@@ -51,23 +51,24 @@ All data subcommands emit strictly valid JSON on `stdout` and diagnostics on `st
 
 ```bash
 402index search "web search" --max-usd 0.05 --limit 10
-402index search --capability compliance-sanctions --protocol reseller
+402index search --capability compliance-sanctions --protocol reseller --privacy-tier green
 ```
 
-Calls `GET /v1/discover` and returns matching canonical routes, curated wrappers, and indexed services.
+Calls `GET /v1/discover` and returns matching canonical routes, curated wrappers, and indexed services. Use `--privacy-tier green|yellow|red` to filter by privacy ceiling.
 
 ### 2. Quote Before Paying (`402index quote`)
 
 ```bash
 402index quote web-search --params '{"query":"bitcoin lightning network","num_results":5}'
+402index quote --service-id <service-uuid> --params '[{"method":"eth_blockNumber"}]'
 402index quote ai-image-generation --input "minimalist vector logo" --max-usd 0.10
 ```
 
-Calls `POST /v1/quote` to fetch a firm USD quote without reserving funds or settling payment. Pass either `--params '<json>'` or `--input '<text>'` (never both).
+Calls `POST /v1/quote` to fetch a firm USD quote without reserving funds or settling payment. Target either a positional `<capability-or-slug>` or `--service-id <id>` (never both), and pass either `--params '<json>'` (object, or array for POST/PUT array-schema endpoints) or `--input '<text>'` (never both).
 
 ### 3. Canonical Failover Routes (`402index route`)
 
-Use the 5 normalized canonical routes (`POST /v1/route/<slug>`) for predictable JSON schemas and automatic multi-provider failover. `--params` is sent flat at the top level of the request body:
+Use the 6 normalized canonical routes (`POST /v1/route/<slug>`) for predictable JSON schemas and automatic multi-provider failover. `--params` must be a JSON object and is sent flat at the top level of the request body:
 
 | Slug | Primary Inputs (`--params`) | Coverage |
 |------|-----------------------------|----------|
@@ -75,7 +76,8 @@ Use the 5 normalized canonical routes (`POST /v1/route/<slug>`) for predictable 
 | `web-scrape` | `{"url": "https://...", "format": "markdown"}` | Firecrawl, Apify, and compatible scraping fallbacks |
 | `company-filings` | `{"ticker_or_lei": "AAPL", "filing_type": "10-K", "limit": 5}` | SEC EDGAR, GLEIF LEI, France Annuaire des Entreprises |
 | `compliance-check` | `{"entity_name_or_vat": "DE123456789", "check_type": "auto"}` | OFAC SDN, EU/XI VIES VAT, CISA KEV |
-| `crypto-market` | `{"symbol": "BTC", "metric": "price"}` | Hyperliquid mids/perps/candles, Mempool.space fees, Blockscout balances |
+| `crypto-market` | `{"symbol": "BTC", "metric": "price"}` | Hyperliquid mids/perps/candles, Mempool.space fees, EVM RPC / Blockscout balances |
+| `doc-parse` | `{"document_url": "https://.../file.pdf", "page_range": {"start": 1, "end": 5}}` | Mistral OCR, Reducto, Mathpix, Docling |
 
 Example with spend cap and idempotency key:
 
@@ -86,14 +88,15 @@ Example with spend cap and idempotency key:
   --idempotency-key "req-web-search-001"
 ```
 
-### 4. Invoke Any Capability or Wrapper (`402index invoke`)
+### 4. Invoke Any Capability, Wrapper, or Service ID (`402index invoke`)
 
 ```bash
 402index invoke web-search --params '{"query":"latest L402 services"}' --max-usd 0.05
+402index invoke --service-id <service-uuid> --params '{"query":"example"}' --max-usd 0.05
 402index invoke ai-llm --input "Summarize the key differences between L402 and x402." --max-usd 0.02 --idempotency-key "req-llm-001"
 ```
 
-Calls `POST /v1/invoke`. Pass either `--params '<json>'` or `--input '<text>'` (never both). Always pass `--idempotency-key` when retrying paid calls.
+Calls `POST /v1/invoke`. Target either a positional `<capability-or-slug>` or `--service-id <id>` (never both), and pass either `--params '<json>'` (object, or array for POST/PUT array-schema endpoints) or `--input '<text>'` (never both). Always pass `--idempotency-key` when retrying paid calls.
 
 ### 5. Account Balance (`402index balance`)
 
@@ -103,7 +106,16 @@ Calls `POST /v1/invoke`. Pass either `--params '<json>'` or `--input '<text>'` (
 
 Calls `GET /v1/account/balance` and returns paid/trial USD balances plus your active verification key's per-run and daily spend caps.
 
-### 6. Verify Merkle Delivery Receipts (`402index verify-receipt`)
+### 6. Top Up Account Balance (`402index topup`)
+
+```bash
+INDEX402_API_KEY="402a_..." 402index topup --pack pack_25 --method lightning --wait
+INDEX402_API_KEY="402a_..." 402index topup status <order-id>
+```
+
+Calls `POST /v1/billing/topup/zaprite` and `GET /v1/billing/topup/zaprite/<order-id>` for zero-PII Bitcoin, Lightning, and stablecoin top-ups. **Requires your master account token (`402a_*`)**; delegated `vk_` sub-keys are rejected with `403 FORBIDDEN`.
+
+### 7. Verify Merkle Delivery Receipts (`402index verify-receipt`)
 
 Every settled call appends a signed entry to the router's RFC 6962 SHA-256 Merkle log with an Ed25519 Signed Tree Head (STH). Verify any receipt locally:
 

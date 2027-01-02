@@ -89,6 +89,26 @@ describe('CLI verify-receipt parity with router createReceiptStore (:memory: SQL
       tampered.payload.charged_usd = 123.45;
       assert.equal(routerVerifyReceiptProof(tampered).valid, false);
       assert.equal(cliVerifyReceiptProof(tampered).valid, false);
+
+      // Tampering verification.signed_message or malformed verification must fail in BOTH router and CLI
+      const baseProof = store.getProof(1);
+      assert.equal(baseProof.verification.spec, '402index-merkle-receipt-v2');
+      const tamperedSignedMsg = structuredClone(baseProof);
+      tamperedSignedMsg.verification.signed_message = '{"public_key_id":"bad","tree_root":"bad","tree_size":1}';
+      assert.equal(routerVerifyReceiptProof(tamperedSignedMsg).valid, false);
+      assert.equal(cliVerifyReceiptProof(tamperedSignedMsg).valid, false);
+
+      for (const badVerif of [null, [], 'bad', { signed_message: null }]) {
+        const badProof = { ...structuredClone(baseProof), verification: badVerif };
+        assert.equal(routerVerifyReceiptProof(badProof).valid, false);
+        assert.equal(cliVerifyReceiptProof(badProof).valid, false);
+      }
+
+      // Proof with verification stripped remains valid in both router and CLI
+      const strippedProof = structuredClone(baseProof);
+      delete strippedProof.verification;
+      assert.equal(routerVerifyReceiptProof(strippedProof).valid, true);
+      assert.equal(cliVerifyReceiptProof(strippedProof).valid, true);
     }
   });
 });

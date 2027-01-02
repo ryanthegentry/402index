@@ -315,6 +315,7 @@ describe('Track 2F-A1.2: Boot safety with unset TRIAL_DEDUP_PEPPER & backup reda
     const r = await startRouter(
       {
         NODE_ENV: 'production',
+        ROUTER_ACCESS_LOG: 'false',
         TRIAL_DEDUP_PEPPER: ''
       },
       { nowMs: () => BASE_NOW_MS }

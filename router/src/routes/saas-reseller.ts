@@ -8,8 +8,10 @@ import { deriveOpaqueVendorTenantId } from '../privacy/tenant-id.js';
 import type { Candidate } from '../quote.js';
 import { canonicalJson } from '../receipts.js';
 import {
+  DEFAULT_CALLER_URL_PROBE_TIMEOUT_MS,
   DEFAULT_TIMEOUT_MS,
   VendorError,
+  probePublicCallerUrlSize,
   safeFetch,
   validatePublicCallerUrl,
   validateUpstreamUrl,
@@ -28,7 +30,7 @@ import {
   type VendorWrapperSpec
 } from '../vendors/registry.js';
 import type { ZeroCogsApiKeys } from '../vendors/zero-cogs/index.js';
-import type { RedeemJob, Route, RouteQuote, UpstreamRequest } from './index.js';
+import type { RedeemJob, Route, RouteQuote, RouteQuoteContext, UpstreamRequest } from './index.js';
 
 export interface SaasResellerRouteOptions {
   registry: VendorRegistry;
@@ -69,11 +71,30 @@ function sleepUnref(ms: number): Promise<void> {
   });
 }
 
+function formatValidationErrorMessage(
+  slug: string,
+  issues: readonly { message?: string }[]
+): string {
+  const summary = issues
+    .map((i) => (typeof i.message === 'string' ? i.message.trim() : ''))
+    .filter(Boolean)
+    .join('; ');
+  return summary
+    ? `Invalid parameters for wrapper "${slug}": ${summary}`
+    : `Invalid parameters for wrapper "${slug}"`;
+}
+
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
 function extractWrapperParams(req: UpstreamRequest): Record<string, unknown> {
+  if (Array.isArray(req.params)) {
+    throw new VendorError(
+      'VALIDATION_ERROR',
+      'Reseller wrappers require a JSON object for params, not an array'
+    );
+  }
   if (isPlainObject(req.params)) {
     return req.params;
   }
@@ -167,22 +188,24 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
     ...(wtoKey ? { WTO_API_KEY: wtoKey } : {}),
     ...(githubAdvisoryToken ? { GITHUB_ADVISORY_TOKEN: githubAdvisoryToken } : {})
   };
-  const derivedVendorSecrets: string[] = [];
-  for (const rawVal of Object.values(vendorKeys)) {
+  const staticVendorSecrets: string[] = [];
+  const pairLeftByEnvVar = new Map<string, string>();
+  for (const [envVar, rawVal] of Object.entries(vendorKeys)) {
     const trimmed = trimOpt(rawVal);
     if (!trimmed) continue;
-    derivedVendorSecrets.push(trimmed);
+    staticVendorSecrets.push(trimmed);
     const pair = splitPairSecret(trimmed);
     if (pair) {
-      if (pair[0].length >= 4) derivedVendorSecrets.push(pair[0]);
-      if (pair[1].length >= 4) derivedVendorSecrets.push(pair[1]);
+      const [left, right] = pair;
+      if (left.length >= 4) pairLeftByEnvVar.set(envVar, left);
+      if (right.length >= 4) staticVendorSecrets.push(right);
       const b64 = Buffer.from(trimmed, 'utf8').toString('base64');
-      if (b64.length >= 4) derivedVendorSecrets.push(b64);
+      if (b64.length >= 4) staticVendorSecrets.push(b64);
     }
   }
-  const zeroCogsSecretCandidates: string[] = [
+  const staticSecretCandidates: readonly string[] = [
     privacyTenantSalt,
-    ...derivedVendorSecrets,
+    ...staticVendorSecrets,
     openMeteoKey,
     dataGovKey,
     usptoKey,
@@ -200,6 +223,42 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       ? Buffer.from(`${epoConsumerKey}:${epoConsumerSecret}`, 'utf8').toString('base64')
       : ''
   ].filter((s) => s.length > 0);
+
+  let cachedSpecCount = -1;
+  let cachedQuoteSecretCandidates: readonly string[] = staticSecretCandidates;
+
+  function getQuoteSecretCandidates(): readonly string[] {
+    if (pairLeftByEnvVar.size === 0) {
+      return staticSecretCandidates;
+    }
+    const specs = registry.list();
+    if (specs.length === cachedSpecCount) {
+      return cachedQuoteSecretCandidates;
+    }
+    const pairLeftAllowedEnvVars = new Set<string>();
+    for (const spec of specs) {
+      const mode = spec.wholesaleAuth?.mode;
+      if (mode === 'split_headers' || mode === 'goplus_token') {
+        pairLeftAllowedEnvVars.add(spec.wholesaleAuth!.envVar);
+      }
+    }
+    if (pairLeftAllowedEnvVars.size === 0) {
+      cachedQuoteSecretCandidates = staticSecretCandidates;
+    } else {
+      const dynamicLeftSecrets: string[] = [];
+      for (const [envVar, left] of pairLeftByEnvVar.entries()) {
+        if (pairLeftAllowedEnvVars.has(envVar)) {
+          dynamicLeftSecrets.push(left);
+        }
+      }
+      cachedQuoteSecretCandidates =
+        dynamicLeftSecrets.length > 0
+          ? [...staticSecretCandidates, ...dynamicLeftSecrets]
+          : staticSecretCandidates;
+    }
+    cachedSpecCount = specs.length;
+    return cachedQuoteSecretCandidates;
+  }
 
   const defaultFetchImpl = options.fetchImpl;
   const nowFn = options.nowMs ?? (() => Date.now());
@@ -237,13 +296,41 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
 
   async function validateCallerUrls(
     spec: VendorWrapperSpec,
-    params: Record<string, unknown> | undefined
+    params: Record<string, unknown> | undefined,
+    probeOpts?: { fetchImpl?: typeof fetch; timeoutMs?: number }
   ): Promise<void> {
-    if (!spec.callerUrlFields || !params) return;
+    if (!spec.callerUrlFields) return;
+    if (spec.callerUrlPreflight && !params) {
+      throw new VendorError(
+        'VALIDATION_ERROR',
+        `Missing validated parameters required for caller URL pre-flight on wrapper "${spec.slug}"`
+      );
+    }
+    if (!params) return;
     for (const field of spec.callerUrlFields) {
       const val = params[field];
       if (typeof val === 'string' && val.trim().length > 0) {
-        await validatePublicCallerUrl(val, { resolveDns });
+        if (spec.callerUrlPreflight) {
+          const preflight = spec.callerUrlPreflight;
+          const baseTimeoutMs = preflight.timeoutMs ?? DEFAULT_CALLER_URL_PROBE_TIMEOUT_MS;
+          const clampedTimeoutMs =
+            typeof probeOpts?.timeoutMs === 'number' &&
+            Number.isFinite(probeOpts.timeoutMs) &&
+            probeOpts.timeoutMs > 0
+              ? Math.min(baseTimeoutMs, probeOpts.timeoutMs)
+              : baseTimeoutMs;
+          await probePublicCallerUrlSize(val, {
+            maxBytes: preflight.maxBytes,
+            timeoutMs: clampedTimeoutMs,
+            maxRedirects: preflight.maxRedirects,
+            allowCrossOriginRedirects: preflight.allowCrossOriginRedirects,
+            fetchImpl: probeOpts?.fetchImpl ?? defaultFetchImpl,
+            resolveDns,
+            userAgent: UNIFORM_ROUTER_USER_AGENT
+          });
+        } else {
+          await validatePublicCallerUrl(val, { resolveDns });
+        }
       }
     }
   }
@@ -520,7 +607,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
       return true;
     },
 
-    async quote(candidate: Candidate, req: UpstreamRequest): Promise<RouteQuote> {
+    async quote(
+      candidate: Candidate,
+      req: UpstreamRequest,
+      ctx?: Partial<RouteQuoteContext>
+    ): Promise<RouteQuote> {
       const spec = resolveWrapper(candidate);
       if (!spec) {
         throw new VendorError('UNKNOWN_WRAPPER', `No reseller wrapper registered for candidate "${candidate.id}"`);
@@ -542,15 +633,20 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         const rawParams = extractWrapperParams(req);
         const parsed = spec.paramsSchema.safeParse(rawParams);
         if (!parsed.success) {
-          throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
-            details: parsed.error.issues
-          });
+          throw new VendorError(
+            'VALIDATION_ERROR',
+            formatValidationErrorMessage(spec.slug, parsed.error.issues),
+            { details: parsed.error.issues }
+          );
         }
 
         const wrapperParams = isPlainObject(parsed.data)
           ? (parsed.data as Record<string, unknown>)
           : undefined;
-        await validateCallerUrls(spec, wrapperParams);
+        await validateCallerUrls(spec, wrapperParams, {
+          fetchImpl: ctx?.fetchImpl ?? defaultFetchImpl,
+          timeoutMs: ctx?.timeoutMs
+        });
         const built = spec.buildRequest(parsed.data);
         const method = (built.method ?? spec.httpMethod).toUpperCase();
         const validatedUrl = await validateUpstreamUrl(built.url, allowedBaseUrls(spec), {
@@ -585,7 +681,7 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         const canonicalReqJson = canonicalJson(canonicalReqPayload);
 
         // Defense in depth: ensure no vendor/commercial secret ever enters quote payload or URL
-        const secretCandidates = [wholesaleKey, ...zeroCogsSecretCandidates].filter(
+        const secretCandidates = [wholesaleKey, ...getQuoteSecretCandidates()].filter(
           (s): s is string => typeof s === 'string' && s.length > 0
         );
         for (const secretVal of secretCandidates) {
@@ -662,9 +758,11 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         if (rawJobParams !== undefined && rawJobParams !== null) {
           const parsedParams = spec.paramsSchema.safeParse(rawJobParams);
           if (!parsedParams.success) {
-            throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
-              details: parsedParams.error.issues
-            });
+            throw new VendorError(
+              'VALIDATION_ERROR',
+              formatValidationErrorMessage(spec.slug, parsedParams.error.issues),
+              { details: parsedParams.error.issues }
+            );
           }
           validatedParams = isPlainObject(parsedParams.data)
             ? (parsedParams.data as Record<string, unknown>)
@@ -672,16 +770,35 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         } else if (spec.postProcess || spec.datasetCache) {
           const parsedParams = spec.paramsSchema.safeParse({});
           if (!parsedParams.success) {
-            throw new VendorError('VALIDATION_ERROR', `Invalid parameters for wrapper "${spec.slug}"`, {
-              details: parsedParams.error.issues
-            });
+            throw new VendorError(
+              'VALIDATION_ERROR',
+              formatValidationErrorMessage(spec.slug, parsedParams.error.issues),
+              { details: parsedParams.error.issues }
+            );
           }
           validatedParams = isPlainObject(parsedParams.data)
             ? (parsedParams.data as Record<string, unknown>)
             : undefined;
         }
 
-        await validateCallerUrls(spec, validatedParams);
+        const wrapperTimeoutMs = spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        const effectiveTimeoutMs =
+          typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+            ? Math.min(opts.timeoutMs, wrapperTimeoutMs)
+            : wrapperTimeoutMs;
+        const redeemDeadlineMs = nowFn() + effectiveTimeoutMs;
+
+        if (spec.callerUrlPreflight && !validatedParams) {
+          throw new VendorError(
+            'VALIDATION_ERROR',
+            `Missing validated parameters required for caller URL pre-flight on wrapper "${spec.slug}"`
+          );
+        }
+
+        await validateCallerUrls(spec, validatedParams, {
+          fetchImpl: opts.fetchImpl ?? defaultFetchImpl,
+          timeoutMs: effectiveTimeoutMs
+        });
 
         const validatedUrl = await validateUpstreamUrl(job.redeem_url, allowedBaseUrls(spec), {
           resolveDns,
@@ -689,12 +806,6 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
         });
         const safeUrlString = validatedUrl.toString();
         const bucketKey = spec.rateLimit.bucketKey ?? validatedUrl.hostname.toLowerCase();
-        const wrapperTimeoutMs = spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-        const effectiveTimeoutMs =
-          typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-            ? Math.min(opts.timeoutMs, wrapperTimeoutMs)
-            : wrapperTimeoutMs;
-        const redeemDeadlineMs = nowFn() + effectiveTimeoutMs;
 
         const stripHeaderList = getWholesaleStripHeaders(spec);
         if (spec.oauth2ClientCredentials) {
@@ -1039,7 +1150,17 @@ export function createSaasResellerRoute(options: SaasResellerRouteOptions): Rout
 
         // Never cache non-2xx accepted responses (e.g. 404 negative lookups)
         if (res.ok && cacheTtlMs > 0) {
-          cache.set(cacheKey, parsed, cacheTtlMs);
+          let allowCache = true;
+          if (spec.shouldCache) {
+            try {
+              allowCache = spec.shouldCache(parsed) === true;
+            } catch {
+              allowCache = false;
+            }
+          }
+          if (allowCache) {
+            cache.set(cacheKey, parsed, cacheTtlMs);
+          }
         }
 
         let output: unknown = parsed;

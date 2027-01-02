@@ -36,6 +36,8 @@ import { createLedger } from '../dist/ledger.js';
 import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
 import { loadConfig } from '../dist/config.js';
 import { createRouterApp } from '../dist/index.js';
+import { createDefaultZeroCogsRegistry } from '../dist/vendors/zero-cogs/index.js';
+import { registerPaidGreenWrappers } from '../dist/vendors/paid-green/index.js';
 import { fakeBilling, callInvoke } from './helpers/invoke-harness.js';
 
 const PUBLIC_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -697,6 +699,110 @@ describe('3. Hostname-shared rate limiter & dual-bounded LRU cache', () => {
     );
     assert.equal(cache.stats().entries, 0, 'parse errors must never be cached');
   });
+
+  test('shouldCache validates at registration, gates cache writes on false, and fails open to HTTP 200 without caching on throw (#659)', async () => {
+    const registry = createVendorRegistry();
+
+    // (a) Non-function shouldCache rejected at registration time
+    for (const bad of [true, 'true', 123, {}]) {
+      assert.throws(
+        () =>
+          registry.register(
+            makeWrapperSpec({
+              slug: `bad-should-cache-${typeof bad}`,
+              shouldCache: bad
+            })
+          ),
+        (err) => err instanceof VendorError && err.code === 'VALIDATION_ERROR' && /shouldCache/i.test(err.message)
+      );
+    }
+
+    // (b) shouldCache returning false prevents caching; returning true caches
+    registry.register(
+      makeWrapperSpec({
+        slug: 'conditional-cache',
+        cacheTtlMs: 60_000,
+        parseResponse: (_res, bodyText) => JSON.parse(bodyText),
+        shouldCache: (cached) => cached.items.length > 0
+      })
+    );
+
+    // (c) throwing shouldCache still returns HTTP 200 MISS and skips caching
+    registry.register(
+      makeWrapperSpec({
+        slug: 'throwing-should-cache',
+        cacheTtlMs: 60_000,
+        parseResponse: (_res, bodyText) => JSON.parse(bodyText),
+        shouldCache: () => {
+          throw new Error('predicate boom');
+        }
+      })
+    );
+
+    const cache = createVendorCache();
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS, cache });
+
+    let emptyFetches = 0;
+    const emptyFetch = async () => {
+      emptyFetches += 1;
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    };
+    const emptyJob = {
+      redeem_url: 'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',
+      http_method: 'GET',
+      body: null,
+      credential: 'conditional-cache'
+    };
+    const emptyProof = { proof: 'zero-cogs:conditional-cache:' + 'a'.repeat(64) };
+
+    const e1 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: emptyFetch });
+    assert.equal(e1.status, 200);
+    assert.equal(e1.headers.get('x-402index-cache'), 'MISS');
+    assert.deepEqual(await e1.json(), { items: [] });
+
+    const e2 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: emptyFetch });
+    assert.equal(e2.status, 200);
+    assert.equal(e2.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(emptyFetches, 2, 'shouldCache returning false must bypass cache and re-fetch upstream');
+    assert.equal(cache.stats().entries, 0);
+
+    // Non-empty payload returns true -> cached on second call
+    let populatedFetches = 0;
+    const populatedFetch = async () => {
+      populatedFetches += 1;
+      return new Response(JSON.stringify({ items: ['ok'] }), { status: 200 });
+    };
+    const p1 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: populatedFetch });
+    assert.equal(p1.headers.get('x-402index-cache'), 'MISS');
+    const p2 = await route.redeem(emptyJob, emptyProof, { timeoutMs: 5000, fetchImpl: populatedFetch });
+    assert.equal(p2.headers.get('x-402index-cache'), 'HIT');
+    assert.deepEqual(await p2.json(), { items: ['ok'] });
+    assert.equal(populatedFetches, 1);
+
+    // Throwing shouldCache still returns HTTP 200 MISS and skips caching
+    let throwFetches = 0;
+    const throwFetch = async () => {
+      throwFetches += 1;
+      return new Response(JSON.stringify({ entityName: 'Safe', cik: '2' }), { status: 200 });
+    };
+    const throwJob = {
+      redeem_url: 'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000002.json',
+      http_method: 'GET',
+      body: null,
+      credential: 'throwing-should-cache'
+    };
+    const throwProof = { proof: 'zero-cogs:throwing-should-cache:' + 'b'.repeat(64) };
+
+    const t1 = await route.redeem(throwJob, throwProof, { timeoutMs: 5000, fetchImpl: throwFetch });
+    assert.equal(t1.status, 200);
+    assert.equal(t1.headers.get('x-402index-cache'), 'MISS');
+    assert.deepEqual(await t1.json(), { entityName: 'Safe', cik: '2' });
+
+    const t2 = await route.redeem(throwJob, throwProof, { timeoutMs: 5000, fetchImpl: throwFetch });
+    assert.equal(t2.status, 200);
+    assert.equal(t2.headers.get('x-402index-cache'), 'MISS');
+    assert.equal(throwFetches, 2, 'throwing shouldCache must not cache the response');
+  });
 });
 
 // =========================================================================
@@ -704,14 +810,24 @@ describe('3. Hostname-shared rate limiter & dual-bounded LRU cache', () => {
 // =========================================================================
 
 describe('4. ZeroCogsSettlementAdapter, realFloors preservation, and receipt proofs', () => {
-  test('selects zero-cogs for reseller alongside live golem without changing L402 realFloors or x402-stub', async () => {
-    const registry = buildRegistry({ settlementAdapter: 'golem', golemCliDir: '/nowhere' });
+  test('selects zero-cogs for reseller alongside live breez-spark without changing L402 realFloors or x402-stub', async () => {
+    const registry = buildRegistry({
+      settlementAdapter: 'breez-spark',
+      breez: {
+        apiKey: 'test-key',
+        mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+        storageDir: '/tmp/unused-saas-breez',
+        maxFeeSats: 15,
+        maxFeeBps: 500,
+        configured: true
+      }
+    });
 
     const realFloors = registry
       .all()
       .filter((a) => a.movesRealFunds)
       .map((a) => a.minSats);
-    assert.deepEqual(realFloors, [333], 'realFloors for L402 must remain 333 sats');
+    assert.deepEqual(realFloors, [1], 'realFloors for L402 must remain 1 sat for breez-spark');
 
     const slug64 = 'a'.repeat(64);
     const resellerReq = {
@@ -885,7 +1001,7 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
     const cfg = loadConfig({
       ROUTER_DATA_DIR: dataDir,
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem', // live non-mock settlement config!
+      SETTLEMENT_ADAPTER: 'breez-spark', // live non-mock settlement config!
       ROUTER_ROUTE_ORDER: 'saas-reseller,direct-l402',
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000',
@@ -1029,7 +1145,7 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
     const cfg = loadConfig({
       ROUTER_DATA_DIR: mkdtempSync(join(tmpdir(), 'reseller-fail-')),
       ROUTER_STATE_KEY: STATE_KEY,
-      SETTLEMENT_ADAPTER: 'golem',
+      SETTLEMENT_ADAPTER: 'breez-spark',
       ROUTER_ROUTE_ORDER: 'saas-reseller',
       ROUTER_MAX_SATS_PER_JOB: '2000',
       ROUTER_MAX_TOTAL_SATS: '20000'
@@ -1119,5 +1235,267 @@ describe('5. End-to-end SaasResellerRoute MCP invoke, #439 Merkle receipts, and 
     const stored = creds.get(credId);
     assert.equal(stored.attempts, 1);
     assert.equal(stored.redeemed, 0);
+  });
+});
+
+// =========================================================================
+// 6. Quote-Time Secret Leak Guard & basic_pair Login Email Collision (#640)
+// =========================================================================
+
+describe('6. Quote-time secret leak guard & basic_pair login collision (#640)', () => {
+  const DATAFORSEO_KEY = 'hello@402index.io:secretpass123456';
+  const DATAFORSEO_B64 = Buffer.from(DATAFORSEO_KEY, 'utf8').toString('base64');
+
+  const SIXTEEN_EMAIL_WRAPPERS = [
+    ['sec-edgar-submissions', { cik: '320193' }],
+    ['sec-edgar-company-facts', { cik: '320193' }],
+    ['sec-edgar-fulltext-search', { q: 'revenue' }],
+    ['sec-form4', { cik: '320193', accession_number: '0000320193-24-000123', document: 'form4.xml' }],
+    ['sec-13f', { cik: '1067983', accession_number: '0000950123-24-000123', document: 'infotable.xml' }],
+    ['sec-form-d', { cik: '320193', accession_number: '0000320193-24-000123', document: 'primary_doc.xml' }],
+    ['pkg-crates', { crate_name: 'serde' }],
+    ['noaa-weather', { mode: 'points', latitude: 30.2672, longitude: -97.7431 }],
+    ['wikidata-entity', { entity_id: 'Q42' }],
+    ['wikipedia-summary', { title: 'Bitcoin' }],
+    ['pubmed-search', { query: 'bitcoin' }],
+    ['pubmed-summary', { pmids: ['31452104'] }],
+    ['openalex-works-search', { query: 'cryptography' }],
+    ['openalex-work-by-doi', { doi: '10.1038/nature12373' }],
+    ['crossref-doi-lookup', { doi: '10.1038/nature12373' }],
+    ['unpaywall-doi', { doi: '10.1038/nature12373' }]
+  ];
+
+  function makeCandidateForSpec(spec) {
+    return {
+      id: spec.slug,
+      name: spec.name,
+      url: spec.upstreamBaseUrl,
+      priceSats: 0,
+      latencyMs: 50,
+      httpMethod: spec.httpMethod,
+      score: 1,
+      fallback: false,
+      degradedRoutes: [],
+      belowCatalogFloor: false,
+      resaleTier: spec.resaleTier,
+      wrapperSlug: spec.slug
+    };
+  }
+
+  test('all 16 hello@402index.io $0-COGS wrappers pass quote() under VENDOR_KEY_DATAFORSEO (zero-cogs-only and with paid-green registered)', async () => {
+    const vendorKeys = { VENDOR_KEY_DATAFORSEO: DATAFORSEO_KEY };
+
+    for (const withPaidGreen of [false, true]) {
+      const registry = createDefaultZeroCogsRegistry();
+      if (withPaidGreen) {
+        registerPaidGreenWrappers(registry, { vendorKeys });
+        assert.ok(registry.get('dataforseo-serp'), 'expected dataforseo-serp to be registered');
+      }
+      const route = createSaasResellerRoute({
+        registry,
+        vendorKeys,
+        resolveDns: PUBLIC_DNS
+      });
+
+      assert.equal(SIXTEEN_EMAIL_WRAPPERS.length, 16);
+      for (const [slug, params] of SIXTEEN_EMAIL_WRAPPERS) {
+        const spec = registry.get(slug);
+        assert.ok(spec, `expected wrapper "${slug}" to be registered`);
+        const quote = await route.quote(
+          makeCandidateForSpec(spec),
+          { url: spec.upstreamBaseUrl, method: spec.httpMethod, rawInput: JSON.stringify(params) },
+          { fetchImpl: async () => { throw new Error('must not fetch during quote'); } }
+        );
+        assert.equal(quote.route, 'saas-reseller', `quote failed for ${slug} (withPaidGreen=${withPaidGreen})`);
+        assert.equal(quote.paymentRequest.credential, slug);
+      }
+    }
+  });
+
+  test('still rejects quote leaks of pair[1], full login:password, and base64 (raw and URL-encoded) in URL or headers', async () => {
+    const vendorKeys = { VENDOR_KEY_DATAFORSEO: DATAFORSEO_KEY };
+    const secrets = [
+      ['pair[1] raw', 'secretpass123456'],
+      ['pair[1] encoded', encodeURIComponent('secretpass123456')],
+      ['full pair raw', DATAFORSEO_KEY],
+      ['full pair encoded', encodeURIComponent(DATAFORSEO_KEY)],
+      ['base64 raw', DATAFORSEO_B64],
+      ['base64 encoded', encodeURIComponent(DATAFORSEO_B64)]
+    ];
+
+    for (const [label, leakedValue] of secrets) {
+      for (const location of ['url', 'header']) {
+        const registry = createVendorRegistry();
+        const slug = 'leak-test-wrapper';
+        registry.register(
+          makeWrapperSpec({
+            slug,
+            paramsSchema: z.object({}),
+            inputSchema: { type: 'object', properties: {} },
+            buildRequest: () =>
+              location === 'url'
+                ? { url: `https://data.sec.gov/api/test?leak=${leakedValue}`, headers: { Accept: 'application/json' } }
+                : { url: 'https://data.sec.gov/api/test', headers: { Accept: 'application/json', 'X-Leak': leakedValue } }
+          })
+        );
+        const route = createSaasResellerRoute({ registry, vendorKeys, resolveDns: PUBLIC_DNS });
+        const spec = registry.get(slug);
+        await assert.rejects(
+          () =>
+            route.quote(
+              makeCandidateForSpec(spec),
+              { url: spec.upstreamBaseUrl, method: 'GET', rawInput: '{}' },
+              { fetchImpl: async () => { throw new Error('must not fetch'); } }
+            ),
+          (err) =>
+            err instanceof VendorError &&
+            err.code === 'VALIDATION_ERROR' &&
+            /must not embed credentials/i.test(err.message),
+          `Expected quote() to reject ${label} leaked in ${location}`
+        );
+      }
+    }
+  });
+
+  test('rejects pair[0] leaks for split_headers and goplus_token specs registered AFTER createSaasResellerRoute()', async () => {
+    const vendorKeys = {
+      VENDOR_KEY_TEST_SPLIT: 'app-id-secret:app-key-secret',
+      VENDOR_KEY_TEST_GOPLUS: 'gp-id-secret:gp-key-secret'
+    };
+    const registry = createVendorRegistry();
+    // Register one benign wrapper first and warm up the route cache BEFORE registering split_headers/goplus_token
+    registry.register(
+      makeWrapperSpec({
+        slug: 'benign-zero-cogs',
+        paramsSchema: z.object({}),
+        inputSchema: { type: 'object', properties: {} },
+        buildRequest: () => ({ url: 'https://data.sec.gov/api/benign', headers: { Accept: 'application/json' } })
+      })
+    );
+
+    const route = createSaasResellerRoute({ registry, vendorKeys, resolveDns: PUBLIC_DNS });
+    const benignSpec = registry.get('benign-zero-cogs');
+    const warmQuote = await route.quote(
+      makeCandidateForSpec(benignSpec),
+      { url: benignSpec.upstreamBaseUrl, method: 'GET', rawInput: '{}' },
+      { fetchImpl: async () => { throw new Error('must not fetch'); } }
+    );
+    assert.equal(warmQuote.paymentRequest.credential, 'benign-zero-cogs');
+
+    // Now register split_headers and goplus_token specs AFTER createSaasResellerRoute()
+    const postSpecs = [
+      {
+        slug: 'late-split-headers-url',
+        wholesaleAuth: {
+          mode: 'split_headers',
+          envVar: 'VENDOR_KEY_TEST_SPLIT',
+          headerNames: ['X-App-Id', 'X-App-Key']
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/split?id=app-id-secret',
+          headers: { Accept: 'application/json' }
+        })
+      },
+      {
+        slug: 'late-split-headers-hdr',
+        wholesaleAuth: {
+          mode: 'split_headers',
+          envVar: 'VENDOR_KEY_TEST_SPLIT',
+          headerNames: ['X-App-Id', 'X-App-Key']
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/split',
+          headers: { Accept: 'application/json', 'X-Debug': 'app-id-secret' }
+        })
+      },
+      {
+        slug: 'late-goplus-url',
+        wholesaleAuth: {
+          mode: 'goplus_token',
+          envVar: 'VENDOR_KEY_TEST_GOPLUS',
+          tokenUrl: 'https://api.gopluslabs.io/api/v1/token'
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/goplus?k=gp-id-secret',
+          headers: { Accept: 'application/json' }
+        })
+      },
+      {
+        slug: 'late-goplus-hdr',
+        wholesaleAuth: {
+          mode: 'goplus_token',
+          envVar: 'VENDOR_KEY_TEST_GOPLUS',
+          tokenUrl: 'https://api.gopluslabs.io/api/v1/token'
+        },
+        buildRequest: () => ({
+          url: 'https://data.sec.gov/api/goplus',
+          headers: { Accept: 'application/json', 'X-Debug': 'gp-id-secret' }
+        })
+      }
+    ];
+
+    for (const def of postSpecs) {
+      registry.register(
+        makeWrapperSpec({
+          slug: def.slug,
+          resaleTier: 'commercial_wholesale',
+          cogsUsd: 0.005,
+          priceUsd: 0.02,
+          wholesaleAuth: def.wholesaleAuth,
+          paramsSchema: z.object({}),
+          inputSchema: { type: 'object', properties: {} },
+          buildRequest: def.buildRequest
+        })
+      );
+      const spec = registry.get(def.slug);
+      await assert.rejects(
+        () =>
+          route.quote(
+            makeCandidateForSpec(spec),
+            { url: spec.upstreamBaseUrl, method: 'GET', rawInput: '{}' },
+            { fetchImpl: async () => { throw new Error('must not fetch'); } }
+          ),
+        (err) =>
+          err instanceof VendorError &&
+          err.code === 'VALIDATION_ERROR' &&
+          /must not embed credentials/i.test(err.message),
+        `Expected quote() to reject pair[0] leak for post-registered ${def.slug}`
+      );
+    }
+  });
+
+  test('rejects top-level array params with VendorError(VALIDATION_ERROR) on zero-arg-capable wrapper (mempool-fees) instead of coercing to {} (#647)', async () => {
+    const registry = createDefaultZeroCogsRegistry();
+    const spec = registry.get('mempool-fees');
+    assert.ok(spec, 'mempool-fees wrapper must be registered');
+
+    const route = createSaasResellerRoute({ registry, resolveDns: PUBLIC_DNS });
+    const candidate = {
+      id: spec.slug,
+      name: spec.name,
+      url: spec.upstreamBaseUrl,
+      priceSats: 0,
+      latencyMs: 50,
+      httpMethod: spec.httpMethod,
+      score: 1,
+      fallback: false,
+      degradedRoutes: [],
+      belowCatalogFloor: false,
+      resaleTier: spec.resaleTier,
+      wrapperSlug: spec.slug
+    };
+
+    await assert.rejects(
+      () =>
+        route.quote(
+          candidate,
+          { url: spec.upstreamBaseUrl, method: spec.httpMethod, params: [{ token: 'eth' }] },
+          { fetchImpl: async () => { throw new Error('must not fetch'); } }
+        ),
+      (err) =>
+        err instanceof VendorError &&
+        err.code === 'VALIDATION_ERROR' &&
+        /array/i.test(err.message)
+    );
   });
 });

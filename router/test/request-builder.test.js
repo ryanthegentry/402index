@@ -944,4 +944,235 @@ describe('4. invoke integration: input+params mutual exclusion, per-candidate fa
     assert.deepEqual(quotedUrls, ['https://good.example.com/v1/search']);
     assert.equal(ok.result.structuredContent.upstream, 'https://good.example.com/v1/search');
   });
+
+  test('buildUpstreamRequest runs static URL and structured param/schema/path/header/query validation before async DNS resolution', async () => {
+    let dnsCalls = 0;
+    const countingPublicDns = async () => {
+      dnsCalls += 1;
+      return [{ address: '93.184.216.34', family: 4 }];
+    };
+    const countingPrivateDns = async () => {
+      dnsCalls += 1;
+      return [{ address: '10.0.0.8', family: 4 }];
+    };
+
+    // 1. Schema mismatch throws VALIDATION_ERROR with 0 DNS calls
+    dnsCalls = 0;
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          {
+            url: 'https://schema-mismatch.example.com/v1/search',
+            httpMethod: 'POST',
+            inputSchema: {
+              type: 'object',
+              properties: { ticker: { type: 'string' } },
+              required: ['ticker']
+            }
+          },
+          { params: { wrong: 'value' } },
+          { resolveDns: countingPublicDns }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(dnsCalls, 0, 'schema mismatch must not trigger DNS resolution');
+
+    // 2. Missing required path parameter throws VALIDATION_ERROR with 0 DNS calls
+    dnsCalls = 0;
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          {
+            url: 'https://path-mismatch.example.com/v1/items/:itemId',
+            httpMethod: 'GET'
+          },
+          { params: { other: 'abc' } },
+          { resolveDns: countingPublicDns }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(dnsCalls, 0, 'missing required path param must not trigger DNS resolution');
+
+    // 3. Invalid header/query param throws VALIDATION_ERROR with 0 DNS calls
+    dnsCalls = 0;
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          {
+            url: 'https://query-mismatch.example.com/v1/search',
+            httpMethod: 'GET'
+          },
+          { params: { bad: { nested: 1 } } },
+          { resolveDns: countingPublicDns }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(dnsCalls, 0, 'invalid query param must not trigger DNS resolution');
+
+    // 4. Static private IP literal throws SSRF_BLOCKED immediately even with invalid params and 0 DNS calls
+    dnsCalls = 0;
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          {
+            url: 'http://127.0.0.1/v1/search',
+            httpMethod: 'POST',
+            inputSchema: {
+              type: 'object',
+              properties: { ticker: { type: 'string' } },
+              required: ['ticker']
+            }
+          },
+          { params: { wrong: 'value' } },
+          { resolveDns: countingPublicDns }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'SSRF_BLOCKED'
+    );
+    assert.equal(dnsCalls, 0, 'private IP literal must fail statically with SSRF_BLOCKED and 0 DNS calls');
+
+    // 5. Valid structured params resolve DNS once and succeed on public IP
+    dnsCalls = 0;
+    const built = await buildUpstreamRequest(
+      {
+        url: 'https://valid-host.example.com/v1/items/:itemId',
+        httpMethod: 'GET',
+        inputSchema: {
+          type: 'object',
+          properties: { itemId: { type: 'string' }, q: { type: 'string' } },
+          required: ['itemId']
+        }
+      },
+      { params: { itemId: '42', q: 'btc' } },
+      { resolveDns: countingPublicDns }
+    );
+    assert.equal(dnsCalls, 1, 'valid structured request must resolve DNS exactly once');
+    assert.equal(built.url, 'https://valid-host.example.com/v1/items/42?q=btc');
+
+    // 6. Valid structured params still reject private DNS resolution with SSRF_BLOCKED
+    dnsCalls = 0;
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          {
+            url: 'https://rebind-host.example.com/v1/search',
+            httpMethod: 'GET',
+            inputSchema: {
+              type: 'object',
+              properties: { q: { type: 'string' } },
+              required: ['q']
+            }
+          },
+          { params: { q: 'btc' } },
+          { resolveDns: countingPrivateDns }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'SSRF_BLOCKED'
+    );
+    assert.equal(dnsCalls, 1, 'private DNS answer must be rejected after 1 DNS lookup');
+  });
+
+  test('supports validated top-level JSON array params on POST/PUT and fails closed on GET, non-array schemas, prototype keys, SSRF, and path templates (#647)', async () => {
+    const arraySchema = {
+      type: 'array',
+      minItems: 1,
+      items: {
+        type: 'object',
+        required: ['token'],
+        properties: { token: { type: 'string' } }
+      }
+    };
+    const payload = [{ token: 'eth' }, { token: 'btc' }];
+
+    // 1. POST with explicit type: 'array' compiles to JSON array body + idempotencyKey
+    const postReq = await buildUpstreamRequest(
+      { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: arraySchema },
+      { params: payload },
+      { resolveDns: PUBLIC_DNS, generateIdempotencyKey: () => 'idem-arr-post-1' }
+    );
+    assert.equal(postReq.method, 'POST');
+    assert.equal(postReq.url, 'https://api.example.com/v1/prices');
+    assert.equal(postReq.body, JSON.stringify(payload));
+    assert.equal(postReq.idempotencyKey, 'idem-arr-post-1');
+    assert.deepEqual(postReq.params, payload);
+
+    // 2. PUT with explicit type: 'array' compiles to JSON array body + idempotencyKey
+    const putReq = await buildUpstreamRequest(
+      { url: 'https://api.example.com/v1/prices', httpMethod: 'PUT', inputSchema: arraySchema },
+      { params: payload },
+      { resolveDns: PUBLIC_DNS, generateIdempotencyKey: () => 'idem-arr-put-1' }
+    );
+    assert.equal(putReq.method, 'PUT');
+    assert.equal(putReq.body, JSON.stringify(payload));
+    assert.equal(putReq.idempotencyKey, 'idem-arr-put-1');
+
+    // 3. Union schema type: ['array', 'object'] accepts top-level array
+    const unionSchema = { ...arraySchema, type: ['array', 'object'] };
+    const unionReq = await buildUpstreamRequest(
+      { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: unionSchema },
+      { params: [{ token: 'sol' }] },
+      { resolveDns: PUBLIC_DNS, generateIdempotencyKey: () => 'idem-arr-union-1' }
+    );
+    assert.equal(unionReq.body, JSON.stringify([{ token: 'sol' }]));
+    assert.equal(unionReq.idempotencyKey, 'idem-arr-union-1');
+
+    // 4. Validates minItems and items schema
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: arraySchema },
+          { params: [] },
+          { resolveDns: PUBLIC_DNS }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: arraySchema },
+          { params: [{ wrong: 'field' }] },
+          { resolveDns: PUBLIC_DNS }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+
+    // 5. Rejects forbidden prototype keys inside array elements
+    const pollutedArr = JSON.parse('[{"__proto__":{"polluted":true}}]');
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: arraySchema },
+          { params: pollutedArr },
+          { resolveDns: PUBLIC_DNS }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR'
+    );
+
+    // 6. Enforces assertSafeUpstreamUrl (rejects PRIVATE_DNS with SSRF_BLOCKED)
+    await assert.rejects(
+      () =>
+        buildUpstreamRequest(
+          { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: arraySchema },
+          { params: payload },
+          { resolveDns: PRIVATE_DNS }
+        ),
+      (err) => err instanceof RequestBuildError && err.code === 'SSRF_BLOCKED'
+    );
+
+    // 7. Rejects array params on GET (even with type: 'array'), object-only schema, null schema, omitted type, and unbound path templates
+    const rejectCases = [
+      ['GET with type: array', { url: 'https://api.example.com/v1/prices', httpMethod: 'GET', inputSchema: arraySchema }],
+      ['POST with type: object', { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: { type: 'object', properties: { token: { type: 'string' } } } }],
+      ['POST with null inputSchema', { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: null }],
+      ['POST with omitted type', { url: 'https://api.example.com/v1/prices', httpMethod: 'POST', inputSchema: { minItems: 1 } }],
+      ['POST with :chain template', { url: 'https://api.example.com/v1/:chain/prices', httpMethod: 'POST', inputSchema: arraySchema }],
+      ['POST with :chain+ catch-all template', { url: 'https://api.example.com/v1/:chain+/prices', httpMethod: 'POST', inputSchema: arraySchema }],
+      ['POST with {chain} template', { url: 'https://api.example.com/v1/{chain}/prices', httpMethod: 'POST', inputSchema: arraySchema }]
+    ];
+    for (const [label, endpoint] of rejectCases) {
+      await assert.rejects(
+        () => buildUpstreamRequest(endpoint, { params: payload }, { resolveDns: PUBLIC_DNS }),
+        (err) => err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR',
+        `expected VALIDATION_ERROR for ${label}`
+      );
+    }
+  });
 });

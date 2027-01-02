@@ -331,7 +331,7 @@ describe('Track 2C.1: Default route order & unconfigured-rail settleability gati
     };
 
     // Unconfigured Privy: x402-stub (movesRealFunds: false), no MPP adapter, real L402 adapter with minSats=100
-    const reg = buildRegistry({ settlementAdapter: 'golem', golemCliDir: '/nowhere' });
+    const reg = buildRegistry({ settlementAdapter: 'breez-spark' });
     // Replace golem pay with deterministic test double still having movesRealFunds: true & minSats: 100
     const realL402Reg = createAdapterRegistry();
     realL402Reg.register(createZeroCogsSettlement());

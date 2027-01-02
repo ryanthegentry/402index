@@ -129,7 +129,24 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
       { body: JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32600, message: 'Invalid Request' } }), ct: 'application/json', clientErr: true },
       { body: JSON.stringify({ error: { code: 'invalid_params', message: 'q is required' } }), ct: 'application/json', clientErr: true },
       { body: JSON.stringify({ ok: false, error: 'validation_error' }), ct: 'application/json', clientErr: true },
-      { body: JSON.stringify({ success: false, code: 'missing_required_param', message: 'missing ticker' }), ct: 'application/json', clientErr: true }
+      { body: JSON.stringify({ success: false, code: 'missing_required_param', message: 'missing ticker' }), ct: 'application/json', clientErr: true },
+      // All-error statuses envelopes (e.g. Exa /contents crawl failure) -> isClientInputError: false
+      {
+        body: JSON.stringify({
+          results: [],
+          statuses: [{ id: 'https://example.com', status: 'error', error: { tag: 'CRAWL_NOT_FOUND', httpStatusCode: 404 } }]
+        }),
+        ct: 'application/json',
+        clientErr: false
+      },
+      {
+        body: JSON.stringify({
+          results: [],
+          statuses: [{ id: 'https://example.com', status: 'FAILED' }]
+        }),
+        ct: 'application/json',
+        clientErr: false
+      }
     ];
 
     for (const tc of softErrors) {
@@ -149,6 +166,9 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
       { body: JSON.stringify({ found: false }), ct: 'application/json' },
       { body: JSON.stringify({ data: { price: 100 }, errors: [{ message: 'partial warning' }] }), ct: 'application/json' },
       { body: JSON.stringify({ results: [{ title: 'Bitcoin' }], error: 'non-fatal warning' }), ct: 'application/json' },
+      { body: JSON.stringify({ results: [{ url: 'https://example.com', text: 'ok' }], statuses: [{ status: 'success' }, { status: 'error' }] }), ct: 'application/json' },
+      { body: JSON.stringify({ results: [], statuses: [{ status: 'success' }] }), ct: 'application/json' },
+      { body: JSON.stringify({ results: [], statuses: [{ status: 'error' }, { status: 'success' }] }), ct: 'application/json' },
       { body: JSON.stringify({ choices: [{ message: { content: 'pong' } }] }), ct: 'application/json' },
       { body: 'recovered body', ct: 'text/plain' },
       { body: 'plain text answer without content type', ct: '' }
@@ -157,6 +177,67 @@ describe('2. validateResponseBody: HTTP 200 soft-errors vs valid responses & cli
     for (const tc of validCases) {
       const res = validateResponseBody(tc.body, { contentType: tc.ct });
       assert.equal(res.ok, true, `false positive rejection for ${tc.body} (${tc.ct}): ${JSON.stringify(res)}`);
+    }
+  });
+
+  test('detects CoinMarketCap nested status.error_code soft-errors, classifies client vs upstream codes, and never leaks error_message (#659)', () => {
+    // (a) 400 client input error with empty data array -> soft-error + isClientInputError: true + canonical reason
+    const cmc400 = validateResponseBody(
+      JSON.stringify({
+        status: { error_code: 400, error_message: 'Invalid address SECRET_CMC_INTERNAL_MSG' },
+        data: []
+      }),
+      { contentType: 'application/json' }
+    );
+    assert.equal(cmc400.ok, false);
+    assert.equal(cmc400.code, 'upstream_soft_error');
+    assert.equal(cmc400.reason, 'upstream_soft_error');
+    assert.equal(cmc400.isClientInputError, true);
+    assert.equal(cmc400.code.includes('SECRET_CMC_INTERNAL_MSG'), false);
+    assert.equal(cmc400.reason.includes('SECRET_CMC_INTERNAL_MSG'), false);
+
+    // (b) 422 -> isClientInputError: true
+    const cmc422 = validateResponseBody(
+      JSON.stringify({
+        status: { error_code: 422, error_message: 'Unprocessable entity' },
+        data: []
+      }),
+      { contentType: 'application/json' }
+    );
+    assert.equal(cmc422.ok, false);
+    assert.equal(cmc422.code, 'upstream_soft_error');
+    assert.equal(cmc422.reason, 'upstream_soft_error');
+    assert.equal(cmc422.isClientInputError, true);
+
+    // Non-client auth/billing/rate-limit/server/CMC 1001+ codes -> isClientInputError: false even if error_message mentions invalid_request
+    for (const errorCode of [401, 402, 403, 429, 500, 1002]) {
+      const res = validateResponseBody(
+        JSON.stringify({
+          status: { error_code: errorCode, error_message: 'invalid_request SECRET_CMC_INTERNAL_MSG' },
+          data: []
+        }),
+        { contentType: 'application/json' }
+      );
+      assert.equal(res.ok, false, `expected soft-error for status.error_code=${errorCode}`);
+      assert.equal(res.code, 'upstream_soft_error');
+      assert.equal(res.reason, 'upstream_soft_error');
+      assert.equal(
+        res.isClientInputError,
+        false,
+        `expected isClientInputError=false for status.error_code=${errorCode}`
+      );
+      assert.equal(res.reason.includes('SECRET_CMC_INTERNAL_MSG'), false);
+    }
+
+    // (c) error_code: 0 + data: [], non-numeric "0", and substantive data with non-zero error_code -> pass ok: true
+    const validCmcCases = [
+      { status: { error_code: 0, error_message: null }, data: [] },
+      { status: { error_code: '0' } },
+      { status: { error_code: 400 }, data: [{ id: 1 }] }
+    ];
+    for (const bodyObj of validCmcCases) {
+      const res = validateResponseBody(JSON.stringify(bodyObj), { contentType: 'application/json' });
+      assert.equal(res.ok, true, `expected ok:true for ${JSON.stringify(bodyObj)}, got ${JSON.stringify(res)}`);
     }
   });
 });

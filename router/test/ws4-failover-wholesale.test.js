@@ -1308,11 +1308,10 @@ describe('4. Arbitrary URL rejection and unpaid quote-stage fault vs caller-erro
     assert.match(settled.proof, /^wholesale:acme-wholesale:[0-9a-f]{64}$/);
 
     // buildRegistry only registers wholesale-reseller when vendorKeys are configured
-    const regNoKeys = buildRegistry({ settlementAdapter: 'golem', golemCliDir: '/nowhere' });
+    const regNoKeys = buildRegistry({ settlementAdapter: 'breez-spark' });
     assert.equal(regNoKeys.select(whReq), null);
     const regWithKeys = buildRegistry({
-      settlementAdapter: 'golem',
-      golemCliDir: '/nowhere',
+      settlementAdapter: 'breez-spark',
       vendorKeys: { VENDOR_KEY_ACME_WHOLESALE: 'test-key' }
     });
     assert.equal(regWithKeys.select(whReq)?.name, 'wholesale-reseller');

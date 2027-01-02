@@ -62,6 +62,12 @@ import {
   type SettlementAdapter,
   type AdapterRegistry
 } from './settlement/index.js';
+import {
+  createBreezSparkSettlement,
+  MAX_ADMIN_INVOICE_SATS,
+  MAX_INVOICE_DESCRIPTION_LEN,
+  type BreezSparkSettlementAdapter
+} from './settlement/breez-spark.js';
 import type { TempoClientInput } from './settlement/mpp-tempo.js';
 import { createPrivySignerProvider } from './settlement/privy-signer.js';
 import type { SignerProvider } from './settlement/signer.js';
@@ -94,6 +100,11 @@ import {
 } from './spend-caps.js';
 import { startRecoverySchedule } from './recovery.js';
 import {
+  createAccessLogMiddleware,
+  recordRequestTelemetry,
+  reenterRequestTelemetryMiddleware
+} from './access-log.js';
+import {
   EMPTY_PUBLIC_BACKUP_STATUS,
   constantTimeSecretEqual,
   createBackupController,
@@ -106,6 +117,8 @@ export interface RouterOverrides {
   billingLedger?: BillingLedger;
   // single-adapter override, wrapped in a registry; test doubles may be partial
   adapter?: Partial<SettlementAdapter> & { name: string; minSats: number };
+  breezSpark?: BreezSparkSettlementAdapter | null;
+  breezDisconnectTimeoutMs?: number;
   registry?: AdapterRegistry;
   fetchImpl?: typeof fetch;
   btcUsd?: () => Promise<number>;
@@ -120,6 +133,7 @@ export interface RouterOverrides {
   spendCapStore?: SpendCapStore;
   redisClient?: RedisClient;
   catalogRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
+  receiptKeysRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   deviceStartRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   devicePollRateLimit?: { maxRequests: number; windowMs: number; maxBuckets?: number };
   x402TopupRateLimit?: X402TopupRateLimitConfig;
@@ -135,6 +149,8 @@ export interface RouterOverrides {
   resolveDns?: ResolveDnsFn;
   signerProvider?: SignerProvider;
   tempoClient?: TempoClientInput;
+  accessLogEnabled?: boolean;
+  accessLogSink?: (line: string) => void;
 }
 
 function isPrivateOrLoopbackIp(rawIp: string | undefined): boolean {
@@ -171,7 +187,11 @@ function extractProofClientIp(req: Request): string {
   return remoteAddr.toLowerCase().slice(0, 128);
 }
 
-function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterRegistry {
+function registryFor(
+  config: RouterConfig,
+  overrides: RouterOverrides,
+  breezSpark: BreezSparkSettlementAdapter | null
+): AdapterRegistry {
   if (overrides.registry) return overrides.registry;
   if (overrides.adapter) {
     // test doubles may implement only part of the surface; fill the rest
@@ -186,6 +206,7 @@ function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterR
       networks: a.networks ?? ['*'],
       movesRealFunds: a.movesRealFunds ?? false,
       canSettle: a.canSettle ?? ((req) => req.rail === 'l402'),
+      ...(a.quoteFeeSats ? { quoteFeeSats: a.quoteFeeSats } : {}),
       payInvoice: a.payInvoice ?? fallbackPayInvoice,
       pay: a.pay ?? ((req, opts) => (a.payInvoice ?? fallbackPayInvoice)(req.raw, opts))
     };
@@ -199,10 +220,13 @@ function registryFor(config: RouterConfig, overrides: RouterOverrides): AdapterR
     signerProvider.isConfigured('base') ||
     signerProvider.isConfigured('tempo');
   return buildRegistry({
-    ...config,
+    settlementAdapter: config.settlementAdapter,
+    breez: config.breez,
+    breezSpark,
     ...(hasConfiguredSigner ? { signerProvider } : {}),
     tempoRpcUrl: config.tempoRpcUrl,
-    tempoClient: overrides.tempoClient
+    tempoClient: overrides.tempoClient,
+    vendorKeys: config.vendorKeys
   });
 }
 
@@ -240,8 +264,12 @@ export function createRouterApp(
   ) {
     billingLedger.reapExpiredReservations(currentNowMs());
   }
+  const consoleOrigin = new URL(config.consolePublicUrl).origin;
   const receiptStore: ReceiptStore | null = config.receiptsEnabled
-    ? createReceiptStore(routerDb, { signingKey: config.receiptSigningKey })
+    ? createReceiptStore(routerDb, {
+        signingKey: config.receiptSigningKey,
+        keysUrl: `${consoleOrigin}/.well-known/402index-receipt-keys.json`
+      })
     : null;
   const spendCapStoreConfig = {
     maxDailyRefundCount: config.maxDailyRefundCount,
@@ -294,6 +322,23 @@ export function createRouterApp(
       ? stripePlans.startOverageRetryScheduler(config.stripeOverageRetryIntervalMs)
       : null;
 
+  const breezSpark: BreezSparkSettlementAdapter | null =
+    overrides.breezSpark !== undefined
+      ? overrides.breezSpark
+      : !overrides.registry &&
+          !overrides.adapter &&
+          config.settlementAdapter !== 'mock' &&
+          config.breez.configured
+        ? createBreezSparkSettlement({
+            apiKey: config.breez.apiKey,
+            mnemonic: config.breez.mnemonic,
+            storageDir: config.breez.storageDir,
+            maxFeeSats: config.breez.maxFeeSats,
+            maxFeeBps: config.breez.maxFeeBps,
+            nowMs: overrides.nowMs
+          })
+        : null;
+
   const deps: InvokeDeps = {
     config,
     routerDb,
@@ -303,7 +348,7 @@ export function createRouterApp(
     guards: createGuards(routerDb, { maxSatsPerJob: config.maxSatsPerJob, maxTotalSats: config.maxTotalSats }),
     ledger: createLedger(routerDb, { receiptStore }),
     credentials: createCredentials(routerDb),
-    registry: registryFor(config, overrides),
+    registry: registryFor(config, overrides, breezSpark),
     routes: buildRoutes(config.routeOrder, {
       vendorRegistry,
       vendorKeys: config.vendorKeys,
@@ -338,7 +383,7 @@ export function createRouterApp(
   deps.vendorRegistry = vendorRegistry;
   deps.saasResellerRoute = saasResellerRoute;
   deps.receiptStore = receiptStore;
-  deps.mcpDiscoverTimeoutMs = overrides.mcpDiscoverTimeoutMs;
+  deps.mcpDiscoverTimeoutMs = overrides.mcpDiscoverTimeoutMs ?? config.mcpDiscoverTimeoutMs;
   const recovery =
     config.retryIntervalMinutes > 0
       ? startRecoverySchedule({
@@ -356,6 +401,7 @@ export function createRouterApp(
   // Outer Express app mounts /webhooks/stripe (raw body) and /internal/* ahead of
   // createMcpExpressApp's express.json() and hostHeaderValidation middleware.
   const app = express();
+  const effectiveAccessLogEnabled = overrides.accessLogEnabled ?? config.accessLogEnabled;
 
   app.use(
     createStripeWebhooksRouter({
@@ -367,6 +413,16 @@ export function createRouterApp(
       nowMs: overrides.nowMs
     })
   );
+
+  if (effectiveAccessLogEnabled) {
+    app.use(
+      createAccessLogMiddleware({
+        config,
+        sink: overrides.accessLogSink,
+        nowMs: overrides.nowMs
+      })
+    );
+  }
 
   app.use(
     '/webhooks/zaprite',
@@ -1319,6 +1375,9 @@ export function createRouterApp(
   // /.well-known/* can serve explicit CORS preflights and headers cleanly.
   const mcpApp = express();
   mcpApp.use(express.json());
+  if (effectiveAccessLogEnabled) {
+    mcpApp.use(reenterRequestTelemetryMiddleware);
+  }
   const isLoopbackBind = ['127.0.0.1', 'localhost', '::1'].includes(config.bindHost);
   if (config.allowedHosts.length > 0) {
     mcpApp.use(hostHeaderValidation(config.allowedHosts));
@@ -1343,7 +1402,6 @@ export function createRouterApp(
       localOriginGuard(req, res, next);
     });
   }
-  const consoleOrigin = new URL(config.consolePublicUrl).origin;
   const mcpWwwAuthenticate = `Bearer resource_metadata="${consoleOrigin}/.well-known/oauth-protected-resource"`;
 
   const applyApiCorsHeaders = (req: Request, res: Response): void => {
@@ -1386,6 +1444,45 @@ export function createRouterApp(
   mcpApp.use('/mcp', apiCorsMiddleware);
   mcpApp.use('/v1', apiCorsMiddleware);
 
+  const createFixedWindowRateLimiter = (opts: { maxRequests: number; windowMs: number; maxBuckets?: number }) => {
+    const maxBuckets = opts.maxBuckets ?? 10_000;
+    const buckets = new Map<string, { count: number; resetAt: number }>();
+    return (req: Request, res: Response): boolean => {
+      const now = currentNowMs();
+      const clientIp = extractProofClientIp(req);
+      let bucket = buckets.get(clientIp);
+      if (!bucket || now >= bucket.resetAt) {
+        if (!bucket && buckets.size >= maxBuckets) {
+          for (const [k, b] of buckets) {
+            if (now >= b.resetAt) buckets.delete(k);
+          }
+          if (buckets.size >= maxBuckets) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
+        }
+        bucket = { count: 1, resetAt: now + opts.windowMs };
+        buckets.set(clientIp, bucket);
+        return true;
+      }
+      if (bucket.count >= opts.maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(429).json({ ok: false, error: 'Too many requests' });
+        return false;
+      }
+      bucket.count += 1;
+      return true;
+    };
+  };
+
+  const checkReceiptKeysRateLimit = createFixedWindowRateLimiter({
+    maxRequests: overrides.receiptKeysRateLimit?.maxRequests ?? 120,
+    windowMs: overrides.receiptKeysRateLimit?.windowMs ?? 60_000,
+    maxBuckets: overrides.receiptKeysRateLimit?.maxBuckets ?? 10_000
+  });
+
   // Express 5-safe RFC 9728 /.well-known metadata + compact JSON 404 sub-router
   const wellKnownRouter = express.Router();
   const prmMetadata = {
@@ -1412,6 +1509,38 @@ export function createRouterApp(
       res.status(200).json(prmMetadata);
     });
   }
+  wellKnownRouter.all('/402index-receipt-keys.json', (req: Request, res: Response, next: NextFunction): void => {
+    if (req.path !== '/402index-receipt-keys.json' || req.baseUrl !== '/.well-known') {
+      next();
+      return;
+    }
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('Allow', 'GET, HEAD, OPTIONS');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(405).json({ ok: false, error: 'Method Not Allowed' });
+      return;
+    }
+    if (!checkReceiptKeysRateLimit(req, res)) return;
+    try {
+      const doc = receiptStore ? receiptStore.getKeysDocument() : { keys: [], latest_sth: null };
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      res.status(200).json(doc);
+    } catch (err) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(500).json({
+        ok: false,
+        error: sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv)
+      });
+    }
+  });
   wellKnownRouter.use((_req: Request, res: Response): void => {
     res.setHeader('Cache-Control', 'no-store');
     res.status(404).json({ error: 'Not found' });
@@ -1505,11 +1634,13 @@ export function createRouterApp(
     if (!hasBearerShape) {
       const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
       if (!unauthRl.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
       }
       if (config.authMode === 'required') {
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
         res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
         return;
@@ -1520,6 +1651,7 @@ export function createRouterApp(
 
     const authPeek = mcpAuthIpLimiter.peek(clientIp, nowMs);
     if (!authPeek.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authPeek.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -1530,10 +1662,12 @@ export function createRouterApp(
     if (rawBearerToken.startsWith('402a_')) {
       const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
       if (!unauthRl.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
       }
+      recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
       res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
       res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
       return;
@@ -1552,11 +1686,13 @@ export function createRouterApp(
     if (!auth) {
       const unauthRl = mcpUnauthIpLimiter.check(clientIp, nowMs);
       if (!unauthRl.allowed) {
+        recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
         res.setHeader('Retry-After', String(unauthRl.retryAfterSec));
         res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
         return;
       }
       if (config.authMode === 'required') {
+        recordRequestTelemetry({ errorCode: 'UNAUTHORIZED' }, res);
         res.setHeader('WWW-Authenticate', mcpWwwAuthenticate);
         res.status(401).json({ error: 'unauthorized: a valid bearer token is required' });
         return;
@@ -1567,6 +1703,7 @@ export function createRouterApp(
 
     const authIpRl = mcpAuthIpLimiter.check(clientIp, nowMs);
     if (!authIpRl.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(authIpRl.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -1576,18 +1713,21 @@ export function createRouterApp(
       | { frozen_at_ms: number | null }
       | undefined;
     if (accountRow && accountRow.frozen_at_ms !== null) {
+      recordRequestTelemetry({ errorCode: 'ACCOUNT_FROZEN' }, res);
       res.status(403).json({ ok: false, error: 'ACCOUNT_FROZEN' });
       return;
     }
     const keyBucketId = auth.vkId ?? auth.tokenHash ?? auth.principal;
     const keyRl = mcpKeyLimiter.check(keyBucketId, nowMs);
     if (!keyRl.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(keyRl.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
     }
     const acctRl = mcpAccountLimiter.check(auth.principal, nowMs);
     if (!acctRl.allowed) {
+      recordRequestTelemetry({ errorCode: 'RATE_LIMITED' }, res);
       res.setHeader('Retry-After', String(acctRl.retryAfterSec));
       res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
       return;
@@ -1781,38 +1921,113 @@ export function createRouterApp(
     }
   });
 
-  const createFixedWindowRateLimiter = (opts: { maxRequests: number; windowMs: number; maxBuckets?: number }) => {
-    const maxBuckets = opts.maxBuckets ?? 10_000;
-    const buckets = new Map<string, { count: number; resetAt: number }>();
-    return (req: Request, res: Response): boolean => {
-      const now = currentNowMs();
-      const clientIp = extractProofClientIp(req);
-      let bucket = buckets.get(clientIp);
-      if (!bucket || now >= bucket.resetAt) {
-        if (!bucket && buckets.size >= maxBuckets) {
-          for (const [k, b] of buckets) {
-            if (now >= b.resetAt) buckets.delete(k);
-          }
-          if (buckets.size >= maxBuckets) {
-            const oldest = buckets.keys().next().value;
-            if (oldest !== undefined) buckets.delete(oldest);
-          }
-        }
-        bucket = { count: 1, resetAt: now + opts.windowMs };
-        buckets.set(clientIp, bucket);
-        return true;
-      }
-      if (bucket.count >= opts.maxRequests) {
-        const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-        res.setHeader('Retry-After', String(retryAfterSec));
-        res.setHeader('Cache-Control', 'no-store');
-        res.status(429).json({ ok: false, error: 'Too many requests' });
-        return false;
-      }
-      bucket.count += 1;
-      return true;
-    };
+  const requireAdminLightningAuth = (req: Request, res: express.Response): boolean => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (config.adminSecret.trim().length === 0) {
+      res.status(503).json({ ok: false, error: 'Admin not configured' });
+      return false;
+    }
+    const authHeader = req.headers.authorization;
+    const bearerMatch = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+    const candidate = bearerMatch ? bearerMatch[1].trim() : '';
+    if (!candidate || !constantTimeSecretEqual(candidate, config.adminSecret)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized' });
+      return false;
+    }
+    return true;
   };
+
+  mcpApp.get('/admin/lightning/balance', async (req, res) => {
+    if (!requireAdminLightningAuth(req, res)) return;
+    const activeBreez = config.settlementAdapter !== 'mock' ? breezSpark : null;
+    if (!activeBreez) {
+      res.status(200).json({
+        ok: true,
+        configured: false,
+        adapter: 'breez-spark',
+        balance_sats: null
+      });
+      return;
+    }
+    try {
+      const { balanceSats } = await activeBreez.getBalance();
+      if (res.headersSent || res.writableEnded) return;
+      res.status(200).json({
+        ok: true,
+        configured: true,
+        adapter: 'breez-spark',
+        balance_sats: balanceSats
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      const error = sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv);
+      res.status(500).json({ ok: false, error });
+    }
+  });
+
+  const ADMIN_INVOICE_CONTROL_RE = /[\u0000-\u001F\u007F]/;
+
+  mcpApp.post('/admin/lightning/invoice', async (req, res) => {
+    if (!requireAdminLightningAuth(req, res)) return;
+    const activeBreez = config.settlementAdapter !== 'mock' ? breezSpark : null;
+    if (!activeBreez) {
+      res.status(503).json({ ok: false, error: 'LIGHTNING_NOT_CONFIGURED' });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ ok: false, error: 'Request body must be a JSON object' });
+      return;
+    }
+    const amountSats = body.amount_sats;
+    if (
+      typeof amountSats !== 'number' ||
+      !Number.isSafeInteger(amountSats) ||
+      amountSats < 1 ||
+      amountSats > MAX_ADMIN_INVOICE_SATS
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: `amount_sats must be an integer between 1 and ${MAX_ADMIN_INVOICE_SATS}`
+      });
+      return;
+    }
+    let description: string | undefined;
+    if (body.description !== undefined) {
+      if (
+        typeof body.description !== 'string' ||
+        body.description.length > MAX_INVOICE_DESCRIPTION_LEN ||
+        ADMIN_INVOICE_CONTROL_RE.test(body.description)
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: `description must be printable text <= ${MAX_INVOICE_DESCRIPTION_LEN} chars`
+        });
+        return;
+      }
+      description = body.description;
+    }
+    try {
+      const inv = await activeBreez.createInvoice({
+        amountSats,
+        ...(description !== undefined ? { description } : {})
+      });
+      if (res.headersSent || res.writableEnded) return;
+      res.status(200).json({
+        ok: true,
+        adapter: 'breez-spark',
+        invoice: inv.invoice,
+        amount_sats: inv.amountSats,
+        payment_hash: inv.paymentHash,
+        expires_at: inv.expiresAt,
+        fee_sats: inv.feeSats
+      });
+    } catch (err) {
+      if (res.headersSent || res.writableEnded) return;
+      const error = sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv);
+      res.status(500).json({ ok: false, error });
+    }
+  });
 
   const checkDeviceStartRateLimit = createFixedWindowRateLimiter({
     maxRequests: overrides.deviceStartRateLimit?.maxRequests ?? 20,
@@ -1932,14 +2147,17 @@ export function createRouterApp(
     res.setHeader('Cache-Control', 'no-store');
     const e = err as { type?: string; status?: number; message?: string };
     if (e?.type === 'entity.too.large' || e?.status === 413) {
+      recordRequestTelemetry({ errorCode: 'PAYLOAD_TOO_LARGE' }, res);
       res.status(413).json({ ok: false, error: 'Request body too large' });
       return;
     }
     if (err instanceof SyntaxError || e?.type === 'entity.parse.failed' || e?.status === 400) {
+      recordRequestTelemetry({ errorCode: 'INVALID_JSON' }, res);
       res.status(400).json({ ok: false, error: 'Invalid JSON body' });
       return;
     }
     const msg = sanitizeBackupText(e?.message || String(err), backupSecretEnv);
+    recordRequestTelemetry({ errorCode: 'INTERNAL_ERROR', errorSummary: msg }, res);
     res.status(500).json({ ok: false, error: msg });
   });
 
@@ -1968,7 +2186,8 @@ export function createRouterApp(
       req.path === '/mcp' ||
       req.path.startsWith('/mcp/') ||
       req.path === '/health' ||
-      req.path === '/zero-cogs/catalog';
+      req.path === '/zero-cogs/catalog' ||
+      req.path === '/.well-known/402index-receipt-keys.json';
 
     const isRailwayHealthcheckProbe =
       isPrivateClient &&
@@ -2000,6 +2219,26 @@ export function createRouterApp(
       await overageRetryScheduler?.stop();
       await handler.close();
       await spendCapStore.close();
+      if (breezSpark) {
+        const disconnectTimeoutMs = overrides.breezDisconnectTimeoutMs ?? 5_000;
+        const disconnectPromise = breezSpark.disconnect().catch((err) => {
+          console.warn(
+            `[router] breezSpark.disconnect() failed during shutdown: ${sanitizeBackupText((err as Error)?.message || String(err), backupSecretEnv)}`
+          );
+        });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            disconnectPromise,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, disconnectTimeoutMs);
+              timer.unref?.();
+            })
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
       if (routerDb.open) routerDb.close();
     }
   };

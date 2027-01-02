@@ -1,36 +1,85 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import Database from 'better-sqlite3';
-import { selectAdapter, SettlementError } from '../dist/settlement/index.js';
-import { createGolemSettlement } from '../dist/settlement/golem.js';
+import { buildRegistry, SettlementError } from '../dist/settlement/index.js';
+import { createBreezSparkSettlement } from '../dist/settlement/breez-spark.js';
 import { createMockSettlement } from '../dist/settlement/mock.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fx = JSON.parse(readFileSync(join(__dirname, 'fixtures', 'settlement.json'), 'utf8'));
+const FX_NOW_MS = 1_785_300_000 * 1000;
+const TEST_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 
-function fakeSwapsDb(swapRecord) {
-  const dir = mkdtempSync(join(tmpdir(), 'swaps-test-'));
-  const path = join(dir, 'boltz-swaps.db');
-  const db = new Database(path);
-  db.exec(`CREATE TABLE boltz_swaps (
-    id TEXT PRIMARY KEY, type TEXT NOT NULL, status TEXT NOT NULL,
-    created_at INTEGER NOT NULL, data TEXT NOT NULL
-  )`);
-  db.prepare('INSERT INTO boltz_swaps (id, type, status, created_at, data) VALUES (?, ?, ?, ?, ?)')
-    .run(swapRecord.id, swapRecord.type, swapRecord.status, Date.now(), JSON.stringify(swapRecord));
-  db.close();
-  return path;
+function makeBreez(handlers = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 't6-breez-'));
+  const sdk = {
+    async prepareSendPayment() {
+      if (handlers.prepareSendPayment) return handlers.prepareSendPayment();
+      return { paymentMethod: { type: 'bolt11Invoice', lightningFeeSats: 1n }, amount: 580n };
+    },
+    async sendPayment() {
+      if (handlers.sendPayment) return handlers.sendPayment();
+      return {
+        payment: {
+          id: 'p1',
+          status: 'completed',
+          amount: 580n,
+          fees: 1n,
+          details: { type: 'lightning', htlcDetails: { preimage: fx.preimage580 } }
+        }
+      };
+    },
+    async getInfo() {
+      return { balanceSats: 5000n };
+    },
+    async receivePayment() {
+      return { paymentRequest: fx.paidInvoice580, fee: 0n };
+    },
+    async disconnect() {}
+  };
+  const adapter = createBreezSparkSettlement({
+    apiKey: 'test-key',
+    mnemonic: TEST_MNEMONIC,
+    storageDir: join(dir, 'breez'),
+    nowMs: () => FX_NOW_MS,
+    sdkLoader: async () => ({
+      defaultConfig: (network) => ({ network, apiKey: undefined, preferSparkOverLightning: true }),
+      connect: async () => sdk
+    })
+  });
+  return { adapter, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test('T6a: selectAdapter picks mock or golem by config', () => {
-  const mock = selectAdapter({ settlementAdapter: 'mock', golemCliDir: '/nowhere' });
-  assert.equal(mock.name, 'mock');
-  const golem = selectAdapter({ settlementAdapter: 'golem', golemCliDir: '/nowhere' });
-  assert.equal(golem.name, 'golem');
+test('T6a: buildRegistry selects mock when pinned and breez-spark when configured', () => {
+  const req = {
+    rail: 'l402',
+    network: 'lightning',
+    asset: 'BTC',
+    amount: '580',
+    amountSats: 580,
+    payTo: null,
+    credential: 'c',
+    raw: fx.paidInvoice580,
+    expiresAt: null
+  };
+  const mockReg = buildRegistry({ settlementAdapter: 'mock' });
+  assert.equal(mockReg.select(req).name, 'mock');
+
+  const breezReg = buildRegistry({
+    settlementAdapter: 'breez-spark',
+    breez: {
+      apiKey: 'test-key',
+      mnemonic: TEST_MNEMONIC,
+      storageDir: '/tmp/unused-breez',
+      maxFeeSats: 15,
+      maxFeeBps: 500,
+      configured: true
+    }
+  });
+  assert.equal(breezReg.select(req).name, 'breez-spark');
 });
 
 test('T6b: mock settlement is deterministic and spends nothing', async () => {
@@ -43,70 +92,74 @@ test('T6b: mock settlement is deterministic and spends nothing', async () => {
   assert.equal(mock.minSats, 0);
 });
 
-test('T6c: golem refuses an invoice under the Boltz floor before spawning', async () => {
-  const golem = createGolemSettlement({
-    golemCliDir: '/nowhere',
-    spawnImpl: () => { throw new Error('spawn must not be called for a below-floor invoice'); }
-  });
-  assert.equal(golem.minSats, 333);
-  await assert.rejects(
-    () => golem.payInvoice(fx.pingInvoice1sat, { maxSats: 2000 }),
-    (err) => err instanceof SettlementError && err.code === 'BELOW_MIN'
-  );
+test('T6c: breez-spark has a 1-sat minimum floor', () => {
+  const { adapter, cleanup } = makeBreez();
+  try {
+    assert.equal(adapter.minSats, 1);
+    assert.equal(adapter.movesRealFunds, true);
+  } finally {
+    cleanup();
+  }
 });
 
-test('T6d: golem refuses an invoice over maxSats before spawning', async () => {
-  const golem = createGolemSettlement({
-    golemCliDir: '/nowhere',
-    spawnImpl: () => { throw new Error('spawn must not be called for an over-max invoice'); }
+test('T6d: breez-spark refuses an invoice over maxSats before connecting', async () => {
+  const adapter = createBreezSparkSettlement({
+    apiKey: 'test-key',
+    mnemonic: TEST_MNEMONIC,
+    storageDir: '/tmp/unused-breez-t6d',
+    nowMs: () => FX_NOW_MS,
+    sdkLoader: async () => { throw new Error('sdk must not load for over-max invoice'); }
   });
   await assert.rejects(
-    () => golem.payInvoice(fx.paidInvoice580, { maxSats: 500 }),
+    () => adapter.payInvoice(fx.paidInvoice580, { maxSats: 500 }),
     (err) => err instanceof SettlementError && err.code === 'OVER_MAX'
   );
 });
 
-test('T6e: golem parses CLI success, reads the full preimage from the swaps db, and verifies it', async () => {
-  const swapsDbPath = fakeSwapsDb(fx.swapRecord);
-  const golem = createGolemSettlement({
-    golemCliDir: '/nowhere',
-    swapsDbPath,
-    spawnImpl: async () => ({
-      stdout: 'Connecting to Ark server...\nPaying Lightning invoice (Ark → Boltz → Lightning)...\n\nPayment sent!\n  Preimage: 9228d3c4...\n  Duration: 8.3s\n  Balance:  48,713 sats\n',
-      exitCode: 0
-    })
-  });
-  const result = await golem.payInvoice(fx.paidInvoice580, { maxSats: 2000 });
-  assert.equal(result.preimage, fx.preimage580, 'full 64-hex preimage from swaps db');
-  assert.equal(result.paidSats, 580);
-  assert.equal(result.feeSats, 1, 'expectedAmount 581 minus invoice 580');
+test('T6e: breez-spark verifies preimage against invoice payment hash and returns feeSats', async () => {
+  const { adapter, cleanup } = makeBreez();
+  try {
+    const result = await adapter.payInvoice(fx.paidInvoice580, { maxSats: 2000 });
+    assert.equal(result.preimage, fx.preimage580);
+    assert.equal(result.paidSats, 580);
+    assert.equal(result.feeSats, 1);
+  } finally {
+    cleanup();
+  }
 });
 
-test('T6f: golem CLI failure surfaces as PAY_FAILED with the CLI error text', async () => {
-  const golem = createGolemSettlement({
-    golemCliDir: '/nowhere',
-    spawnImpl: async () => ({
-      stdout: 'Connecting to Ark server...\nError: Boltz API error: 400 {"error":"1 is less than minimal of 333"}\n',
-      exitCode: 1
-    })
+test('T6f: breez-spark confirmed failed payment surfaces as PAY_FAILED', async () => {
+  const { adapter, cleanup } = makeBreez({
+    sendPayment: async () => ({ payment: { id: 'p-fail', status: 'failed', amount: 580n, fees: 0n } })
   });
-  await assert.rejects(
-    () => golem.payInvoice(fx.paidInvoice580, { maxSats: 2000 }),
-    (err) => err instanceof SettlementError && err.code === 'PAY_FAILED' && /Boltz API error/.test(err.message)
-  );
+  try {
+    await assert.rejects(
+      () => adapter.payInvoice(fx.paidInvoice580, { maxSats: 2000 }),
+      (err) => err instanceof SettlementError && err.code === 'PAY_FAILED'
+    );
+  } finally {
+    cleanup();
+  }
 });
 
-test('T6g: golem rejects a swaps-db preimage that does not match the invoice payment hash', async () => {
-  const doctored = structuredClone(fx.swapRecord);
-  doctored.preimage = 'f'.repeat(64);
-  const swapsDbPath = fakeSwapsDb(doctored);
-  const golem = createGolemSettlement({
-    golemCliDir: '/nowhere',
-    swapsDbPath,
-    spawnImpl: async () => ({ stdout: 'Payment sent!\n  Preimage: ffffffff...\n', exitCode: 0 })
+test('T6g: breez-spark rejects a preimage that does not match the invoice payment hash', async () => {
+  const { adapter, cleanup } = makeBreez({
+    sendPayment: async () => ({
+      payment: {
+        id: 'p-bad',
+        status: 'completed',
+        amount: 580n,
+        fees: 1n,
+        details: { type: 'lightning', htlcDetails: { preimage: 'f'.repeat(64) } }
+      }
+    })
   });
-  await assert.rejects(
-    () => golem.payInvoice(fx.paidInvoice580, { maxSats: 2000 }),
-    (err) => err instanceof SettlementError && err.code === 'PREIMAGE_UNAVAILABLE'
-  );
+  try {
+    await assert.rejects(
+      () => adapter.payInvoice(fx.paidInvoice580, { maxSats: 2000 }),
+      (err) => err instanceof SettlementError && err.code === 'PREIMAGE_UNAVAILABLE'
+    );
+  } finally {
+    cleanup();
+  }
 });

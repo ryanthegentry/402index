@@ -96,7 +96,7 @@ describe('Zero-dependency leaf modules and re-exports (#581)', () => {
   it('exports helpers from service-params.js and re-exports from services.js and routes/api/services.js', () => {
     assert.equal(typeof serviceParamsMod.asciiLower, 'function')
     assert.equal(typeof serviceParamsMod.classifyQueryShape, 'function')
-    assert.equal(serviceParamsMod.DEFAULT_MAX_SERVICES_OFFSET, 10_000)
+    assert.equal(serviceParamsMod.DEFAULT_MAX_SERVICES_OFFSET, 2_000)
     assert.equal(typeof serviceParamsMod.resolveMaxServicesOffset, 'function')
 
     assert.equal(servicesMod.classifyQueryShape, serviceParamsMod.classifyQueryShape)
@@ -877,7 +877,7 @@ describe('HTTP GET /api/v1/services browse cache, literal-shape coalescing, radi
     }
   })
 
-  it('prevents hex limit/offset radix bypass and cache poisoning on GET /api/v1/services, and preserves 400 on offset=10001', async () => {
+  it('prevents hex limit/offset radix bypass and cache poisoning on GET /api/v1/services, enforces 2000 default offset cap, and honors MAX_SERVICES_OFFSET override', async () => {
     const spy = spyOnListingSql()
     try {
       // ?offset=0x186a0 parses as offset=0 (base 10), returning real page-0 results without poisoning
@@ -911,20 +911,30 @@ describe('HTTP GET /api/v1/services browse cache, literal-shape coalescing, radi
       assert.deepEqual(normLimBody, hexLimBody)
       assert.equal(spy.selectRows, 1)
 
-      // ?offset=10001 still returns 400
-      const tooDeep = await fetch(`${API}/api/v1/services?offset=10001`)
+      // ?offset=2000 succeeds; ?offset=2001 returns 400 with cursor/catalog guidance
+      const atCap = await fetch(`${API}/api/v1/services?offset=2000`)
+      assert.equal(atCap.status, 200)
+      const tooDeep = await fetch(`${API}/api/v1/services?offset=2001`)
       assert.equal(tooDeep.status, 400)
+      const tooDeepBody = await tooDeep.json()
+      assert.match(tooDeepBody.error, /\?cursor=/)
+      assert.match(tooDeepBody.error, /\/api\/v1\/catalog\.jsonl\.gz/)
+
+      // MAX_SERVICES_OFFSET=3000 permits offset=2500
+      process.env.MAX_SERVICES_OFFSET = '3000'
+      const overrideOk = await fetch(`${API}/api/v1/services?offset=2500`)
+      assert.equal(overrideOk.status, 200)
     } finally {
       spy.restore()
     }
   })
 
   it('clamps GET /directory offset to resolveMaxServicesOffset(), parses hex offset in base 10, and suppresses Next past maxOffset', async () => {
-    // 1. Default maxOffset=10000: ?offset=80000 returns 200 clamped to <= 10000 with no Next link
+    // 1. Default maxOffset=2000: ?offset=80000 returns 200 clamped to <= 2000 with no Next link
     const deepRes = await fetch(`${API}/directory?offset=80000&limit=10`)
     assert.equal(deepRes.status, 200)
     const deepHtml = await deepRes.text()
-    assert.ok(deepHtml.includes('Showing 10001'), `Expected offset clamped to 10000, got pagination: ${deepHtml.match(/<div class="pagination">[\s\S]*?<\/div>/)?.[0]}`)
+    assert.ok(deepHtml.includes('Showing 2001'), `Expected offset clamped to 2000, got pagination: ${deepHtml.match(/<div class="pagination">[\s\S]*?<\/div>/)?.[0]}`)
     assert.equal(/>Next<\/a>/.test(deepHtml), false, 'Next link must be suppressed past maxOffset')
 
     // 2. Hex offset ?offset=0x186a0 parses as offset=0 in base 10
@@ -977,13 +987,20 @@ describe('HTTP GET /api/v1/services browse cache, literal-shape coalescing, radi
     assert.ok(/>Next<\/a>/.test(withMaxAllow), 'With maxOffset=2 and offset=0, Next (offset=2) must render')
   })
 
-  it('documents 60 s count-cache and ~90 s origin staleness in OpenAPI and API docs', () => {
+  it('documents 60 s count-cache, ~90 s origin staleness, and 2000 default offset cap in OpenAPI and API docs', () => {
     const totalDesc = openapiSpec.paths['/api/v1/services'].get.responses['200'].content['application/json'].schema.properties.total.description
     assert.match(totalDesc, /60\s*s/i)
     assert.match(totalDesc, /90\s*s/i)
 
+    const offsetParam = openapiSpec.paths['/api/v1/services'].get.parameters.find(p => p.name === 'offset')
+    assert.equal(offsetParam.schema.maximum, 2000)
+    assert.match(offsetParam.description, /max 2000\b/)
+    const resp400Desc = openapiSpec.paths['/api/v1/services'].get.responses['400'].description
+    assert.match(resp400Desc, /max 2000\b/)
+
     const docsHtml = apiDocsPage()
     assert.match(docsHtml, /60\s*s/i)
     assert.match(docsHtml, /90\s*s/i)
+    assert.match(docsHtml, /max 2,000\b/)
   })
 })

@@ -14,6 +14,13 @@ const POSITIVE_INT_RE = /^[0-9]+$/;
 const SAFE_TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const MAX_CHALLENGE_BYTES = 64 * 1024;
 const MAX_RESPONSE_HEADER_BYTES = 16 * 1024;
+const MAX_UPSTREAM_ERROR_CODEPOINTS = 160;
+const ANSI_CSI_RE = /\u001B\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_OSC_RE = /\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g;
+const ANSI_ESC_2BYTE_RE = /\u001B[@-Z\\-_]/g;
+const LINE_WS_CONTROL_RE = /[\r\n\t\v\f\u0085\u2028\u2029]/g;
+const C0_DEL_C1_CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]/g;
+const BIDI_CONTROL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
 export class X402ParseError extends Error {
   code: 'MALFORMED' | 'NO_SETTLEABLE_NETWORK';
@@ -45,6 +52,30 @@ export interface ParsedX402 extends PaymentRequest {
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function sanitizeUpstreamErrorMessage(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_ESC_2BYTE_RE, '')
+    .replace(LINE_WS_CONTROL_RE, ' ')
+    .replace(C0_DEL_C1_CONTROL_RE, '')
+    .replace(BIDI_CONTROL_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  const cps = [...cleaned];
+  return cps.length > MAX_UPSTREAM_ERROR_CODEPOINTS
+    ? cps.slice(0, MAX_UPSTREAM_ERROR_CODEPOINTS).join('')
+    : cleaned;
+}
+
+function formatNoSettleableNetworkMessage(offered: string, rawError: unknown): string {
+  const base = `no accepts entry on a settleable network (offered: ${offered})`;
+  const upstreamError = sanitizeUpstreamErrorMessage(rawError);
+  return upstreamError ? `${base}: ${upstreamError}` : base;
 }
 
 function decodeBase64Flexible(raw: string): string {
@@ -91,7 +122,10 @@ function parseX402Object(
   }
   const acceptsRaw = decoded.accepts;
   if (!Array.isArray(acceptsRaw) || acceptsRaw.length === 0) {
-    throw new X402ParseError('NO_SETTLEABLE_NETWORK', 'no accepts entry on a settleable network (offered: none)');
+    throw new X402ParseError(
+      'NO_SETTLEABLE_NETWORK',
+      formatNoSettleableNetworkMessage('none', decoded.error)
+    );
   }
 
   const wantedNetworks = new Set(opts.networks.map((n) => normalizeX402Network(n)));
@@ -105,7 +139,7 @@ function parseX402Object(
     const offered = accepts.map((a) => a.network).filter(Boolean).join(', ') || 'none';
     throw new X402ParseError(
       'NO_SETTLEABLE_NETWORK',
-      `no accepts entry on a settleable network (offered: ${offered})`
+      formatNoSettleableNetworkMessage(offered, decoded.error)
     );
   }
 

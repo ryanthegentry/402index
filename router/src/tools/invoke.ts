@@ -25,7 +25,7 @@ import {
   type PaymentRequest,
   type Settlement
 } from '../settlement/index.js';
-import type { Route, RouteQuote, UpstreamRequest } from '../routes/index.js';
+import type { Route, RouteQuote, StructuredParams, UpstreamRequest } from '../routes/index.js';
 import {
   isUrlExcluded,
   normalizeHost,
@@ -36,8 +36,12 @@ import { extractX402SettlementTxHash, X402ParseError } from '../challenge-x402.j
 import { ChallengeError, extractMppReceiptTxHash } from '../challenge.js';
 import type { Ledger } from '../ledger.js';
 import type { Credentials } from '../credentials.js';
-import { clearDegradedCandidate, loadDegradedRoutesForService, recordDegradedCandidate } from '../db.js';
+import { clearDegradedCandidate, loadActiveDegradedRoutes, recordDegradedCandidate } from '../db.js';
 import { secretEnvFromConfig } from '../backup.js';
+import {
+  clearRequestTelemetryError,
+  recordRequestTelemetry
+} from '../access-log.js';
 import { PRIVACY_TIER_RANK } from '../macaroon.js';
 import { sanitizePrivacyErrorText, stripUrlQueryAndFragment } from '../privacy/headers.js';
 import {
@@ -86,7 +90,7 @@ export interface PrepareJobOverrides {
 export interface DirectLedgerCallOptions {
   capability: string;
   input?: string;
-  params?: Record<string, unknown>;
+  params?: StructuredParams;
   maxPriceUsd: number;
   auth: AuthPrincipal;
   candidatesOverride?: Candidate[];
@@ -143,6 +147,7 @@ export interface DirectQuoteSuccess {
 export type DirectQuoteResult = DirectQuoteSuccess | DirectLedgerFailure;
 
 const MAX_DEAD_CANDIDATES = 3;
+const MAX_SCANNED_CANDIDATES = 30;
 const MAX_FAILOVER_HOPS = 2; // up to 2 fallback hops => at most 3 total attempts
 const MAX_STORED_FAILOVER_CANDIDATES = 5;
 const DEFAULT_REDEEM_TIMEOUT_MS = 300_000; // an impatient redeem burns the credit (see NOTES.md)
@@ -236,7 +241,7 @@ const invokeArgs = z
   .object({
     capability: z.string(),
     input: z.string().optional(),
-    params: z.record(z.string(), z.unknown()).optional(),
+    params: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional(),
     max_price_usd: z.number().positive()
   })
   .strict();
@@ -307,6 +312,7 @@ interface JobMaterial {
   expiresAt: number | null;
   maxUsd: number;
   quotedSats: number;
+  quotedFeeSats: number;
   chargedMicros: number;
   reservedMicros: number;
   overageAuthorizedMicros: number;
@@ -333,7 +339,36 @@ interface JobMaterial {
   args: InvokeArgs;
 }
 
+export function parseResponseData(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function canonicalRailForRouteName(routeName: string): string | null {
+  switch (routeName) {
+    case 'saas-reseller':
+      return 'reseller';
+    case 'direct-x402':
+      return 'x402';
+    case 'direct-mpp':
+      return 'mpp';
+    case 'direct-l402':
+    case 'l402space':
+      return 'l402';
+    default:
+      return null;
+  }
+}
+
 export function errResult(text: string, meta?: Record<string, unknown>) {
+  recordRequestTelemetry({
+    isInvokeError: true,
+    errorCode: parseErrorCodeAndStatus(text).code,
+    errorSummary: text
+  });
   return {
     content: [{ type: 'text' as const, text }],
     isError: true,
@@ -653,6 +688,10 @@ function parseStoredFailoverChain(raw: string | null | undefined): FailoverCandi
   }
 }
 
+function isRouteDegradedForCandidate(candidate: Candidate, routeName: string): boolean {
+  return candidate.degradedRoutes.includes('*') || candidate.degradedRoutes.includes(routeName);
+}
+
 function shouldDegradeOnQuoteError(err: unknown): boolean {
   if (err instanceof RequestBuildError) return false;
   if (err instanceof VendorError) {
@@ -767,8 +806,7 @@ function shouldDegradeOnRedeemError(err: unknown): boolean {
     err.status < 500 &&
     err.status !== 401 &&
     err.status !== 402 &&
-    err.status !== 403 &&
-    err.status !== 429
+    err.status !== 403
   ) {
     return false;
   }
@@ -1001,20 +1039,39 @@ async function prepareJob(
     }
   }
 
-  const failures: string[] = [];
+  const nonValidationFailures: string[] = [];
+  const validationFailures: string[] = [];
+  const allFailures: string[] = [];
   const trialPolicyRejections: string[] = [];
   const betaPriceCapRejections: string[] = [];
   let selfRoutingBlockedReason: string | null = null;
   const isStructuredParamsMode = args.input === undefined;
-  const routableCandidates = candidates.filter((candidate) =>
-    effectiveRoutes.some(
-      (r) =>
-        r.supports(candidate) &&
-        !candidate.degradedRoutes.includes('*') &&
-        !candidate.degradedRoutes.includes(r.name)
-    )
-  );
+  const routableCandidates: Candidate[] = [];
+  const degradedMatches: { serviceId: string; routes: string[] }[] = [];
+  for (const candidate of candidates) {
+    const supporting = effectiveRoutes.filter((r) => r.supports(candidate));
+    if (supporting.length === 0) continue;
+    const activeSupporting = supporting.filter((r) => !isRouteDegradedForCandidate(candidate, r.name));
+    if (activeSupporting.length > 0) {
+      routableCandidates.push(candidate);
+    } else {
+      const routes = candidate.degradedRoutes.includes('*')
+        ? ['*', ...supporting.map((r) => r.name)]
+        : supporting.map((r) => r.name);
+      degradedMatches.push({ serviceId: candidate.id, routes });
+    }
+  }
   if (routableCandidates.length === 0) {
+    if (degradedMatches.length > 0) {
+      const summary = degradedMatches
+        .slice(0, 5)
+        .map((m) => `${m.serviceId} (${m.routes.join(', ')})`)
+        .join('; ');
+      return {
+        ok: false,
+        error: `CANDIDATE_DEGRADED: all matching routes are currently in degraded cooldown: ${summary}`
+      };
+    }
     return {
       ok: false,
       error: `ALL_CANDIDATES_FAILED after 0: no configured route supports any matching candidate`
@@ -1104,17 +1161,25 @@ async function prepareJob(
     }
   }
 
-  const candidateScanLimit = overrides?.candidatesOverride
-    ? Math.max(MAX_DEAD_CANDIDATES, Math.min(orderedCandidates.length, 4))
-    : MAX_DEAD_CANDIDATES;
+  let scannedCandidates = 0;
+  let deadCandidateCount = 0;
 
-  for (const candidate of orderedCandidates.slice(0, candidateScanLimit)) {
+  for (const candidate of orderedCandidates) {
+    if (scannedCandidates >= MAX_SCANNED_CANDIDATES || deadCandidateCount >= MAX_DEAD_CANDIDATES) {
+      break;
+    }
+    scannedCandidates += 1;
+    let candidateHadNonValidationFailure = false;
+    recordRequestTelemetry({ routeOrService: candidate.id });
     let upstream: UpstreamRequest;
     const isReseller = isResellerCandidate(candidate);
     if (overrides?.resolveCandidateRequest) {
       const resolved = await overrides.resolveCandidateRequest(candidate);
       if (!resolved) {
-        failures.push(`${candidate.url}: INCOMPATIBLE_INPUT: candidate does not accept supplied input shape`);
+        const msg = `${candidate.url}: INCOMPATIBLE_INPUT: candidate does not accept supplied input shape`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        deadCandidateCount += 1;
         continue;
       }
       upstream = resolved;
@@ -1138,9 +1203,14 @@ async function prepareJob(
         );
       } catch (err) {
         if (err instanceof RequestBuildError) {
-          failures.push(
-            `${stripUrlQueryAndFragment(candidate.url)}: ${err.code}: ${sanitizePrivacyErrorText(err.message, secretEnv)}`
-          );
+          const msg = `${stripUrlQueryAndFragment(candidate.url)}: ${err.code}: ${sanitizePrivacyErrorText(err.message, secretEnv)}`;
+          allFailures.push(msg);
+          if (err.code === 'VALIDATION_ERROR') {
+            validationFailures.push(msg);
+          } else {
+            nonValidationFailures.push(msg);
+            deadCandidateCount += 1;
+          }
           continue;
         }
         throw err;
@@ -1150,6 +1220,7 @@ async function prepareJob(
       if (!selfRoutingBlockedReason) {
         selfRoutingBlockedReason = `upstream host matches excluded_host "${betaPolicy.excludedHost}"`;
       }
+      deadCandidateCount += 1;
       continue;
     }
     // Single-probe memoization per (candidate, upstream) so dual-protocol direct
@@ -1166,11 +1237,12 @@ async function prepareJob(
       return directProbePromise;
     };
     for (const route of effectiveRoutes.filter(
-      (r) =>
-        r.supports(candidate) &&
-        !candidate.degradedRoutes.includes('*') &&
-        !candidate.degradedRoutes.includes(r.name)
+      (r) => r.supports(candidate) && !isRouteDegradedForCandidate(candidate, r.name)
     )) {
+      recordRequestTelemetry({
+        routeOrService: candidate.id,
+        rail: canonicalRailForRouteName(route.name)
+      });
       let quote: RouteQuote;
       t = Date.now();
       try {
@@ -1184,6 +1256,7 @@ async function prepareJob(
         const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
         if (err instanceof RequestBuildError && err.code === 'SELF_ROUTING_BLOCKED') {
           if (!selfRoutingBlockedReason) selfRoutingBlockedReason = safeMsg;
+          candidateHadNonValidationFailure = true;
           break;
         }
         if (overrides?.skipDegrade !== true && shouldDegradeOnQuoteError(err)) {
@@ -1194,7 +1267,14 @@ async function prepareJob(
             nowMs: currentNowMs(deps)
           });
         }
-        failures.push(`${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: ${safeMsg}`);
+        const failMsg = `${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: ${safeMsg}`;
+        allFailures.push(failMsg);
+        if (err instanceof VendorError && err.code === 'VALIDATION_ERROR') {
+          validationFailures.push(failMsg);
+        } else {
+          nonValidationFailures.push(failMsg);
+          candidateHadNonValidationFailure = true;
+        }
         continue; // a dead or drifted route is stale data, not a bug — next route
       }
       stages.quote_ms = (stages.quote_ms ?? 0) + (Date.now() - t);
@@ -1203,22 +1283,41 @@ async function prepareJob(
         if (!selfRoutingBlockedReason) {
           selfRoutingBlockedReason = `redeemUrl host matches excluded_host "${betaPolicy.excludedHost}"`;
         }
+        candidateHadNonValidationFailure = true;
         break;
       }
 
       const pr = quote.paymentRequest;
       const adapter = deps.registry.select(pr);
       if (!adapter) {
-        failures.push(
+        const msg =
           pr.amountSats !== null
             ? `${candidate.url} via ${route.name}: firm quote ${pr.amountSats} sats is under the settlement floor (no adapter can settle it)`
-            : `${candidate.url} via ${route.name}: no funded settlement adapter configured for rail ${pr.rail}`
-        );
+            : `${candidate.url} via ${route.name}: no funded settlement adapter configured for rail ${pr.rail}`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
       }
       if (!adapter.movesRealFunds && pr.rail !== 'reseller' && adapter.name !== 'mock') {
-        failures.push(`${candidate.url} via ${route.name}: rail ${pr.rail} is designed but unfunded`);
+        const msg = `${candidate.url} via ${route.name}: rail ${pr.rail} is designed but unfunded`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
+      }
+      let quotedFeeSats = 0;
+      if (pr.rail === 'l402' && typeof adapter.quoteFeeSats === 'function') {
+        try {
+          quotedFeeSats = await adapter.quoteFeeSats(pr, { nowMs: currentNowMs(deps) });
+        } catch (err) {
+          const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+          const msg = `${stripUrlQueryAndFragment(candidate.url)} via ${route.name}: fee quote failed (${safeMsg})`;
+          allFailures.push(msg);
+          nonValidationFailures.push(msg);
+          candidateHadNonValidationFailure = true;
+          continue;
+        }
       }
       let priced: PricedQuote;
       try {
@@ -1226,18 +1325,23 @@ async function prepareJob(
           paymentRequest: pr,
           cogsUsd: quote.cogsUsd,
           btcUsd,
+          ...(pr.rail === 'l402' ? { feeSats: quotedFeeSats } : {}),
           spreadBps: deps.config.spreadBps,
           zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
         });
       } catch (err) {
-        failures.push(`${candidate.url} via ${route.name}: pricing failed (${(err as Error).message})`);
+        const msg = `${candidate.url} via ${route.name}: pricing failed (${(err as Error).message})`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
       }
       const effectiveMaxPriceMicros = usdToMicros(effectiveMaxPriceUsd);
       if (priced.buyerPriceMicros > effectiveMaxPriceMicros) {
-        failures.push(
-          `${candidate.url} via ${route.name}: firm quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds budget ${formatChargedUsd(effectiveMaxPriceMicros)}`
-        );
+        const msg = `${candidate.url} via ${route.name}: firm quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds budget ${formatChargedUsd(effectiveMaxPriceMicros)}`;
+        allFailures.push(msg);
+        nonValidationFailures.push(msg);
+        candidateHadNonValidationFailure = true;
         continue;
       }
       const chargedMicros = priced.buyerPriceMicros;
@@ -1269,6 +1373,7 @@ async function prepareJob(
           trialPolicyRejections.push(
             `${candidate.url} via ${route.name}: ${paidTrialCheck.reason ?? 'endpoint not allowed on paid trial'}`
           );
+          candidateHadNonValidationFailure = true;
           continue;
         }
       }
@@ -1285,6 +1390,7 @@ async function prepareJob(
         betaPriceCapRejections.push(
           `${candidate.url} via ${route.name}: quote ${formatChargedUsd(priced.buyerPriceMicros)} exceeds closed-beta per-call cap ${formatChargedUsd(betaMaxPriceMicros!)}`
         );
+        candidateHadNonValidationFailure = true;
         continue;
       }
       try {
@@ -1296,7 +1402,7 @@ async function prepareJob(
           maxDailyUsd: limits.maxUsdDaily ?? null,
           nowMs: currentNowMs(deps)
         });
-        deps.guards.checkJob(pr.amountSats ?? 0, limits);
+        deps.guards.checkJob((pr.amountSats ?? 0) + quotedFeeSats, limits);
       } catch (err) {
         if (err instanceof GuardError) return { ok: false, error: `${err.code}: ${err.message}` };
         throw err;
@@ -1335,6 +1441,7 @@ async function prepareJob(
           expiresAt: pr.expiresAt ?? null,
           maxUsd: effectiveMaxPriceUsd,
           quotedSats: pr.amountSats ?? 0,
+          quotedFeeSats,
           chargedMicros,
           quoteUsd,
           chargedUsd,
@@ -1358,6 +1465,9 @@ async function prepareJob(
           ...(failoverCandidates.length > 0 ? { failoverCandidates } : {})
         }
       };
+    }
+    if (candidateHadNonValidationFailure) {
+      deadCandidateCount += 1;
     }
   }
   if (selfRoutingBlockedReason) {
@@ -1386,7 +1496,12 @@ async function prepareJob(
       }
     };
   }
-  if (hasPaidTrialOnly && failures.length === 0 && trialPolicyRejections.length > 0) {
+  if (
+    hasPaidTrialOnly &&
+    nonValidationFailures.length === 0 &&
+    validationFailures.length === 0 &&
+    trialPolicyRejections.length > 0
+  ) {
     const reason = trialPolicyRejections[0];
     return {
       ok: false,
@@ -1399,7 +1514,18 @@ async function prepareJob(
       }
     };
   }
-  return { ok: false, error: `ALL_CANDIDATES_FAILED after ${failures.length}: ${failures.join(' | ')}` };
+  if (
+    validationFailures.length > 0 &&
+    nonValidationFailures.length === 0 &&
+    trialPolicyRejections.length === 0 &&
+    betaPriceCapRejections.length === 0
+  ) {
+    return {
+      ok: false,
+      error: `VALIDATION_ERROR: no matching candidate accepts the supplied parameters (${validationFailures.slice(0, 5).join(' | ')})`
+    };
+  }
+  return { ok: false, error: `ALL_CANDIDATES_FAILED after ${allFailures.length}: ${allFailures.join(' | ')}` };
 }
 
 async function handleColdCall(
@@ -1425,8 +1551,6 @@ async function handleColdCall(
         `(${entryAbuse.count24h}/${entryAbuse.limitCount} refunds, $${entryAbuse.usd24h.toFixed(2)}/$${entryAbuse.limitUsd.toFixed(2)})`
     );
   }
-
-  console.log(`[invoke] cold call from "${principal}": ${args.capability} (max $${args.max_price_usd})`);
 
   const prepared = await prepareJob(deps, args, limits, auth);
   if (!prepared.ok) return errResult(prepared.error, prepared.meta);
@@ -1536,6 +1660,7 @@ async function handleColdCall(
       serviceId: m.serviceId,
       argsDigest,
       quotedSats: m.quotedSats,
+      quotedFeeSats: m.quotedFeeSats,
       quotedUsd: m.chargedUsd,
       paymentIntentId,
       issuedAt: Math.floor(currentNowMs(deps) / 1000),
@@ -1561,8 +1686,8 @@ async function handleColdCall(
             vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, candidate_privacy_tier, tool_schema_hash,
             asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
             cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
-            used_beta_paid, overage_authorized_micros)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            used_beta_paid, overage_authorized_micros, quoted_fee_sats)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nonce, m.invoiceRaw, m.credential, m.redeemUrl, m.httpMethod, m.body,
@@ -1588,7 +1713,8 @@ async function handleColdCall(
         usedZeroCogsTrial ? 1 : 0,
         usedPaidTrial ? 1 : 0,
         usedBetaPaid ? 1 : 0,
-        overageAuthorizedMicros
+        overageAuthorizedMicros,
+        m.quotedFeeSats
       );
     blob = mintState(deps.config.stateKeyHex, payload);
   } catch (err) {
@@ -1695,7 +1821,7 @@ async function handleRetry(
               vk_id, charged_usd, candidate_capabilities, candidate_supply_tier, candidate_privacy_tier, tool_schema_hash,
               asset, amount, amount_usd, pay_to, expires_at, headers_json, wrapper_params_json,
               cogs_usd, failover_chain_json, billing_mode, reserved_micros, used_zero_cogs_trial, used_paid_trial,
-              used_beta_paid, overage_authorized_micros
+              used_beta_paid, overage_authorized_micros, quoted_fee_sats
        FROM pending_jobs WHERE nonce = ?`
     )
     .get(payload.nonce) as
@@ -1716,6 +1842,7 @@ async function handleRetry(
         used_zero_cogs_trial: number | null; used_paid_trial: number | null;
         used_beta_paid: number | null;
         overage_authorized_micros: number | null;
+        quoted_fee_sats: number | null;
       }
     | undefined;
   deps.routerDb.prepare('DELETE FROM pending_jobs WHERE nonce = ?').run(payload.nonce);
@@ -1845,6 +1972,16 @@ async function handleRetry(
     totalAuthorizedMicros > 0 ? totalAuthorizedMicros : usdToMicros(primaryChargedUsd),
     usdToMicros(primaryChargedUsd)
   );
+  const quotedFeeSats =
+    typeof payload.quotedFeeSats === 'number' &&
+    Number.isSafeInteger(payload.quotedFeeSats) &&
+    payload.quotedFeeSats >= 0
+      ? payload.quotedFeeSats
+      : typeof job.quoted_fee_sats === 'number' &&
+          Number.isSafeInteger(job.quoted_fee_sats) &&
+          job.quoted_fee_sats >= 0
+        ? job.quoted_fee_sats
+        : 0;
 
   return executeJob(
     deps,
@@ -1865,6 +2002,7 @@ async function handleRetry(
       expiresAt: typeof job.expires_at === 'number' && Number.isFinite(job.expires_at) ? job.expires_at : null,
       maxUsd: effectiveMaxPriceUsd,
       quotedSats: payload.quotedSats,
+      quotedFeeSats,
       chargedMicros: primaryChargedMicros,
       reservedMicros,
       overageAuthorizedMicros,
@@ -1908,6 +2046,7 @@ interface HopExecutionTarget {
   payTo: string | null;
   expiresAt: number | null;
   quotedSats: number;
+  quotedFeeSats: number;
   chargedMicros: number;
   chargedUsd: number;
   invoiceRaw: string;
@@ -1927,6 +2066,7 @@ interface HopRedeemOutcome {
   degradeCandidate: boolean;
   isCallerInputError: boolean;
   selfRoutingBlocked: boolean;
+  preBillingResellerError: boolean;
   postRedeemProof: string | null;
   redeemMs: number;
 }
@@ -1946,13 +2086,16 @@ async function redeemAndValidateHop(
   let degradeCandidate = true;
   let isCallerInputError = false;
   let selfRoutingBlocked = false;
+  let preBillingResellerError = false;
   let postRedeemProof: string | null = null;
   const t = Date.now();
 
   if (!route) {
     failure = `route "${hop.route}" is not configured`;
+    preBillingResellerError = hop.rail === 'reseller';
   } else if (timeoutMs <= 0) {
     failure = 'upstream_timeout';
+    preBillingResellerError = hop.rail === 'reseller';
   } else {
     try {
       const upstreamRes = await route.redeem(
@@ -1981,6 +2124,9 @@ async function redeemAndValidateHop(
       }
       if (!upstreamRes.ok) {
         failure = `upstream returned ${upstreamRes.status}`;
+        if (hop.rail === 'reseller' && upstreamRes.status >= 400 && upstreamRes.status < 500) {
+          preBillingResellerError = true;
+        }
         if (
           upstreamRes.status >= 400 &&
           upstreamRes.status < 500 &&
@@ -2009,8 +2155,27 @@ async function redeemAndValidateHop(
         selfRoutingBlocked = true;
         isCallerInputError = true;
         degradeCandidate = false;
+        preBillingResellerError = hop.rail === 'reseller';
         failure = sanitizePrivacyErrorText(err.message, secretEnv);
       } else {
+        if (hop.rail === 'reseller') {
+          if (err instanceof RequestBuildError && err.code === 'VALIDATION_ERROR') {
+            preBillingResellerError = true;
+          } else if (err instanceof VendorError) {
+            if (
+              err.code === 'VALIDATION_ERROR' ||
+              err.code === 'UNKNOWN_WRAPPER' ||
+              err.code === 'SSRF_BLOCKED' ||
+              err.code === 'RATE_LIMITED' ||
+              (err.code === 'UPSTREAM_HTTP_ERROR' &&
+                typeof err.status === 'number' &&
+                err.status >= 400 &&
+                err.status < 500)
+            ) {
+              preBillingResellerError = true;
+            }
+          }
+        }
         isCallerInputError = isCallerInputRedeemError(err);
         degradeCandidate = !isCallerInputError && shouldDegradeOnRedeemError(err);
         const rawMsg = err instanceof VendorError ? err.message : `upstream unreachable: ${(err as Error).message}`;
@@ -2026,6 +2191,7 @@ async function redeemAndValidateHop(
     degradeCandidate,
     isCallerInputError,
     selfRoutingBlocked,
+    preBillingResellerError,
     postRedeemProof,
     redeemMs: Date.now() - t
   };
@@ -2045,6 +2211,7 @@ async function executeJob(
     resolveCandidateRequest?: CandidateRequestResolver;
     attribution?: AttributionInfo;
     maxFailoverHops?: number;
+    includeReceiptData?: boolean;
   }
 ) {
   const secretEnv = secretEnvFromConfig(deps.config);
@@ -2111,7 +2278,7 @@ async function executeJob(
     }
 
     try {
-      deps.guards.checkJob(m.quotedSats, opts.limits);
+      deps.guards.checkJob(m.quotedSats + m.quotedFeeSats, opts.limits);
     } catch (err) {
       if (err instanceof GuardError) {
         return await abortBeforeSettlement(`${err.code}: ${err.message} — hold voided, you were charged $0.`);
@@ -2295,7 +2462,7 @@ async function executeJob(
       }
 
       const totalLatencyMs = Date.now() - overallStartedWall;
-      const receipt = {
+      const receiptMeta = {
         upstream: win.hop.upstream,
         rail: win.hop.rail,
         route: win.hop.route,
@@ -2306,7 +2473,12 @@ async function executeJob(
         candidates_considered: m.candidatesConsidered,
         mandated: opts.mandated,
         stage_timings: m.stageTimings,
-        ...(receiptSummary ? { receipt: receiptSummary } : {})
+        ...(receiptSummary ? { receipt: receiptSummary } : {}),
+        service_id: win.hop.serviceId
+      };
+      const receipt = {
+        ...receiptMeta,
+        ...(opts.includeReceiptData !== false ? { data: parseResponseData(win.text) } : {})
       };
       const receiptLine =
         `Receipt: charged ${formatChargedUsd(win.hop.chargedMicros)} for ${win.settlement.paidSats} sats to ` +
@@ -2319,7 +2491,7 @@ async function executeJob(
         ],
         structuredContent: receipt,
         _meta: {
-          'io.402index/receipt': receipt,
+          'io.402index/receipt': receiptMeta,
           'io.402index/serviceId': win.hop.serviceId,
           'io.402index/chargedMicros': win.hop.chargedMicros
         }
@@ -2348,6 +2520,7 @@ async function executeJob(
           ok: false;
           uncertain?: boolean;
           lostCogsUsd: number;
+          countsTowardRefundAbuse: boolean;
           failure: string;
           degradeCandidate: boolean;
           isCallerInputError: boolean;
@@ -2374,9 +2547,13 @@ async function executeJob(
 
       let settlement: Settlement;
       const settleStart = Date.now();
+      let payMaxSats = Math.min(deps.config.maxSatsPerJob, opts.limits.maxSatsPerJob);
+      if (pr.rail === 'l402' && typeof adapter.quoteFeeSats === 'function') {
+        payMaxSats = Math.min(payMaxSats, hop.quotedSats + hop.quotedFeeSats);
+      }
       try {
         settlement = await adapter.pay(pr, {
-          maxSats: deps.config.maxSatsPerJob,
+          maxSats: payMaxSats,
           maxUsd: payMaxUsd,
           nowMs: currentNowMs(deps)
         });
@@ -2388,12 +2565,13 @@ async function executeJob(
           (err.code === 'SETTLEMENT_UNCERTAIN' || err.code === 'PREIMAGE_UNAVAILABLE')
         ) {
           m.stageTimings.settle_ms = (m.stageTimings.settle_ms ?? 0) + (Date.now() - settleStart);
+          const uncertainFeeSats = hop.rail === 'l402' ? hop.quotedFeeSats : 0;
           const uncertainCogsUsd = computeHopCogsUsd({
             rail: hop.rail,
             cogsUsd: hop.cogsUsd,
             amountUsd: hop.amountUsd,
             settledSats: hop.amountSats ?? 0,
-            feeSats: 0,
+            feeSats: uncertainFeeSats,
             btcUsd: effectiveBtcUsd
           });
           let uncertainLedgerId: number | null = null;
@@ -2411,7 +2589,7 @@ async function executeJob(
               adapter: adapter.name,
               quotedSats: hop.quotedSats,
               settledSats: hop.amountSats ?? 0,
-              feeSats: 0,
+              feeSats: uncertainFeeSats,
               chargedUsd: hop.chargedUsd,
               cogsUsd: uncertainCogsUsd,
               btcUsd: effectiveBtcUsd,
@@ -2455,6 +2633,7 @@ async function executeJob(
             ok: false,
             uncertain: true,
             lostCogsUsd: uncertainCogsUsd,
+            countsTowardRefundAbuse: hop.rail !== 'reseller' || uncertainCogsUsd > 0,
             failure: safeDetail,
             degradeCandidate: true,
             isCallerInputError: false,
@@ -2570,8 +2749,15 @@ async function executeJob(
       }
 
       const safeFailure = redeemOut.failure ?? 'unknown';
-      if ((m.usedPaidTrial || m.usedBetaPaid) && hopCogsUsd > 0) {
-        const hopCogsMicros = usdToMicros(hopCogsUsd, { allowZero: true });
+      const realizedLostCogsUsd =
+        hop.rail === 'reseller'
+          ? hopCogsUsd <= 0 || redeemOut.preBillingResellerError
+            ? 0
+            : hopCogsUsd
+          : hopCogsUsd;
+      const countsTowardRefundAbuse = hop.rail !== 'reseller' || realizedLostCogsUsd > 0;
+      if ((m.usedPaidTrial || m.usedBetaPaid) && realizedLostCogsUsd > 0) {
+        const hopCogsMicros = usdToMicros(realizedLostCogsUsd, { allowZero: true });
         if (hopCogsMicros > 0) {
           deps.billingLedger.recordPaidTrialCogsLoss({
             refId: m.runId,
@@ -2606,7 +2792,8 @@ async function executeJob(
       return {
         settled: true,
         ok: false,
-        lostCogsUsd: hopCogsUsd,
+        lostCogsUsd: realizedLostCogsUsd,
+        countsTowardRefundAbuse,
         failure: safeFailure,
         degradeCandidate: redeemOut.degradeCandidate,
         isCallerInputError: redeemOut.isCallerInputError,
@@ -2650,6 +2837,7 @@ async function executeJob(
       payTo: m.payTo,
       expiresAt: m.expiresAt,
       quotedSats: m.quotedSats,
+      quotedFeeSats: m.quotedFeeSats,
       chargedMicros: m.chargedMicros,
       chargedUsd: m.chargedUsd,
       invoiceRaw: m.invoiceRaw,
@@ -2664,6 +2852,7 @@ async function executeJob(
 
     let maxAttemptedChargedUsd = 0;
     let absorbedLossMicros = 0;
+    let hadRealCogsOrIrreversibleSettlement = false;
 
     const primaryRes = await executeSingleSettledHop(primaryHop, primaryPr, primaryAdapter, effectiveMaxPriceUsd);
     if (!primaryRes.settled) {
@@ -2684,6 +2873,8 @@ async function executeJob(
     }
 
     absorbedLossMicros += usdToMicros(primaryRes.lostCogsUsd, { allowZero: true });
+    hadRealCogsOrIrreversibleSettlement =
+      hadRealCogsOrIrreversibleSettlement || primaryRes.countsTowardRefundAbuse;
 
     // Primary paid hop failed: record absorbed loss and attempt bounded LadybugDB failover
     const visitedServiceIds = new Set<string>([m.serviceId]);
@@ -2696,6 +2887,8 @@ async function executeJob(
     let lastSelfRoutingBlocked = primaryRes.selfRoutingBlocked;
     let hadSelfRoutingBlockedFailover = false;
     let lastCredentialId = primaryRes.credentialId;
+    let lastAttemptedServiceId = m.serviceId;
+    let lastAttemptedRail = m.rail;
 
     const failoverChain = m.failoverCandidates ?? [];
     const zeroPii = isZeroPiiAccount(deps.routerDb, opts.principal);
@@ -2753,7 +2946,7 @@ async function executeJob(
           if (!fbStaticAllowed.allowed) continue;
         }
 
-        const activeDegraded = new Set(loadDegradedRoutesForService(deps.routerDb, fb.id, currentNowMs(deps)));
+        const activeDegraded = new Set(loadActiveDegradedRoutes(deps.routerDb, fb.id, currentNowMs(deps)));
         if (activeDegraded.has('*')) continue;
 
         const fbCandidate: Candidate = {
@@ -2883,12 +3076,24 @@ async function executeJob(
             if (hopBtcUsd === null) continue;
           }
 
+          let fbQuotedFeeSats = 0;
+          if (fbPr.rail === 'l402' && typeof fbAdapter.quoteFeeSats === 'function') {
+            try {
+              fbQuotedFeeSats = await fbAdapter.quoteFeeSats(fbPr, { nowMs: currentNowMs(deps) });
+            } catch (err) {
+              const safeMsg = sanitizePrivacyErrorText((err as Error)?.message ?? String(err), secretEnv);
+              lastFailure = `fee quote failed (${safeMsg})`;
+              continue;
+            }
+          }
+
           let fbPriced: PricedQuote;
           try {
             fbPriced = priceQuoteMicros({
               paymentRequest: fbPr,
               cogsUsd: fbQuote.cogsUsd,
               btcUsd: effectiveBtcUsd,
+              ...(fbPr.rail === 'l402' ? { feeSats: fbQuotedFeeSats } : {}),
               spreadBps: deps.config.spreadBps,
               zeroCogsFeeMicros: deps.config.zeroCogsFeeMicros
             });
@@ -2938,7 +3143,7 @@ async function executeJob(
             cogsUsd: fbCogsUsd,
             amountUsd: fbPr.amountUsd ?? null,
             settledSats: fbPr.amountSats ?? 0,
-            feeSats: 0,
+            feeSats: fbPr.rail === 'l402' ? fbQuotedFeeSats : 0,
             btcUsd: effectiveBtcUsd
           });
           const nextHopCogsMicros = usdToMicros(nextHopCogsUsd, { allowZero: true });
@@ -2947,7 +3152,7 @@ async function executeJob(
           }
 
           try {
-            deps.guards.checkJob(fbPr.amountSats ?? 0, opts.limits);
+            deps.guards.checkJob((fbPr.amountSats ?? 0) + fbQuotedFeeSats, opts.limits);
           } catch (err) {
             if (err instanceof GuardError) continue;
             throw err;
@@ -2981,6 +3186,7 @@ async function executeJob(
               payTo: fbPr.payTo ?? null,
               expiresAt: fbPr.expiresAt ?? null,
               quotedSats: fbPr.amountSats ?? 0,
+              quotedFeeSats: fbQuotedFeeSats,
               chargedMicros: fbChargedMicros,
               chargedUsd: fbChargedUsd,
               invoiceRaw: fbPr.raw,
@@ -3026,6 +3232,8 @@ async function executeJob(
 
         visitedServiceIds.add(fb.id);
         fallbackAttempts += 1;
+        lastAttemptedServiceId = quotedHop.hop.serviceId;
+        lastAttemptedRail = quotedHop.hop.rail;
 
         const fbRes = await executeSingleSettledHop(
           quotedHop.hop,
@@ -3052,8 +3260,12 @@ async function executeJob(
         }
 
         absorbedLossMicros += usdToMicros(fbRes.lostCogsUsd, { allowZero: true });
+        hadRealCogsOrIrreversibleSettlement =
+          hadRealCogsOrIrreversibleSettlement || fbRes.countsTowardRefundAbuse;
         lastFailure = fbRes.failure;
-        lastFailedReceiptSummary = fbRes.failedReceiptSummary;
+        if (fbRes.failedReceiptSummary) {
+          lastFailedReceiptSummary = fbRes.failedReceiptSummary;
+        }
         lastDegradeCandidate = fbRes.degradeCandidate;
         lastSelfRoutingBlocked = lastSelfRoutingBlocked || fbRes.selfRoutingBlocked;
         lastCredentialId = fbRes.credentialId;
@@ -3068,22 +3280,32 @@ async function executeJob(
     billingFinalized = true;
     await deps.spendCapStore.release({
       runId: m.runId,
-      refundReason: lastFailure || 'upstream_failed',
-      refundedUsd: Math.min(reservedCeilingUsd, maxAttemptedChargedUsd),
+      refundReason: hadRealCogsOrIrreversibleSettlement ? (lastFailure || 'upstream_failed') : null,
+      refundedUsd: hadRealCogsOrIrreversibleSettlement ? Math.min(reservedCeilingUsd, maxAttemptedChargedUsd) : 0,
       nowMs: currentNowMs(deps)
     });
     reservationFinalized = true;
 
     const releasePhrase = `reservation ${m.paymentIntentId} was released and you were charged $0.`;
+    const receiptSuffix = lastFailedReceiptSummary
+      ? ` (receipt #${lastFailedReceiptSummary.receipt_seq}, leaf ${lastFailedReceiptSummary.leaf_hash})`
+      : '';
     const failText =
-      lastSelfRoutingBlocked || hadSelfRoutingBlockedFailover
+      (lastSelfRoutingBlocked || hadSelfRoutingBlockedFailover
         ? `SELF_ROUTING_BLOCKED: ${sanitizePrivacyErrorText(lastFailure, secretEnv)} — ${releasePhrase}`
         : `UPSTREAM_FAILED (${sanitizePrivacyErrorText(lastFailure, secretEnv)}) — ${releasePhrase}` +
           (lastDegradeCandidate
             ? lastCredentialId !== null
               ? ' The candidate was marked degraded; the paid credential is retained for retry.'
               : ' The candidate was marked degraded.'
-            : '');
+            : '')) + receiptSuffix;
+    recordRequestTelemetry({
+      routeOrService: lastAttemptedServiceId,
+      rail: lastAttemptedRail,
+      isInvokeError: true,
+      errorCode: parseErrorCodeAndStatus(failText).code,
+      errorSummary: failText
+    });
     return {
       content: [{ type: 'text' as const, text: failText }],
       isError: true,
@@ -3104,7 +3326,7 @@ async function executeJob(
   }
 }
 
-function parseErrorCodeAndStatus(rawError: string): { code: string; status: number } {
+export function parseErrorCodeAndStatus(rawError: string): { code: string; status: number } {
   const match = /^([A-Z0-9_]+)\b/.exec(rawError.trim());
   const code = match ? match[1] : 'UPSTREAM_FAILED';
   switch (code) {
@@ -3132,10 +3354,15 @@ function parseErrorCodeAndStatus(rawError: string): { code: string; status: numb
     case 'MAX_SATS_EXCEEDED':
     case 'PRINCIPAL_CAP_EXCEEDED':
       return { code, status: 403 };
+    case 'SERVICE_NOT_FOUND':
+      return { code, status: 404 };
     case 'REFUND_ABUSE_CAP_EXCEEDED':
       return { code, status: 429 };
     case 'NO_CANDIDATES':
     case 'NO_ADAPTER':
+    case 'CANDIDATE_DEGRADED':
+    case 'SERVICE_UNAVAILABLE':
+    case 'SERVICE_UNHEALTHY':
       return { code, status: 503 };
     default:
       return { code, status: 502 };
@@ -3185,6 +3412,26 @@ function buildPrincipalLimits(deps: InvokeDeps, auth: AuthPrincipal): PrincipalL
  * Enforces caveats and SSRF protection; NEVER reserves billing/spend caps or settles funds.
  */
 export async function quoteDirectCandidates(
+  deps: InvokeDeps,
+  options: DirectLedgerCallOptions
+): Promise<DirectQuoteResult> {
+  const result = await quoteDirectCandidatesInner(deps, options);
+  if (result.ok) {
+    clearRequestTelemetryError();
+    recordRequestTelemetry({
+      routeOrService: result.serviceId,
+      rail: result.rail
+    });
+  } else {
+    recordRequestTelemetry({
+      errorCode: result.code,
+      errorSummary: result.error
+    });
+  }
+  return result;
+}
+
+async function quoteDirectCandidatesInner(
   deps: InvokeDeps,
   options: DirectLedgerCallOptions
 ): Promise<DirectQuoteResult> {
@@ -3270,6 +3517,44 @@ export async function executeDirectLedgerCall(
   deps: InvokeDeps,
   options: DirectLedgerCallOptions
 ): Promise<DirectLedgerResult> {
+  let preparedServiceId: string | undefined;
+  let preparedRail: string | undefined;
+  let enteredExecuteJob = false;
+  const result = await executeDirectLedgerCallInner(deps, options, {
+    onPrepared: (serviceId, rail) => {
+      preparedServiceId = serviceId;
+      preparedRail = rail;
+    },
+    onEnterExecuteJob: () => {
+      enteredExecuteJob = true;
+    }
+  });
+  if (result.ok) {
+    clearRequestTelemetryError();
+    recordRequestTelemetry({
+      routeOrService: result.serviceId,
+      rail: result.rail
+    });
+  } else {
+    recordRequestTelemetry({
+      isInvokeError: true,
+      errorCode: result.code,
+      errorSummary: result.error,
+      ...(!enteredExecuteJob && preparedServiceId ? { routeOrService: preparedServiceId } : {}),
+      ...(!enteredExecuteJob && preparedRail ? { rail: preparedRail } : {})
+    });
+  }
+  return result;
+}
+
+async function executeDirectLedgerCallInner(
+  deps: InvokeDeps,
+  options: DirectLedgerCallOptions,
+  hooks: {
+    onPrepared: (serviceId: string, rail: string) => void;
+    onEnterExecuteJob: () => void;
+  }
+): Promise<DirectLedgerResult> {
   const effectiveDeps = makeEffectiveDeps(deps, options.extraRoutes);
   const { auth } = options;
   const principal = auth.principal;
@@ -3341,6 +3626,7 @@ export async function executeDirectLedgerCall(
     };
   }
   const m = prepared.material;
+  hooks.onPrepared(m.serviceId, m.rail);
 
   if (isTokenExpired(auth, currentNowMs(effectiveDeps))) {
     return { ok: false, code: 'TOKEN_EXPIRED', status: 401, error: 'TOKEN_EXPIRED: delegated token expired before authorization' };
@@ -3508,6 +3794,7 @@ export async function executeDirectLedgerCall(
   usedBetaPaid = ledgerRes?.usedBetaPaid ?? false;
   m.stageTimings.authorize_ms = Date.now() - authStart;
 
+  hooks.onEnterExecuteJob();
   const execRes = await executeJob(
     effectiveDeps,
     {
@@ -3529,7 +3816,8 @@ export async function executeDirectLedgerCall(
       auth,
       resolveCandidateRequest: options.resolveCandidateRequest,
       attribution: options.attribution,
-      maxFailoverHops: options.maxFailoverHops
+      maxFailoverHops: options.maxFailoverHops,
+      includeReceiptData: false
     }
   );
 

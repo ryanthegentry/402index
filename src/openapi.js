@@ -1,6 +1,6 @@
 // OpenAPI 3.1 spec for the 402 Index API — served at GET /api/v1/openapi.json
 
-import { VALID_SOURCE, SORT_COLUMNS } from './queries/service-params.js'
+import { VALID_SOURCE, SORT_COLUMNS, DEFAULT_MAX_SERVICES_OFFSET } from './queries/service-params.js'
 
 export const openapiSpec = {
   openapi: '3.1.0',
@@ -44,7 +44,7 @@ export const openapiSpec = {
           { name: 'l402', in: 'query', schema: { type: 'string', enum: ['require'] }, description: 'Set to "require" to immediately request an L402 payment challenge instead of using the free tier' },
           { name: 'cursor', in: 'query', schema: { type: 'string' }, description: 'Opaque keyset pagination cursor (ordered by id ASC). Pass ?cursor= to start page 1 and follow next_cursor. Cannot be combined with offset > 0, text search (q/search), or explicit sort/order.' },
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 }, description: 'Results per page' },
-          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Pagination offset (max 10000; max 1000 for hybrid ?q=/?search= without explicit ?sort=). For deep catalog traversal, use ?cursor= (following next_cursor) or /api/v1/catalog.jsonl.gz.' },
+          { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, maximum: DEFAULT_MAX_SERVICES_OFFSET }, description: `Pagination offset (max ${DEFAULT_MAX_SERVICES_OFFSET}; max 1000 for hybrid ?q=/?search= without explicit ?sort=). For deep catalog traversal, use ?cursor= (following next_cursor) or /api/v1/catalog.jsonl.gz.` },
         ],
         responses: {
           '200': {
@@ -75,7 +75,7 @@ export const openapiSpec = {
             } } },
           },
           '400': {
-            description: 'Invalid query parameters — unsupported parameter(s), offset above cap (max 10000; max 1000 for hybrid ?q=/?search=), or invalid/incompatible ?cursor= combination',
+            description: `Invalid query parameters — unsupported parameter(s), offset above cap (max ${DEFAULT_MAX_SERVICES_OFFSET}; max 1000 for hybrid ?q=/?search=), or invalid/incompatible ?cursor= combination`,
             content: { 'application/json': { schema: {
               type: 'object',
               required: ['error'],
@@ -1057,12 +1057,12 @@ export const openapiSpec = {
 
     '/v1/invoke': {
       post: {
-        summary: 'Execute any capability or $0-COGS wrapper in a single round-trip via prepaid ledger billing',
+        summary: 'Execute any capability, service_id, or $0-COGS wrapper in a single round-trip via prepaid ledger billing',
         operationId: 'v1Invoke',
         tags: ['Execution Gateway'],
         security: [{ bearerAuth: [] }],
         parameters: [
-          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries' },
+          { name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', maxLength: 128 }, description: 'Optional 24h idempotency key for safe retries (for privacy_tier=green keys, replays redact upstream response payloads to data: null with payload_redacted: true)' },
           { name: 'X-402-Referer', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional origin/path attribution URL (http/https, query & fragment stripped)' },
           { name: 'X-402-Title', in: 'header', required: false, schema: { type: 'string', maxLength: 256 }, description: 'Optional application title for attribution analytics' },
         ],
@@ -1070,21 +1070,22 @@ export const openapiSpec = {
           required: true,
           content: { 'application/json': { schema: {
             type: 'object',
-            required: ['capability'],
+            oneOf: [{ required: ['capability'] }, { required: ['service_id'] }],
             properties: {
-              capability: { type: 'string', description: 'Canonical capability slug or $0-COGS wrapper slug' },
+              capability: { type: 'string', description: 'Canonical capability slug or $0-COGS wrapper slug (mutually exclusive with service_id)' },
+              service_id: { type: 'string', description: 'Direct catalog service UUID or wrapper slug (mutually exclusive with capability)' },
               input: { type: 'string', description: 'Optional plain-text input (mutually exclusive with params)' },
-              params: { type: 'object', additionalProperties: true, description: 'Optional structured parameters (mutually exclusive with input)' },
+              params: { type: ['object', 'array'], description: 'Optional structured JSON object or array parameters (mutually exclusive with input; arrays are accepted only for POST/PUT endpoints whose input_schema permits array)' },
               max_price_usd: { type: 'number', minimum: 0, maximum: 1000, default: 1.0, description: 'Maximum USD budget for this invocation' },
             },
           } } },
         },
         responses: {
           '200': {
-            description: 'Invocation delivered and settled',
+            description: 'Invocation delivered and settled. For privacy_tier=green keys, Idempotency-Key replays return data: null with payload_redacted: true, omit raw_text, and strip query/fragment from provider.upstream while preserving billing and receipt.',
             headers: {
               'Cache-Control': { schema: { type: 'string', enum: ['no-store'] } },
-              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record' },
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record (for privacy_tier=green keys, upstream body fields are redacted to data: null with payload_redacted: true)' },
             },
             content: { 'application/json': { schema: {
               type: 'object',
@@ -1103,6 +1104,7 @@ export const openapiSpec = {
           '401': { description: 'Missing or invalid Bearer <vk>.<macaroon> token' },
           '402': { description: 'Insufficient balance or trial exhausted' },
           '403': { description: 'Account frozen, killed, spend cap exceeded, or caveat denied' },
+          '404': { description: 'Requested service_id not found' },
           '409': { description: 'Idempotency key conflict or request in flight' },
           '429': { description: 'Rate limit exceeded' },
           '502': { description: 'Upstream provider failed (buyer charged $0)' },
@@ -1137,7 +1139,10 @@ export const openapiSpec = {
         },
         responses: {
           '200': {
-            description: 'Normalized web search results',
+            description: 'Normalized web search results (for privacy_tier=green keys, Idempotency-Key replays return data: null with payload_redacted: true and query-stripped provider.upstream while preserving billing and receipt)',
+            headers: {
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record (redacted to data: null with payload_redacted: true for privacy_tier=green keys)' },
+            },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
@@ -1186,7 +1191,10 @@ export const openapiSpec = {
         },
         responses: {
           '200': {
-            description: 'Normalized webpage scrape output',
+            description: 'Normalized webpage scrape output (for privacy_tier=green keys, Idempotency-Key replays return data: null with payload_redacted: true and query-stripped provider.upstream while preserving billing and receipt)',
+            headers: {
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record (redacted to data: null with payload_redacted: true for privacy_tier=green keys)' },
+            },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
@@ -1236,7 +1244,10 @@ export const openapiSpec = {
         },
         responses: {
           '200': {
-            description: 'Normalized company filings and entity metadata',
+            description: 'Normalized company filings and entity metadata (for privacy_tier=green keys, Idempotency-Key replays return data: null with payload_redacted: true and query-stripped provider.upstream while preserving billing and receipt)',
+            headers: {
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record (redacted to data: null with payload_redacted: true for privacy_tier=green keys)' },
+            },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
@@ -1286,7 +1297,10 @@ export const openapiSpec = {
         },
         responses: {
           '200': {
-            description: 'Normalized compliance check result',
+            description: 'Normalized compliance check result (for privacy_tier=green keys, Idempotency-Key replays return data: null with payload_redacted: true and query-stripped provider.upstream while preserving billing and receipt)',
+            headers: {
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record (redacted to data: null with payload_redacted: true for privacy_tier=green keys)' },
+            },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
@@ -1339,7 +1353,10 @@ export const openapiSpec = {
         },
         responses: {
           '200': {
-            description: 'Normalized crypto market or on-chain result',
+            description: 'Normalized crypto market or on-chain result (for privacy_tier=green keys, Idempotency-Key replays return data: null with payload_redacted: true and query-stripped provider.upstream while preserving billing and receipt)',
+            headers: {
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record (redacted to data: null with payload_redacted: true for privacy_tier=green keys)' },
+            },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
@@ -1388,7 +1405,12 @@ export const openapiSpec = {
                   start: { type: 'integer', minimum: 1 },
                   end: { type: 'integer', minimum: 1 },
                 },
-                description: 'Optional 1-indexed page range (max 10 pages)',
+                description: 'Optional 1-indexed page range (max 10 pages; defaults to pages 1-10 when omitted)',
+              },
+              include_page_markdown: {
+                type: 'boolean',
+                default: false,
+                description: 'Optional: include resolved per-page markdown inside pages[] when using Mistral OCR (omitted by default)',
               },
               max_price_usd: { type: 'number', minimum: 0, maximum: 1000 },
             },
@@ -1396,7 +1418,10 @@ export const openapiSpec = {
         },
         responses: {
           '200': {
-            description: 'Normalized document OCR output',
+            description: 'Normalized document OCR output (for privacy_tier=green keys, Idempotency-Key replays return data: null with payload_redacted: true and query-stripped provider.upstream while preserving billing and receipt)',
+            headers: {
+              'Idempotency-Replayed': { schema: { type: 'string', enum: ['true'] }, description: 'Present when response was replayed from cached idempotency record (redacted to data: null with payload_redacted: true for privacy_tier=green keys)' },
+            },
             content: { 'application/json': { schema: {
               type: 'object',
               properties: {
@@ -1461,7 +1486,7 @@ export const openapiSpec = {
 
     '/v1/quote': {
       post: {
-        summary: 'Probe a firm price quote for a canonical route, capability, or wrapper without reserving or settling funds',
+        summary: 'Probe a firm price quote for a canonical route, capability, service_id, or wrapper without reserving or settling funds',
         operationId: 'v1Quote',
         tags: ['Execution Gateway'],
         security: [{ bearerAuth: [] }],
@@ -1473,11 +1498,12 @@ export const openapiSpec = {
           required: true,
           content: { 'application/json': { schema: {
             type: 'object',
-            required: ['capability'],
+            oneOf: [{ required: ['capability'] }, { required: ['service_id'] }],
             properties: {
-              capability: { type: 'string', description: 'Canonical route slug, capability slug, or $0-COGS wrapper slug' },
+              capability: { type: 'string', description: 'Canonical route slug, capability slug, or $0-COGS wrapper slug (mutually exclusive with service_id)' },
+              service_id: { type: 'string', description: 'Direct catalog service UUID or wrapper slug (mutually exclusive with capability)' },
               input: { type: 'string' },
-              params: { type: 'object', additionalProperties: true },
+              params: { type: ['object', 'array'], description: 'Optional structured JSON object or array parameters (arrays are accepted only for POST/PUT endpoints whose input_schema permits array)' },
               max_price_usd: { type: 'number', minimum: 0, maximum: 1000, default: 1.0 },
             },
           } } },
@@ -1505,6 +1531,7 @@ export const openapiSpec = {
           '400': { description: 'Validation error' },
           '401': { description: 'Unauthorized' },
           '403': { description: 'Account frozen, killed, or caveat denied' },
+          '404': { description: 'Requested service_id not found' },
           '429': { description: 'Rate limited' },
           '502': { description: 'Upstream quote failed' },
           '503': { description: 'No healthy payable provider available' },
@@ -1593,6 +1620,22 @@ export const openapiSpec = {
                 signature: { type: 'string' },
                 public_key_id: { type: 'string' },
                 public_key_pem: { type: 'string' },
+                verification: {
+                  type: 'object',
+                  properties: {
+                    spec: { type: 'string', enum: ['402index-merkle-receipt-v1', '402index-merkle-receipt-v2'] },
+                    hash_alg: { type: 'string', enum: ['sha256'] },
+                    merkle_scheme: { type: 'string', enum: ['rfc6962'] },
+                    leaf_prefix_hex: { type: 'string', enum: ['00'] },
+                    node_prefix_hex: { type: 'string', enum: ['01'] },
+                    canonicalization: { type: 'string', enum: ['sorted-keys-compact-json'] },
+                    signature_alg: { type: 'string', enum: ['ed25519'] },
+                    sth_fields: { type: 'array', items: { type: 'string' } },
+                    signed_message: { type: 'string' },
+                    public_key_id_alg: { type: 'string', enum: ['sha256-spki-der'] },
+                    keys_url: { type: 'string', format: 'uri' },
+                  },
+                },
               },
             } } },
           },
@@ -1965,6 +2008,9 @@ export const openapiSpec = {
                 filed_at: { type: ['string', 'null'] },
                 accession_number: { type: ['string', 'null'] },
                 description: { type: ['string', 'null'] },
+                primary_document: { type: ['string', 'null'] },
+                document_url: { type: ['string', 'null'] },
+                index_url: { type: ['string', 'null'] },
                 entity_name: { type: ['string', 'null'] },
               },
             },
@@ -1980,6 +2026,19 @@ export const openapiSpec = {
           matched: { type: 'boolean' },
           valid: { type: ['boolean', 'null'] },
           matches: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: ['string', 'null'] },
+                name: { type: ['string', 'null'] },
+                category: { type: ['string', 'null'] },
+                status: { type: ['string', 'null'] },
+                details: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+          potential_matches: {
             type: 'array',
             items: {
               type: 'object',
@@ -2028,6 +2087,7 @@ export const openapiSpec = {
                 index: { type: 'integer' },
                 markdown: { type: 'string' },
                 tables: { type: 'array', items: {} },
+                dimensions: { type: 'object', additionalProperties: true },
               },
             },
           },

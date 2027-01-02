@@ -6,7 +6,7 @@ import {
 } from '../registry.js';
 
 // Wave 1B $0-COGS public API wrappers: Hyperliquid, Polymarket (Gamma + CLOB),
-// Mempool.space, Blockscout V2 (5 chains), Honeypot.is, Web3.bio, ENSData, and LI.FI.
+// Mempool.space, Public EVM RPC (5 chains), Blockscout V2 (5 chains), Honeypot.is, Web3.bio, ENSData, and LI.FI.
 // Strictly self-contained inside router/src/ (zero imports from root src/).
 
 // =========================================================================
@@ -35,6 +35,16 @@ const POLYMARKET_CLOB_RATE_LIMIT: WrapperRateLimitConfig = Object.freeze({
 });
 
 const MEMPOOL_RATE_LIMIT: WrapperRateLimitConfig = Object.freeze({
+  requestsPerSecond: 2,
+  burst: 2,
+  minIntervalMs: 500,
+  maxWaitMs: 4_000,
+  maxQueueDepth: 8
+});
+
+// No bucketKey set: SaasResellerRoute derives default bucketKey from validatedUrl.hostname,
+// giving each of the 5 public EVM RPC hosts its own isolated rate-limit bucket.
+const EVM_RPC_RATE_LIMIT: WrapperRateLimitConfig = Object.freeze({
   requestsPerSecond: 2,
   burst: 2,
   minIntervalMs: 500,
@@ -99,6 +109,25 @@ const DOMAIN_LABEL_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
 const WEB3BIO_HANDLE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$/;
 const WEB3BIO_PLATFORM_RE = /^[a-z]{2,32}$/;
 const FORBIDDEN_PATH_CHARS_RE = /\.\.|[\/\\?#%\s\x00-\x1f\x7f]/;
+
+const EVM_RPC_CHAIN_URLS = new Map<string, string>([
+  ['ethereum', 'https://ethereum-rpc.publicnode.com'],
+  ['base', 'https://mainnet.base.org'],
+  ['optimism', 'https://mainnet.optimism.io'],
+  ['arbitrum', 'https://arb1.arbitrum.io/rpc'],
+  ['polygon', 'https://polygon-bor-rpc.publicnode.com']
+]);
+
+const EVM_RPC_ALLOWED_BASE_URLS = Object.freeze([
+  'https://mainnet.base.org',
+  'https://mainnet.optimism.io',
+  'https://arb1.arbitrum.io',
+  'https://polygon-bor-rpc.publicnode.com'
+]);
+
+const EVM_RPC_RATE_LIMIT_MSG_RE = /rate.?limit|too many requests|limit exceeded/i;
+const EVM_RPC_BALANCE_HEX_RE = /^0x[0-9a-fA-F]{1,64}$/;
+const EVM_RPC_CODE_HEX_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 
 const BLOCKSCOUT_CHAIN_BASE_URLS = new Map<string, string>([
   ['ethereum', 'https://eth.blockscout.com'],
@@ -327,8 +356,96 @@ const JSON_GET_HEADERS = Object.freeze({
   Accept: 'application/json'
 });
 
+function isEvmRpcRateLimitError(errVal: unknown): boolean {
+  if (!isPlainObject(errVal)) return false;
+  if (errVal.code === -32005 || errVal.code === -32029) return true;
+  return typeof errVal.message === 'string' && EVM_RPC_RATE_LIMIT_MSG_RE.test(errVal.message);
+}
+
+function throwEvmRpcError(errors: readonly unknown[]): never {
+  if (errors.some(isEvmRpcRateLimitError)) {
+    throw new VendorError('RATE_LIMITED', 'Public EVM RPC rate limit exceeded');
+  }
+  throw new VendorError('UPSTREAM_HTTP_ERROR', 'Public EVM RPC returned an error', {
+    status: 502
+  });
+}
+
+function parseEvmRpcAddressBatch(bodyText: string, params?: { chain: string; address: string }) {
+  const parsed: unknown = JSON.parse(bodyText);
+  if (isPlainObject(parsed) && parsed.error !== undefined) {
+    throwEvmRpcError([parsed.error]);
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length !== 2 ||
+    !isPlainObject(parsed[0]) ||
+    !isPlainObject(parsed[1])
+  ) {
+    throw new Error('Expected 2-element JSON-RPC batch response array from Public EVM RPC');
+  }
+
+  const batchItems: Record<string, unknown>[] = [parsed[0], parsed[1]];
+  const itemErrors: unknown[] = [];
+  for (const item of batchItems) {
+    if (item.error !== undefined) {
+      itemErrors.push(item.error);
+    }
+  }
+  if (itemErrors.length > 0) {
+    throwEvmRpcError(itemErrors);
+  }
+
+  let balanceItem: Record<string, unknown> | null = null;
+  let codeItem: Record<string, unknown> | null = null;
+  for (const item of batchItems) {
+    if (item.id === 1) {
+      if (balanceItem !== null) {
+        throw new Error('Duplicate JSON-RPC response id 1');
+      }
+      balanceItem = item;
+    } else if (item.id === 2) {
+      if (codeItem !== null) {
+        throw new Error('Duplicate JSON-RPC response id 2');
+      }
+      codeItem = item;
+    } else {
+      throw new Error('Unexpected JSON-RPC response id');
+    }
+  }
+  if (!balanceItem || !codeItem) {
+    throw new Error('Missing required JSON-RPC response id');
+  }
+
+  const balanceHex = balanceItem.result;
+  if (typeof balanceHex !== 'string' || !EVM_RPC_BALANCE_HEX_RE.test(balanceHex)) {
+    throw new Error('Invalid eth_getBalance hex result from Public EVM RPC');
+  }
+  const coinBalanceWei = BigInt(balanceHex).toString(10);
+
+  const codeHex = codeItem.result;
+  if (typeof codeHex !== 'string' || (codeHex !== '0x0' && !EVM_RPC_CODE_HEX_RE.test(codeHex))) {
+    throw new Error('Invalid eth_getCode hex result from Public EVM RPC');
+  }
+  const isContract = codeHex !== '0x' && codeHex !== '0x0';
+
+  return {
+    chain: params?.chain ?? null,
+    hash: params?.address ?? null,
+    name: null,
+    coinBalanceWei,
+    exchangeRateUsd: null,
+    isContract,
+    isVerified: null,
+    hasTokens: null,
+    hasTokenTransfers: null,
+    ensDomainName: null,
+    blockNumberBalanceUpdatedAt: null
+  };
+}
+
 // =========================================================================
-// Registration Entry Point (15 Wave 1B Wrappers)
+// Registration Entry Point (16 Wave 1B Wrappers)
 // =========================================================================
 
 export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
@@ -930,7 +1047,55 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
     }
   });
 
-  // 10. blockscout-address
+  // 10. evm-rpc-address
+  registry.register({
+    slug: 'evm-rpc-address',
+    name: 'Public EVM RPC Address Lookup',
+    provider: 'Public EVM RPC',
+    description: 'Multi-chain EVM address balance and contract detection via public JSON-RPC (ethereum, base, optimism, arbitrum, polygon).',
+    capability: 'onchain-data',
+    upstreamBaseUrl: 'https://ethereum-rpc.publicnode.com',
+    allowedBaseUrls: EVM_RPC_ALLOWED_BASE_URLS,
+    httpMethod: 'POST',
+    maxRedirects: 0,
+    allowCrossOriginRedirects: false,
+    paramsSchema: z.object({
+      chain: blockscoutChainSchema,
+      address: evmAddressSchema
+    }),
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chain: { type: 'string', enum: ['ethereum', 'base', 'optimism', 'arbitrum', 'polygon'] },
+        address: { type: 'string', description: '0x-prefixed 40-hex EVM address' }
+      },
+      required: ['chain', 'address']
+    },
+    priceUsd: 0.01,
+    cogsUsd: 0,
+    resaleTier: 'zero_cogs_public',
+    privacyTier: 'green',
+    rateLimit: EVM_RPC_RATE_LIMIT,
+    cacheTtlMs: 15_000,
+    buildRequest: ({ chain, address }) => {
+      const rpcUrl = EVM_RPC_CHAIN_URLS.get(chain);
+      if (!rpcUrl) {
+        throw new VendorError('VALIDATION_ERROR', `Unsupported EVM RPC chain "${chain}"`);
+      }
+      return {
+        url: rpcUrl,
+        method: 'POST',
+        headers: { ...JSON_POST_HEADERS },
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [address, 'latest'] },
+          { jsonrpc: '2.0', id: 2, method: 'eth_getCode', params: [address, 'latest'] }
+        ])
+      };
+    },
+    parseResponse: (_res, bodyText, params) => parseEvmRpcAddressBatch(bodyText, params)
+  });
+
+  // 11. blockscout-address
   registry.register({
     slug: 'blockscout-address',
     name: 'Blockscout V2 EVM Address Lookup',
@@ -1061,11 +1226,14 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
   });
 
   // 12. honeypot-token-check
+  const HONEYPOT_SCOPE_NOTE =
+    'Honeypot.is evaluates swap mechanics and buy/sell taxes only; it does not verify whether a token contract is canonical, migrated, or deprecated.';
   registry.register({
     slug: 'honeypot-token-check',
     name: 'Honeypot.is Token Security Check',
     provider: 'Honeypot.is',
-    description: 'Check an EVM token contract for honeypot risk, buy/sell taxes, and simulation flags via Honeypot.is v2.',
+    description:
+      'Check an EVM token contract for honeypot risk, buy/sell taxes, and simulation flags via Honeypot.is v2. Evaluates swap mechanics and taxes only; does not verify whether a token contract is canonical, migrated, or deprecated.',
     capability: 'token-security',
     upstreamBaseUrl: 'https://api.honeypot.is',
     httpMethod: 'GET',
@@ -1146,7 +1314,8 @@ export function registerCryptoMarketWrappers(registry: VendorRegistry): void {
             }
           : null,
         openSource: typeof contractCode?.openSource === 'boolean' ? contractCode.openSource : null,
-        isProxy: typeof contractCode?.isProxy === 'boolean' ? contractCode.isProxy : null
+        isProxy: typeof contractCode?.isProxy === 'boolean' ? contractCode.isProxy : null,
+        scopeNote: HONEYPOT_SCOPE_NOTE
       };
     }
   });

@@ -4,12 +4,14 @@ import net from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { z } from 'zod';
 import { createRouterApp } from '../dist/index.js';
 import { loadConfig } from '../dist/config.js';
 import { issueToken, issueVerificationKey } from '../dist/auth.js';
 import { verifyReceiptProof } from '../dist/receipts.js';
 import { createAdapterRegistry } from '../dist/settlement/index.js';
 import { createZeroCogsSettlement } from '../dist/settlement/zero-cogs.js';
+import { createVendorRegistry } from '../dist/vendors/registry.js';
 import { sanitizeRefererHeader, sanitizeTitleHeader } from '../dist/routes/rest-v1.js';
 import { openapiSpec } from '../../src/openapi.js';
 
@@ -805,8 +807,7 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
       return new Response('not found', { status: 404 });
     };
 
-    let nowMs = Date.now();
-    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch, nowMs: () => nowMs } });
+    const router = await startTestRouter(t, { overrides: { fetchImpl: mockFetch } });
     const acct = seedAccountAndKey(router, { accountId: 'acct_' + '40'.repeat(16), email: 'idem@example.com' });
     const headers = {
       Authorization: `Bearer ${acct.token}`,
@@ -827,8 +828,8 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(inFlightRows.length, 0, 'Failed $0-charged call must release idempotency key');
 
     // 2. Retry with same Idempotency-Key now succeeds in single round-trip (no inputRequired, no mandate!)
-    // Advance clock past the 5-minute degraded_candidates backoff recorded by Step 1's upstream 502.
-    nowMs += 6 * 60 * 1000;
+    // Clear degraded cooldown from step 1's 502 so step 2 exercises idempotency-key reuse after recovery
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
     shouldFailMempool = false;
     const balBefore = router.billingLedger.getBalance(acct.accountId).paidMicros;
     const ok1 = await fetch(`${router.baseUrl}/v1/invoke`, {
@@ -1166,6 +1167,117 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.equal(badSeq.status, 400);
   });
 
+  test('enforces mixed v1 + v2 tenant ownership on GET /v1/receipts/:seq/proof and never leaks raw buyer_vk_id in v2 proofs', async (t) => {
+    const { createPrivateKey, sign } = await import('node:crypto');
+    const { canonicalJson, hashLeaf } = await import('../dist/receipts.js');
+    const { generateKeyPairSync } = await import('node:crypto');
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const signingKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_RECEIPTS_ENABLED: 'true',
+        ROUTER_RECEIPT_SIGNING_KEY: signingKeyPem
+      }
+    });
+    const tenantA = seedAccountAndKey(router, { accountId: 'acct_' + '62'.repeat(16), email: 'ta-v1v2@example.com' });
+    const tenantB = seedAccountAndKey(router, { accountId: 'acct_' + '63'.repeat(16), email: 'tb-v1v2@example.com' });
+
+    // Seed legacy v1 receipt (seq=1) owned by tenantA.vkId with raw buyer_vk_id in payload_json
+    const v1Payload = {
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.01,
+      delivered: true,
+      latency_ms: 40,
+      ledger_id: 501,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-01 00:00:00',
+      service_id: 'svc-rest-v1-legacy',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://v1.example.com/rest',
+      upstream_payment_proof: 'bb'.repeat(32)
+    };
+    const v1Json = canonicalJson(v1Payload);
+    const v1Leaf = hashLeaf(v1Json).toString('hex');
+    const v1Sth = canonicalJson({
+      public_key_id: router.receiptStore.publicKeyId,
+      tree_root: v1Leaf,
+      tree_size: 1
+    });
+    const v1Sig = sign(null, Buffer.from(v1Sth, 'utf8'), createPrivateKey(signingKeyPem)).toString('base64');
+    router.routerDb.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (0, 0, ?)').run(v1Leaf);
+    router.routerDb.prepare(`
+      INSERT INTO merkle_receipts
+        (seq, ledger_id, buyer_vk_id, service_id, leaf_hash, tree_root, signature, public_key_id, payload_json, created_at)
+      VALUES (1, 501, ?, 'svc-rest-v1-legacy', ?, ?, ?, ?, ?, '2026-12-01 00:00:00')
+    `).run(tenantA.vkId, v1Leaf, v1Leaf, v1Sig, router.receiptStore.publicKeyId, v1Json);
+
+    // Append keyed v2 receipt (seq=2) for tenantA and non-keyed v2 receipt (seq=3)
+    const v2Keyed = router.receiptStore.append({
+      buyer_vk_id: tenantA.vkId,
+      charged_usd: 0.02,
+      delivered: true,
+      latency_ms: 45,
+      ledger_id: 502,
+      loss_sats: 0,
+      rail: 'x402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:00:00',
+      service_id: 'svc-rest-v2-keyed',
+      tool_schema_hash: 'cc'.repeat(32),
+      upstream: 'https://v2.example.com/rest',
+      upstream_payment_proof: 'dd'.repeat(32)
+    });
+    const v2Null = router.receiptStore.append({
+      buyer_vk_id: null,
+      charged_usd: 0.03,
+      delivered: true,
+      latency_ms: 50,
+      ledger_id: 503,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 00:01:00',
+      service_id: 'svc-rest-v2-null',
+      tool_schema_hash: 'ee'.repeat(32),
+      upstream: 'https://v2.example.com/rest-null',
+      upstream_payment_proof: 'ff'.repeat(32)
+    });
+
+    // Owner succeeds for both v1 and v2
+    const v1Res = await fetch(`${router.baseUrl}/v1/receipts/1/proof`, {
+      headers: { Authorization: `Bearer ${tenantA.token}` }
+    });
+    assert.equal(v1Res.status, 200);
+    const v1Body = await v1Res.json();
+    assert.equal(v1Body.verification.spec, '402index-merkle-receipt-v1');
+    assert.equal(verifyReceiptProof(v1Body).valid, true);
+
+    const v2Res = await fetch(`${router.baseUrl}/v1/receipts/${v2Keyed.receipt_seq}/proof`, {
+      headers: { Authorization: `Bearer ${tenantA.token}` }
+    });
+    assert.equal(v2Res.status, 200);
+    const v2Body = await v2Res.json();
+    assert.equal(v2Body.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(verifyReceiptProof(v2Body).valid, true);
+    assert.equal(JSON.stringify(v2Body).includes(tenantA.vkId), false, 'v2 REST proof must never leak raw buyer_vk_id');
+
+    // Foreign tenant gets 404 on both v1 and v2; non-keyed v2 gets identical 404 even for tenantA
+    for (const [token, targetSeq] of [
+      [tenantB.token, 1],
+      [tenantB.token, v2Keyed.receipt_seq],
+      [tenantA.token, v2Null.receipt_seq]
+    ]) {
+      const denied = await fetch(`${router.baseUrl}/v1/receipts/${targetSeq}/proof`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      assert.equal(denied.status, 404);
+      assert.deepEqual(await denied.json(), { ok: false, error: 'Receipt not found' });
+    }
+  });
+
   test('captures sanitized attribution post-auth only in app_attribution + spend_ledger, emits on /internal/outcomes, and excludes from Ed25519 receipt payload', async (t) => {
     const mockFetch = async (url) => {
       if (String(url).includes('mempool.space/api/v1/fees/recommended')) {
@@ -1260,5 +1372,1452 @@ describe('WS5-1 REST Gateway (/v1/*), 5 canonical routes, auth, caveats, idempot
     assert.ok(balSchema, 'OpenAPI spec must declare GET /v1/account/balance');
     const balBody = await inv2.json();
     assert.deepEqual(sortedKeys(balBody), sortedKeys(balSchema.properties));
+  });
+
+  test('GET /v1/discover parity: word-boundary "X API" ranking, localIds/wrapper_slug dedup, and degraded/unknown health filtering', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v2/discover')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-forex-api',
+                name: 'Forex API',
+                provider: 'FX Data',
+                description: 'Real-time FX quotes via Forex API',
+                url: 'https://forex.example/rates',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['finance-pricing'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-index-api',
+                name: 'Index API',
+                provider: 'Index Provider',
+                description: 'Market index snapshots via Index API',
+                url: 'https://index.example/feed',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['finance-pricing'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-degraded-x',
+                name: 'Degraded X API',
+                provider: 'X API',
+                description: 'Degraded X API endpoint',
+                url: 'https://degraded.example/x',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['social-news'],
+                supply_tier: 'tier1_curated',
+                health_status: 'degraded',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-unknown-x',
+                name: 'Unknown X API',
+                provider: 'X API',
+                description: 'Unknown health X API endpoint',
+                url: 'https://unknown.example/x',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['social-news'],
+                supply_tier: 'tier1_curated',
+                health_status: 'unknown',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-missing-health-x',
+                name: 'Missing Health X API',
+                provider: 'X API',
+                description: 'Missing health_status X API endpoint',
+                url: 'https://missing.example/x',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['social-news'],
+                supply_tier: 'tier1_curated',
+                price_usd: 0.01
+              },
+              {
+                id: 'svc-dir-wayback',
+                wrapper_slug: 'wayback-cdx',
+                name: 'Wayback Machine CDX API Mirror',
+                provider: 'Internet Archive',
+                description: 'Directory mirror of Wayback Machine CDX API',
+                url: 'https://web.archive.org/cdx',
+                protocol: 'reseller',
+                rails: ['reseller'],
+                capabilities: ['web-monitoring'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.01
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        VENDOR_KEY_X_READ: 'test-x-read-token'
+      },
+      overrides: { fetchImpl: mockFetch }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + '75'.repeat(16) });
+
+    const res = await fetch(`${router.baseUrl}/v1/discover?q=${encodeURIComponent('X API')}&limit=20`, {
+      headers: { Authorization: `Bearer ${acct.token}` }
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    const ids = body.services.map((s) => s.id);
+    assert.deepEqual(
+      ids.slice(0, 3),
+      ['x-search-recent', 'x-post-lookup', 'x-user-lookup'],
+      `REST /v1/discover must rank X wrappers ahead of Forex/Index API, got: ${JSON.stringify(ids)}`
+    );
+    assert.equal(ids.includes('wayback-cdx'), false, 'wayback-cdx must be excluded');
+    assert.equal(ids.includes('svc-dir-wayback'), false, 'wrapper_slug duplicate of rejected local wrapper must be excluded');
+    assert.equal(ids.includes('svc-degraded-x'), false, 'degraded row must be excluded');
+    assert.equal(ids.includes('svc-unknown-x'), false, 'unknown health row must be excluded');
+    assert.equal(ids.includes('svc-missing-health-x'), false, 'missing health_status row must be excluded');
+    assert.equal(
+      body.canonical_routes.some((cr) => cr.slug === 'web-scrape'),
+      false,
+      'web-scrape must be excluded from canonical_routes'
+    );
+    assert.ok(ids.includes('svc-forex-api'), 'healthy semantic upstream rows remain after strong matches');
+    assert.ok(ids.includes('svc-index-api'), 'healthy semantic upstream rows remain after strong matches');
+  });
+
+  test('REST POST /v1/invoke and POST /v1/quote return 503 CANDIDATE_DEGRADED for exact and wildcard degraded_candidates rows', async (t) => {
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register({
+      slug: 'rest-degraded-local',
+      name: 'REST Degraded Local',
+      provider: 'Local',
+      description: 'Degraded test wrapper',
+      capability: 'data-api',
+      upstreamBaseUrl: 'https://rest.degraded.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://rest.degraded.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+    const router = await startTestRouter(t, {
+      overrides: {
+        vendorRegistry,
+        fetchImpl: async () => new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+    });
+
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'e1'.repeat(16) });
+    const futureExp = '2099-01-01 00:00:00';
+
+    // Exact route 'saas-reseller' degraded
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('rest-degraded-local', 'saas-reseller', 'upstream 502', futureExp);
+
+    for (const endpoint of ['/v1/invoke', '/v1/quote']) {
+      const res = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'rest-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 })
+      });
+      assert.equal(res.status, 503, `${endpoint} should return 503 for exact degraded route`);
+      const body = await res.json();
+      assert.equal(body.error, 'CANDIDATE_DEGRADED');
+      assert.match(body.detail, /rest-degraded-local/);
+      assert.match(body.detail, /saas-reseller/);
+    }
+
+    // Wildcard '*' route degraded
+    router.routerDb.prepare('DELETE FROM degraded_candidates').run();
+    router.routerDb
+      .prepare('INSERT INTO degraded_candidates (service_id, route, reason, expires_at) VALUES (?, ?, ?, ?)')
+      .run('rest-degraded-local', '*', 'wildcard cooldown', futureExp);
+
+    for (const endpoint of ['/v1/invoke', '/v1/quote']) {
+      const res = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'rest-degraded-local', params: { q: 'hi' }, max_price_usd: 0.1 })
+      });
+      assert.equal(res.status, 503, `${endpoint} should return 503 for wildcard degraded route`);
+      const body = await res.json();
+      assert.equal(body.error, 'CANDIDATE_DEGRADED');
+      assert.match(body.detail, /rest-degraded-local/);
+      assert.match(body.detail, /\*/);
+    }
+  });
+
+  test('REST POST /v1/invoke and POST /v1/quote skip >4 schema-incompatible directory and local rows, reach wrapper #6, return 400 VALIDATION_ERROR on total mismatch, and preserve 400 VALIDATION_ERROR for zero-PII when only yellow local exists', async (t) => {
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/financial-filings/routes')) {
+        return new Response(
+          JSON.stringify({
+            capability: 'financial-filings',
+            routes: [
+              ...Array.from({ length: 4 }, (_, i) => ({
+                id: `rest-dir-incompat-${i + 1}`,
+                name: `Rest Dir Incompat ${i + 1}`,
+                url: `https://rest-incompat-${i + 1}.example/v1/run`,
+                protocol: 'x402',
+                rails: ['x402'],
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green',
+                input_schema: {
+                  type: 'object',
+                  properties: { required_dir_field: { type: 'string' } },
+                  required: ['required_dir_field']
+                }
+              })),
+              {
+                id: 'rest-dir-reseller-incompat',
+                name: 'Rest Dir Reseller Incompat',
+                url: 'https://rest-local-incompat-1.example/v1/run',
+                protocol: 'reseller',
+                rails: ['reseller'],
+                health_status: 'healthy',
+                http_method: 'GET',
+                price_usd: 0.005,
+                resale_tier: 'zero_cogs_public',
+                wrapper_slug: 'rest-local-incompat-1',
+                capabilities: ['financial-filings'],
+                privacy_tier: 'green'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/fact-verification/routes')) {
+        return new Response(
+          JSON.stringify({
+            capability: 'fact-verification',
+            routes: [{
+              id: 'rest-dir-green-incompat',
+              name: 'Rest Dir Green Incompat',
+              url: 'https://rest-green-incompat.example/v1/run',
+              protocol: 'x402',
+              rails: ['x402'],
+              health_status: 'healthy',
+              http_method: 'POST',
+              price_usd: 0.01,
+              capabilities: ['fact-verification'],
+              privacy_tier: 'green',
+              input_schema: {
+                type: 'object',
+                properties: { strictly_required: { type: 'string' } },
+                required: ['strictly_required']
+              }
+            }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://rest-local-match-6.example/')) {
+        return new Response(JSON.stringify({ matched: 'rest-wrapper-6', ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => {
+        throw new Error('not l402');
+      },
+      pay: async (req) => ({
+        proof: 'x402-proof',
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1,
+        txHash: '0x' + 'cd'.repeat(32)
+      })
+    });
+
+    const vendorRegistry = createVendorRegistry();
+    for (let i = 1; i <= 5; i++) {
+      vendorRegistry.register({
+        slug: `rest-local-incompat-${i}`,
+        name: `REST Local Incompat ${i}`,
+        provider: 'Local',
+        description: 'Requires other param',
+        capability: 'financial-filings',
+        upstreamBaseUrl: `https://rest-local-incompat-${i}.example`,
+        httpMethod: 'GET',
+        paramsSchema: z.object({ other_param: z.string().min(1) }),
+        inputSchema: { type: 'object', properties: { other_param: { type: 'string' } }, required: ['other_param'] },
+        priceUsd: 0.005,
+        cogsUsd: 0,
+        resaleTier: 'zero_cogs_public',
+        privacyTier: 'green',
+        rateLimit: { requestsPerSecond: 10, burst: 10 },
+        buildRequest: ({ other_param }) => ({ url: `https://rest-local-incompat-${i}.example/q?o=${encodeURIComponent(other_param)}` }),
+        parseResponse: (_m, txt) => JSON.parse(txt)
+      });
+    }
+    vendorRegistry.register({
+      slug: 'rest-local-match-6',
+      name: 'REST Local Match 6',
+      provider: 'Local',
+      description: 'Accepts target_slug',
+      capability: 'financial-filings',
+      upstreamBaseUrl: 'https://rest-local-match-6.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ target_slug: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { target_slug: { type: 'string' } }, required: ['target_slug'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ target_slug }) => ({ url: `https://rest-local-match-6.example/q?t=${encodeURIComponent(target_slug)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+    vendorRegistry.register({
+      slug: 'rest-local-yellow',
+      name: 'REST Local Yellow',
+      provider: 'Local',
+      description: 'Yellow privacy local wrapper',
+      capability: 'fact-verification',
+      upstreamBaseUrl: 'https://rest-local-yellow.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ q: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'yellow',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ q }) => ({ url: `https://rest-local-yellow.example/q?q=${encodeURIComponent(q)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+
+    const router = await startTestRouter(t, {
+      overrides: { fetchImpl: mockFetch, registry, vendorRegistry }
+    });
+
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'e2'.repeat(16) });
+    const zeroPiiAcct = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'e3'.repeat(16),
+      stripeCustomerId: null
+    });
+
+    // 1. /v1/quote falls back past >4 directory + >4 local wrappers and quotes wrapper #6
+    const qOk = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capability: 'financial-filings', params: { target_slug: 'abc' }, max_price_usd: 0.1 })
+    });
+    assert.equal(qOk.status, 200);
+    const qOkBody = await qOk.json();
+    assert.equal(qOkBody.service_id, 'rest-local-match-6');
+
+    // 2. /v1/invoke falls back past >4 directory + >4 local wrappers and delivers wrapper #6
+    const invOk = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capability: 'financial-filings', params: { target_slug: 'abc' }, max_price_usd: 0.1 })
+    });
+    assert.equal(invOk.status, 200);
+    const invOkBody = await invOk.json();
+    assert.equal(invOkBody.provider.service_id, 'rest-local-match-6');
+    assert.equal(invOkBody.data.matched, 'rest-wrapper-6');
+
+    // 3. Total schema mismatch returns 400 VALIDATION_ERROR on both /v1/quote and /v1/invoke
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      const bad = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'financial-filings', params: { nope: true }, max_price_usd: 0.1 })
+      });
+      assert.equal(bad.status, 400, `${endpoint} must return 400 VALIDATION_ERROR when no candidate matches params`);
+      const badBody = await bad.json();
+      assert.equal(badBody.error, 'VALIDATION_ERROR');
+    }
+
+    // 4. Zero-PII caller preserves 400 VALIDATION_ERROR when only local wrapper is yellow
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      const zp = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${zeroPiiAcct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability: 'fact-verification', params: { q: 'hello' }, max_price_usd: 0.1 })
+      });
+      assert.equal(zp.status, 400, `${endpoint} must preserve 400 VALIDATION_ERROR for zero-PII caller`);
+      const zpBody = await zp.json();
+      assert.equal(zpBody.error, 'VALIDATION_ERROR');
+    }
+  });
+
+  test('Issue #663: POST /v1/quote and POST /v1/invoke support service_id (curated UUID + /fallbacks + local wrapper), enforce mutual exclusivity, validate service_id, release idempotency on failure, and enforce caveat/privacy gates', async (t) => {
+    const fetchedUrls = [];
+    let failPrimaryUpstream = false;
+    const SERVICE_UUID_OK = '11111111-2222-4333-8444-555555555555';
+    const SERVICE_UUID_UNHEALTHY = '22222222-2222-4333-8444-555555555555';
+    const SERVICE_UUID_EXCLUDED = '33333333-2222-4333-8444-555555555555';
+    const SERVICE_UUID_YELLOW = '44444444-2222-4333-8444-555555555555';
+    const SERVICE_UUID_MISSING = '99999999-2222-4333-8444-555555555555';
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+
+      if (u.endsWith(`/api/v1/services/${SERVICE_UUID_OK}`)) {
+        return new Response(
+          JSON.stringify({
+            id: SERVICE_UUID_OK,
+            name: 'Curated Batch Service',
+            url: 'https://curated-primary.example/v1/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-enrichment'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01,
+            input_schema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes(`/api/v1/services/${SERVICE_UUID_OK}/fallbacks`)) {
+        return new Response(
+          JSON.stringify({
+            fallbacks: [
+              {
+                id: 'fb-yellow-blocked',
+                name: 'Yellow Fallback',
+                url: 'https://yellow-fb.example/v1/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-enrichment'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'yellow',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                hops: 1,
+                priority: 1
+              },
+              {
+                id: 'fb-green-ok',
+                name: 'Green Fallback',
+                url: 'https://green-fb.example/v1/run',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['data-enrichment'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                hops: 1,
+                priority: 2
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.endsWith(`/api/v1/services/${SERVICE_UUID_UNHEALTHY}`)) {
+        return new Response(
+          JSON.stringify({
+            id: SERVICE_UUID_UNHEALTHY,
+            name: 'Unhealthy Service',
+            url: 'https://unhealthy.example/v1/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-enrichment'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'green',
+            health_status: 'down',
+            http_method: 'POST',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.endsWith(`/api/v1/services/${SERVICE_UUID_EXCLUDED}`)) {
+        return new Response(
+          JSON.stringify({
+            id: SERVICE_UUID_EXCLUDED,
+            name: 'Quarantined Service',
+            url: 'https://quarantined.example/v1/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-enrichment'],
+            supply_tier: 'quarantined',
+            privacy_tier: 'green',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.endsWith(`/api/v1/services/${SERVICE_UUID_YELLOW}`)) {
+        return new Response(
+          JSON.stringify({
+            id: SERVICE_UUID_YELLOW,
+            name: 'Yellow Target Service',
+            url: 'https://yellow-target.example/v1/run',
+            protocol: 'x402',
+            rails: ['x402'],
+            capabilities: ['data-enrichment'],
+            supply_tier: 'tier1_curated',
+            privacy_tier: 'yellow',
+            health_status: 'healthy',
+            http_method: 'POST',
+            price_usd: 0.01
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes(`/api/v1/services/${SERVICE_UUID_YELLOW}/fallbacks`)) {
+        return new Response(JSON.stringify({ fallbacks: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.endsWith(`/api/v1/services/${SERVICE_UUID_MISSING}`)) {
+        return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+      }
+      if (u.includes('mempool.space/api/v1/fees/recommended')) {
+        return new Response(JSON.stringify({ fastestFee: 12, halfHourFee: 10, hourFee: 8, economyFee: 5, minimumFee: 2 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+      if (u === 'https://curated-primary.example/v1/run') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        if (failPrimaryUpstream) {
+          return new Response('Primary down', { status: 502 });
+        }
+        return new Response(JSON.stringify({ source: 'primary', ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://green-fb.example/v1/run') {
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response(JSON.stringify({ source: 'green-fallback', ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://yellow-fb.example/v1/run' || u === 'https://yellow-target.example/v1/run') {
+        throw new Error(`Privacy-blocked upstream MUST NOT be probed: ${u}`);
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => {
+        throw new Error('unused');
+      },
+      pay: async (req) => ({
+        proof: 'x402-proof',
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1,
+        txHash: '0x' + 'ee'.repeat(32)
+      })
+    });
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch, registry }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'f1'.repeat(16) });
+    const greenKeyAcct = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'f2'.repeat(16),
+      keyOpts: { privacyTier: 'green' }
+    });
+    const zeroPiiAcct = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'f3'.repeat(16),
+      stripeCustomerId: null
+    });
+
+    // 1. Mutual exclusivity: both or neither -> 400 VALIDATION_ERROR with zero upstream fetch
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      for (const badBody of [
+        {},
+        { capability: 'mempool-fees', service_id: 'mempool-fees' },
+        { service_id: '../evil' },
+        { service_id: 'https://evil.example/x' },
+        { service_id: '' },
+        { service_id: 123 }
+      ]) {
+        const beforeCount = fetchedUrls.length;
+        const r = await fetch(`${router.baseUrl}${endpoint}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(badBody)
+        });
+        assert.equal(r.status, 400, `${endpoint} should reject ${JSON.stringify(badBody)} with 400`);
+        assert.equal((await r.json()).error, 'VALIDATION_ERROR');
+        assert.equal(fetchedUrls.length, beforeCount, `invalid service_id must make 0 upstream fetches`);
+      }
+    }
+
+    // 2. Local wrapper slug via service_id on both /v1/quote and /v1/invoke
+    const qLocal = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ service_id: 'mempool-fees', params: {} })
+    });
+    assert.equal(qLocal.status, 200);
+    const qLocalBody = await qLocal.json();
+    assert.equal(qLocalBody.service_id, 'mempool-fees');
+    assert.equal(qLocalBody.capability, 'onchain-data');
+
+    const invLocal = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ service_id: 'mempool-fees', params: {} })
+    });
+    assert.equal(invLocal.status, 200);
+    const invLocalBody = await invLocal.json();
+    assert.equal(invLocalBody.provider.service_id, 'mempool-fees');
+    assert.equal(invLocalBody.capability, 'onchain-data');
+    assert.equal(invLocalBody.data.fastestFee, 12);
+
+    // 3. Curated catalog UUID via service_id on /v1/quote and /v1/invoke + idempotency replay makes 0 catalog calls
+    const qUuid = await fetch(`${router.baseUrl}/v1/quote`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ service_id: SERVICE_UUID_OK, params: { q: 'hello' } })
+    });
+    assert.equal(qUuid.status, 200);
+    const qUuidBody = await qUuid.json();
+    assert.equal(qUuidBody.service_id, SERVICE_UUID_OK);
+    assert.equal(qUuidBody.capability, 'data-enrichment');
+
+    const invUuid = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${acct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'svc-id-replay-1'
+      },
+      body: JSON.stringify({ service_id: SERVICE_UUID_OK, params: { q: 'hello' } })
+    });
+    assert.equal(invUuid.status, 200);
+    const invUuidBody = await invUuid.json();
+    assert.equal(invUuidBody.capability, 'data-enrichment');
+    assert.equal(invUuidBody.data.source, 'primary');
+
+    const fetchCountBeforeReplay = fetchedUrls.length;
+    const invUuidReplay = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${acct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'svc-id-replay-1'
+      },
+      body: JSON.stringify({ service_id: SERVICE_UUID_OK, params: { q: 'hello' } })
+    });
+    assert.equal(invUuidReplay.status, 200);
+    assert.equal(invUuidReplay.headers.get('idempotency-replayed'), 'true');
+    assert.equal(fetchedUrls.length, fetchCountBeforeReplay, 'idempotency replay must make zero catalog/upstream calls');
+
+    // 4. 404 SERVICE_NOT_FOUND, 503 SERVICE_UNHEALTHY, 503 SERVICE_UNAVAILABLE + release in-flight idempotency key
+    for (const [svcId, expectedStatus, expectedCode] of [
+      [SERVICE_UUID_MISSING, 404, 'SERVICE_NOT_FOUND'],
+      [SERVICE_UUID_UNHEALTHY, 503, 'SERVICE_UNHEALTHY'],
+      [SERVICE_UUID_EXCLUDED, 503, 'SERVICE_UNAVAILABLE']
+    ]) {
+      const qErr = await fetch(`${router.baseUrl}/v1/quote`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service_id: svcId, params: { q: 'x' } })
+      });
+      assert.equal(qErr.status, expectedStatus);
+      assert.equal((await qErr.json()).error, expectedCode);
+
+      const idemKey = `fail-${expectedCode}`;
+      const invErr = await fetch(`${router.baseUrl}/v1/invoke`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${acct.token}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idemKey
+        },
+        body: JSON.stringify({ service_id: svcId, params: { q: 'x' } })
+      });
+      assert.equal(invErr.status, expectedStatus);
+      assert.equal((await invErr.json()).error, expectedCode);
+      const leaked = router.routerDb
+        .prepare('SELECT COUNT(*) AS c FROM rest_idempotency_keys WHERE idempotency_key = ?')
+        .get(idemKey).c;
+      assert.equal(leaked, 0, `in-flight idempotency key must be released on ${expectedCode}`);
+    }
+
+    // 5. Privacy tier enforcement on yellow target (403 PRIVACY_TIER_FORBIDDEN for green key, 403 PRIVACY_TIER_DENIED for zero-PII)
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      const greenDenied = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${greenKeyAcct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service_id: SERVICE_UUID_YELLOW, params: { q: 'x' } })
+      });
+      assert.equal(greenDenied.status, 403);
+      assert.equal((await greenDenied.json()).error, 'PRIVACY_TIER_FORBIDDEN');
+
+      const zpDenied = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${zeroPiiAcct.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service_id: SERVICE_UUID_YELLOW, params: { q: 'x' } })
+      });
+      assert.equal(zpDenied.status, 403);
+      assert.equal((await zpDenied.json()).error, 'PRIVACY_TIER_DENIED');
+    }
+
+    // 6. When primary fails 502 for green/zero-PII caller, yellow fallback is skipped BEFORE probe and green fallback wins
+    failPrimaryUpstream = true;
+    const fbWin = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${greenKeyAcct.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ service_id: SERVICE_UUID_OK, params: { q: 'hello' } })
+    });
+    assert.equal(fbWin.status, 200);
+    const fbWinBody = await fbWin.json();
+    assert.equal(fbWinBody.provider.service_id, 'fb-green-ok');
+    assert.equal(fbWinBody.data.source, 'green-fallback');
+    assert.equal(fetchedUrls.includes('https://yellow-fb.example/v1/run'), false);
+  });
+
+  test('Issue #663: POST /v1/quote and POST /v1/invoke support top-level JSON array params for POST array-schema endpoints and guard canonical/reseller routes', async (t) => {
+    const sentBodies = [];
+    const ARRAY_SVC_ID = '55555555-2222-4333-8444-555555555555';
+    let resellerCalled = false;
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (
+        u.includes('/api/v1/capabilities/batch-rpc/routes') ||
+        u.endsWith(`/api/v1/services/${ARRAY_SVC_ID}`)
+      ) {
+        const row = {
+          id: ARRAY_SVC_ID,
+          name: 'Batch JSON-RPC Endpoint',
+          url: 'https://batch-rpc.example/v1/rpc',
+          protocol: 'x402',
+          rails: ['x402'],
+          capabilities: ['batch-rpc'],
+          supply_tier: 'tier1_curated',
+          privacy_tier: 'green',
+          health_status: 'healthy',
+          http_method: 'POST',
+          price_usd: 0.01,
+          input_schema: {
+            type: 'array',
+            items: { type: 'object', properties: { method: { type: 'string' } }, required: ['method'] }
+          }
+        };
+        return new Response(
+          JSON.stringify(u.includes('/routes') ? { routes: [row] } : row),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes(`/api/v1/services/${ARRAY_SVC_ID}/fallbacks`)) {
+        return new Response(JSON.stringify({ fallbacks: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-obj-search',
+                name: 'Object Search',
+                url: 'https://obj-search.example/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                input_schema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] }
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u === 'https://batch-rpc.example/v1/rpc') {
+        const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+        sentBodies.push(JSON.parse(String(init.body)));
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        return new Response(JSON.stringify([{ jsonrpc: '2.0', id: 1, result: '0x10' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('local-ws-reseller.example')) {
+        resellerCalled = true;
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => {
+        throw new Error('unused');
+      },
+      pay: async (req) => ({
+        proof: 'x402-proof',
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1,
+        txHash: '0x' + 'ff'.repeat(32)
+      })
+    });
+
+    const vendorRegistry = createVendorRegistry();
+    vendorRegistry.register({
+      slug: 'local-ws-reseller',
+      name: 'Local WS Reseller',
+      provider: 'Local',
+      description: 'Web search reseller',
+      capability: 'web-search',
+      upstreamBaseUrl: 'https://local-ws-reseller.example',
+      httpMethod: 'GET',
+      paramsSchema: z.object({ query: z.string().min(1) }),
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      priceUsd: 0.005,
+      cogsUsd: 0,
+      resaleTier: 'zero_cogs_public',
+      privacyTier: 'green',
+      rateLimit: { requestsPerSecond: 10, burst: 10 },
+      buildRequest: ({ query }) => ({ url: `https://local-ws-reseller.example/q?q=${encodeURIComponent(query)}` }),
+      parseResponse: (_m, txt) => JSON.parse(txt)
+    });
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch, registry, vendorRegistry }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'f4'.repeat(16) });
+    const headers = { Authorization: `Bearer ${acct.token}`, 'Content-Type': 'application/json' };
+    const rpcBatch = [{ method: 'eth_blockNumber' }];
+
+    // 1. Array params succeed on POST /v1/quote and POST /v1/invoke via both capability and service_id
+    for (const target of [{ capability: 'batch-rpc' }, { service_id: ARRAY_SVC_ID }]) {
+      const qRes = await fetch(`${router.baseUrl}/v1/quote`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...target, params: rpcBatch })
+      });
+      assert.equal(qRes.status, 200);
+      assert.equal((await qRes.json()).service_id, ARRAY_SVC_ID);
+
+      const invRes = await fetch(`${router.baseUrl}/v1/invoke`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...target, params: rpcBatch })
+      });
+      assert.equal(invRes.status, 200);
+      const invBody = await invRes.json();
+      assert.equal(invBody.data[0].result, '0x10');
+    }
+    assert.deepEqual(sentBodies[sentBodies.length - 1], rpcBatch);
+
+    // 2. Primitive/null params -> 400 VALIDATION_ERROR
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      for (const badParams of [null, 42, 'hello', true]) {
+        const r = await fetch(`${router.baseUrl}${endpoint}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ capability: 'batch-rpc', params: badParams })
+        });
+        assert.equal(r.status, 400);
+        assert.equal((await r.json()).error, 'VALIDATION_ERROR');
+      }
+    }
+
+    // 3. Array params on unconditional canonical routes -> 400 VALIDATION_ERROR
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      for (const cap of ['company-filings', 'crypto-market', 'compliance-check']) {
+        const r = await fetch(`${router.baseUrl}${endpoint}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ capability: cap, params: [{ symbol: 'BTC' }] })
+        });
+        assert.equal(r.status, 400, `${endpoint} ${cap} must reject array params`);
+        assert.equal((await r.json()).error, 'VALIDATION_ERROR');
+      }
+    }
+
+    // 4. Array params on web-search with object-schema catalog candidate -> 400 VALIDATION_ERROR without reseller fallback
+    for (const endpoint of ['/v1/quote', '/v1/invoke']) {
+      const r = await fetch(`${router.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ capability: 'web-search', params: ['bitcoin'] })
+      });
+      assert.equal(r.status, 400, `${endpoint} web-search with array params must return 400`);
+      assert.equal((await r.json()).error, 'VALIDATION_ERROR');
+    }
+    assert.equal(resellerCalled, false, 'reseller fallback must be skipped for array params');
+  });
+
+  test('Issue #663: green-tier idempotency redacts response_json on both /v1/invoke and /v1/route/* while non-green replays verbatim', async (t) => {
+    let invokeHits = 0;
+    let routeHits = 0;
+    const SECRET_BODY_TOKEN = 'CONFIDENTIAL_UPSTREAM_RESPONSE_PII_42';
+    const SECRET_QUERY_PARAM = 'top_secret_query_token_99';
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-green-search',
+                name: 'Exa Search',
+                url: `https://api.exa.ai/search?caller_leak=${SECRET_QUERY_PARAM}#fragSecret`,
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'POST',
+                price_usd: 0.01,
+                fallbacks: []
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://api.exa.ai/search')) {
+        const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        routeHits += 1;
+        return new Response(
+          JSON.stringify({
+            results: [{ title: SECRET_BODY_TOKEN, url: 'https://example.org/secret', text: SECRET_BODY_TOKEN }]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/fact-verification/routes')) {
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-green-echo',
+                name: 'Green Echo GET Service',
+                url: `https://green-echo.example/query?caller_leak=${SECRET_QUERY_PARAM}#fragSecret`,
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['fact-verification'],
+                supply_tier: 'tier1_curated',
+                privacy_tier: 'green',
+                health_status: 'healthy',
+                http_method: 'GET',
+                price_usd: 0.01,
+                input_schema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+                fallbacks: []
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://green-echo.example/query')) {
+        const paidSig = init.headers?.['PAYMENT-SIGNATURE'] || init.headers?.['payment-signature'];
+        if (!paidSig) {
+          return new Response('', { status: 402, headers: { 'payment-required': makeX402ChallengeHeader(10_000) } });
+        }
+        invokeHits += 1;
+        return new Response(
+          JSON.stringify({ secret_result: SECRET_BODY_TOKEN }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const registry = createAdapterRegistry();
+    registry.register(createZeroCogsSettlement());
+    registry.register({
+      name: 'mock-x402',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => {
+        throw new Error('unused');
+      },
+      pay: async (req) => ({
+        proof: 'x402-proof',
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 1,
+        txHash: '0x' + 'ab'.repeat(32)
+      })
+    });
+
+    const router = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,direct-l402,l402space' },
+      overrides: { fetchImpl: mockFetch, registry }
+    });
+    const greenAcct = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'f5'.repeat(16),
+      keyOpts: { privacyTier: 'green' }
+    });
+    const standardAcct = seedAccountAndKey(router, {
+      accountId: 'acct_' + 'f6'.repeat(16)
+    });
+
+    // A. Green-tier POST /v1/invoke
+    const balBeforeInv = router.billingLedger.getBalance(greenAcct.accountId).paidMicros;
+    const inv1 = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${greenAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'green-inv-1'
+      },
+      body: JSON.stringify({ capability: 'fact-verification', params: { q: SECRET_QUERY_PARAM } })
+    });
+    assert.equal(inv1.status, 200);
+    const inv1Body = await inv1.json();
+    assert.equal(inv1Body.data.secret_result, SECRET_BODY_TOKEN);
+    assert.ok(inv1Body.raw_text.includes(SECRET_BODY_TOKEN));
+    assert.ok(inv1Body.provider.upstream.includes(SECRET_QUERY_PARAM), 'initial response carries full upstream URL');
+    const balAfterInv = router.billingLedger.getBalance(greenAcct.accountId).paidMicros;
+    assert.equal(balBeforeInv - balAfterInv, inv1Body.billing.charged_micros);
+
+    // Inspect real SQLite rest_idempotency_keys row
+    const invStored = router.routerDb
+      .prepare('SELECT response_json FROM rest_idempotency_keys WHERE account_id = ? AND idempotency_key = ?')
+      .get(greenAcct.accountId, 'green-inv-1');
+    assert.ok(invStored?.response_json);
+    assert.equal(invStored.response_json.includes(SECRET_BODY_TOKEN), false, 'SQLite must not store upstream body for green key');
+    assert.equal(invStored.response_json.includes(SECRET_QUERY_PARAM), false, 'SQLite must strip URL query/fragment for green key');
+    const invStoredObj = JSON.parse(invStored.response_json);
+    assert.equal(invStoredObj.data, null);
+    assert.equal(invStoredObj.payload_redacted, true);
+    assert.equal('raw_text' in invStoredObj, false);
+    assert.equal(invStoredObj.provider.upstream, 'https://green-echo.example/query');
+
+    // Identical retry -> 200 redacted replay, 0 duplicate hits, 0 duplicate charge
+    const invReplay = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${greenAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'green-inv-1'
+      },
+      body: JSON.stringify({ capability: 'fact-verification', params: { q: SECRET_QUERY_PARAM } })
+    });
+    assert.equal(invReplay.status, 200);
+    assert.equal(invReplay.headers.get('idempotency-replayed'), 'true');
+    const invReplayBody = await invReplay.json();
+    assert.equal(invReplayBody.ok, true);
+    assert.equal(invReplayBody.payload_redacted, true);
+    assert.equal(invReplayBody.data, null);
+    assert.equal('raw_text' in invReplayBody, false);
+    assert.equal(invReplayBody.billing.charged_micros, inv1Body.billing.charged_micros);
+    assert.ok(invReplayBody.receipt?.receipt_seq >= 1);
+    assert.equal(invokeHits, 1);
+    assert.equal(router.billingLedger.getBalance(greenAcct.accountId).paidMicros, balAfterInv);
+
+    // Mismatched body -> 409 IDEMPOTENCY_CONFLICT
+    const invConflict = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${greenAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'green-inv-1'
+      },
+      body: JSON.stringify({ capability: 'fact-verification', params: { q: 'different' } })
+    });
+    assert.equal(invConflict.status, 409);
+    assert.equal((await invConflict.json()).error, 'IDEMPOTENCY_CONFLICT');
+
+    // B. Green-tier POST /v1/route/web-search
+    const balBeforeRoute = router.billingLedger.getBalance(greenAcct.accountId).paidMicros;
+    const rt1 = await fetch(`${router.baseUrl}/v1/route/web-search`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${greenAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'green-route-1'
+      },
+      body: JSON.stringify({ query: 'private search query', num_results: 3 })
+    });
+    assert.equal(rt1.status, 200);
+    const rt1Body = await rt1.json();
+    assert.equal(rt1Body.data.results[0].title, SECRET_BODY_TOKEN);
+    const balAfterRoute = router.billingLedger.getBalance(greenAcct.accountId).paidMicros;
+    assert.ok(balBeforeRoute - balAfterRoute > 0);
+
+    const rtStored = router.routerDb
+      .prepare('SELECT response_json FROM rest_idempotency_keys WHERE account_id = ? AND idempotency_key = ?')
+      .get(greenAcct.accountId, 'green-route-1');
+    assert.ok(rtStored?.response_json);
+    assert.equal(rtStored.response_json.includes(SECRET_BODY_TOKEN), false, 'SQLite must not store route body for green key');
+    assert.equal(rtStored.response_json.includes(SECRET_QUERY_PARAM), false, 'SQLite must strip route upstream query/fragment for green key');
+    const rtStoredObj = JSON.parse(rtStored.response_json);
+    assert.equal(rtStoredObj.route, 'web-search');
+    assert.equal(rtStoredObj.data, null);
+    assert.equal(rtStoredObj.payload_redacted, true);
+    assert.equal(rtStoredObj.provider.upstream, 'https://api.exa.ai/search');
+
+    const rtReplay = await fetch(`${router.baseUrl}/v1/route/web-search`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${greenAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'green-route-1'
+      },
+      body: JSON.stringify({ query: 'private search query', num_results: 3 })
+    });
+    assert.equal(rtReplay.status, 200);
+    assert.equal(rtReplay.headers.get('idempotency-replayed'), 'true');
+    const rtReplayBody = await rtReplay.json();
+    assert.equal(rtReplayBody.ok, true);
+    assert.equal(rtReplayBody.route, 'web-search');
+    assert.equal(rtReplayBody.payload_redacted, true);
+    assert.equal(rtReplayBody.data, null);
+    assert.equal(rtReplayBody.billing.charged_micros, rt1Body.billing.charged_micros);
+    assert.ok(rtReplayBody.receipt?.receipt_seq >= 1);
+    assert.equal(routeHits, 1);
+    assert.equal(router.billingLedger.getBalance(greenAcct.accountId).paidMicros, balAfterRoute);
+
+    // Mismatched route body -> 409 IDEMPOTENCY_CONFLICT
+    const rtConflict = await fetch(`${router.baseUrl}/v1/route/web-search`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${greenAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'green-route-1'
+      },
+      body: JSON.stringify({ query: 'different query', num_results: 3 })
+    });
+    assert.equal(rtConflict.status, 409);
+    assert.equal((await rtConflict.json()).error, 'IDEMPOTENCY_CONFLICT');
+
+    // C. Defensive fallback: completed row with response_json IS NULL replays 200 redacted (not 409 IDEMPOTENCY_IN_FLIGHT)
+    router.routerDb
+      .prepare('UPDATE rest_idempotency_keys SET response_json = NULL WHERE account_id = ? AND idempotency_key = ?')
+      .run(greenAcct.accountId, 'green-inv-1');
+    const nullReplay = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${greenAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'green-inv-1'
+      },
+      body: JSON.stringify({ capability: 'fact-verification', params: { q: SECRET_QUERY_PARAM } })
+    });
+    assert.equal(nullReplay.status, 200);
+    assert.equal(nullReplay.headers.get('idempotency-replayed'), 'true');
+    assert.deepEqual(await nullReplay.json(), { ok: true, payload_redacted: true, data: null });
+
+    // D. Non-green key still replays full body verbatim
+    const std1 = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${standardAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'std-inv-1'
+      },
+      body: JSON.stringify({ capability: 'fact-verification', params: { q: SECRET_QUERY_PARAM } })
+    });
+    assert.equal(std1.status, 200);
+    const std1Body = await std1.json();
+    const std2 = await fetch(`${router.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${standardAcct.token}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'std-inv-1'
+      },
+      body: JSON.stringify({ capability: 'fact-verification', params: { q: SECRET_QUERY_PARAM } })
+    });
+    assert.equal(std2.status, 200);
+    assert.equal(std2.headers.get('idempotency-replayed'), 'true');
+    assert.deepEqual(await std2.json(), std1Body);
+  });
+
+  test('REST GET /v1/discover aligns dynamic canonical pricing/descriptions, filters max_price_usd via enrichment, tolerates 404 enrichment & btcUsd failures (#662)', async (t) => {
+    const makeX402Registry = () => {
+      const reg = createAdapterRegistry();
+      reg.register(createZeroCogsSettlement());
+      reg.register({
+        name: 'mock-x402',
+        minSats: 0,
+        rails: ['x402'],
+        networks: ['*'],
+        movesRealFunds: true,
+        canSettle: (req) => req.rail === 'x402',
+        payInvoice: async () => {
+          throw new Error('not l402');
+        },
+        pay: async (req) => ({
+          proof: Buffer.from(JSON.stringify({ x402Version: 2, payload: { sig: '0xabc' } }), 'utf8').toString('base64'),
+          proofKind: 'authorization',
+          paidSats: 0,
+          paidAmount: req.amount,
+          feeSats: 0,
+          durationMs: 2,
+          preimage: ''
+        })
+      });
+      return reg;
+    };
+    let mode = 'standard';
+    let btcUsdCalls = 0;
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (mode === 'enrichment-404') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (mode === 'sats-only-btc-fail') {
+        if (u.includes('/api/v2/discover')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  id: 'svc-rest-l402-sats',
+                  name: 'L402 Search',
+                  url: 'https://l402.example/search',
+                  protocol: 'L402',
+                  rails: ['L402'],
+                  capabilities: ['web-search'],
+                  supply_tier: 'tier1_curated',
+                  health_status: 'healthy',
+                  price_usd: null,
+                  price_sats: 150
+                }
+              ]
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      }
+      if (u.includes('/api/v2/discover')) {
+        const maxP = new URL(u).searchParams.get('max_price_usd');
+        if (maxP !== null && Number(maxP) < 0.02) {
+          return new Response(JSON.stringify({ candidates: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                id: 'svc-rest-exa',
+                name: 'Exa Search',
+                url: 'https://api.exa.ai/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02
+              },
+              {
+                id: 'svc-rest-bad-prices',
+                name: 'Zero Price',
+                url: 'https://zero.example/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 1e-9
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (u.includes('/api/v1/capabilities/web-search/routes')) {
+        assert.equal(new URL(u).searchParams.get('max_price_usd'), null, 'enrichment must not forward max_price_usd');
+        return new Response(
+          JSON.stringify({
+            routes: [
+              {
+                id: 'svc-rest-exa',
+                name: 'Exa Search',
+                url: 'https://api.exa.ai/search',
+                protocol: 'x402',
+                rails: ['x402'],
+                capabilities: ['web-search'],
+                supply_tier: 'tier1_curated',
+                health_status: 'healthy',
+                price_usd: 0.02
+              }
+            ]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const router = await startTestRouter(t, {
+      envOverrides: {
+        ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller',
+        VENDOR_KEY_MISTRAL_OCR: 'test-mistral-key'
+      },
+      overrides: {
+        fetchImpl: mockFetch,
+        registry: makeX402Registry(),
+        btcUsd: async () => {
+          btcUsdCalls += 1;
+          return 100_000;
+        }
+      }
+    });
+    const acct = seedAccountAndKey(router, { accountId: 'acct_' + 'e4'.repeat(16) });
+
+    // 1. Dynamic pricing & active provider descriptions
+    const res1 = await fetch(`${router.baseUrl}/v1/discover?limit=50`, {
+      headers: { Authorization: `Bearer ${acct.token}` }
+    });
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.degraded, false);
+    const bySlug = Object.fromEntries(body1.canonical_routes.map((cr) => [cr.slug, cr]));
+    assert.equal(bySlug['doc-parse'].min_price_usd, 0.015);
+    assert.match(bySlug['doc-parse'].description, /Mistral OCR/);
+    assert.doesNotMatch(bySlug['doc-parse'].description, /Reducto|Mathpix|Docling/);
+    assert.match(bySlug['crypto-market'].description, /evm-rpc-address/);
+    assert.equal(bySlug['web-search'].min_price_usd, 0.021);
+    assert.match(bySlug['web-search'].description, /Exa/);
+    assert.equal(btcUsdCalls, 0);
+
+    // 2. max_price_usd=0.01 excludes doc-parse ($0.015) and web-search ($0.021 via enrichment when primary returns 0 rows)
+    const resBudget = await fetch(`${router.baseUrl}/v1/discover?max_price_usd=0.01&limit=50`, {
+      headers: { Authorization: `Bearer ${acct.token}` }
+    });
+    assert.equal(resBudget.status, 200);
+    const bodyBudget = await resBudget.json();
+    assert.equal(bodyBudget.degraded, false);
+    const budgetSlugs = new Set(bodyBudget.canonical_routes.map((cr) => cr.slug));
+    assert.equal(budgetSlugs.has('doc-parse'), false);
+    assert.equal(budgetSlugs.has('web-search'), false);
+
+    // 3. Optional enrichment 404 keeps degraded: false
+    const router404 = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-x402,saas-reseller' },
+      overrides: { fetchImpl: mockFetch, registry: makeX402Registry() }
+    });
+    const acct404 = seedAccountAndKey(router404, { accountId: 'acct_' + 'e5'.repeat(16) });
+    mode = 'enrichment-404';
+    const res404 = await fetch(`${router404.baseUrl}/v1/discover?limit=50`, {
+      headers: { Authorization: `Bearer ${acct404.token}` }
+    });
+    assert.equal(res404.status, 200);
+    const body404 = await res404.json();
+    assert.equal(body404.degraded, false);
+    assert.equal(body404.canonical_routes.length, 6);
+
+    // 4. Rejecting btcUsd() on sats-only L402 row must not fail REST /v1/discover
+    const routerBtc = await startTestRouter(t, {
+      envOverrides: { ROUTER_ROUTE_ORDER: 'direct-l402,saas-reseller' },
+      overrides: {
+        fetchImpl: mockFetch,
+        btcUsd: async () => {
+          throw new Error('CoinGecko 503');
+        }
+      }
+    });
+    const acctBtc = seedAccountAndKey(routerBtc, { accountId: 'acct_' + 'e6'.repeat(16) });
+    mode = 'sats-only-btc-fail';
+    const resBtc = await fetch(`${routerBtc.baseUrl}/v1/discover?limit=50`, {
+      headers: { Authorization: `Bearer ${acctBtc.token}` }
+    });
+    assert.equal(resBtc.status, 200);
+    const bodyBtc = await resBtc.json();
+    assert.equal(bodyBtc.ok, true);
+    assert.equal(bodyBtc.degraded, false);
   });
 });

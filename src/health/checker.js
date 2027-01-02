@@ -704,7 +704,7 @@ export async function buildProtocolFields(protocol, detection, result, service, 
 
   if (protocol === 'x402' && result.httpStatus === 402 && !result.errorMessage) {
     const currentPaymentValid = service.x402_payment_valid
-    if (currentPaymentValid != null && !result.paymentRequired && !result.responseBody) {
+    if (currentPaymentValid === 1 && !result.paymentRequired && !result.responseBody) {
       x402PaymentValid = currentPaymentValid
       x402FacilitatorReachable = service.x402_facilitator_reachable ?? null
       x402AssetKnown = service.x402_asset_known ?? null
@@ -713,12 +713,12 @@ export async function buildProtocolFields(protocol, detection, result, service, 
       let v1BodyText = result.responseBody
 
       // x402 GET retry — some servers only include payment headers on content-bearing responses
-      if (!paymentRequiredHeader && !v1BodyText && (service.http_method || 'GET') !== 'POST') {
+      if (!paymentRequiredHeader && !v1BodyText && String(result.methodUsed || service.http_method || 'GET').trim().toUpperCase() === 'GET') {
         if (!signal?.aborted) {
           try {
             const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS)
             const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
-            const getRes = await fetch(service.url || result.finalUrl, {
+            const getRes = await fetch(result.finalUrl || service.url, {
               method: 'GET',
               signal: fetchSignal,
               redirect: 'manual',
@@ -1011,6 +1011,12 @@ export async function checkService(service, { signal = null, cycleState = null }
   const protoFields = await buildProtocolFields(protocol, getPrimaryDetection(result.detection, protocol), result, { ...service, url: probeUrl }, { signal })
   if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
 
+  if (protocol === 'x402' && result.httpStatus === 402 && classification.healthStatus === 'healthy' && protoFields.x402PaymentValid === 0) {
+    classification.healthStatus = 'degraded'
+    classification.checkStatus = 'degraded'
+    classification.degradeReason = 'invalid_x402_challenge'
+  }
+
   const writeBuffer = cycleState?.writeBuffer ?? null
 
   persistHealthResult(id, {
@@ -1090,6 +1096,11 @@ export async function checkService(service, { signal = null, cycleState = null }
 
       const sibProtoFields = await buildProtocolFields(sibling.protocol, siblingDetection, result, sibling, { signal })
       if (signal?.aborted) return { id, healthStatus: 'aborted', httpStatus: null }
+      if (sibling.protocol === 'x402' && result.httpStatus === 402 && sibClassification.healthStatus === 'healthy' && sibProtoFields.x402PaymentValid === 0) {
+        sibClassification.healthStatus = 'degraded'
+        sibClassification.checkStatus = 'degraded'
+        sibClassification.degradeReason = 'invalid_x402_challenge'
+      }
       persistHealthResult(sibling.id, {
         ...sibClassification,
         httpStatus: result.httpStatus,
@@ -1114,7 +1125,7 @@ export async function checkService(service, { signal = null, cycleState = null }
         consecutiveLatencySpikes: sibling.consecutive_latency_spikes || 0,
         historicalP50: sibling.latency_p50_ms,
         registeredAt: sibling.registered_at,
-        x402PaymentValid: null,
+        x402PaymentValid: (sibling.protocol === 'x402' && (result.paymentRequired != null || result.responseBody != null)) ? 0 : null,
         x402FacilitatorReachable: null,
         x402AssetKnown: null,
         l402Compliant: null,

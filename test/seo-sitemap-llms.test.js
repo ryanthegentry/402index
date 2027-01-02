@@ -283,7 +283,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     for (const token of [
       'discover_services',
       '?cursor=',
-      '10000',
+      '2000',
       '/api/v1/catalog.jsonl.gz',
       'l402_gateway_unavailable',
       '503',
@@ -293,6 +293,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     ]) {
       assert.ok(text.includes(token), `/llms.txt missing ${token}`)
     }
+    assert.equal(text.includes('10000'), false, '/llms.txt must not advertise stale 10000 offset cap')
     assert.equal(text.includes('l402:service'), false, '/llms.txt must not reference nonexistent l402:service namespace')
   })
 
@@ -317,7 +318,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
       'x402',
       'MPP',
       '?cursor=',
-      '10000',
+      '2000',
       '/api/v1/catalog.jsonl.gz',
       'l402_gateway_unavailable',
       '503',
@@ -327,6 +328,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     ]) {
       assert.ok(text.includes(token), `/llms-full.txt missing ${token}`)
     }
+    assert.equal(text.includes('10000'), false, '/llms-full.txt must not advertise stale 10000 offset cap')
     assert.equal(text.includes('l402:service'), false, '/llms-full.txt must not reference nonexistent l402:service namespace')
   })
 
@@ -339,7 +341,7 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
       '/api/v2/discover',
       'discover_services',
       '?cursor=',
-      '10000',
+      '2000',
       '/api/v1/catalog.jsonl.gz',
       'l402_gateway_unavailable',
       '503',
@@ -349,6 +351,16 @@ describe('WS7-3: HTTP /sitemap*, /llms.txt, and /llms-full.txt', () => {
     ]) {
       assert.ok(text.includes(token), `root SKILL.md missing ${token}`)
     }
+    assert.equal(text.includes('10000'), false, 'root SKILL.md must not advertise stale 10000 offset cap')
+
+    // Also verify live HTTP /api/v1/openapi.json advertises 2000
+    const oaRes = await fetch(`${BASE}/api/v1/openapi.json`)
+    assert.equal(oaRes.status, 200)
+    const oa = await oaRes.json()
+    const offsetParam = oa.paths['/api/v1/services'].get.parameters.find(p => p.name === 'offset')
+    assert.equal(offsetParam.schema.maximum, 2000)
+    assert.match(offsetParam.description, /max 2000\b/)
+    assert.match(oa.paths['/api/v1/services'].get.responses['400'].description, /max 2000\b/)
     assert.equal(text.includes('l402:service'), false, 'root SKILL.md must not reference l402:service')
     assert.equal(text.includes('npx 402index init'), false, 'root SKILL.md must remain strictly v1 (no npx 402index init)')
     assert.equal(text.includes('/console'), false, 'root SKILL.md must remain strictly v1 (no /console)')

@@ -302,11 +302,11 @@ describe('Issue #636: Canonical route schema checks, safe URL parsing, and pre-f
       'incompatible fallbacks must be stripped before attachFallbackChain'
     );
 
-    const expectedFloor = computeSpreadPriceMicros(20_000, config.spreadBps);
+    const expectedFloor = computeSpreadPriceMicros(20_000 + 5 * 1_000, config.spreadBps);
     assert.equal(
       plan.reserveFloorMicros,
       expectedFloor,
-      'reserveFloorMicros must reflect only compatible candidates ($0.02 max), not excluded $0.45-$0.75 rows'
+      'reserveFloorMicros must reflect only compatible candidates ($0.02 + $0.005 Exa highlights headroom), not excluded $0.45-$0.75 rows'
     );
 
     const parallelReq = await plan.resolveCandidateRequest(plan.candidatesOverride[0]);
@@ -317,7 +317,11 @@ describe('Issue #636: Canonical route schema checks, safe URL parsing, and pre-f
     const exaReq = await plan.resolveCandidateRequest(plan.candidatesOverride[1]);
     assert.ok(exaReq);
     assert.equal(exaReq.method, 'POST');
-    assert.deepEqual(JSON.parse(exaReq.body), { query: 'bitcoin', numResults: 5 });
+    assert.deepEqual(JSON.parse(exaReq.body), {
+      query: 'bitcoin',
+      numResults: 5,
+      contents: { highlights: { maxCharacters: 400 } }
+    });
 
     assert.equal(
       await plan.resolveCandidateRequest({
@@ -415,40 +419,40 @@ describe('Issue #636: Canonical route schema checks, safe URL parsing, and pre-f
     assert.equal(parsedUrl.searchParams.get('freshness'), 'week');
   });
 
-  test('web-scrape excludes incompatible multi-endpoint and required:[urls] listings before scan/failover slots and preserves PRIVACY_TIER_FORBIDDEN', async (t) => {
+  test('web-scrape excludes incompatible multi-endpoint and unsupported-schema listings before scan/failover slots and preserves PRIVACY_TIER_FORBIDDEN', async (t) => {
     const nowMs = Date.UTC(2026, 9, 1, 12, 0, 0);
     const incompatibleRows = [
       makeCatalogRow({
-        id: 'exa-contents',
-        name: 'Exa Contents',
-        url: 'https://api.exa.ai/contents',
+        id: 'exa-research',
+        name: 'Exa Research',
+        url: 'https://api.exa.ai/research',
         capabilities: ['web-scraping'],
         price_usd: 0.40,
-        input_schema: { type: 'object', required: ['urls'] }
+        input_schema: { type: 'object', required: ['instructions'] }
       }),
       makeCatalogRow({
-        id: 'exa-contents-x402',
-        name: 'Exa Contents x402',
-        url: 'https://x402.exa.ai/contents',
+        id: 'exa-answer-x402',
+        name: 'Exa Answer x402',
+        url: 'https://x402.exa.ai/answer',
         capabilities: ['web-scraping'],
         price_usd: 0.45,
-        input_schema: { type: 'object', required: ['urls'] }
+        input_schema: { type: 'object', required: ['query'] }
       }),
       makeCatalogRow({
-        id: 'parallel-extract',
-        name: 'Parallel Extract',
-        url: 'https://api.parallel.ai/v1beta/extract',
+        id: 'parallel-task',
+        name: 'Parallel Task',
+        url: 'https://api.parallel.ai/v1/tasks/runs',
         capabilities: ['web-scraping'],
         price_usd: 0.50,
-        input_schema: { type: 'object', required: ['urls'] }
+        input_schema: { type: 'object', required: ['processor'] }
       }),
       makeCatalogRow({
-        id: 'tako-contents',
-        name: 'Tako Contents',
-        url: 'https://api.tako.so/contents',
+        id: 'tako-query',
+        name: 'Tako Query',
+        url: 'https://api.tako.so/query',
         capabilities: ['web-scraping'],
         price_usd: 0.55,
-        input_schema: { type: 'object', required: ['urls'] }
+        input_schema: { type: 'object', required: ['query'] }
       }),
       makeCatalogRow({
         id: 'firecrawl-batch',
@@ -931,7 +935,7 @@ describe('Issue #636: loadDegradedRoutesForService, REST $0-COGS backoff, and pr
 
     for (const scenario of scenarios) {
       for (const endpoint of ['/v1/quote', '/v1/invoke']) {
-        // (a) Active route = 'saas-reseller' -> 502 ALL_CANDIDATES_FAILED, 0 vendor fetches
+        // (a) Active route = 'saas-reseller' -> 503 CANDIDATE_DEGRADED, 0 vendor fetches
         router.routerDb.prepare('DELETE FROM degraded_candidates WHERE service_id = ?').run(scenario.serviceId);
         dbMod.recordDegradedCandidate(router.routerDb, {
           serviceId: scenario.serviceId,
@@ -948,12 +952,12 @@ describe('Issue #636: loadDegradedRoutesForService, REST $0-COGS backoff, and pr
           },
           body: JSON.stringify(scenario.body)
         });
-        assert.equal(resSaas.status, 502, `${scenario.label} ${endpoint} with saas-reseller degraded`);
+        assert.equal(resSaas.status, 503, `${scenario.label} ${endpoint} with saas-reseller degraded`);
         const bodySaas = await resSaas.json();
-        assert.equal(bodySaas.error, 'ALL_CANDIDATES_FAILED');
+        assert.equal(bodySaas.error, 'CANDIDATE_DEGRADED');
         assert.equal(vendorFetchCount, 0, `${scenario.label} ${endpoint} must not fetch vendor while degraded`);
 
-        // Caveat precedence check on degraded wrapper: 403 CAPABILITY_DENIED (not 502)
+        // Caveat precedence check on degraded wrapper: 403 CAPABILITY_DENIED (not 503)
         if (scenario.label === 'direct-wrapper') {
           const resCaveat = await fetch(`${router.baseUrl}${endpoint}`, {
             method: 'POST',
@@ -968,7 +972,7 @@ describe('Issue #636: loadDegradedRoutesForService, REST $0-COGS backoff, and pr
           assert.equal(bodyCaveat.error, 'CAPABILITY_DENIED');
         }
 
-        // (b) Active wildcard route = '*' -> 502 ALL_CANDIDATES_FAILED, 0 vendor fetches
+        // (b) Active wildcard route = '*' -> 503 CANDIDATE_DEGRADED, 0 vendor fetches
         router.routerDb.prepare('DELETE FROM degraded_candidates WHERE service_id = ?').run(scenario.serviceId);
         dbMod.recordDegradedCandidate(router.routerDb, {
           serviceId: scenario.serviceId,
@@ -985,9 +989,9 @@ describe('Issue #636: loadDegradedRoutesForService, REST $0-COGS backoff, and pr
           },
           body: JSON.stringify(scenario.body)
         });
-        assert.equal(resWild.status, 502, `${scenario.label} ${endpoint} with route=* degraded`);
+        assert.equal(resWild.status, 503, `${scenario.label} ${endpoint} with route=* degraded`);
         const bodyWild = await resWild.json();
-        assert.equal(bodyWild.error, 'ALL_CANDIDATES_FAILED');
+        assert.equal(bodyWild.error, 'CANDIDATE_DEGRADED');
         assert.equal(vendorFetchCount, 0, `${scenario.label} ${endpoint} must not fetch vendor while route=* degraded`);
 
         // (c) Expired degraded_candidates row -> 200 OK succeeds normally

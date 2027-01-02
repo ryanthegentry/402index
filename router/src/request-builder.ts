@@ -8,7 +8,7 @@ import {
   type ResolveDnsFn
 } from './vendors/safe-fetch.js';
 import { isForbiddenPrivacyHeaderName } from './privacy/headers.js';
-import type { UpstreamRequest } from './routes/index.js';
+import type { StructuredParams, UpstreamRequest } from './routes/index.js';
 
 export const MAX_SCHEMA_DEPTH = 16;
 
@@ -61,7 +61,7 @@ export interface EndpointDescriptor {
 
 export interface BuildUpstreamRequestInput {
   input?: string;
-  params?: Record<string, unknown>;
+  params?: StructuredParams;
 }
 
 export interface BuildUpstreamRequestOptions {
@@ -322,14 +322,11 @@ function encodeCatchAllPathParam(name: string, rawVal: unknown): string {
 }
 
 /**
- * Fail-closed SSRF guard for upstream URLs. Allows only http:/https: on public
- * non-private hosts, rejecting userinfo, blocked hostnames, private/reserved IPs,
- * and failed/empty/private DNS answers.
+ * Synchronous static URL validation (zero DNS lookups). Allows only http:/https:
+ * schemes, rejects empty/unparseable URLs, userinfo, blocked hostnames, and
+ * private/reserved IP literals.
  */
-export async function assertSafeUpstreamUrl(
-  rawUrl: string,
-  opts?: { resolveDns?: ResolveDnsFn }
-): Promise<URL> {
+export function parseAndValidateStaticUpstreamUrl(rawUrl: string): URL {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new RequestBuildError('SSRF_BLOCKED', 'Upstream URL must be a non-empty string');
   }
@@ -354,6 +351,24 @@ export async function assertSafeUpstreamUrl(
     if (isPrivateIp(host)) {
       throw new RequestBuildError('SSRF_BLOCKED', 'Upstream URL targets a private or reserved IP');
     }
+  }
+
+  return parsed;
+}
+
+/**
+ * Fail-closed SSRF guard for upstream URLs. Allows only http:/https: on public
+ * non-private hosts, rejecting userinfo, blocked hostnames, private/reserved IPs,
+ * and failed/empty/private DNS answers.
+ */
+export async function assertSafeUpstreamUrl(
+  rawUrl: string,
+  opts?: { resolveDns?: ResolveDnsFn }
+): Promise<URL> {
+  const parsed = parseAndValidateStaticUpstreamUrl(rawUrl);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+
+  if (isIPv4(host) || isIPv6(host) || host.includes(':')) {
     return parsed;
   }
 
@@ -394,11 +409,11 @@ export async function buildUpstreamRequest(
     throw new RequestBuildError('VALIDATION_ERROR', `Unsupported HTTP method "${method}"`);
   }
 
-  const originalUrl = await assertSafeUpstreamUrl(endpoint.url, { resolveDns: opts?.resolveDns });
   const generateIdempotencyKey = opts?.generateIdempotencyKey ?? randomUUID;
 
   // Legacy input: string compatibility path
   if (input.params === undefined && typeof input.input === 'string') {
+    const originalUrl = await assertSafeUpstreamUrl(endpoint.url, { resolveDns: opts?.resolveDns });
     if (method === 'PUT') {
       throw new RequestBuildError('VALIDATION_ERROR', 'PUT endpoints require structured params');
     }
@@ -424,151 +439,198 @@ export async function buildUpstreamRequest(
     };
   }
 
-  // Structured params path
+  // Structured params path: run static URL validation + schema/path/header/query/body
+  // validation synchronously before awaiting DNS resolution.
+  const originalUrl = parseAndValidateStaticUpstreamUrl(endpoint.url);
+
   const rawParams = input.params ?? {};
-  if (!isPlainObject(rawParams)) {
-    throw new RequestBuildError('VALIDATION_ERROR', 'params must be a plain object');
+  const isArrayParams = Array.isArray(rawParams);
+  if (!isPlainObject(rawParams) && !isArrayParams) {
+    throw new RequestBuildError('VALIDATION_ERROR', 'params must be a plain object or array');
   }
   assertCleanStructure(rawParams, 0, 'params');
 
   const inputSchema =
     endpoint.inputSchema && isPlainObject(endpoint.inputSchema) ? endpoint.inputSchema : null;
-  if (inputSchema) {
-    assertCleanStructure(inputSchema, 0, 'input_schema');
-    validateJsonSchema(rawParams, inputSchema, '$', 0);
-  }
-
   const parsedUrl = new URL(originalUrl.toString());
-  const consumed = new Set<string>();
-
-  // 1. Path template binding (strictly anchored to pathname segments)
-  const segments = parsedUrl.pathname.split('/');
-  let pathChanged = false;
-  const boundSegments = segments.map((seg) => {
-    if (!seg) return seg;
-    const catchAllMatch = CATCHALL_COLON_SEG_RE.exec(seg);
-    if (catchAllMatch) {
-      const name = catchAllMatch[1];
-      if (!hasOwn(rawParams, name) || rawParams[name] === undefined || rawParams[name] === null) {
-        throw new RequestBuildError('VALIDATION_ERROR', `Missing required path parameter "${name}"`);
-      }
-      consumed.add(name);
-      pathChanged = true;
-      return encodeCatchAllPathParam(name, rawParams[name]);
-    }
-    const singleMatch = SINGLE_COLON_SEG_RE.exec(seg) ?? BRACED_SEG_RE.exec(seg);
-    if (singleMatch) {
-      const name = singleMatch[1];
-      if (!hasOwn(rawParams, name) || rawParams[name] === undefined || rawParams[name] === null) {
-        throw new RequestBuildError('VALIDATION_ERROR', `Missing required path parameter "${name}"`);
-      }
-      consumed.add(name);
-      pathChanged = true;
-      return encodeSinglePathParam(name, rawParams[name]);
-    }
-    return seg;
-  });
-
-  if (pathChanged) {
-    const newPath = boundSegments.join('/');
-    if (!newPath.startsWith('/') || newPath.startsWith('//')) {
-      throw new RequestBuildError('SSRF_BLOCKED', 'Bound pathname is invalid');
-    }
-    parsedUrl.pathname = newPath;
-    if (new URL(parsedUrl.toString()).origin !== originalUrl.origin) {
-      throw new RequestBuildError('SSRF_BLOCKED', 'Path substitution caused URL origin drift');
-    }
-  }
-
-  // 2. Safe header binding
-  const declaredHeaders = new Map<string, string>();
-  const schemaProps = inputSchema && isPlainObject(inputSchema.properties) ? inputSchema.properties : null;
-  if (schemaProps) {
-    for (const [propKey, propVal] of Object.entries(schemaProps)) {
-      if (isPlainObject(propVal) && propVal.in === 'header') {
-        const headerName =
-          typeof propVal.headerName === 'string' && propVal.headerName.trim().length > 0
-            ? propVal.headerName.trim()
-            : propKey;
-        declaredHeaders.set(propKey, headerName);
-      }
-    }
-  }
-  const schemaHeaderParams =
-    inputSchema && isPlainObject(inputSchema.headerParams) ? inputSchema.headerParams : null;
-  if (schemaHeaderParams) {
-    for (const headerKey of Object.keys(schemaHeaderParams)) {
-      if (!declaredHeaders.has(headerKey)) {
-        declaredHeaders.set(headerKey, headerKey);
-      }
-    }
-  }
-
   const headers: Record<string, string> = {};
-  for (const [paramKey, headerName] of declaredHeaders.entries()) {
-    if (consumed.has(paramKey)) continue;
-    if (!hasOwn(rawParams, paramKey) || rawParams[paramKey] === undefined) continue;
-    if (!RFC7230_TOKEN_RE.test(headerName)) {
-      throw new RequestBuildError('VALIDATION_ERROR', `Invalid header name "${headerName}"`);
-    }
-    if (isForbiddenHeaderName(headerName)) {
-      throw new RequestBuildError('VALIDATION_ERROR', `Header "${headerName}" is forbidden`);
-    }
-    const val = rawParams[paramKey];
-    if (!isScalar(val)) {
-      throw new RequestBuildError('VALIDATION_ERROR', `Header parameter "${paramKey}" must be a scalar value`);
-    }
-    const strVal = String(val);
-    if (CONTROL_CHAR_RE.test(strVal)) {
-      throw new RequestBuildError('VALIDATION_ERROR', `Header parameter "${paramKey}" contains disallowed control characters`);
-    }
-    headers[headerName] = strVal;
-    consumed.add(paramKey);
-  }
+  let body: string | undefined;
 
-  // 3. Query params (all remaining on GET; explicitly declared query params on POST/PUT)
-  const schemaQueryParams =
-    inputSchema && isPlainObject(inputSchema.queryParams) ? inputSchema.queryParams : null;
-
-  const queryKeys: string[] = [];
-  for (const key of Object.keys(rawParams)) {
-    if (consumed.has(key) || rawParams[key] === undefined) continue;
-    if (method === 'GET') {
-      queryKeys.push(key);
-    } else {
-      const propSchema = schemaProps && hasOwn(schemaProps, key) ? schemaProps[key] : null;
-      const declaredInQuery =
-        (isPlainObject(propSchema) && propSchema.in === 'query') ||
-        Boolean(schemaQueryParams && hasOwn(schemaQueryParams, key));
-      if (declaredInQuery) {
-        queryKeys.push(key);
-      }
+  if (isArrayParams) {
+    if (method !== 'POST' && method !== 'PUT') {
+      throw new RequestBuildError('VALIDATION_ERROR', `Top-level array params are only allowed for POST/PUT, not ${method}`);
     }
-  }
-  queryKeys.sort();
-
-  for (const key of queryKeys) {
-    const val = rawParams[key];
-    parsedUrl.searchParams.delete(key);
-    if (isScalar(val)) {
-      parsedUrl.searchParams.append(key, String(val));
-    } else if (Array.isArray(val)) {
-      for (const item of val) {
-        if (!isScalar(item)) {
-          throw new RequestBuildError(
-            'VALIDATION_ERROR',
-            `Query parameter "${key}" array must contain only scalar values`
-          );
-        }
-        parsedUrl.searchParams.append(key, String(item));
-      }
-    } else {
+    const schemaAllowsArray =
+      inputSchema !== null &&
+      (inputSchema.type === 'array' ||
+        (Array.isArray(inputSchema.type) && inputSchema.type.includes('array')));
+    if (!schemaAllowsArray) {
       throw new RequestBuildError(
         'VALIDATION_ERROR',
-        `Query parameter "${key}" must be a scalar or array of scalars`
+        'Top-level array params require an endpoint input_schema whose type explicitly permits "array"'
       );
     }
-    consumed.add(key);
+    assertCleanStructure(inputSchema, 0, 'input_schema');
+    validateJsonSchema(rawParams, inputSchema, '$', 0);
+
+    const segments = parsedUrl.pathname.split('/');
+    for (const seg of segments) {
+      if (!seg) continue;
+      if (CATCHALL_COLON_SEG_RE.test(seg) || SINGLE_COLON_SEG_RE.test(seg) || BRACED_SEG_RE.test(seg)) {
+        throw new RequestBuildError(
+          'VALIDATION_ERROR',
+          `Top-level array params cannot bind path template segment "${seg}"`
+        );
+      }
+    }
+
+    body = JSON.stringify(rawParams);
+  } else {
+    if (inputSchema) {
+      assertCleanStructure(inputSchema, 0, 'input_schema');
+      validateJsonSchema(rawParams, inputSchema, '$', 0);
+    }
+
+    const consumed = new Set<string>();
+
+    // 1. Path template binding (strictly anchored to pathname segments)
+    const segments = parsedUrl.pathname.split('/');
+    let pathChanged = false;
+    const boundSegments = segments.map((seg) => {
+      if (!seg) return seg;
+      const catchAllMatch = CATCHALL_COLON_SEG_RE.exec(seg);
+      if (catchAllMatch) {
+        const name = catchAllMatch[1];
+        if (!hasOwn(rawParams, name) || rawParams[name] === undefined || rawParams[name] === null) {
+          throw new RequestBuildError('VALIDATION_ERROR', `Missing required path parameter "${name}"`);
+        }
+        consumed.add(name);
+        pathChanged = true;
+        return encodeCatchAllPathParam(name, rawParams[name]);
+      }
+      const singleMatch = SINGLE_COLON_SEG_RE.exec(seg) ?? BRACED_SEG_RE.exec(seg);
+      if (singleMatch) {
+        const name = singleMatch[1];
+        if (!hasOwn(rawParams, name) || rawParams[name] === undefined || rawParams[name] === null) {
+          throw new RequestBuildError('VALIDATION_ERROR', `Missing required path parameter "${name}"`);
+        }
+        consumed.add(name);
+        pathChanged = true;
+        return encodeSinglePathParam(name, rawParams[name]);
+      }
+      return seg;
+    });
+
+    if (pathChanged) {
+      const newPath = boundSegments.join('/');
+      if (!newPath.startsWith('/') || newPath.startsWith('//')) {
+        throw new RequestBuildError('SSRF_BLOCKED', 'Bound pathname is invalid');
+      }
+      parsedUrl.pathname = newPath;
+      if (new URL(parsedUrl.toString()).origin !== originalUrl.origin) {
+        throw new RequestBuildError('SSRF_BLOCKED', 'Path substitution caused URL origin drift');
+      }
+    }
+
+    // 2. Safe header binding
+    const declaredHeaders = new Map<string, string>();
+    const schemaProps = inputSchema && isPlainObject(inputSchema.properties) ? inputSchema.properties : null;
+    if (schemaProps) {
+      for (const [propKey, propVal] of Object.entries(schemaProps)) {
+        if (isPlainObject(propVal) && propVal.in === 'header') {
+          const headerName =
+            typeof propVal.headerName === 'string' && propVal.headerName.trim().length > 0
+              ? propVal.headerName.trim()
+              : propKey;
+          declaredHeaders.set(propKey, headerName);
+        }
+      }
+    }
+    const schemaHeaderParams =
+      inputSchema && isPlainObject(inputSchema.headerParams) ? inputSchema.headerParams : null;
+    if (schemaHeaderParams) {
+      for (const headerKey of Object.keys(schemaHeaderParams)) {
+        if (!declaredHeaders.has(headerKey)) {
+          declaredHeaders.set(headerKey, headerKey);
+        }
+      }
+    }
+
+    for (const [paramKey, headerName] of declaredHeaders.entries()) {
+      if (consumed.has(paramKey)) continue;
+      if (!hasOwn(rawParams, paramKey) || rawParams[paramKey] === undefined) continue;
+      if (!RFC7230_TOKEN_RE.test(headerName)) {
+        throw new RequestBuildError('VALIDATION_ERROR', `Invalid header name "${headerName}"`);
+      }
+      if (isForbiddenHeaderName(headerName)) {
+        throw new RequestBuildError('VALIDATION_ERROR', `Header "${headerName}" is forbidden`);
+      }
+      const val = rawParams[paramKey];
+      if (!isScalar(val)) {
+        throw new RequestBuildError('VALIDATION_ERROR', `Header parameter "${paramKey}" must be a scalar value`);
+      }
+      const strVal = String(val);
+      if (CONTROL_CHAR_RE.test(strVal)) {
+        throw new RequestBuildError('VALIDATION_ERROR', `Header parameter "${paramKey}" contains disallowed control characters`);
+      }
+      headers[headerName] = strVal;
+      consumed.add(paramKey);
+    }
+
+    // 3. Query params (all remaining on GET; explicitly declared query params on POST/PUT)
+    const schemaQueryParams =
+      inputSchema && isPlainObject(inputSchema.queryParams) ? inputSchema.queryParams : null;
+
+    const queryKeys: string[] = [];
+    for (const key of Object.keys(rawParams)) {
+      if (consumed.has(key) || rawParams[key] === undefined) continue;
+      if (method === 'GET') {
+        queryKeys.push(key);
+      } else {
+        const propSchema = schemaProps && hasOwn(schemaProps, key) ? schemaProps[key] : null;
+        const declaredInQuery =
+          (isPlainObject(propSchema) && propSchema.in === 'query') ||
+          Boolean(schemaQueryParams && hasOwn(schemaQueryParams, key));
+        if (declaredInQuery) {
+          queryKeys.push(key);
+        }
+      }
+    }
+    queryKeys.sort();
+
+    for (const key of queryKeys) {
+      const val = rawParams[key];
+      parsedUrl.searchParams.delete(key);
+      if (isScalar(val)) {
+        parsedUrl.searchParams.append(key, String(val));
+      } else if (Array.isArray(val)) {
+        for (const item of val) {
+          if (!isScalar(item)) {
+            throw new RequestBuildError(
+              'VALIDATION_ERROR',
+              `Query parameter "${key}" array must contain only scalar values`
+            );
+          }
+          parsedUrl.searchParams.append(key, String(item));
+        }
+      } else {
+        throw new RequestBuildError(
+          'VALIDATION_ERROR',
+          `Query parameter "${key}" must be a scalar or array of scalars`
+        );
+      }
+      consumed.add(key);
+    }
+
+    // 4. JSON body on POST / PUT
+    if (method === 'POST' || method === 'PUT') {
+      const bodyObj: Record<string, unknown> = {};
+      for (const key of Object.keys(rawParams)) {
+        if (consumed.has(key) || rawParams[key] === undefined) continue;
+        bodyObj[key] = rawParams[key];
+      }
+      body = JSON.stringify(bodyObj);
+    }
   }
 
   const finalUrlStr = parsedUrl.toString();
@@ -576,16 +638,11 @@ export async function buildUpstreamRequest(
     throw new RequestBuildError('SSRF_BLOCKED', 'Compiled URL origin does not match endpoint origin');
   }
 
-  // 4. JSON body on POST / PUT
-  let body: string | undefined;
+  // Async DNS + SSRF verification runs only after static URL & structured request validation pass
+  await assertSafeUpstreamUrl(endpoint.url, { resolveDns: opts?.resolveDns });
+
   let idempotencyKey: string | undefined;
   if (method === 'POST' || method === 'PUT') {
-    const bodyObj: Record<string, unknown> = {};
-    for (const key of Object.keys(rawParams)) {
-      if (consumed.has(key) || rawParams[key] === undefined) continue;
-      bodyObj[key] = rawParams[key];
-    }
-    body = JSON.stringify(bodyObj);
     idempotencyKey = generateIdempotencyKey();
   }
 

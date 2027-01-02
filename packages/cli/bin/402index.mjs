@@ -43,27 +43,28 @@ Usage:
         --no-browser          Print verification URL instead of opening browser
         --base-url <url>      Override API base URL (default: https://402index.io)
 
-  402index search [<query>] [--capability <slug>] [--protocol l402|x402|mpp|reseller] [--max-usd <n>] [--limit <n>]
+  402index search [<query>] [--capability <slug>] [--protocol l402|x402|mpp|reseller] [--privacy-tier green|yellow|red] [--max-usd <n>] [--limit <n>]
       Search /v1/discover for canonical routes, wrappers, and paid APIs.
 
-  402index quote <capability-or-slug> [--params '<json>' | --input '<text>'] [--max-usd <n>]
+  402index quote (<capability-or-slug> | --service-id <id>) [--params '<json>' | --input '<text>'] [--max-usd <n>]
       Request a firm price quote from POST /v1/quote without settling payment.
 
   402index route <canonical-slug> --params '<json>' [--max-usd <n>] [--idempotency-key <key>]
       Invoke a canonical failover route (POST /v1/route/<slug>) with flat JSON params.
-      Slugs: web-search, web-scrape, company-filings, compliance-check, crypto-market
+      Slugs: web-search, web-scrape, company-filings, compliance-check, crypto-market, doc-parse
 
-  402index invoke <capability-or-slug> [--params '<json>' | --input '<text>'] [--max-usd <n>] [--idempotency-key <key>]
-      Invoke a capability or wrapper slug via POST /v1/invoke.
+  402index invoke (<capability-or-slug> | --service-id <id>) [--params '<json>' | --input '<text>'] [--max-usd <n>] [--idempotency-key <key>]
+      Invoke a capability, wrapper slug, or direct service_id via POST /v1/invoke.
 
   402index balance
       Fetch account balance and key spend caps from GET /v1/account/balance.
 
   402index topup [--pack <pack_id> | --usd <int>] [--method lightning|bitcoin] [--wait] [--timeout <sec>] [--idempotency-key <key>] [--base-url <url>]
       Create a zero-PII Zaprite Bitcoin/Lightning/Stablecoin top-up order (and optionally wait for credit).
+      Requires a master account token (402a_*, e.g. INDEX402_API_KEY="402a_..."); delegated vk_ keys are not permitted.
 
   402index topup status <order-id> [--base-url <url>]
-      Check and reconcile the status of a Zaprite top-up order.
+      Check and reconcile the status of a Zaprite top-up order (requires master account token 402a_*).
 
   402index verify-receipt [<seq>] [--file <path|->] [--public-key-id <hex64>] [--pubkey <pem-path>]
       Verify an RFC 6962 Merkle + Ed25519 STH delivery receipt locally.
@@ -136,6 +137,19 @@ function parseJsonObjectFlag(raw, flagName) {
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`${flagName} must be a JSON object`)
+  }
+  return parsed
+}
+
+function parseJsonObjectOrArrayFlag(raw, flagName) {
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    throw new Error(`Invalid JSON for ${flagName}: ${err.message}`)
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error(`${flagName} must be a JSON object or array`)
   }
   return parsed
 }
@@ -224,7 +238,7 @@ export async function runCli(argv, io = {}) {
 
     if (cmd === 'search') {
       const { positionals, flags } = parseArgs(rest, {
-        valueFlags: new Set(['--capability', '--protocol', '--max-usd', '--limit', '--base-url']),
+        valueFlags: new Set(['--capability', '--protocol', '--privacy-tier', '--max-usd', '--limit', '--base-url']),
         boolFlags: new Set(['--help']),
       })
       if (flags['--help'] || flags['-h']) {
@@ -234,6 +248,12 @@ export async function runCli(argv, io = {}) {
       const protocol = flags['--protocol'] ? flags['--protocol'].toLowerCase() : undefined
       if (protocol && !['l402', 'x402', 'mpp', 'reseller'].includes(protocol)) {
         throw new Error('--protocol must be one of: l402, x402, mpp, reseller')
+      }
+      const privacyTier = flags['--privacy-tier'] !== undefined
+        ? flags['--privacy-tier'].trim().toLowerCase()
+        : undefined
+      if (privacyTier !== undefined && !['green', 'yellow', 'red'].includes(privacyTier)) {
+        throw new Error('--privacy-tier must be one of: green, yellow, red')
       }
       const maxUsd = flags['--max-usd'] !== undefined
         ? parsePositiveNumberFlag(flags['--max-usd'], '--max-usd')
@@ -248,6 +268,7 @@ export async function runCli(argv, io = {}) {
         query,
         capability: flags['--capability'],
         protocol,
+        privacyTier,
         maxUsd,
         limit,
         env,
@@ -260,7 +281,7 @@ export async function runCli(argv, io = {}) {
 
     if (cmd === 'quote') {
       const { positionals, flags } = parseArgs(rest, {
-        valueFlags: new Set(['--params', '--input', '--max-usd', '--base-url']),
+        valueFlags: new Set(['--service-id', '--params', '--input', '--max-usd', '--base-url']),
         boolFlags: new Set(['--help']),
       })
       if (flags['--help'] || flags['-h']) {
@@ -268,14 +289,15 @@ export async function runCli(argv, io = {}) {
         return 0
       }
       const capability = positionals[0]
-      if (!capability) {
-        throw new Error('Usage: 402index quote <capability-or-slug> [--params \'<json>\' | --input \'<text>\'] [--max-usd <n>]')
+      const serviceId = flags['--service-id']
+      if ((capability !== undefined) === (serviceId !== undefined)) {
+        throw new Error('Usage: 402index quote (<capability-or-slug> | --service-id <id>) [--params \'<json>\' | --input \'<text>\'] [--max-usd <n>]')
       }
       if (flags['--params'] !== undefined && flags['--input'] !== undefined) {
         throw new Error('Provide either --params or --input, not both')
       }
       const params = flags['--params'] !== undefined
-        ? parseJsonObjectFlag(flags['--params'], '--params')
+        ? parseJsonObjectOrArrayFlag(flags['--params'], '--params')
         : undefined
       const maxUsd = flags['--max-usd'] !== undefined
         ? parsePositiveNumberFlag(flags['--max-usd'], '--max-usd')
@@ -284,6 +306,7 @@ export async function runCli(argv, io = {}) {
       const data = await quoteCapability({
         baseUrl: resolveExplicitBaseUrl(flags),
         capability,
+        serviceId,
         params,
         input: flags['--input'],
         maxUsd,
@@ -329,7 +352,7 @@ export async function runCli(argv, io = {}) {
 
     if (cmd === 'invoke') {
       const { positionals, flags } = parseArgs(rest, {
-        valueFlags: new Set(['--params', '--input', '--max-usd', '--idempotency-key', '--base-url']),
+        valueFlags: new Set(['--service-id', '--params', '--input', '--max-usd', '--idempotency-key', '--base-url']),
         boolFlags: new Set(['--help']),
       })
       if (flags['--help'] || flags['-h']) {
@@ -337,14 +360,15 @@ export async function runCli(argv, io = {}) {
         return 0
       }
       const capability = positionals[0]
-      if (!capability) {
-        throw new Error('Usage: 402index invoke <capability-or-slug> [--params \'<json>\' | --input \'<text>\'] [--max-usd <n>] [--idempotency-key <key>]')
+      const serviceId = flags['--service-id']
+      if ((capability !== undefined) === (serviceId !== undefined)) {
+        throw new Error('Usage: 402index invoke (<capability-or-slug> | --service-id <id>) [--params \'<json>\' | --input \'<text>\'] [--max-usd <n>] [--idempotency-key <key>]')
       }
       if (flags['--params'] !== undefined && flags['--input'] !== undefined) {
         throw new Error('Provide either --params or --input, not both')
       }
       const params = flags['--params'] !== undefined
-        ? parseJsonObjectFlag(flags['--params'], '--params')
+        ? parseJsonObjectOrArrayFlag(flags['--params'], '--params')
         : undefined
       const maxUsd = flags['--max-usd'] !== undefined
         ? parsePositiveNumberFlag(flags['--max-usd'], '--max-usd')
@@ -353,6 +377,7 @@ export async function runCli(argv, io = {}) {
       const data = await invokeCapability({
         baseUrl: resolveExplicitBaseUrl(flags),
         capability,
+        serviceId,
         params,
         input: flags['--input'],
         maxUsd,
@@ -557,6 +582,9 @@ export async function runCli(argv, io = {}) {
   } catch (err) {
     const safeMsg = redactSecrets(err?.message || String(err))
     stderr.write(`Error: ${safeMsg}\n`)
+    if (cmd === 'topup' && err?.status === 403 && err?.body?.error === 'FORBIDDEN') {
+      stderr.write('Hint: Zaprite top-up requires a master account token (402a_*). Set INDEX402_API_KEY="402a_..." and retry.\n')
+    }
     return 1
   }
 }

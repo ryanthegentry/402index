@@ -241,6 +241,17 @@ export function verifyReceiptProof(input, options = {}) {
       tree_root: treeRoot,
       tree_size: treeSize,
     })
+    if (input.verification !== undefined) {
+      if (!input.verification || typeof input.verification !== 'object' || Array.isArray(input.verification)) {
+        return { valid: false, reason: 'verification must be a non-null object when present' }
+      }
+      if (
+        Object.hasOwn(input.verification, 'signed_message') &&
+        input.verification.signed_message !== sthJson
+      ) {
+        return { valid: false, reason: 'verification.signed_message does not match STH envelope' }
+      }
+    }
     const sigOk = verify(null, Buffer.from(sthJson, 'utf8'), verifyKeyObj, sigBuf)
     if (!sigOk) {
       return { valid: false, reason: 'Ed25519 signature verification failed' }

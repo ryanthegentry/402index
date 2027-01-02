@@ -145,7 +145,7 @@ export const SUPPORTED_SERVICE_QUERY_PARAMS = new Set([
 
 const NON_FILTER_QUERY_PARAMS = new Set(['limit', 'offset', 'l402', 'cursor'])
 
-export const DEFAULT_MAX_SERVICES_OFFSET = 10_000
+export const DEFAULT_MAX_SERVICES_OFFSET = 2_000
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i

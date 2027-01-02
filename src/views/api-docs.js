@@ -1,8 +1,9 @@
 import { layout } from './layout.js'
 import { escapeHtml } from './helpers.js'
-import { VALID_SOURCE } from '../queries/service-params.js'
+import { VALID_SOURCE, DEFAULT_MAX_SERVICES_OFFSET } from '../queries/service-params.js'
 
 const VALID_SOURCE_HTML = [...VALID_SOURCE].sort().map(s => `<code>${s}</code>`).join(', ')
+const MAX_OFFSET_DISPLAY = DEFAULT_MAX_SERVICES_OFFSET.toLocaleString('en-US')
 
 export function apiDocsPage() {
   return layout('API Documentation', `
@@ -59,7 +60,7 @@ export function apiDocsPage() {
               <tr><td>order</td><td>string</td><td>Sort direction override: <code>asc</code> or <code>desc</code> (omitted or invalid values fall back to the sort column default; NULLs always sort last)</td></tr>
               <tr><td>cursor</td><td>string</td><td>Opaque keyset pagination cursor (ordered by <code>id ASC</code>). Pass <code>?cursor=</code> on page 1 and follow <code>next_cursor</code> until <code>null</code> (<code>total</code> is <code>null</code> in cursor mode). Cannot be combined with <code>offset &gt; 0</code>, <code>q</code>/<code>search</code>, or explicit <code>sort</code>/<code>order</code>.</td></tr>
               <tr><td>limit</td><td>integer</td><td>Results per page (default 50, max 200)</td></tr>
-              <tr><td>offset</td><td>integer</td><td>Pagination offset (max 10,000; max 1,000 for hybrid <code>?q=</code>/<code>?search=</code> without explicit <code>?sort=</code>). For deep traversal, use <code>?cursor=</code> or <code>/api/v1/catalog.jsonl.gz</code>.</td></tr>
+              <tr><td>offset</td><td>integer</td><td>Pagination offset (max ${MAX_OFFSET_DISPLAY}; max 1,000 for hybrid <code>?q=</code>/<code>?search=</code> without explicit <code>?sort=</code>). For deep traversal, use <code>?cursor=</code> or <code>/api/v1/catalog.jsonl.gz</code>.</td></tr>
             </tbody>
           </table>
           <h4>Verification Tiers</h4>

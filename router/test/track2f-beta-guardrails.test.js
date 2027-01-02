@@ -207,7 +207,7 @@ describe('Track 2F-B.1: Config, redaction, schema migration & beta_paid_micros l
     }
 
     // Production boot with unset TRIAL_DEDUP_PEPPER succeeds, and beta claim endpoints fail closed 503
-    const router = await startRouter({ NODE_ENV: 'production', TRIAL_DEDUP_PEPPER: '' });
+    const router = await startRouter({ NODE_ENV: 'production', ROUTER_ACCESS_LOG: 'false', TRIAL_DEDUP_PEPPER: '' });
     t.after(() => router.close());
 
     const pubRes = await fetch(`${router.baseUrl}/v1/beta/redeem`, {

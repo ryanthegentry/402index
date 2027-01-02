@@ -14,6 +14,7 @@ export interface PriceQuoteParams {
   paymentRequest: PaymentRequest;
   cogsUsd?: number | null;
   btcUsd: number;
+  feeSats?: number;
   spreadBps?: number;
   zeroCogsFeeMicros?: number;
 }
@@ -121,6 +122,18 @@ export function priceQuoteMicros(params: PriceQuoteParams): PricedQuote {
   assertSpreadBps(spreadBps);
   assertZeroCogsFeeMicros(zeroCogsFeeMicros);
 
+  let feeSats = 0;
+  if (params.feeSats !== undefined) {
+    if (
+      typeof params.feeSats !== 'number' ||
+      !Number.isSafeInteger(params.feeSats) ||
+      params.feeSats < 0
+    ) {
+      throw new RangeError('feeSats must be a non-negative safe integer');
+    }
+    feeSats = params.feeSats;
+  }
+
   const { paymentRequest, cogsUsd, btcUsd } = params;
 
   if (paymentRequest.rail === 'reseller') {
@@ -166,10 +179,20 @@ export function priceQuoteMicros(params: PriceQuoteParams): PricedQuote {
   }
 
   if (paymentRequest.rail === 'l402') {
-    if (paymentRequest.amountSats === null || paymentRequest.amountSats === undefined) {
+    if (
+      paymentRequest.amountSats === null ||
+      paymentRequest.amountSats === undefined ||
+      typeof paymentRequest.amountSats !== 'number' ||
+      !Number.isSafeInteger(paymentRequest.amountSats) ||
+      paymentRequest.amountSats <= 0
+    ) {
       throw new RangeError('l402 quote requires positive amountSats');
     }
-    const cogsMicros = satsToMicrosCeil(paymentRequest.amountSats, btcUsd);
+    const totalSats = paymentRequest.amountSats + feeSats;
+    if (!Number.isSafeInteger(totalSats) || totalSats <= 0) {
+      throw new RangeError('l402 total sats exceeds MAX_SAFE_INTEGER');
+    }
+    const cogsMicros = satsToMicrosCeil(totalSats, btcUsd);
     return {
       cogsMicros,
       buyerPriceMicros: computeSpreadPriceMicros(cogsMicros, spreadBps),

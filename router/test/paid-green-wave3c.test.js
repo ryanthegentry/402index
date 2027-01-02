@@ -15,6 +15,7 @@ import {
 } from '../dist/vendors/registry.js';
 import {
   isLinkLocalOrMetadataIp,
+  probePublicCallerUrlSize,
   safeFetch,
   validateBaseUrl,
   validateInternalBaseUrl,
@@ -864,14 +865,14 @@ describe('2. WholesaleAuthConfig modes (basic_pair, split_headers, query_param, 
 // =========================================================================
 
 describe('3. Key-absent skip, key-present 23-wrapper registration, discovery & ToS/env hygiene', () => {
-  test('Zero keys configured registers 0 paid-green wrappers and leaves serializeZeroCogsCatalog at 76', () => {
+  test('Zero keys configured registers 0 paid-green wrappers and leaves serializeZeroCogsCatalog at 77', () => {
     const reg = createDefaultZeroCogsRegistry();
     const before = reg.list().length;
-    assert.equal(before, 76);
+    assert.equal(before, 77);
 
     registerPaidGreenWrappers(reg, { vendorKeys: {}, privacyTenantSalt: '', doclingBaseUrl: '' });
-    assert.equal(reg.list().length, 76);
-    assert.equal(serializeZeroCogsCatalog(reg).count, 76);
+    assert.equal(reg.list().length, 77);
+    assert.equal(serializeZeroCogsCatalog(reg).count, 77);
     assert.equal(serializeWholesaleCatalog(reg, {}).count, 0);
 
     // Malformed pair keys must also be skipped gracefully
@@ -960,7 +961,7 @@ describe('3. Key-absent skip, key-present 23-wrapper registration, discovery & T
     });
     assert.equal(catRes.status, 200);
     const catJson = await catRes.json();
-    assert.equal(catJson.count, 76);
+    assert.equal(catJson.count, 77);
     assert.equal(catJson.wrappers.some((w) => w.slug === 'serper-search'), false);
 
     // /v1/discover surfaces active wholesale wrappers with source: 'wholesale'
@@ -1091,6 +1092,9 @@ describe('4. All 23 Wave 3C adapters offline tests, COGS caps, Exa HMAC, Assembl
       }
       if (u.startsWith('https://image-api.photoroom.com/v2/edit')) {
         return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (init.method === 'HEAD' && u === 'https://example.org/clip.mp3') {
+        return new Response(null, { status: 200, headers: { 'content-length': String(1024 * 1024) } });
       }
       if (u.startsWith('https://api.deepgram.com/v1/listen')) {
         assert.equal(init.headers.Authorization, `Token ${ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DEEPGRAM}`);
@@ -1258,6 +1262,9 @@ describe('4. All 23 Wave 3C adapters offline tests, COGS caps, Exa HMAC, Assembl
 
     const mockFetch = async (url, init) => {
       const u = String(url);
+      if (init.method === 'HEAD' && u.startsWith('https://example.org/')) {
+        return new Response(null, { status: 200, headers: { 'content-length': String(1024 * 1024) } });
+      }
       if (u === 'https://api.assemblyai.com/v2/transcript' && init.method === 'POST') {
         submitCount += 1;
         if (submitCount === 2 && firstPollActive) {
@@ -1312,6 +1319,9 @@ describe('4. All 23 Wave 3C adapters offline tests, COGS caps, Exa HMAC, Assembl
         registry: reg,
         vendorKeys: { VENDOR_KEY_ASSEMBLYAI: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_ASSEMBLYAI },
         fetchImpl: async (url, init) => {
+          if (init.method === 'HEAD' && String(url).startsWith('https://example.org/')) {
+            return new Response(null, { status: 200, headers: { 'content-length': String(1024 * 1024) } });
+          }
           if (init.method === 'POST') {
             return new Response(JSON.stringify({ id: 'tr_err', status: 'queued' }), { status: 200 });
           }
@@ -1329,6 +1339,9 @@ describe('4. All 23 Wave 3C adapters offline tests, COGS caps, Exa HMAC, Assembl
         registry: reg,
         vendorKeys: { VENDOR_KEY_ASSEMBLYAI: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_ASSEMBLYAI },
         fetchImpl: async (url, init) => {
+          if (init.method === 'HEAD' && String(url).startsWith('https://example.org/')) {
+            return new Response(null, { status: 200, headers: { 'content-length': String(1024 * 1024) } });
+          }
           if (init.method === 'POST') {
             return new Response(JSON.stringify({ id: 'tr_slow', status: 'queued' }), { status: 200 });
           }
@@ -1671,5 +1684,929 @@ describe('6. POST /v1/route/doc-parse 4-provider failover (402 -> 401 -> 200 sof
     assert.deepEqual(attempts, ['mistral-ocr', 'reducto-parse', 'mathpix-ocr', 'docling-parse']);
     const balAfterAllFail = srv.billingLedger.getBalance(acct.accountId).paidMicros;
     assert.equal(balAfterAllFail, balAfterWin, 'buyer must be charged $0 when all 4 providers fail');
+  });
+});
+
+// =========================================================================
+// 7. Issue #658: COGS Page/Size Caps & Mistral OCR Markdown/Table Dedup
+// =========================================================================
+
+describe('7. Issue #658: doc-parse page defaults, mistral-ocr table/markdown dedup & audio pre-flight size caps', () => {
+  test('doc-parse wrappers enforce bounded 10-page defaults when page params are omitted and explain flat-price limit on >10 pages', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: {
+        VENDOR_KEY_MISTRAL_OCR: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_MISTRAL_OCR,
+        VENDOR_KEY_REDUCTO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_REDUCTO,
+        VENDOR_KEY_MATHPIX: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_MATHPIX
+      }
+    });
+
+    let upstreamCalls = 0;
+    const seenBodies = {};
+    const mockFetch = async (url, init = {}) => {
+      upstreamCalls += 1;
+      const u = String(url);
+      seenBodies[u] = JSON.parse(init.body);
+      if (u === 'https://api.mistral.ai/v1/ocr') {
+        return new Response(
+          JSON.stringify({ pages: [{ index: 0, markdown: '# Page 1', tables: [] }] }),
+          { status: 200 }
+        );
+      }
+      if (u === 'https://platform.reducto.ai/parse') {
+        return new Response(
+          JSON.stringify({ result: { chunks: [{ content: '# Reducto', blocks: [] }] } }),
+          { status: 200 }
+        );
+      }
+      if (u === 'https://api.mathpix.com/v3/text') {
+        return new Response(JSON.stringify({ text: 'Mathpix text' }), { status: 200 });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: {
+        VENDOR_KEY_MISTRAL_OCR: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_MISTRAL_OCR,
+        VENDOR_KEY_REDUCTO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_REDUCTO,
+        VENDOR_KEY_MATHPIX: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_MATHPIX
+      },
+      fetchImpl: mockFetch,
+      resolveDns: PUBLIC_DNS
+    });
+
+    // Omitting pages/page_range/page_ranges sends bounded <= 10-page defaults
+    await quoteAndRedeem(route, reg.get('mistral-ocr'), { document_url: 'https://example.org/200p.pdf' });
+    assert.deepEqual(seenBodies['https://api.mistral.ai/v1/ocr'].pages, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.equal(seenBodies['https://api.mistral.ai/v1/ocr'].table_format, 'markdown');
+
+    await quoteAndRedeem(route, reg.get('reducto-parse'), { document_url: 'https://example.org/200p.pdf' });
+    assert.deepEqual(seenBodies['https://platform.reducto.ai/parse'].options, {
+      page_range: { start: 1, end: 10 }
+    });
+
+    await quoteAndRedeem(route, reg.get('mathpix-ocr'), { document_url: 'https://example.org/200p.pdf' });
+    assert.equal(seenBodies['https://api.mathpix.com/v3/text'].page_ranges, '1-10');
+
+    // Passing >10 pages fails closed with VALIDATION_ERROR explaining the 10-page flat-price limit before upstream fetch
+    const callsBeforeInvalid = upstreamCalls;
+    for (const [slug, params] of [
+      ['mistral-ocr', { document_url: 'https://example.org/200p.pdf', pages: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }],
+      ['reducto-parse', { document_url: 'https://example.org/200p.pdf', page_range: { start: 1, end: 11 } }],
+      ['mathpix-ocr', { document_url: 'https://example.org/200p.pdf', page_ranges: '1-11' }]
+    ]) {
+      const spec = reg.get(slug);
+      await assert.rejects(
+        () => route.quote(makeCandidate(spec), { url: spec.upstreamBaseUrl, method: spec.httpMethod, params }, {}),
+        (err) => err.code === 'VALIDATION_ERROR' && /10/i.test(err.message) && /flat-price/i.test(err.message),
+        `Expected caller-visible 10-page flat-price VALIDATION_ERROR message for ${slug}`
+      );
+    }
+    assert.equal(upstreamCalls, callsBeforeInvalid, 'No upstream fetch may occur on >10-page validation failure');
+  });
+
+  test('mistral-ocr resolves table placeholders inline, deduplicates tables, omits pages[].markdown by default, and supports include_page_markdown opt-in (direct & /v1/route/doc-parse)', async (t) => {
+    const mistralPayload = {
+      pages: [
+        {
+          index: 0,
+          markdown: '# Report\n\n[tbl-0.md](tbl-0.md)\n\nFooter',
+          tables: [
+            { id: 'tbl-0.md', content: '| Col A | Col B |\n| --- | --- |\n| 1 | 2 |', format: 'markdown' }
+          ],
+          dimensions: { dpi: 200, height: 2200, width: 1700 }
+        },
+        {
+          index: 1,
+          markdown: '## Page 2\n\nMore text',
+          tables: [{ content: '| X | Y |\n| - | - |\n| 3 | 4 |', format: 'markdown' }]
+        }
+      ]
+    };
+
+    const srv = await startRouterServer(
+      { VENDOR_KEY_MISTRAL_OCR: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_MISTRAL_OCR },
+      {
+        fetchImpl: async (url, init = {}) => {
+          if (String(url) === 'https://api.mistral.ai/v1/ocr') {
+            const body = JSON.parse(init.body);
+            assert.equal(body.table_format, 'markdown');
+            assert.deepEqual(body.pages, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            return new Response(JSON.stringify(mistralPayload), { status: 200 });
+          }
+          return new Response('not found', { status: 404 });
+        }
+      }
+    );
+    t.after(() => srv.close());
+
+    const acct = srv.createAccountWithKey();
+
+    // 1. Direct wrapper invoke (default include_page_markdown: false)
+    const directDefault = await fetch(`${srv.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        capability: 'mistral-ocr',
+        params: { document_url: 'https://example.org/tables.pdf' }
+      })
+    });
+    assert.equal(directDefault.status, 200);
+    const directDefaultJson = await directDefault.json();
+    const d1 = directDefaultJson.result ?? directDefaultJson.data ?? directDefaultJson;
+    assert.equal(d1.markdown.includes('[tbl-0.md](tbl-0.md)'), false, 'placeholder must be resolved inline');
+    assert.ok(d1.markdown.includes('| Col A | Col B |'), 'inline table content must appear in top-level markdown');
+    assert.ok(d1.markdown.includes('## Page 2\n\nMore text'));
+    assert.equal(d1.tables.length, 2);
+    assert.equal(d1.tables[0].id, 'tbl-0.md');
+    assert.equal(d1.tables[0].page_index, 0);
+    assert.equal(d1.tables[1].page_index, 1);
+    assert.deepEqual(d1.pages[0], {
+      index: 0,
+      tables: ['tbl-0.md'],
+      dimensions: { dpi: 200, height: 2200, width: 1700 }
+    });
+    assert.equal('markdown' in d1.pages[0], false, 'pages[].markdown must be omitted by default');
+    assert.deepEqual(d1.pages[1], {
+      index: 1,
+      tables: ['table-1-0']
+    });
+    assert.equal('markdown' in d1.pages[1], false);
+
+    // 2. Direct wrapper invoke with include_page_markdown: true
+    const directWithPages = await fetch(`${srv.baseUrl}/v1/invoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        capability: 'mistral-ocr',
+        params: { document_url: 'https://example.org/tables.pdf', include_page_markdown: true }
+      })
+    });
+    assert.equal(directWithPages.status, 200);
+    const directWithPagesJson = await directWithPages.json();
+    const d2 = directWithPagesJson.result ?? directWithPagesJson.data ?? directWithPagesJson;
+    assert.ok(d2.pages[0].markdown.includes('| Col A | Col B |'));
+    assert.equal(d2.pages[0].markdown.includes('[tbl-0.md](tbl-0.md)'), false);
+    assert.equal(d2.pages[1].markdown, '## Page 2\n\nMore text');
+
+    // 3. Canonical POST /v1/route/doc-parse with include_page_markdown: true
+    const canonRes = await fetch(`${srv.baseUrl}/v1/route/doc-parse`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${acct.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        document_url: 'https://example.org/tables.pdf',
+        include_page_markdown: true
+      })
+    });
+    assert.equal(canonRes.status, 200);
+    const canonJson = await canonRes.json();
+    assert.equal(canonJson.data.provider_slug, 'mistral-ocr');
+    assert.ok(canonJson.data.markdown.includes('| Col A | Col B |'));
+    assert.ok(canonJson.data.pages[0].markdown.includes('| Col A | Col B |'));
+    assert.deepEqual(canonJson.data.pages[0].tables, ['tbl-0.md']);
+    assert.deepEqual(canonJson.data.pages[0].dimensions, { dpi: 200, height: 2200, width: 1700 });
+    assert.equal(canonJson.data.tables.length, 2);
+  });
+
+  test('safeFetch HEAD and skipBody: true allow >2 MiB Content-Length and cancel unexpected bodies without buffering', async () => {
+    let headCancelled = false;
+    let getCancelled = false;
+
+    const makeCancellableStream = (onCancel) =>
+      new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(64));
+        },
+        cancel() {
+          onCancel();
+        }
+      });
+
+    const headRes = await safeFetch('https://cdn.example.org/audio.mp3', {
+      baseUrl: 'https://cdn.example.org',
+      method: 'HEAD',
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async () =>
+        new Response(makeCancellableStream(() => { headCancelled = true; }), {
+          status: 200,
+          headers: { 'content-length': String(10 * 1024 * 1024) }
+        })
+    });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.byteLength, 0);
+    assert.equal(headRes.bodyText, '');
+    assert.equal(headRes.headers.get('content-length'), String(10 * 1024 * 1024));
+    assert.equal(headCancelled, true, 'HEAD response body must be cancelled quietly');
+
+    const skipRes = await safeFetch('https://cdn.example.org/audio.mp3', {
+      baseUrl: 'https://cdn.example.org',
+      method: 'GET',
+      skipBody: true,
+      resolveDns: PUBLIC_DNS,
+      fetchImpl: async () =>
+        new Response(makeCancellableStream(() => { getCancelled = true; }), {
+          status: 200,
+          headers: { 'content-length': String(10 * 1024 * 1024) }
+        })
+    });
+    assert.equal(skipRes.status, 200);
+    assert.equal(skipRes.byteLength, 0);
+    assert.equal(skipRes.bodyText, '');
+    assert.equal(getCancelled, true, 'skipBody: true response body must be cancelled quietly');
+  });
+
+  test('probePublicCallerUrlSize & route.quote preserve SSRF_BLOCKED on redirects and fail closed with VALIDATION_ERROR on invalid headers or exhausted shared deadline', async () => {
+    assert.equal(typeof probePublicCallerUrlSize, 'function', 'probePublicCallerUrlSize must be exported');
+
+    // Registry validation for callerUrlPreflight (and independence from wholesale maxRedirects lockdown)
+    const testReg = createVendorRegistry();
+    const baseSpec = {
+      slug: 'preflight-check',
+      name: 'Preflight Check',
+      capability: 'voice-speech',
+      upstreamBaseUrl: 'https://api.example.org',
+      httpMethod: 'POST',
+      paramsSchema: z.object({ audio_url: z.string() }),
+      inputSchema: { type: 'object', properties: { audio_url: { type: 'string' } } },
+      priceUsd: 0.01,
+      cogsUsd: 0.005,
+      resaleTier: 'commercial_wholesale',
+      privacyTier: 'green',
+      wholesaleAuth: { mode: 'header', envVar: 'VENDOR_KEY_TEST_PF', headerName: 'Authorization', scheme: 'Bearer' },
+      rateLimit: { requestsPerSecond: 5 },
+      maxRedirects: 0,
+      buildRequest: () => ({ url: 'https://api.example.org/run', method: 'POST', body: '{}' }),
+      parseResponse: (_r, text) => JSON.parse(text)
+    };
+    assert.throws(
+      () => testReg.register({ ...baseSpec, callerUrlPreflight: { maxBytes: 1024 } }),
+      (err) => err.code === 'VALIDATION_ERROR',
+      'callerUrlPreflight without callerUrlFields must be rejected'
+    );
+    assert.throws(
+      () => testReg.register({ ...baseSpec, callerUrlFields: ['audio_url'], callerUrlPreflight: { maxBytes: 0 } }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () =>
+        testReg.register({
+          ...baseSpec,
+          callerUrlFields: ['audio_url'],
+          callerUrlPreflight: { maxBytes: 1024, maxRedirects: 4 }
+        }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    assert.throws(
+      () =>
+        testReg.register({
+          ...baseSpec,
+          callerUrlFields: ['audio_url'],
+          maxRedirects: 1,
+          callerUrlPreflight: { maxBytes: 1024, maxRedirects: 3, allowCrossOriginRedirects: true }
+        }),
+      (err) => err.code === 'VALIDATION_ERROR',
+      'commercial_wholesale maxRedirects must remain locked at 0 independent of callerUrlPreflight'
+    );
+    testReg.register({
+      ...baseSpec,
+      callerUrlFields: ['audio_url'],
+      callerUrlPreflight: { maxBytes: 1024, timeoutMs: 5_000, maxRedirects: 3, allowCrossOriginRedirects: true }
+    });
+    assert.ok(testReg.get('preflight-check'));
+
+    // 1. Redirect to private IP -> SSRF_BLOCKED
+    await assert.rejects(
+      () =>
+        probePublicCallerUrlSize('https://public.example.org/clip.mp3', {
+          maxBytes: 5 * 1024 * 1024,
+          resolveDns: async (host) =>
+            host === 'internal.example.org'
+              ? [{ address: '10.0.0.1', family: 4 }]
+              : [{ address: '93.184.216.34', family: 4 }],
+          fetchImpl: async (url) => {
+            if (String(url) === 'https://public.example.org/clip.mp3') {
+              return new Response(null, {
+                status: 302,
+                headers: { location: 'https://internal.example.org/secret.mp3' }
+              });
+            }
+            return new Response(null, { status: 200, headers: { 'content-length': '1024' } });
+          }
+        }),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+
+    // 2. Redirect to metadata IP literal -> SSRF_BLOCKED
+    await assert.rejects(
+      () =>
+        probePublicCallerUrlSize('https://public.example.org/clip.mp3', {
+          maxBytes: 5 * 1024 * 1024,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async () =>
+            new Response(null, {
+              status: 302,
+              headers: { location: 'https://169.254.169.254/latest/meta-data/' }
+            })
+        }),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+
+    // 3. Redirect to http:// -> SSRF_BLOCKED
+    await assert.rejects(
+      () =>
+        probePublicCallerUrlSize('https://public.example.org/clip.mp3', {
+          maxBytes: 5 * 1024 * 1024,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async () =>
+            new Response(null, {
+              status: 302,
+              headers: { location: 'http://public.example.org/clip.mp3' }
+            })
+        }),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+
+    // 4. Duplicate/malformed Content-Length -> VALIDATION_ERROR
+    const dupHeaders = new Headers();
+    dupHeaders.append('content-length', '1024');
+    dupHeaders.append('content-length', '999999999');
+    await assert.rejects(
+      () =>
+        probePublicCallerUrlSize('https://public.example.org/clip.mp3', {
+          maxBytes: 5 * 1024 * 1024,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async () => new Response(null, { status: 200, headers: dupHeaders })
+        }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+
+    // 5. Fallback GET 206 with Content-Range: bytes 0-0/* -> VALIDATION_ERROR
+    await assert.rejects(
+      () =>
+        probePublicCallerUrlSize('https://public.example.org/clip.mp3', {
+          maxBytes: 5 * 1024 * 1024,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async (_url, init) => {
+            if (init.method === 'HEAD') return new Response(null, { status: 405 });
+            return new Response(null, {
+              status: 206,
+              headers: { 'content-range': 'bytes 0-0/*' }
+            });
+          }
+        }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+
+    // 6. Exhausted shared deadline across HEAD -> GET fallback -> VALIDATION_ERROR (without issuing GET)
+    let getFallbackCalled = false;
+    await assert.rejects(
+      () =>
+        probePublicCallerUrlSize('https://public.example.org/clip.mp3', {
+          maxBytes: 5 * 1024 * 1024,
+          timeoutMs: 30,
+          resolveDns: PUBLIC_DNS,
+          fetchImpl: async (_url, init) => {
+            if (init.method === 'HEAD') {
+              await new Promise((r) => setTimeout(r, 45));
+              return new Response(null, { status: 405 });
+            }
+            getFallbackCalled = true;
+            return new Response(null, { status: 206, headers: { 'content-range': 'bytes 0-0/1024' } });
+          }
+        }),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(getFallbackCalled, false, 'GET fallback must not run when shared deadline is exhausted');
+
+    // 7. route.quote() on deepgram-transcribe preserves SSRF_BLOCKED on redirect to private IP
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DEEPGRAM: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DEEPGRAM }
+    });
+    const dgSpec = reg.get('deepgram-transcribe');
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DEEPGRAM: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DEEPGRAM },
+      resolveDns: PUBLIC_DNS
+    });
+    await assert.rejects(
+      () =>
+        route.quote(
+          makeCandidate(dgSpec),
+          { url: dgSpec.upstreamBaseUrl, method: dgSpec.httpMethod, params: { audio_url: 'https://public.example.org/a.mp3' } },
+          {
+            fetchImpl: async () =>
+              new Response(null, {
+                status: 302,
+                headers: { location: 'https://169.254.169.254/latest' }
+              })
+          }
+        ),
+      (err) => err.code === 'SSRF_BLOCKED'
+    );
+  });
+
+  test('Full-stack /v1/invoke enforces deepgram (5 MiB) & assemblyai (25 MiB) pre-flight size caps, 403/405 Range fallback, redirects, $0 charge, and zero degradation', async (t) => {
+    let vendorCalls = 0;
+    let probeHandler = async () =>
+      new Response(null, { status: 200, headers: { 'content-length': String(1024 * 1024) } });
+
+    const srv = await startRouterServer(
+      {
+        VENDOR_KEY_DEEPGRAM: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DEEPGRAM,
+        VENDOR_KEY_ASSEMBLYAI: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_ASSEMBLYAI
+      },
+      {
+        resolveDns: async (host) => {
+          if (host === 'private-hop.example.org') return [{ address: '10.0.0.1', family: 4 }];
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        fetchImpl: async (url, init = {}) => {
+          const u = String(url);
+          if (u.startsWith('https://api.deepgram.com/v1/listen')) {
+            vendorCalls += 1;
+            return new Response(
+              JSON.stringify({
+                results: { channels: [{ alternatives: [{ transcript: 'ok deepgram', confidence: 0.99 }] }] }
+              }),
+              { status: 200 }
+            );
+          }
+          if (u === 'https://api.assemblyai.com/v2/transcript' && init.method === 'POST') {
+            vendorCalls += 1;
+            return new Response(
+              JSON.stringify({ id: 'tr_ok', status: 'completed', text: 'ok assemblyai', confidence: 0.97 }),
+              { status: 200 }
+            );
+          }
+          return probeHandler(u, init);
+        }
+      }
+    );
+    t.after(() => srv.close());
+
+    const acct = srv.createAccountWithKey({ paidMicros: 5_000_000 });
+    const invokeAudio = (capability, audio_url) =>
+      fetch(`${srv.baseUrl}/v1/invoke`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${acct.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ capability, params: { audio_url } })
+      });
+    const degradedRows = () =>
+      srv.routerDb.prepare('SELECT COUNT(*) AS c FROM degraded_candidates').get().c;
+    const balance = () => srv.billingLedger.getBalance(acct.accountId).paidMicros;
+
+    // 1. 4 MiB passes deepgram (5 MiB cap) and 20 MiB passes assemblyai (25 MiB cap)
+    probeHandler = async () =>
+      new Response(null, { status: 200, headers: { 'content-length': String(4 * 1024 * 1024) } });
+    const dgOk = await invokeAudio('deepgram-transcribe', 'https://audio.example.org/4mb.mp3');
+    assert.equal(dgOk.status, 200);
+    assert.equal(vendorCalls, 1);
+
+    probeHandler = async () =>
+      new Response(null, { status: 200, headers: { 'content-length': String(20 * 1024 * 1024) } });
+    const aaiOk = await invokeAudio('assemblyai-transcribe', 'https://audio.example.org/20mb.mp3');
+    assert.equal(aaiOk.status, 200);
+    assert.equal(vendorCalls, 2);
+
+    // 2. 6 MiB fails deepgram & 26 MiB fails assemblyai with HTTP 400 VALIDATION_ERROR, $0 charge, 0 vendor calls, 0 degradation
+    const balStart = balance();
+    const callsStart = vendorCalls;
+
+    probeHandler = async () =>
+      new Response(null, { status: 200, headers: { 'content-length': String(6 * 1024 * 1024) } });
+    const dgBig = await invokeAudio('deepgram-transcribe', 'https://audio.example.org/6mb.mp3');
+    assert.equal(dgBig.status, 400);
+    assert.equal((await dgBig.json()).error, 'VALIDATION_ERROR');
+
+    probeHandler = async () =>
+      new Response(null, { status: 200, headers: { 'content-length': String(26 * 1024 * 1024) } });
+    const aaiBig = await invokeAudio('assemblyai-transcribe', 'https://audio.example.org/26mb.mp3');
+    assert.equal(aaiBig.status, 400);
+    assert.equal((await aaiBig.json()).error, 'VALIDATION_ERROR');
+
+    // 3. Missing Content-Length, zero Content-Length, HEAD 500, and HEAD timeout -> HTTP 400 VALIDATION_ERROR, $0 charge, 0 vendor calls, 0 degradation
+    for (const handler of [
+      async () => new Response(null, { status: 200 }),
+      async () => new Response(null, { status: 200, headers: { 'content-length': '0' } }),
+      async () => new Response(null, { status: 500 }),
+      async () => {
+        const err = new Error('timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+    ]) {
+      probeHandler = handler;
+      const failRes = await invokeAudio('deepgram-transcribe', 'https://audio.example.org/bad.mp3');
+      assert.equal(failRes.status, 400);
+      assert.equal((await failRes.json()).error, 'VALIDATION_ERROR');
+    }
+
+    assert.equal(balance(), balStart, '$0 balance deduction on pre-flight failures');
+    assert.equal(vendorCalls, callsStart, '0 upstream vendor calls on pre-flight failures');
+    assert.equal(degradedRows(), 0, '0 rows in degraded_candidates on caller URL pre-flight failures');
+
+    // 4. HEAD 403/405 -> Range: bytes=0-0 GET fallback
+    for (const headStatus of [403, 405]) {
+      probeHandler = async (_u, init) => {
+        if (init.method === 'HEAD') return new Response(null, { status: headStatus });
+        assert.equal(init.method, 'GET');
+        assert.equal(init.headers?.Range ?? init.headers?.range, 'bytes=0-0');
+        return new Response(null, {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-0/1048576' }
+        });
+      };
+      const okFallback = await invokeAudio('deepgram-transcribe', 'https://audio.example.org/range-ok.mp3');
+      assert.equal(okFallback.status, 200);
+    }
+
+    const balBeforeRangeFail = balance();
+    const callsBeforeRangeFail = vendorCalls;
+    for (const contentRange of [`bytes 0-0/${6 * 1024 * 1024}`, 'bytes 0-0/*']) {
+      probeHandler = async (_u, init) => {
+        if (init.method === 'HEAD') return new Response(null, { status: 405 });
+        return new Response(null, { status: 206, headers: { 'content-range': contentRange } });
+      };
+      const rangeFail = await invokeAudio('deepgram-transcribe', 'https://audio.example.org/range-bad.mp3');
+      assert.equal(rangeFail.status, 400);
+      assert.equal((await rangeFail.json()).error, 'VALIDATION_ERROR');
+    }
+    assert.equal(balance(), balBeforeRangeFail);
+    assert.equal(vendorCalls, callsBeforeRangeFail);
+    assert.equal(degradedRows(), 0);
+
+    // 5. HEAD redirect (302) to public HTTPS succeeds; redirect to private IP or http:// fails closed ($0, 0 vendor calls, 0 degradation)
+    probeHandler = async (u) => {
+      if (u === 'https://audio.example.org/redir.mp3') {
+        return new Response(null, { status: 302, headers: { location: 'https://cdn.example.org/final.mp3' } });
+      }
+      return new Response(null, { status: 200, headers: { 'content-length': String(2 * 1024 * 1024) } });
+    };
+    const redirOk = await invokeAudio('deepgram-transcribe', 'https://audio.example.org/redir.mp3');
+    assert.equal(redirOk.status, 200);
+
+    const balBeforeSsrf = balance();
+    const callsBeforeSsrf = vendorCalls;
+    for (const badLoc of ['https://private-hop.example.org/secret.mp3', 'http://cdn.example.org/plain.mp3']) {
+      probeHandler = async () => new Response(null, { status: 302, headers: { location: badLoc } });
+      const badRedir = await invokeAudio('deepgram-transcribe', 'https://audio.example.org/bad-redir.mp3');
+      assert.notEqual(badRedir.status, 200);
+    }
+    assert.equal(balance(), balBeforeSsrf);
+    assert.equal(vendorCalls, callsBeforeSsrf);
+    assert.equal(degradedRows(), 0);
+  });
+
+  test('redeem() re-runs callerUrlPreflight to block TOCTOU size growth and fails closed when params are missing', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DEEPGRAM: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DEEPGRAM }
+    });
+    const dgSpec = reg.get('deepgram-transcribe');
+
+    let headCount = 0;
+    let vendorCalled = false;
+    const toctouFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (init.method === 'HEAD') {
+        headCount += 1;
+        // Small during quote(), oversized during redeem()
+        const size = headCount === 1 ? 1024 * 1024 : 6 * 1024 * 1024;
+        return new Response(null, { status: 200, headers: { 'content-length': String(size) } });
+      }
+      if (u.startsWith('https://api.deepgram.com/v1/listen')) {
+        vendorCalled = true;
+        return new Response(JSON.stringify({ results: { channels: [{ alternatives: [{ transcript: 'oops' }] }] } }), {
+          status: 200
+        });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DEEPGRAM: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DEEPGRAM },
+      fetchImpl: toctouFetch,
+      resolveDns: PUBLIC_DNS
+    });
+
+    const quote = await route.quote(
+      makeCandidate(dgSpec),
+      { url: dgSpec.upstreamBaseUrl, method: dgSpec.httpMethod, params: { audio_url: 'https://example.org/toctou.mp3' } },
+      { fetchImpl: toctouFetch }
+    );
+    assert.equal(headCount, 1);
+
+    await assert.rejects(
+      () =>
+        route.redeem(
+          {
+            redeem_url: quote.redeemUrl,
+            http_method: quote.httpMethod,
+            body: quote.body ?? null,
+            credential: dgSpec.slug,
+            headers: quote.headers ?? null,
+            wrapper_params: quote.wrapperParams ?? null,
+            params: quote.params ?? null
+          },
+          { proof: `reseller:${dgSpec.slug}:${'0'.repeat(64)}` },
+          { timeoutMs: 10_000, fetchImpl: toctouFetch }
+        ),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(headCount, 2, 'redeem() must re-run callerUrlPreflight');
+    assert.equal(vendorCalled, false, 'upstream vendor must not be called when TOCTOU pre-flight fails');
+
+    // Missing params on a job whose wrapper configures callerUrlPreflight must fail closed with VALIDATION_ERROR
+    await assert.rejects(
+      () =>
+        route.redeem(
+          {
+            redeem_url: quote.redeemUrl,
+            http_method: quote.httpMethod,
+            body: quote.body ?? null,
+            credential: dgSpec.slug,
+            headers: quote.headers ?? null,
+            wrapper_params: null,
+            params: null
+          },
+          { proof: `reseller:${dgSpec.slug}:${'0'.repeat(64)}` },
+          { timeoutMs: 10_000, fetchImpl: toctouFetch }
+        ),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+    assert.equal(vendorCalled, false);
+  });
+});
+
+// =========================================================================
+// 8. Issue #662: DataForSEO SERP Projection/URLs & X @username Expansion
+// =========================================================================
+
+describe('8. Issue #662: DataForSEO SERP resolve_goto_urls/projection & X PAYG repricing + @username expansion', () => {
+  test('dataforseo-serp sends resolve_goto_urls: true without raw, sets timeoutMs: 60_000, projects compact items + ai_overview_text by default, supports raw: true, and updates dataforseo-keywords description', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO }
+    });
+
+    const serpSpec = reg.get('dataforseo-serp');
+    const kwSpec = reg.get('dataforseo-keywords');
+    assert.ok(serpSpec && kwSpec);
+    assert.equal(serpSpec.timeoutMs, 60_000);
+    assert.match(kwSpec.description, /\$0\.06/);
+    assert.match(kwSpec.description, /20/);
+    assert.match(kwSpec.description, /search_volume.*null|null.*search_volume/i);
+
+    const seenBodies = [];
+    const upstreamPayload = {
+      status_code: 20000,
+      status_message: 'Ok.',
+      tasks: [
+        {
+          status_code: 20000,
+          status_message: 'Ok.',
+          result: [
+            {
+              keyword: 'bitcoin l402',
+              se_results_count: 12345,
+              items: [
+                {
+                  rank_group: 1,
+                  rank_absolute: 1,
+                  type: 'organic',
+                  title: '402index',
+                  url: 'https://402index.io',
+                  domain: '402index.io',
+                  breadcrumb: 'https://402index.io',
+                  description: 'Directory of paid APIs',
+                  markdown: 'should not become ai_overview_text on organic item',
+                  rectangle: { x: 0, y: 0, width: 800, height: 120 },
+                  links: [{ title: 'bloat', url: 'https://402index.io/about' }],
+                  extended_snippet: 'extra bloat'
+                },
+                {
+                  rank_group: 2,
+                  rank_absolute: 2,
+                  type: 'ai_overview',
+                  title: 'AI Overview Direct',
+                  url: null,
+                  domain: null,
+                  breadcrumb: null,
+                  description: null,
+                  markdown: 'Direct markdown overview'
+                },
+                {
+                  rank_group: 3,
+                  rank_absolute: 3,
+                  type: 'ai_overview',
+                  title: 'AI Overview Nested',
+                  items: [
+                    { markdown: 'Part 1 markdown', text: 'Part 1 fallback' },
+                    { text: 'Part 2 text' },
+                    { text: '   ' }
+                  ]
+                },
+                null,
+                'non-object-item'
+              ]
+            }
+          ]
+        }
+      ]
+    };
+
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_DATAFORSEO: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_DATAFORSEO },
+      fetchImpl: async (_url, init = {}) => {
+        seenBodies.push(JSON.parse(init.body));
+        return new Response(JSON.stringify(upstreamPayload), { status: 200 });
+      },
+      resolveDns: PUBLIC_DNS
+    });
+
+    // 1. Default compact mode
+    const compact = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin l402' });
+    assert.equal(seenBodies[0][0].resolve_goto_urls, true);
+    assert.equal('raw' in seenBodies[0][0], false, 'raw must never be forwarded in DataForSEO POST body');
+    assert.equal(compact.data.items.length, 3, 'non-plain-object items must be ignored in compact projection');
+    assert.deepEqual(compact.data.items[0], {
+      rank_group: 1,
+      rank_absolute: 1,
+      type: 'organic',
+      title: '402index',
+      url: 'https://402index.io',
+      domain: '402index.io',
+      breadcrumb: 'https://402index.io',
+      description: 'Directory of paid APIs',
+      ai_overview_text: null
+    });
+    assert.equal(compact.data.items[1].ai_overview_text, 'Direct markdown overview');
+    assert.equal(compact.data.items[2].ai_overview_text, 'Part 1 markdown\n\nPart 2 text');
+
+    // 2. Opt-in raw: true returns raw items and does not collide with compact cache
+    const rawOut = await quoteAndRedeem(route, serpSpec, { keyword: 'bitcoin l402', raw: true });
+    assert.equal(seenBodies.length, 2, 'raw: true must not return compact cached entry');
+    assert.equal(seenBodies[1][0].resolve_goto_urls, true);
+    assert.equal('raw' in seenBodies[1][0], false);
+    assert.deepEqual(rawOut.data.items[0].rectangle, { x: 0, y: 0, width: 800, height: 120 });
+    assert.equal(rawOut.data.items[0].extended_snippet, 'extra bloat');
+  });
+
+  test('x-search-recent and x-post-lookup enforce PAYG repricing, max_results=10 cap, author_id expansion, and Map-safe enrichment', async () => {
+    const reg = createVendorRegistry();
+    registerPaidGreenWrappers(reg, {
+      vendorKeys: { VENDOR_KEY_X_READ: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_X_READ }
+    });
+
+    const searchSpec = reg.get('x-search-recent');
+    const postSpec = reg.get('x-post-lookup');
+    assert.equal(searchSpec.priceUsd, 0.18);
+    assert.equal(searchSpec.cogsUsd, 0.15);
+    assert.equal(postSpec.priceUsd, 0.02);
+    assert.equal(postSpec.cogsUsd, 0.015);
+
+    const seenUrls = [];
+    let responseMode = 'full';
+    const route = createSaasResellerRoute({
+      registry: reg,
+      vendorKeys: { VENDOR_KEY_X_READ: ALL_WAVE3C_VENDOR_KEYS.VENDOR_KEY_X_READ },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        seenUrls.push(u);
+        if (u.includes('/2/tweets/search/recent')) {
+          if (responseMode === 'edge') {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  { id: '1', text: 'no author' },
+                  { id: '2', text: 'proto author', author_id: '__proto__' },
+                  { id: '3', text: 'ctor author', author_id: 'constructor' },
+                  null,
+                  42
+                ],
+                includes: {
+                  users: [
+                    { id: '__proto__', username: 'evil_proto', name: 'Evil' },
+                    { id: 'constructor', username: 'evil_ctor', name: 'Evil2' },
+                    { id: '999', username: 'gooduser', name: 'Good User', verified: false, public_metrics: { followers_count: 10 } }
+                  ]
+                },
+                meta: { result_count: 3 }
+              }),
+              { status: 200 }
+            );
+          }
+          if (responseMode === 'no-includes') {
+            return new Response(
+              JSON.stringify({
+                data: [{ id: '10', text: 'orphan tweet', author_id: '777' }]
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: '101', text: 'hello bitcoin', author_id: '42' },
+                { id: '102', text: 'unknown author', author_id: '99999' }
+              ],
+              includes: {
+                users: [
+                  {
+                    id: '42',
+                    username: 'satoshi',
+                    name: 'Satoshi Nakamoto',
+                    verified: true,
+                    public_metrics: { followers_count: 1000 },
+                    extra_field_ignored: 'bloat'
+                  }
+                ]
+              },
+              meta: { result_count: 2 }
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('/2/tweets/555')) {
+          return new Response(
+            JSON.stringify({
+              data: { id: '555', text: 'single post', author_id: '42' },
+              includes: {
+                users: [
+                  {
+                    id: '42',
+                    username: 'satoshi',
+                    name: 'Satoshi Nakamoto',
+                    verified: true,
+                    public_metrics: { followers_count: 1000 }
+                  }
+                ]
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+      resolveDns: PUBLIC_DNS
+    });
+
+    // Reject max_results: 11
+    await assert.rejects(
+      () =>
+        route.quote(
+          makeCandidate(searchSpec),
+          { url: searchSpec.upstreamBaseUrl, method: 'GET', params: { query: 'btc', max_results: 11 } },
+          {}
+        ),
+      (err) => err.code === 'VALIDATION_ERROR'
+    );
+
+    // 1. x-search-recent full enrichment
+    const sOut = await quoteAndRedeem(route, searchSpec, { query: 'btc', max_results: 10 });
+    const sUrl = new URL(seenUrls[0]);
+    assert.equal(sUrl.searchParams.get('expansions'), 'author_id');
+    assert.equal(sUrl.searchParams.get('user.fields'), 'username,name,verified,public_metrics');
+    assert.equal(sOut.data.data[0].author_username, 'satoshi');
+    assert.equal(sOut.data.data[0].author_name, 'Satoshi Nakamoto');
+    assert.equal(sOut.data.data[1].author_username, null);
+    assert.equal(sOut.data.data[1].author_name, null);
+    assert.deepEqual(sOut.data.users['42'], {
+      id: '42',
+      username: 'satoshi',
+      name: 'Satoshi Nakamoto',
+      verified: true,
+      public_metrics: { followers_count: 1000 }
+    });
+
+    // 2. x-post-lookup full enrichment
+    const pOut = await quoteAndRedeem(route, postSpec, { tweet_id: '555' });
+    const pUrl = new URL(seenUrls[1]);
+    assert.equal(pUrl.searchParams.get('expansions'), 'author_id');
+    assert.equal(pUrl.searchParams.get('user.fields'), 'username,name,verified,public_metrics');
+    assert.equal(pOut.data.data.author_username, 'satoshi');
+    assert.equal(pOut.data.data.author_name, 'Satoshi Nakamoto');
+    assert.equal(pOut.data.users['42'].username, 'satoshi');
+
+    // 3. Edge cases: missing includes, missing author_id, non-object items, __proto__/constructor resistance
+    responseMode = 'no-includes';
+    const noIncOut = await quoteAndRedeem(route, searchSpec, { query: 'orphan' });
+    assert.equal(noIncOut.data.data[0].author_username, null);
+    assert.equal(noIncOut.data.data[0].author_name, null);
+    assert.deepEqual(noIncOut.data.users, {});
+
+    responseMode = 'edge';
+    const edgeOut = await quoteAndRedeem(route, searchSpec, { query: 'proto-test' });
+    assert.equal(edgeOut.data.data.length, 3);
+    for (const tw of edgeOut.data.data) {
+      assert.equal(tw.author_username, null);
+      assert.equal(tw.author_name, null);
+    }
+    assert.deepEqual(Object.keys(edgeOut.data.users), ['999']);
   });
 });

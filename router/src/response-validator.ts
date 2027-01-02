@@ -153,6 +153,21 @@ function classifyClientInputError(obj: Record<string, unknown>): boolean {
     }
   }
 
+  if (isPlainObject(obj.status)) {
+    const st = obj.status;
+    const code = st.error_code;
+    if (code === 400 || code === 422 || isClientInputToken(code)) {
+      return true;
+    }
+    const isNonClientNumericCode =
+      typeof code === 'number' &&
+      Number.isFinite(code) &&
+      (code === 401 || code === 402 || code === 403 || code === 429 || code >= 500);
+    if (!isNonClientNumericCode && isClientInputToken(st.error_message)) {
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -196,6 +211,31 @@ function detectJsonSoftError(parsed: unknown): { isSoftError: boolean; isClientI
     if (st === 'error' || st === 'failed') {
       softError = true;
     }
+  }
+
+  // 5. All-error `statuses` array (e.g. Exa `/contents` `{ results: [], statuses: [{ status: "error", ... }] }`)
+  if (
+    !softError &&
+    Array.isArray(parsed.statuses) &&
+    parsed.statuses.length > 0 &&
+    parsed.statuses.every((entry) => {
+      if (!isPlainObject(entry) || typeof entry.status !== 'string') return false;
+      const st = entry.status.trim().toLowerCase();
+      return st === 'error' || st === 'failed';
+    })
+  ) {
+    softError = true;
+  }
+
+  // 6. Nested `status.error_code` (e.g. CoinMarketCap `{ status: { error_code: 400, error_message: "..." }, data: [] }`)
+  if (
+    !softError &&
+    isPlainObject(parsed.status) &&
+    typeof parsed.status.error_code === 'number' &&
+    Number.isFinite(parsed.status.error_code) &&
+    parsed.status.error_code !== 0
+  ) {
+    softError = true;
   }
 
   if (!softError) {

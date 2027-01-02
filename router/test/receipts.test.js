@@ -16,6 +16,7 @@ import { createCredentials, retryUnredeemed } from '../dist/credentials.js';
 import { buildRoutes } from '../dist/routes/index.js';
 import { issueToken, issueVerificationKey } from '../dist/auth.js';
 import { createRouterApp } from '../dist/index.js';
+import { createAdapterRegistry } from '../dist/settlement/index.js';
 import { fakeBilling, UPSTREAM_TEXT } from './helpers/invoke-harness.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -562,7 +563,7 @@ describe('4. Offline verification tamper rejection', () => {
 
     // Every single one of the 13 payload fields
     const payloadMutations = [
-      { buyer_vk_id: 'vk_tampered' },
+      { buyer_commitment: flipHexChar(base.payload.buyer_commitment) },
       { charged_usd: base.payload.charged_usd + 0.01 },
       { delivered: !base.payload.delivered },
       { latency_ms: (base.payload.latency_ms ?? 0) + 1 },
@@ -834,8 +835,10 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     const aliceAcct = 'acct_' + 'a1'.repeat(16);
     const nowMs = Date.now();
     routerDb
-      .prepare('INSERT INTO accounts (account_id, account_token_hash, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?)')
-      .run(aliceAcct, nowMs, nowMs);
+      .prepare(
+        'INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?, ?)'
+      )
+      .run(aliceAcct, 'cus_failover_test', nowMs, nowMs);
     billingLedger.creditAccount({
       accountId: aliceAcct,
       kind: 'credit_pack',
@@ -870,7 +873,10 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.ok(!bobRes.body.result.isError, JSON.stringify(bobRes.body));
     const bobStruct = bobRes.body.result.structuredContent;
     const bobMeta = bobRes.body.result._meta['io.402index/receipt'];
-    assert.deepEqual(bobStruct, bobMeta, 'T11a parity: structuredContent === _meta receipt');
+    assert.equal(Object.hasOwn(bobStruct, 'data'), true, 'structuredContent retains data');
+    assert.equal(Object.hasOwn(bobMeta, 'data'), false, '_meta receipt omits data');
+    const { data: _bobData, ...bobStructWithoutData } = bobStruct;
+    assert.deepEqual(bobMeta, bobStructWithoutData, 'T11a parity: _meta receipt === structuredContent minus data');
     assert.ok(bobStruct.receipt, 'receipt summary present');
     assert.equal(bobStruct.receipt.receipt_seq, 1);
     assert.equal(bobStruct.receipt.buyer_vk_id, null, 'legacy 402r_ caller MUST have buyer_vk_id: null (never principal)');
@@ -881,7 +887,10 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.ok(!aliceSecond.body.result.isError, JSON.stringify(aliceSecond.body));
     const aliceStruct = aliceSecond.body.result.structuredContent;
     const aliceMeta = aliceSecond.body.result._meta['io.402index/receipt'];
-    assert.deepEqual(aliceStruct, aliceMeta);
+    assert.equal(Object.hasOwn(aliceStruct, 'data'), true, 'structuredContent retains data');
+    assert.equal(Object.hasOwn(aliceMeta, 'data'), false, '_meta receipt omits data');
+    const { data: _aliceData, ...aliceStructWithoutData } = aliceStruct;
+    assert.deepEqual(aliceMeta, aliceStructWithoutData);
     assert.equal(aliceStruct.receipt.receipt_seq, 2);
     assert.equal(aliceStruct.receipt.buyer_vk_id, vkId);
     assert.equal(
@@ -897,6 +906,12 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.equal(failRes.body.result.structuredContent, undefined, 'failed invoke MUST omit structuredContent');
     assert.ok(failRes.body.result._meta?.['io.402index/receipt']?.receipt, 'failed invoke attaches receipt in _meta');
     assert.equal(failRes.body.result._meta['io.402index/receipt'].receipt.receipt_seq, 3);
+    const failedReceipt = failRes.body.result._meta['io.402index/receipt'].receipt;
+    assert.match(failRes.body.result.content[0].text, /^UPSTREAM_FAILED\b/);
+    assert.ok(
+      failRes.body.result.content[0].text.includes(`(receipt #3, leaf ${failedReceipt.leaf_hash})`),
+      `expected failed invoke text to include receipt reference, got: ${failRes.body.result.content[0].text}`
+    );
 
     // Root public GET /receipts/:seq/proof is removed (404); verify all 3 receipts via receiptStore
     // and check zero raw preimage/principal/prompt leakage
@@ -913,6 +928,218 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
       assert.equal(serialized.includes('bob-legacy'), false, 'principal must NEVER appear');
       assert.equal(serialized.includes('hello secret prompt'), false, 'buyer input must NEVER appear');
     }
+  });
+
+  test('failover preserves primary non-null failedReceiptSummary when secondary hop fails without recording a receipt', async (t) => {
+    const kp = makeEd25519Keypair();
+    const rawPreimage = 'cd'.repeat(32);
+    const x402Challenge = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: 'exact',
+            network: 'eip155:8453',
+            asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+            amount: '10000',
+            payTo: '0x1111111111111111111111111111111111111111',
+            maxTimeoutSeconds: 60
+          }
+        ]
+      }),
+      'utf8'
+    ).toString('base64');
+
+    const registry = createAdapterRegistry();
+    registry.register({
+      name: 'fake-golem-real',
+      minSats: 333,
+      rails: ['l402'],
+      networks: ['*'],
+      movesRealFunds: true,
+      canSettle: (req) => req.rail === 'l402',
+      payInvoice: async () => ({
+        proof: rawPreimage,
+        proofKind: 'preimage',
+        preimage: rawPreimage,
+        paidSats: 580,
+        paidAmount: '580',
+        feeSats: 2,
+        durationMs: 5
+      }),
+      pay: async () => ({
+        proof: rawPreimage,
+        proofKind: 'preimage',
+        preimage: rawPreimage,
+        paidSats: 580,
+        paidAmount: '580',
+        feeSats: 2,
+        durationMs: 5
+      })
+    });
+    registry.register({
+      name: 'mock',
+      minSats: 0,
+      rails: ['x402'],
+      networks: ['*'],
+      movesRealFunds: false,
+      canSettle: (req) => req.rail === 'x402',
+      payInvoice: async () => {
+        throw new Error('not l402');
+      },
+      pay: async (req) => ({
+        proof: Buffer.from(JSON.stringify({ x402Version: 2, payload: { sig: '0xmock' } }), 'utf8').toString('base64'),
+        proofKind: 'x402_payload',
+        paidSats: 0,
+        paidAmount: req.amount,
+        feeSats: 0,
+        durationMs: 2
+      })
+    });
+
+    const primaryRoute = {
+      ...makeV2Route({
+        id: 'svc-primary-real-fail',
+        name: 'Primary Real L402',
+        url: 'https://primary-l402.example/v1/chat/completions',
+        protocol: 'L402',
+        rails: ['L402'],
+        price_sats: 580
+      }),
+      privacy_tier: 'green',
+      fallbacks: [
+        {
+          id: 'svc-fallback-mock-fail',
+          name: 'Fallback Mock X402',
+          url: 'https://fallback-x402.example/v1/chat/completions',
+          protocol: 'x402',
+          rails: ['x402'],
+          http_method: 'POST',
+          capabilities: ['ai-llm', 'chat'],
+          supply_tier: 'verified',
+          privacy_tier: 'green',
+          health_status: 'healthy',
+          price_usd: 0.01,
+          hops: 1,
+          priority: 1
+        }
+      ]
+    };
+
+    let fallbackProbeCount = 0;
+    let fallbackRedeemCount = 0;
+    const failoverFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/v1/capabilities/') && u.includes('/routes')) {
+        return new Response(JSON.stringify({ routes: [primaryRoute] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v2/discover')) {
+        return new Response(JSON.stringify({ candidates: [primaryRoute] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u.includes('/api/v1/services')) {
+        return new Response(JSON.stringify({ services: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://primary-l402.example/v1/chat/completions') {
+        const hdrs = new Headers(init.headers);
+        if (!hdrs.get('authorization')) {
+          return new Response(JSON.stringify(fx402.body), {
+            status: 402,
+            headers: { 'www-authenticate': fx402.wwwAuthenticate, 'content-type': 'application/json' }
+          });
+        }
+        return new Response('primary upstream exploded', { status: 502 });
+      }
+      if (u === 'https://fallback-x402.example/v1/chat/completions') {
+        const hdrs = new Headers(init.headers);
+        if (!hdrs.get('payment-signature')) {
+          fallbackProbeCount += 1;
+          return new Response(JSON.stringify({ error: 'payment required' }), {
+            status: 402,
+            headers: { 'payment-required': x402Challenge, 'content-type': 'application/json' }
+          });
+        }
+        fallbackRedeemCount += 1;
+        return new Response('fallback upstream exploded', { status: 503 });
+      }
+      throw new Error(`failoverFetch: unexpected URL ${u}`);
+    };
+
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-failover-'));
+    const config = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_AUTH_MODE: 'required',
+      ROUTER_ROUTE_ORDER: 'direct-l402,direct-x402',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem
+    });
+
+    const { app, shutdown, routerDb, billingLedger } = createRouterApp(config, {
+      fetchImpl: failoverFetch,
+      resolveDns: PUBLIC_DNS,
+      registry,
+      btcUsd: async () => 50000
+    });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const aliceAcct = 'acct_' + 'b2'.repeat(16);
+    const nowMs = Date.now();
+    routerDb
+      .prepare(
+        'INSERT INTO accounts (account_id, account_token_hash, stripe_customer_id, created_at_ms, updated_at_ms) VALUES (?, NULL, ?, ?, ?)'
+      )
+      .run(aliceAcct, 'cus_failover_test', nowMs, nowMs);
+    billingLedger.creditAccount({
+      accountId: aliceAcct,
+      kind: 'credit_pack',
+      bucket: 'paid',
+      amountMicros: 100_000_000,
+      refId: 'seed:alice-failover'
+    });
+    const { token: vkToken } = issueVerificationKey(routerDb, aliceAcct, {
+      encryptionKeyHex: STATE_KEY
+    });
+
+    const failRes = await callMcp(
+      baseUrl,
+      { capability: 'ai-llm', input: 'hello failover test', max_price_usd: 1.0 },
+      { token: vkToken }
+    );
+
+    assert.equal(fallbackProbeCount, 1, 'secondary fallback hop must be probed');
+    assert.equal(fallbackRedeemCount, 1, 'secondary fallback hop must settle and fail on redeem');
+    const dbReceipts = routerDb.prepare('SELECT seq, service_id, leaf_hash FROM merkle_receipts ORDER BY seq ASC').all();
+    assert.equal(dbReceipts.length, 1, 'only primary real-funds hop should record a merkle receipt');
+    assert.equal(dbReceipts[0].service_id, 'svc-primary-real-fail');
+
+    assert.equal(failRes.body.result.isError, true);
+    assert.equal(failRes.body.result.structuredContent, undefined);
+    const preservedReceipt = failRes.body.result._meta?.['io.402index/receipt']?.receipt;
+    assert.ok(preservedReceipt, 'primary failed receipt summary must not be clobbered by null secondary hop');
+    assert.equal(preservedReceipt.receipt_seq, 1);
+    assert.equal(preservedReceipt.leaf_hash, dbReceipts[0].leaf_hash);
+    assert.match(failRes.body.result.content[0].text, /^UPSTREAM_FAILED\b/);
+    assert.ok(
+      failRes.body.result.content[0].text.includes(`(receipt #1, leaf ${dbReceipts[0].leaf_hash})`),
+      `expected failed failover text to preserve primary receipt reference, got: ${failRes.body.result.content[0].text}`
+    );
   });
 });
 
@@ -1097,5 +1324,665 @@ describe('8. HTTP endpoints (removed root proof + internal root)', () => {
       headers: { Host: 'router.402index.io', 'X-Forwarded-For': '198.51.100.1' }
     });
     assert.equal(r.status, 404);
+  });
+});
+
+// =========================================================================
+// 9. Zero-Trust Receipt Verification: v2 buyer_commitment, verification spec,
+//    mixed v1+v2 trees, independent offline verifier & /.well-known/402index-receipt-keys.json
+// =========================================================================
+describe('9. Zero-trust receipt verification (v2 privacy, verification metadata, /.well-known keys)', () => {
+  test('mixed v1+v2 real-SQLite tree: v2 buyer_commitment privacy, verification spec, and signed_message tamper rejection', async (t) => {
+    const {
+      canonicalJson,
+      computeBuyerCommitment,
+      createReceiptStore,
+      hashLeaf,
+      verifyReceiptProof
+    } = await import('../dist/receipts.js');
+    const { createPrivateKey, sign } = await import('node:crypto');
+
+    // Deterministic computeBuyerCommitment validation
+    const fixedSalt = Buffer.alloc(32, 0x42);
+    const expectedCommit = createHash('sha256')
+      .update('402index-buyer-commitment-v2:', 'utf8')
+      .update(fixedSalt)
+      .update(':', 'utf8')
+      .update('vk_alice_1', 'utf8')
+      .digest('hex');
+    assert.equal(computeBuyerCommitment('vk_alice_1', fixedSalt), expectedCommit);
+    assert.match(expectedCommit, /^[0-9a-f]{64}$/);
+    assert.throws(() => computeBuyerCommitment(''), /buyerVkId/);
+    assert.throws(() => computeBuyerCommitment('   '), /buyerVkId/);
+    assert.throws(() => computeBuyerCommitment('vk_alice_1', Buffer.alloc(16)), /32-byte/);
+
+    const kp = makeEd25519Keypair();
+    const privKeyObj = createPrivateKey(kp.privateKeyPem);
+    const { db } = freshDb(t);
+    const customKeysUrl = 'https://console.example.test/.well-known/402index-receipt-keys.json';
+    const store = createReceiptStore(db, { signingKey: kp.privateKeyPem, keysUrl: customKeysUrl });
+
+    // Seed a historical 13-key v1 row (seq=1) directly into merkle_receipts + merkle_nodes
+    const v1Payload = {
+      buyer_vk_id: 'vk_legacy_v1_buyer',
+      charged_usd: 0.25,
+      delivered: true,
+      latency_ms: 95,
+      ledger_id: 101,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-01 00:00:00',
+      service_id: 'svc-v1-legacy',
+      tool_schema_hash: 'aa'.repeat(32),
+      upstream: 'https://v1.example.com/api',
+      upstream_payment_proof: 'bb'.repeat(32)
+    };
+    assert.equal(Object.keys(v1Payload).length, 13);
+    const v1PayloadJson = canonicalJson(v1Payload);
+    const v1LeafHex = hashLeaf(v1PayloadJson).toString('hex');
+    const v1SthJson = canonicalJson({
+      public_key_id: store.publicKeyId,
+      tree_root: v1LeafHex,
+      tree_size: 1
+    });
+    const v1Sig = sign(null, Buffer.from(v1SthJson, 'utf8'), privKeyObj).toString('base64');
+    db.prepare('INSERT INTO merkle_nodes (level, node_index, hash) VALUES (0, 0, ?)').run(v1LeafHex);
+    db.prepare(`
+      INSERT INTO merkle_receipts
+        (seq, ledger_id, buyer_vk_id, service_id, leaf_hash, tree_root, signature, public_key_id, payload_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      1,
+      101,
+      'vk_legacy_v1_buyer',
+      'svc-v1-legacy',
+      v1LeafHex,
+      v1LeafHex,
+      v1Sig,
+      store.publicKeyId,
+      v1PayloadJson,
+      v1Payload.resolved_at
+    );
+
+    // Append keyed v2 (seq=2), second keyed v2 for same buyer (seq=3), and non-keyed v2 (seq=4)
+    const buyerVk = 'vk_privacy_buyer_999';
+    const r2 = store.append({
+      buyer_vk_id: buyerVk,
+      charged_usd: 0.05,
+      delivered: true,
+      latency_ms: 40,
+      ledger_id: 102,
+      loss_sats: 0,
+      rail: 'x402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 12:00:00',
+      service_id: 'svc-v2-a',
+      tool_schema_hash: 'cc'.repeat(32),
+      upstream: 'https://v2.example.com/a',
+      upstream_payment_proof: 'dd'.repeat(32)
+    });
+    const r3 = store.append({
+      buyer_vk_id: buyerVk,
+      charged_usd: 0.06,
+      delivered: true,
+      latency_ms: 45,
+      ledger_id: 103,
+      loss_sats: 0,
+      rail: 'x402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 12:01:00',
+      service_id: 'svc-v2-b',
+      tool_schema_hash: 'cc'.repeat(32),
+      upstream: 'https://v2.example.com/b',
+      upstream_payment_proof: 'ee'.repeat(32)
+    });
+    const r4 = store.append({
+      buyer_vk_id: null,
+      charged_usd: 0.07,
+      delivered: true,
+      latency_ms: 50,
+      ledger_id: 104,
+      loss_sats: 0,
+      rail: 'l402',
+      refund_reason: null,
+      resolved_at: '2026-12-30 12:02:00',
+      service_id: 'svc-v2-null-vk',
+      tool_schema_hash: 'ff'.repeat(32),
+      upstream: 'https://v2.example.com/c',
+      upstream_payment_proof: '11'.repeat(32)
+    });
+
+    assert.equal(r2.buyer_vk_id, buyerVk);
+    assert.equal(r3.buyer_vk_id, buyerVk);
+    assert.equal(r4.buyer_vk_id, null);
+
+    // Check merkle_receipts.buyer_vk_id column still retains raw buyer_vk_id for tenant auth
+    const row2Col = db.prepare('SELECT buyer_vk_id FROM merkle_receipts WHERE seq = 2').get();
+    assert.equal(row2Col.buyer_vk_id, buyerVk);
+
+    const p1Owner = store.getProofWithOwner(1);
+    const p2Owner = store.getProofWithOwner(2);
+    const p3Owner = store.getProofWithOwner(3);
+    const p4Owner = store.getProofWithOwner(4);
+    assert.equal(p1Owner.buyerVkId, 'vk_legacy_v1_buyer');
+    assert.equal(p2Owner.buyerVkId, buyerVk);
+    assert.equal(p3Owner.buyerVkId, buyerVk);
+    assert.equal(p4Owner.buyerVkId, null);
+
+    const p1 = p1Owner.proof;
+    const p2 = p2Owner.proof;
+    const p3 = p3Owner.proof;
+    const p4 = p4Owner.proof;
+
+    // Verification metadata assertions
+    assert.equal(p1.verification.spec, '402index-merkle-receipt-v1');
+    assert.equal(p2.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(p3.verification.spec, '402index-merkle-receipt-v2');
+    assert.equal(p4.verification.spec, '402index-merkle-receipt-v2', 'non-keyed v2 must still report v2 spec');
+
+    for (const p of [p1, p2, p3, p4]) {
+      assert.equal(p.verification.hash_alg, 'sha256');
+      assert.equal(p.verification.merkle_scheme, 'rfc6962');
+      assert.equal(p.verification.leaf_prefix_hex, '00');
+      assert.equal(p.verification.node_prefix_hex, '01');
+      assert.equal(p.verification.canonicalization, 'sorted-keys-compact-json');
+      assert.equal(p.verification.signature_alg, 'ed25519');
+      assert.deepEqual(p.verification.sth_fields, ['public_key_id', 'tree_root', 'tree_size']);
+      assert.equal(
+        p.verification.signed_message,
+        canonicalJson({
+          public_key_id: p.public_key_id,
+          tree_root: p.tree_root,
+          tree_size: p.tree_size
+        })
+      );
+      assert.equal(p.verification.public_key_id_alg, 'sha256-spki-der');
+      assert.equal(p.verification.keys_url, customKeysUrl);
+      assert.equal(verifyReceiptProof(p).valid, true);
+    }
+
+    // Privacy assertions for v2
+    assert.equal(Object.hasOwn(p2.payload, 'buyer_vk_id'), false);
+    assert.equal(Object.hasOwn(p2.payload, 'buyer_commitment'), true);
+    assert.match(p2.payload.buyer_commitment, /^[0-9a-f]{64}$/);
+    assert.match(p3.payload.buyer_commitment, /^[0-9a-f]{64}$/);
+    assert.notEqual(
+      p2.payload.buyer_commitment,
+      p3.payload.buyer_commitment,
+      'two receipts for the same buyer_vk_id must have distinct salted buyer_commitment values'
+    );
+    assert.equal(p4.payload.buyer_commitment, null);
+    assert.equal(JSON.stringify(p2).includes(buyerVk), false, 'v2 proof must never leak raw buyer_vk_id');
+    assert.equal(JSON.stringify(p3).includes(buyerVk), false, 'v2 proof must never leak raw buyer_vk_id');
+
+    // Proof without verification remains valid
+    const withoutVerif = { ...p2 };
+    delete withoutVerif.verification;
+    assert.equal(verifyReceiptProof(withoutVerif).valid, true);
+
+    // Tampered verification.signed_message or malformed verification must fail even with valid Ed25519 signature
+    assert.equal(
+      verifyReceiptProof({
+        ...p2,
+        verification: { ...p2.verification, signed_message: '{"tampered":true}' }
+      }).valid,
+      false
+    );
+    assert.equal(
+      verifyReceiptProof({
+        ...p2,
+        verification: { ...p2.verification, signed_message: null }
+      }).valid,
+      false
+    );
+    for (const badVerif of [null, [], 'invalid', 123]) {
+      assert.equal(verifyReceiptProof({ ...p2, verification: badVerif }).valid, false);
+    }
+  });
+
+  test('independent zero-trust offline verifier verifies a v2 receipt using ONLY node:crypto, proof, proof.verification, and /.well-known/402index-receipt-keys.json', async (t) => {
+    const crypto = await import('node:crypto');
+    const kp = makeEd25519Keypair();
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-zero-trust-'));
+    const config = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kp.privateKeyPem,
+      CONSOLE_PUBLIC_URL: 'https://402index.io'
+    });
+    const { app, shutdown, routerDb, receiptStore } = createRouterApp(config);
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    t.after(async () => {
+      await shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const buyerVk = 'vk_zero_trust_independent_42';
+    const ledger = createLedger(routerDb, { receiptStore });
+    for (let i = 1; i <= 3; i++) {
+      const lid = ledger.recordSettlement(makeSettlement({ vkId: buyerVk, serviceId: `svc-zt-${i}` }));
+      ledger.recordDelivery(lid, { delivered: true, latencyMs: 25 * i });
+    }
+
+    const proof = receiptStore.getProof(2);
+    assert.ok(proof);
+    assert.equal(JSON.stringify(proof).includes(buyerVk), false, 'raw buyer_vk_id must not appear in proof JSON');
+
+    const keysRes = await fetch(`${baseUrl}/.well-known/402index-receipt-keys.json`);
+    assert.equal(keysRes.status, 200);
+    const keysDoc = await keysRes.json();
+
+    // Standalone canonical JSON using ONLY spec description (no router imports!)
+    function standaloneCanonicalJson(val) {
+      if (val === null) return 'null';
+      if (typeof val === 'boolean') return val ? 'true' : 'false';
+      if (typeof val === 'string') return JSON.stringify(val);
+      if (typeof val === 'number') return JSON.stringify(Object.is(val, -0) ? 0 : val);
+      if (Array.isArray(val)) return `[${val.map(standaloneCanonicalJson).join(',')}]`;
+      const keys = Object.keys(val).sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${standaloneCanonicalJson(val[k])}`).join(',')}}`;
+    }
+
+    const v = proof.verification;
+    assert.equal(v.spec, '402index-merkle-receipt-v2');
+    assert.equal(v.keys_url, 'https://402index.io/.well-known/402index-receipt-keys.json');
+
+    // 1. Locate signing key in public /.well-known/402index-receipt-keys.json
+    const keyEntry = keysDoc.keys.find((k) => k.public_key_id === proof.public_key_id);
+    assert.ok(keyEntry, 'public_key_id must be published in /.well-known/402index-receipt-keys.json');
+    assert.equal(keyEntry.algorithm, 'Ed25519');
+    assert.equal(keyEntry.status, 'active');
+
+    // 2. Verify SPKI-DER SHA-256 fingerprint
+    const pubKey = crypto.createPublicKey(keyEntry.public_key_pem);
+    const computedKeyId = crypto
+      .createHash(v.hash_alg)
+      .update(pubKey.export({ type: 'spki', format: 'der' }))
+      .digest('hex');
+    assert.equal(computedKeyId, proof.public_key_id);
+
+    // 3. Recompute leaf hash using leaf_prefix_hex
+    const leafPrefix = Buffer.from(v.leaf_prefix_hex, 'hex');
+    const nodePrefix = Buffer.from(v.node_prefix_hex, 'hex');
+    const recomputedLeaf = crypto
+      .createHash(v.hash_alg)
+      .update(leafPrefix)
+      .update(Buffer.from(standaloneCanonicalJson(proof.payload), 'utf8'))
+      .digest();
+    assert.equal(recomputedLeaf.toString('hex'), proof.leaf_hash);
+
+    // 4. Walk Merkle proof using node_prefix_hex
+    let cur = recomputedLeaf;
+    for (const step of proof.proof) {
+      const sib = Buffer.from(step.hash, 'hex');
+      cur = crypto
+        .createHash(v.hash_alg)
+        .update(nodePrefix)
+        .update(step.position === 'left' ? sib : cur)
+        .update(step.position === 'left' ? cur : sib)
+        .digest();
+    }
+    assert.equal(cur.toString('hex'), proof.tree_root);
+
+    // 5. Recompute signed STH message from sth_fields and check strict equality with verification.signed_message
+    const sthObj = {};
+    for (const field of v.sth_fields) {
+      sthObj[field] = proof[field];
+    }
+    const recomputedSthMessage = standaloneCanonicalJson(sthObj);
+    assert.equal(recomputedSthMessage, v.signed_message);
+
+    // 6. Verify Ed25519 signature over recomputed STH message
+    const verified = crypto.verify(
+      null,
+      Buffer.from(recomputedSthMessage, 'utf8'),
+      pubKey,
+      Buffer.from(proof.signature, 'base64')
+    );
+    assert.equal(verified, true);
+  });
+
+  test('GET/HEAD/OPTIONS/POST /.well-known/402index-receipt-keys.json: empty tree, receipts, disabled, key rotation, rate-limit, mesh host rewrite, and sanitized 500', async (t) => {
+    const { verify, createPublicKey } = await import('node:crypto');
+    const { canonicalJson } = await import('../dist/receipts.js');
+    const kpA = makeEd25519Keypair();
+    const kpB = makeEd25519Keypair();
+    const internalSecret = 'test-wk-mesh-secret-999';
+    const dataDir = mkdtempSync(join(tmpdir(), 'receipts-wk-router-'));
+
+    // A) Enabled with 0 rows -> latest_sth: null, active key present
+    const cfgA = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_INTERNAL_SECRET: internalSecret,
+      ROUTER_ALLOWED_HOSTS: 'router.402index.io',
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kpA.privateKeyPem
+    });
+    const rA = createRouterApp(cfgA, {
+      receiptKeysRateLimit: { maxRequests: 20, windowMs: 60_000 }
+    });
+    const srvA = await new Promise((resolve) => {
+      const s = rA.app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const portA = srvA.address().port;
+
+    const meshHeaders = {
+      Host: `router.railway.internal:${portA}`,
+      'X-402-Internal-Proxy-Secret': internalSecret
+    };
+
+    try {
+      // Exact path mesh host rewrite succeeds even under ROUTER_ALLOWED_HOSTS
+      const emptyRes = await rawHttpGet({
+        port: portA,
+        path: '/.well-known/402index-receipt-keys.json',
+        headers: meshHeaders
+      });
+      assert.equal(emptyRes.status, 200);
+      assert.equal(emptyRes.headers['access-control-allow-origin'], '*');
+      assert.equal(emptyRes.headers['cross-origin-resource-policy'], 'cross-origin');
+      assert.equal(emptyRes.headers['access-control-allow-methods'], 'GET, HEAD, OPTIONS');
+      assert.equal(emptyRes.headers['cache-control'], 'public, max-age=60, stale-while-revalidate=300');
+      assert.equal(emptyRes.body.latest_sth, null);
+      assert.equal(emptyRes.body.keys.length, 1);
+      assert.equal(emptyRes.body.keys[0].public_key_id, rA.receiptStore.publicKeyId);
+      assert.equal(emptyRes.body.keys[0].algorithm, 'Ed25519');
+      assert.equal(emptyRes.body.keys[0].status, 'active');
+
+      // Non-exact path does NOT get mesh host rewrite under ROUTER_ALLOWED_HOSTS (403)
+      const otherMesh = await rawHttpGet({
+        port: portA,
+        path: '/.well-known/other',
+        headers: meshHeaders
+      });
+      assert.equal(otherMesh.status, 403);
+
+      // Trailing slash, casing mismatch, and subpath with allowed Host -> 404
+      for (const badPath of [
+        '/.well-known/402index-receipt-keys.json/',
+        '/.well-known/402INDEX-RECEIPT-KEYS.JSON',
+        '/.well-known/402index-receipt-keys.json/extra'
+      ]) {
+        const res404 = await rawHttpGet({
+          port: portA,
+          path: badPath,
+          headers: { Host: 'router.402index.io' }
+        });
+        assert.equal(res404.status, 404, `expected 404 for ${badPath}`);
+      }
+
+      // HEAD, OPTIONS, POST on allowed Host
+      const headRes = await fetch(`http://127.0.0.1:${portA}/.well-known/402index-receipt-keys.json`, {
+        method: 'HEAD',
+        headers: { Host: 'router.402index.io', 'X-402-Internal-Proxy-Secret': internalSecret }
+      });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers.get('cache-control'), 'public, max-age=60, stale-while-revalidate=300');
+      assert.equal(await headRes.text(), '');
+
+      const optRes = await fetch(`http://127.0.0.1:${portA}/.well-known/402index-receipt-keys.json`, {
+        method: 'OPTIONS',
+        headers: { 'X-402-Internal-Proxy-Secret': internalSecret }
+      });
+      assert.equal(optRes.status, 204);
+      assert.equal(optRes.headers.get('access-control-allow-methods'), 'GET, HEAD, OPTIONS');
+      assert.equal(optRes.headers.get('access-control-max-age'), '86400');
+      assert.equal(optRes.headers.get('cache-control'), 'no-store');
+
+      const postRes = await fetch(`http://127.0.0.1:${portA}/.well-known/402index-receipt-keys.json`, {
+        method: 'POST',
+        headers: { 'X-402-Internal-Proxy-Secret': internalSecret }
+      });
+      assert.equal(postRes.status, 405);
+      assert.equal(postRes.headers.get('allow'), 'GET, HEAD, OPTIONS');
+      assert.equal(postRes.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await postRes.json(), { ok: false, error: 'Method Not Allowed' });
+
+      // Append a receipt with Key A and check latest_sth
+      const ledgerA = createLedger(rA.routerDb, { receiptStore: rA.receiptStore });
+      const lid1 = ledgerA.recordSettlement(makeSettlement({ serviceId: 'svc-wk-1' }));
+      ledgerA.recordDelivery(lid1, { delivered: true, latencyMs: 50 });
+
+      const withSth = await rawHttpGet({
+        port: portA,
+        path: '/.well-known/402index-receipt-keys.json',
+        headers: meshHeaders
+      });
+      assert.equal(withSth.status, 200);
+      assert.equal(withSth.body.latest_sth.tree_size, 1);
+      assert.equal(withSth.body.latest_sth.public_key_id, rA.receiptStore.publicKeyId);
+    } finally {
+      await rA.shutdown();
+      await new Promise((resolve) => srvA.close(resolve));
+    }
+
+    // B) Rotate to Key B on the same dataDir — check BEFORE and AFTER Key B appends
+    const cfgB = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: dataDir,
+      ROUTER_INTERNAL_SECRET: internalSecret,
+      ROUTER_RECEIPTS_ENABLED: 'true',
+      ROUTER_RECEIPT_SIGNING_KEY: kpB.privateKeyPem
+    });
+    const rB = createRouterApp(cfgB, {
+      receiptKeysRateLimit: { maxRequests: 2, windowMs: 60_000 }
+    });
+    const srvB = await new Promise((resolve) => {
+      const s = rB.app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const portB = srvB.address().port;
+    t.after(async () => {
+      await rB.shutdown();
+      await new Promise((resolve) => srvB.close(resolve));
+    });
+
+    // Before Key B appends: Key B is active (first), Key A is retired (second), latest_sth signed by Key A verifies via retired key!
+    const preRotRes = await rawHttpGet({
+      port: portB,
+      path: '/.well-known/402index-receipt-keys.json',
+      headers: { 'X-Forwarded-For': '198.51.100.10' }
+    });
+    assert.equal(preRotRes.status, 200);
+    assert.equal(preRotRes.body.keys.length, 2);
+    assert.equal(preRotRes.body.keys[0].status, 'active');
+    assert.equal(preRotRes.body.keys[0].public_key_id, rB.receiptStore.publicKeyId);
+    assert.equal(preRotRes.body.keys[1].status, 'retired');
+    const preSth = preRotRes.body.latest_sth;
+    assert.equal(preSth.tree_size, 1);
+    assert.equal(preSth.public_key_id, preRotRes.body.keys[1].public_key_id);
+    const preMsg = canonicalJson({
+      public_key_id: preSth.public_key_id,
+      tree_root: preSth.tree_root,
+      tree_size: preSth.tree_size
+    });
+    assert.equal(
+      verify(null, Buffer.from(preMsg, 'utf8'), createPublicKey(preRotRes.body.keys[1].public_key_pem), Buffer.from(preSth.signature, 'base64')),
+      true
+    );
+
+    // Append with Key B, then verify latest_sth verifies with Key B (active)
+    const ledgerB = createLedger(rB.routerDb, { receiptStore: rB.receiptStore });
+    const lid2 = ledgerB.recordSettlement(makeSettlement({ serviceId: 'svc-wk-2' }));
+    ledgerB.recordDelivery(lid2, { delivered: true, latencyMs: 60 });
+
+    const postRotRes = await rawHttpGet({
+      port: portB,
+      path: '/.well-known/402index-receipt-keys.json',
+      headers: { 'X-Forwarded-For': '198.51.100.10' }
+    });
+    assert.equal(postRotRes.status, 200);
+    assert.equal(postRotRes.body.keys.length, 2);
+    assert.equal(postRotRes.body.keys[0].status, 'active');
+    assert.equal(postRotRes.body.keys[1].status, 'retired');
+    const postSth = postRotRes.body.latest_sth;
+    assert.equal(postSth.tree_size, 2);
+    assert.equal(postSth.public_key_id, rB.receiptStore.publicKeyId);
+    const postMsg = canonicalJson({
+      public_key_id: postSth.public_key_id,
+      tree_root: postSth.tree_root,
+      tree_size: postSth.tree_size
+    });
+    assert.equal(
+      verify(null, Buffer.from(postMsg, 'utf8'), createPublicKey(postRotRes.body.keys[0].public_key_pem), Buffer.from(postSth.signature, 'base64')),
+      true
+    );
+
+    // 3rd request from same IP hits rate limit (maxRequests: 2)
+    const rlRes = await rawHttpGet({
+      port: portB,
+      path: '/.well-known/402index-receipt-keys.json',
+      headers: { 'X-Forwarded-For': '198.51.100.10' }
+    });
+    assert.equal(rlRes.status, 429);
+    assert.ok(Number(rlRes.headers['retry-after']) >= 1);
+    assert.equal(rlRes.headers['cache-control'], 'no-store');
+
+    // Sanitized 500 on unexpected DB error (zero secret leakage)
+    rB.receiptStore.getKeysDocument = () => {
+      throw new Error(`db exploded with secret=${internalSecret}`);
+    };
+    const errRes = await rawHttpGet({
+      port: portB,
+      path: '/.well-known/402index-receipt-keys.json',
+      headers: { 'X-Forwarded-For': '198.51.100.99' }
+    });
+    assert.equal(errRes.status, 500);
+    assert.equal(errRes.headers['cache-control'], 'no-store');
+    assert.equal(errRes.body.ok, false);
+    assert.equal(String(errRes.body.error).includes(internalSecret), false, '500 error must sanitize secrets');
+
+    // C) Disabled receipts mode returns 200 { keys: [], latest_sth: null }
+    const disabledDir = mkdtempSync(join(tmpdir(), 'receipts-wk-disabled-'));
+    const cfgDisabled = loadConfig({
+      ...MIN_ENV,
+      ROUTER_DATA_DIR: disabledDir,
+      ROUTER_RECEIPTS_ENABLED: 'false'
+    });
+    const rDisabled = createRouterApp(cfgDisabled);
+    const srvDisabled = await new Promise((resolve) => {
+      const s = rDisabled.app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    t.after(async () => {
+      await rDisabled.shutdown();
+      await new Promise((resolve) => srvDisabled.close(resolve));
+    });
+    const disabledRes = await rawHttpGet({
+      port: srvDisabled.address().port,
+      path: '/.well-known/402index-receipt-keys.json'
+    });
+    assert.equal(disabledRes.status, 200);
+    assert.deepEqual(disabledRes.body, { keys: [], latest_sth: null });
+  });
+
+  test('Issue #664: denormalizes spend_ledger.receipt_seq, backfills idempotently with 0 repeat writes, syncs in appendInTx, keeps 0 triggers, and avoids SCAN / TEMP B-TREE', async (t) => {
+    const { backfillSpendLedgerReceiptSeq } = await import('../dist/db.js');
+    const { createReceiptStore } = await import('../dist/receipts.js');
+    assert.equal(typeof backfillSpendLedgerReceiptSeq, 'function', 'backfillSpendLedgerReceiptSeq must be exported from db.ts');
+
+    // 1. Fresh DB has receipt_seq column, composite index, and 0 triggers
+    const { db, dir } = freshDb(t);
+    const cols = new Set(db.prepare('PRAGMA table_info(spend_ledger)').all().map((c) => c.name));
+    assert.equal(cols.has('receipt_seq'), true, 'spend_ledger must have receipt_seq column');
+
+    const idx = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_spend_ledger_principal_receipt_seq_id'")
+      .get();
+    assert.ok(idx?.sql, 'idx_spend_ledger_principal_receipt_seq_id must exist');
+
+    const triggerCount = db
+      .prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'")
+      .get().c;
+    assert.equal(triggerCount, 0, 'router.db must retain 0 triggers');
+
+    // 2. appendInTx updates spend_ledger.receipt_seq atomically when spend_ledger.receipt_seq exists
+    const store = createReceiptStore(db);
+    const lid1 = db
+      .prepare('INSERT INTO spend_ledger (sats, principal, upstream) VALUES (10, ?, ?)')
+      .run('acct_backfill_test_1', 'https://a.example/v1').lastInsertRowid;
+    const lid2 = db
+      .prepare('INSERT INTO spend_ledger (sats, principal, upstream) VALUES (20, ?, ?)')
+      .run('acct_backfill_test_1', 'https://b.example/v1').lastInsertRowid;
+    const lidUnreceipted = db
+      .prepare('INSERT INTO spend_ledger (sats, principal, upstream) VALUES (30, ?, ?)')
+      .run('acct_backfill_test_1', 'https://c.example/v1').lastInsertRowid;
+
+    // Append in inverted order: lid2 -> seq 1, lid1 -> seq 2
+    const r1 = store.append({
+      ledger_id: Number(lid2),
+      buyer_vk_id: 'vk_bf_1',
+      delivered: true,
+      resolved_at: '2026-12-30 10:00:00'
+    });
+    const r2 = store.append({
+      ledger_id: Number(lid1),
+      buyer_vk_id: 'vk_bf_1',
+      delivered: true,
+      resolved_at: '2026-12-30 10:01:00'
+    });
+    assert.equal(r1.receipt_seq, 1);
+    assert.equal(r2.receipt_seq, 2);
+
+    assert.equal(db.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid2).receipt_seq, 1);
+    assert.equal(db.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid1).receipt_seq, 2);
+    assert.equal(db.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lidUnreceipted).receipt_seq, null);
+
+    // 3. Simulate legacy DB (receipt_seq NULL on rows with existing merkle_receipts), reopen -> idempotent backfill
+    db.prepare('UPDATE spend_ledger SET receipt_seq = NULL').run();
+    db.close();
+
+    const reopened1 = openRouterDb(dir);
+    try {
+      assert.equal(reopened1.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid2).receipt_seq, 1);
+      assert.equal(reopened1.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid1).receipt_seq, 2);
+      assert.equal(reopened1.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lidUnreceipted).receipt_seq, null);
+
+      // Second backfill call must execute 0 writes
+      const changesBefore = reopened1.prepare('SELECT total_changes() AS c').get().c;
+      backfillSpendLedgerReceiptSeq(reopened1);
+      const changesAfter = reopened1.prepare('SELECT total_changes() AS c').get().c;
+      assert.equal(changesAfter - changesBefore, 0, 'idempotent backfill must execute 0 writes when already backfilled');
+    } finally {
+      reopened1.close();
+    }
+
+    // Reopening a second time also preserves values and keeps 0 triggers
+    const reopened2 = openRouterDb(dir);
+    t.after(() => { if (reopened2.open) reopened2.close(); });
+    assert.equal(reopened2.prepare('SELECT receipt_seq FROM spend_ledger WHERE id = ?').get(lid1).receipt_seq, 2);
+    assert.equal(reopened2.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get().c, 0);
+
+    // 4. EXPLAIN QUERY PLAN without ANALYZE: zero SCAN, zero USE TEMP B-TREE FOR ORDER BY
+    const planInitial = reopened2.prepare(`
+      EXPLAIN QUERY PLAN
+      SELECT sl.id, mr.seq
+      FROM spend_ledger sl
+      LEFT JOIN merkle_receipts mr ON mr.seq = sl.receipt_seq
+      WHERE sl.principal = ?
+      ORDER BY sl.receipt_seq DESC, sl.id DESC
+      LIMIT ?
+    `).all('acct_backfill_test_1', 10).map((r) => r.detail).join('\n');
+    assert.match(planInitial, /idx_spend_ledger_principal_receipt_seq_id/);
+    assert.doesNotMatch(planInitial, /\bSCAN\b/);
+    assert.doesNotMatch(planInitial, /USE TEMP B-TREE FOR ORDER BY/);
+
+    const planBeforeSeq = reopened2.prepare(`
+      EXPLAIN QUERY PLAN
+      SELECT sl.id, mr.seq
+      FROM spend_ledger sl
+      LEFT JOIN merkle_receipts mr ON mr.seq = sl.receipt_seq
+      WHERE sl.principal = ? AND sl.receipt_seq IS NOT NULL AND sl.receipt_seq < ?
+      ORDER BY sl.receipt_seq DESC, sl.id DESC
+      LIMIT ?
+    `).all('acct_backfill_test_1', 2, 10).map((r) => r.detail).join('\n');
+    assert.match(planBeforeSeq, /idx_spend_ledger_principal_receipt_seq_id/);
+    assert.doesNotMatch(planBeforeSeq, /\bSCAN\b/);
+    assert.doesNotMatch(planBeforeSeq, /USE TEMP B-TREE FOR ORDER BY/);
   });
 });

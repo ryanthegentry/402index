@@ -11,6 +11,7 @@ probe_status: probeable
 price_sats: 10
 payment_asset: BTC
 payment_network: Lightning
+privacy_tier: green
 category: onchain-data
 capabilities:
   - onchain-data

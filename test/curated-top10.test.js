@@ -27,6 +27,7 @@ import { LADYBUG_AVAILABLE, createGraphStore } from '../src/graph/ladybug.js'
 import { discoverServicesV2, getCapabilityRoutes, getServiceFallbacks } from '../src/queries/graph-search.js'
 import { buildCatalogSnapshotAsync, resetCatalogSnapshotState } from '../src/services/catalog-snapshot.js'
 import { queryServices } from '../src/queries/services.js'
+import { startServer, stopServer } from './helpers/server.js'
 import { runJanitorTick, approveProposal, resetJanitorShutdown } from '../src/ops/janitor.js'
 import { pollMPP } from '../src/aggregators/mpp.js'
 import { pollMppscan } from '../src/aggregators/mppscan.js'
@@ -543,6 +544,30 @@ describe('Curated Group A YAML manifests validation', () => {
       bySlug.get('blockrun-defillama-prices').url,
       'https://blockrun.ai/api/v1/defillama/prices/coingecko:bitcoin'
     )
+
+    // CoinMarketCap curated manifest clarity & flexible identifier queries (#659)
+    const cmcQuotes = bySlug.get('coinmarketcap-quotes')
+    assert.ok(cmcQuotes, 'Missing curated manifest: coinmarketcap-quotes')
+    const cmcQuotesSchema = JSON.parse(cmcQuotes.input_schema)
+    assert.equal(cmcQuotesSchema.properties?.symbol?.type, 'string')
+    assert.equal(cmcQuotesSchema.properties?.slug?.type, 'string')
+    assert.equal(cmcQuotesSchema.properties?.id?.type, 'string')
+    assert.equal(
+      Array.isArray(cmcQuotesSchema.required) && cmcQuotesSchema.required.includes('symbol'),
+      false,
+      'coinmarketcap-quotes must not require symbol so callers can query by slug or id'
+    )
+    assert.equal(
+      resolveProbeUrl(cmcQuotes.url, cmcQuotes.input_schema),
+      'https://pro-api.coinmarketcap.com/x402/v3/cryptocurrency/quotes/latest?symbol=BTC'
+    )
+
+    const cmcDexPairs = bySlug.get('coinmarketcap-dex-pairs')
+    assert.ok(cmcDexPairs, 'Missing curated manifest: coinmarketcap-dex-pairs')
+    const cmcDexPairsSchema = JSON.parse(cmcDexPairs.input_schema)
+    const contractDesc = cmcDexPairsSchema.properties?.contract_address?.description || ''
+    assert.match(contractDesc, /pool|pair/i, 'coinmarketcap-dex-pairs contract_address must document DEX pool/pair semantics')
+    assert.match(contractDesc, /erc-?20|token/i, 'coinmarketcap-dex-pairs contract_address must clarify it is not an ERC-20 token address')
   })
 
   it('rejects unsafe YAML tags, bad URLs/private IPs, non-canonical slugs, invalid tiers, self-edges, dangling targets, and duplicates', () => {
@@ -3552,6 +3577,7 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
       assert.ok(unsettleableCount >= 31, `Expected >= 31 active unsettleable curated rows in public DB, got ${unsettleableCount}`)
 
       // Hydrated via discoverServicesV2, getCapabilityRoutes, and getServiceFallbacks
+      testDb.prepare("UPDATE services SET health_status = 'healthy' WHERE id IN (?, ?)").run(conduitId, alchemyMppId)
       const disc = await discoverServicesV2({ graphStore: null, db: testDb, q: 'Conduit', limit: 20 })
       const conduitDisc = disc.candidates.find(c => c.id === conduitId)
       assert.equal(conduitDisc?.mpp_intent, 'session')
@@ -3966,6 +3992,120 @@ describe('Real :memory: SQLite + real :memory: LadybugDB discovery & capability-
           else if (prop?.type === 'boolean') assert.equal(typeof val, 'boolean', `${m.slug}.${reqKey} must be boolean`)
         }
       }
+    }
+  })
+
+  it('syncs coinmarketcap-dex-pairs at /x402/v4/dex/pairs/quotes/latest as tier1_curated and retires a sole-source v4.1 row with curated capabilities pruned (#642)', () => {
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const cmcDex = manifests.find(m => m.slug === 'coinmarketcap-dex-pairs')
+    assert.ok(cmcDex, 'coinmarketcap-dex-pairs manifest must exist')
+    assert.equal(cmcDex.url, 'https://pro-api.coinmarketcap.com/x402/v4/dex/pairs/quotes/latest')
+    assert.equal(
+      resolveProbeUrl(cmcDex.url, cmcDex.input_schema),
+      'https://pro-api.coinmarketcap.com/x402/v4/dex/pairs/quotes/latest?network_slug=ethereum&contract_address=0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640'
+    )
+
+    const testDb = createRichTestDb()
+    const oldId = 'cmc-dex-v41-legacy'
+    const oldUrl = 'https://pro-api.coinmarketcap.com/x402/v4.1/dex/pairs/quotes/latest'
+    testDb.prepare(`
+      INSERT INTO services (
+        id, name, description, url, protocol, http_method, provider,
+        supply_tier, resale_tier, probe_status, source, source_id, status, hostname
+      ) VALUES (
+        @id, 'CoinMarketCap DEX Pair Quotes', 'Legacy v4.1 row', @url, 'x402', 'GET', 'CoinMarketCap',
+        'tier1_curated', 'open_x402', 'probeable', 'curated', 'curated/coinmarketcap-dex-pairs.yaml',
+        'active', 'pro-api.coinmarketcap.com'
+      )
+    `).run({ id: oldId, url: oldUrl })
+
+    testDb.prepare(`
+      INSERT INTO endpoint_capabilities (service_id, capability_slug, confidence, source)
+      VALUES (?, 'onchain-data', 1.0, 'curated'), (?, 'finance-pricing', 1.0, 'curated')
+    `).run(oldId, oldId)
+
+    const res = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+    assert.ok(res.orphansReconciled >= 1, 'pre-existing sole-source v4.1 row must be reconciled as an orphan')
+
+    const activeV4 = testDb.prepare(
+      'SELECT * FROM services WHERE url = ? AND protocol = ?'
+    ).get('https://pro-api.coinmarketcap.com/x402/v4/dex/pairs/quotes/latest', 'x402')
+    assert.ok(activeV4, 'v4 coinmarketcap-dex-pairs service row must be created')
+    assert.equal(activeV4.status, 'active')
+    assert.equal(activeV4.supply_tier, 'tier1_curated')
+    assert.equal(activeV4.source_id, 'curated/coinmarketcap-dex-pairs.yaml')
+
+    const v4Caps = testDb.prepare(
+      "SELECT capability_slug FROM endpoint_capabilities WHERE service_id = ? AND source = 'curated' ORDER BY capability_slug"
+    ).all(activeV4.id).map(r => r.capability_slug)
+    assert.deepEqual(v4Caps, ['finance-pricing', 'onchain-data'])
+
+    const retiredOld = testDb.prepare('SELECT * FROM services WHERE id = ?').get(oldId)
+    assert.equal(retiredOld.status, 'retired', 'sole-source v4.1 row must be retired')
+    assert.equal(retiredOld.supply_tier, null, 'retired v4.1 row must have supply_tier cleared')
+    assert.equal(retiredOld.source_id, null, 'retired v4.1 row must have source_id cleared')
+
+    const oldCaps = testDb.prepare(
+      "SELECT capability_slug FROM endpoint_capabilities WHERE service_id = ? AND source = 'curated'"
+    ).all(oldId)
+    assert.equal(oldCaps.length, 0, 'curated endpoint_capabilities for retired v4.1 row must be pruned')
+  })
+
+  it('Issue #664: tags 11 verified zero-PII curated L402 manifests privacy_tier: green, keeps sms4sats-order red, and serves all 11 via protocol=L402&privacy_tier=green', async () => {
+    const GREEN_L402_SLUGS = [
+      'mycelia-btc-usd',
+      'mycelia-oi-btc-usd',
+      'mycelia-gas-eth',
+      'mycelia-peg-usdc',
+      'compute-oracle-h100-trends',
+      'compute-oracle-a100',
+      'satring-analytics',
+      'satspipe-fear-greed',
+      'satspipe-funding-rates',
+      'satspipe-yield-curve',
+      'raikiri-btc-fee',
+    ]
+
+    const manifests = loadCuratedManifests(CURATED_MANIFESTS_DIR)
+    const bySlug = new Map(manifests.map(m => [m.slug, m]))
+
+    for (const slug of GREEN_L402_SLUGS) {
+      const m = bySlug.get(slug)
+      assert.ok(m, `expected curated L402 manifest ${slug}`)
+      assert.equal(m.protocol, 'L402', `${slug} must be L402`)
+      assert.equal(m.http_method, 'GET', `${slug} must be GET`)
+      assert.equal(m.privacy_tier, 'green', `${slug} must carry privacy_tier: green`)
+    }
+    assert.equal(bySlug.get('sms4sats-order')?.privacy_tier, 'red', 'sms4sats-order must remain privacy_tier: red')
+
+    // 1. Direct queryServices on isolated :memory: SQLite DB
+    const testDb = createRichTestDb()
+    try {
+      const synced = syncCuratedManifests({ database: testDb, manifestsDir: CURATED_MANIFESTS_DIR })
+      const res = queryServices(testDb, { protocol: 'L402', privacy_tier: 'green', rawLimit: '200' })
+      const returnedIds = new Set(res.services.map(s => s.id))
+      for (const slug of GREEN_L402_SLUGS) {
+        assert.ok(returnedIds.has(synced.servicesBySlug[slug]), `queryServices(protocol=L402, privacy_tier=green) must include ${slug}`)
+      }
+      assert.equal(returnedIds.has(synced.servicesBySlug['sms4sats-order']), false, 'sms4sats-order must not appear in privacy_tier=green')
+    } finally {
+      testDb.close()
+    }
+
+    // 2. HTTP GET /api/v1/services?protocol=L402&privacy_tier=green
+    const syncedHttp = syncCuratedManifests({ database: db, manifestsDir: CURATED_MANIFESTS_DIR })
+    const apiBase = await startServer()
+    try {
+      const httpRes = await fetch(`${apiBase}/api/v1/services?protocol=L402&privacy_tier=green&limit=200`)
+      assert.equal(httpRes.status, 200)
+      const body = await httpRes.json()
+      const httpIds = new Set(body.services.map(s => s.id))
+      for (const slug of GREEN_L402_SLUGS) {
+        assert.ok(httpIds.has(syncedHttp.servicesBySlug[slug]), `HTTP /api/v1/services?protocol=L402&privacy_tier=green must include ${slug}`)
+      }
+      assert.equal(httpIds.has(syncedHttp.servicesBySlug['sms4sats-order']), false, 'HTTP response must exclude sms4sats-order')
+    } finally {
+      await stopServer()
     }
   })
 })

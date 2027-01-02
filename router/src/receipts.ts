@@ -3,6 +3,7 @@ import {
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  randomBytes,
   sign,
   verify,
   type KeyObject
@@ -29,9 +30,10 @@ const UNREACHABLE_MSG_RE =
 
 const INVALID_KEY_ERROR =
   'ROUTER_RECEIPT_SIGNING_KEY must be a valid Ed25519 private key (PKCS8 PEM or base64 DER)';
+const DEFAULT_RECEIPT_KEYS_URL = 'https://402index.io/.well-known/402index-receipt-keys.json';
+const BUYER_COMMITMENT_DOMAIN = '402index-buyer-commitment-v2:';
 
-export interface BilateralReceiptPayload {
-  buyer_vk_id: string | null;
+export interface BilateralReceiptPayloadBase {
   charged_usd: number | null;
   delivered: boolean;
   latency_ms: number | null;
@@ -45,6 +47,16 @@ export interface BilateralReceiptPayload {
   upstream: string | null;
   upstream_payment_proof: string | null;
 }
+
+export interface BilateralReceiptPayloadV1 extends BilateralReceiptPayloadBase {
+  buyer_vk_id: string | null;
+}
+
+export interface BilateralReceiptPayloadV2 extends BilateralReceiptPayloadBase {
+  buyer_commitment: string | null;
+}
+
+export type BilateralReceiptPayload = BilateralReceiptPayloadV1 | BilateralReceiptPayloadV2;
 
 export interface BilateralReceiptPayloadInput {
   buyer_vk_id?: string | null;
@@ -77,6 +89,20 @@ export interface MerkleProofStep {
   hash: string;
 }
 
+export interface ReceiptProofVerification {
+  spec: '402index-merkle-receipt-v1' | '402index-merkle-receipt-v2';
+  hash_alg: 'sha256';
+  merkle_scheme: 'rfc6962';
+  leaf_prefix_hex: '00';
+  node_prefix_hex: '01';
+  canonicalization: 'sorted-keys-compact-json';
+  signature_alg: 'ed25519';
+  sth_fields: ['public_key_id', 'tree_root', 'tree_size'];
+  signed_message: string;
+  public_key_id_alg: 'sha256-spki-der';
+  keys_url: string;
+}
+
 export interface ReceiptProofResponse {
   seq: number;
   tree_size: number;
@@ -87,6 +113,31 @@ export interface ReceiptProofResponse {
   signature: string;
   public_key_id: string;
   public_key_pem: string;
+  verification: ReceiptProofVerification;
+}
+
+export interface ReceiptProofWithOwner {
+  proof: ReceiptProofResponse;
+  buyerVkId: string | null;
+}
+
+export interface ReceiptSigningKeyEntry {
+  public_key_id: string;
+  public_key_pem: string;
+  algorithm: 'Ed25519';
+  status: 'active' | 'retired';
+}
+
+export interface LatestSignedTreeHead {
+  tree_size: number;
+  tree_root: string;
+  signature: string;
+  public_key_id: string;
+}
+
+export interface ReceiptKeysDocument {
+  keys: ReceiptSigningKeyEntry[];
+  latest_sth: LatestSignedTreeHead | null;
 }
 
 export interface RecentReceiptSummary {
@@ -126,6 +177,8 @@ export interface ReceiptStore {
   appendInTx(input: BilateralReceiptPayloadInput): AppendedReceiptSummary;
   append(input: BilateralReceiptPayloadInput): AppendedReceiptSummary;
   getProof(seq: number): ReceiptProofResponse | null;
+  getProofWithOwner(seq: number): ReceiptProofWithOwner | null;
+  getKeysDocument(): ReceiptKeysDocument;
   getPublicKeyPem(keyId: string): string | null;
   getRootSummary(limit?: number): ReceiptsRootSummary;
 }
@@ -303,7 +356,28 @@ function normalizeOptionalFiniteNumber(val: unknown): number | null {
   return Object.is(val, -0) ? 0 : val;
 }
 
-export function buildBilateralReceiptPayload(input: BilateralReceiptPayloadInput): BilateralReceiptPayload {
+export function computeBuyerCommitment(buyerVkId: string, saltBytes?: Buffer): string {
+  if (typeof buyerVkId !== 'string' || buyerVkId.trim().length === 0) {
+    throw new Error('buyerVkId must be a non-empty string');
+  }
+  let salt: Buffer;
+  if (saltBytes !== undefined) {
+    if (!Buffer.isBuffer(saltBytes) || saltBytes.length !== 32) {
+      throw new Error('saltBytes must be a 32-byte Buffer');
+    }
+    salt = saltBytes;
+  } else {
+    salt = randomBytes(32);
+  }
+  return createHash('sha256')
+    .update(BUYER_COMMITMENT_DOMAIN, 'utf8')
+    .update(salt)
+    .update(':', 'utf8')
+    .update(buyerVkId, 'utf8')
+    .digest('hex');
+}
+
+export function buildBilateralReceiptPayload(input: BilateralReceiptPayloadInput): BilateralReceiptPayloadV2 {
   if (!Number.isSafeInteger(input.ledger_id) || input.ledger_id < 1) {
     throw new Error('ledger_id must be a positive safe integer');
   }
@@ -312,8 +386,10 @@ export function buildBilateralReceiptPayload(input: BilateralReceiptPayloadInput
   }
   const delivered = Boolean(input.delivered);
   const lossSatsRaw = typeof input.loss_sats === 'number' && Number.isFinite(input.loss_sats) ? input.loss_sats : 0;
+  const buyerVkId = normalizeOptionalString(input.buyer_vk_id);
+  const buyerCommitment = buyerVkId ? computeBuyerCommitment(buyerVkId) : null;
   return {
-    buyer_vk_id: normalizeOptionalString(input.buyer_vk_id),
+    buyer_commitment: buyerCommitment,
     charged_usd: normalizeOptionalFiniteNumber(input.charged_usd),
     delivered,
     latency_ms: normalizeOptionalFiniteNumber(input.latency_ms),
@@ -542,6 +618,18 @@ export function verifyReceiptProof(input: unknown): VerifyReceiptProofResult {
       tree_root: treeRoot,
       tree_size: treeSize
     });
+    if (obj.verification !== undefined) {
+      if (!obj.verification || typeof obj.verification !== 'object' || Array.isArray(obj.verification)) {
+        return { valid: false, reason: 'verification must be a non-null object when present' };
+      }
+      const verificationObj = obj.verification as Record<string, unknown>;
+      if (
+        Object.hasOwn(verificationObj, 'signed_message') &&
+        verificationObj.signed_message !== sthJson
+      ) {
+        return { valid: false, reason: 'verification.signed_message does not match STH envelope' };
+      }
+    }
     const sigOk = verify(null, Buffer.from(sthJson, 'utf8'), pubKeyObj, sigBuf);
     if (!sigOk) {
       return { valid: false, reason: 'Ed25519 signature verification failed' };
@@ -559,9 +647,13 @@ export function verifyReceiptProof(input: unknown): VerifyReceiptProofResult {
 
 export function createReceiptStore(
   db: Database,
-  opts: { signingKey?: string } = {}
+  opts: { signingKey?: string; keysUrl?: string } = {}
 ): ReceiptStore {
   const rawKey = (opts.signingKey ?? '').trim();
+  const keysUrl =
+    typeof opts.keysUrl === 'string' && opts.keysUrl.trim().length > 0
+      ? opts.keysUrl.trim()
+      : DEFAULT_RECEIPT_KEYS_URL;
   const privateKey = rawKey.length > 0 ? parseEd25519PrivateKey(rawKey) : generateKeyPairSync('ed25519').privateKey;
   const publicKey = createPublicKey(privateKey);
   const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -580,14 +672,21 @@ export function createReceiptStore(
     VALUES
       (@seq, @ledger_id, @buyer_vk_id, @service_id, @leaf_hash, @tree_root, @signature, @public_key_id, @payload_json, @created_at)
   `);
+  const spendLedgerCols = db.prepare('PRAGMA table_info(spend_ledger)').all() as { name: string }[];
+  const updateSpendLedgerReceiptSeqStmt = spendLedgerCols.some((c) => c.name === 'receipt_seq')
+    ? db.prepare('UPDATE spend_ledger SET receipt_seq = ? WHERE id = ?')
+    : null;
   const getReceiptBySeqStmt = db.prepare(
-    'SELECT seq, leaf_hash, payload_json FROM merkle_receipts WHERE seq = ?'
+    'SELECT seq, buyer_vk_id, leaf_hash, payload_json FROM merkle_receipts WHERE seq = ?'
   );
   const getLatestReceiptStmt = db.prepare(
     'SELECT seq, tree_root, signature, public_key_id FROM merkle_receipts ORDER BY seq DESC LIMIT 1'
   );
   const getKeyPemStmt = db.prepare(
     'SELECT public_key_pem FROM receipt_signing_keys WHERE public_key_id = ?'
+  );
+  const listSigningKeysStmt = db.prepare(
+    'SELECT public_key_id, public_key_pem, first_seen_at FROM receipt_signing_keys ORDER BY first_seen_at DESC, public_key_id ASC'
   );
   const countReceiptsStmt = db.prepare('SELECT COUNT(*) AS count FROM merkle_receipts');
   const listRecentStmt = db.prepare(`
@@ -630,6 +729,7 @@ export function createReceiptStore(
   }
 
   function appendInTx(input: BilateralReceiptPayloadInput): AppendedReceiptSummary {
+    const buyerVkId = normalizeOptionalString(input.buyer_vk_id);
     const payload = buildBilateralReceiptPayload(input);
     const payloadJson = canonicalJson(payload);
     const leafHashBuf = hashLeaf(payloadJson);
@@ -662,7 +762,7 @@ export function createReceiptStore(
     insertReceiptStmt.run({
       seq,
       ledger_id: payload.ledger_id,
-      buyer_vk_id: payload.buyer_vk_id,
+      buyer_vk_id: buyerVkId,
       service_id: payload.service_id,
       leaf_hash: leafHashHex,
       tree_root: treeRootHex,
@@ -671,10 +771,13 @@ export function createReceiptStore(
       payload_json: payloadJson,
       created_at: payload.resolved_at
     });
+    if (updateSpendLedgerReceiptSeqStmt) {
+      updateSpendLedgerReceiptSeqStmt.run(seq, payload.ledger_id);
+    }
 
     return {
       receipt_seq: seq,
-      buyer_vk_id: payload.buyer_vk_id,
+      buyer_vk_id: buyerVkId,
       tool_schema_hash: payload.tool_schema_hash,
       leaf_hash: leafHashHex,
       tree_root: treeRootHex,
@@ -685,10 +788,10 @@ export function createReceiptStore(
 
   const appendImmediate = db.transaction((input: BilateralReceiptPayloadInput) => appendInTx(input));
 
-  const getProofTx = db.transaction((seq: number): ReceiptProofResponse | null => {
+  const getProofWithOwnerTx = db.transaction((seq: number): ReceiptProofWithOwner | null => {
     if (!Number.isSafeInteger(seq) || seq < 1) return null;
     const row = getReceiptBySeqStmt.get(seq) as
-      | { seq: number; leaf_hash: string; payload_json: string }
+      | { seq: number; buyer_vk_id: string | null; leaf_hash: string; payload_json: string }
       | undefined;
     if (!row) return null;
 
@@ -722,17 +825,85 @@ export function createReceiptStore(
     }
     const proof = topDown.reverse();
     const payload = JSON.parse(row.payload_json) as BilateralReceiptPayload;
+    const isV2 = Object.hasOwn(payload, 'buyer_commitment');
+    const buyerVkId =
+      normalizeOptionalString(row.buyer_vk_id) ??
+      (!isV2 ? normalizeOptionalString((payload as BilateralReceiptPayloadV1).buyer_vk_id) : null);
+
+    const signedMessage = buildSthEnvelope({
+      public_key_id: latest.public_key_id,
+      tree_root: latest.tree_root,
+      tree_size: latest.seq
+    });
+
+    const verification: ReceiptProofVerification = {
+      spec: isV2 ? '402index-merkle-receipt-v2' : '402index-merkle-receipt-v1',
+      hash_alg: 'sha256',
+      merkle_scheme: 'rfc6962',
+      leaf_prefix_hex: '00',
+      node_prefix_hex: '01',
+      canonicalization: 'sorted-keys-compact-json',
+      signature_alg: 'ed25519',
+      sth_fields: ['public_key_id', 'tree_root', 'tree_size'],
+      signed_message: signedMessage,
+      public_key_id_alg: 'sha256-spki-der',
+      keys_url: keysUrl
+    };
 
     return {
-      seq: row.seq,
-      tree_size: latest.seq,
-      payload,
-      leaf_hash: row.leaf_hash,
-      tree_root: latest.tree_root,
-      proof,
-      signature: latest.signature,
-      public_key_id: latest.public_key_id,
-      public_key_pem: pem
+      proof: {
+        seq: row.seq,
+        tree_size: latest.seq,
+        payload,
+        leaf_hash: row.leaf_hash,
+        tree_root: latest.tree_root,
+        proof,
+        signature: latest.signature,
+        public_key_id: latest.public_key_id,
+        public_key_pem: pem,
+        verification
+      },
+      buyerVkId
+    };
+  });
+
+  const getKeysDocumentTx = db.transaction((): ReceiptKeysDocument => {
+    const keyRows = listSigningKeysStmt.all() as {
+      public_key_id: string;
+      public_key_pem: string;
+      first_seen_at: string;
+    }[];
+    const latest = getLatestReceiptStmt.get() as
+      | { seq: number; tree_root: string; signature: string; public_key_id: string }
+      | undefined;
+
+    const activeKeys: ReceiptSigningKeyEntry[] = [];
+    const retiredKeys: ReceiptSigningKeyEntry[] = [];
+    for (const row of keyRows) {
+      const isActive = row.public_key_id === publicKeyId;
+      const entry: ReceiptSigningKeyEntry = {
+        public_key_id: row.public_key_id,
+        public_key_pem: row.public_key_pem,
+        algorithm: 'Ed25519',
+        status: isActive ? 'active' : 'retired'
+      };
+      if (isActive) {
+        activeKeys.push(entry);
+      } else {
+        retiredKeys.push(entry);
+      }
+    }
+
+    return {
+      keys: [...activeKeys, ...retiredKeys],
+      latest_sth: latest
+        ? {
+            tree_size: latest.seq,
+            tree_root: latest.tree_root,
+            signature: latest.signature,
+            public_key_id: latest.public_key_id
+          }
+        : null
     };
   });
 
@@ -792,7 +963,13 @@ export function createReceiptStore(
       return appendImmediate.immediate(input);
     },
     getProof(seq: number): ReceiptProofResponse | null {
-      return getProofTx(seq);
+      return getProofWithOwnerTx(seq)?.proof ?? null;
+    },
+    getProofWithOwner(seq: number): ReceiptProofWithOwner | null {
+      return getProofWithOwnerTx(seq);
+    },
+    getKeysDocument(): ReceiptKeysDocument {
+      return getKeysDocumentTx();
     },
     getPublicKeyPem(keyId: string): string | null {
       const row = getKeyPemStmt.get(keyId) as { public_key_pem: string } | undefined;

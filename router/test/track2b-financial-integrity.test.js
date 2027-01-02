@@ -18,8 +18,7 @@ import { issueVerificationKey } from '../dist/auth.js';
 import { createMockSignerProvider } from '../dist/settlement/signer.js';
 import { createX402Settlement, BASE_USDC_ADDRESS } from '../dist/settlement/x402.js';
 import { createMppTempoSettlement, TEMPO_CHAIN_ID, TEMPO_USDC_E_ADDRESS } from '../dist/settlement/mpp-tempo.js';
-import { createGolemHttpSettlement } from '../dist/settlement/golem-http.js';
-import { createGolemSettlement } from '../dist/settlement/golem.js';
+import { createBreezSparkSettlement } from '../dist/settlement/breez-spark.js';
 import { SettlementError } from '../dist/settlement/index.js';
 import { createDefaultZeroCogsRegistry } from '../dist/vendors/zero-cogs/index.js';
 import { createVendorRegistry } from '../dist/vendors/registry.js';
@@ -1219,7 +1218,7 @@ describe('Track 2B.5: x402 <= 300s cap, push-rail SETTLEMENT_UNCERTAIN, and ROUT
     assert.equal(signCalls, 1, 'signer.signTypedData must not be called for rejected timeout challenges');
   });
 
-  test('mpp-tempo.ts, golem-http.ts, and golem.ts classify post-dispatch timeouts & 502/503/504 as SETTLEMENT_UNCERTAIN while ECONNREFUSED stays PAY_FAILED', async () => {
+  test('mpp-tempo.ts and breez-spark.ts classify post-dispatch timeouts as SETTLEMENT_UNCERTAIN while pre-dispatch failures stay PAY_FAILED', async () => {
     // 1. mpp-tempo.ts withBoundedTimeout -> SETTLEMENT_UNCERTAIN
     const signer = createMockSignerProvider();
     const slowTempoClient = createClient({
@@ -1281,57 +1280,55 @@ describe('Track 2B.5: x402 <= 300s cap, push-rail SETTLEMENT_UNCERTAIN, and ROUT
       (err) => err instanceof SettlementError && err.code === 'SETTLEMENT_UNCERTAIN'
     );
 
-    // 2. golem-http.ts TimeoutError, AbortError, 502/503/504 -> SETTLEMENT_UNCERTAIN; ECONNREFUSED -> PAY_FAILED
+    // 2. breez-spark.ts post-dispatch sendPayment timeout/error -> SETTLEMENT_UNCERTAIN; pre-dispatch connect/prepare failure -> PAY_FAILED
     const invoiceMatch = /invoice="([^"]+)"/.exec(fx402.wwwAuthenticate);
     assert.ok(invoiceMatch, 'expected invoice in l402space-402.json fixture');
     const invoice = invoiceMatch[1];
-    const golemTimeout = createGolemHttpSettlement({
-      baseUrl: 'https://golem.example',
+    const breezDir = mkdtempSync(join(tmpdir(), 'track2b-breez-'));
+    let slowTimer;
+    const breezTimeout = createBreezSparkSettlement({
       apiKey: 'test-key',
-      fetchImpl: async () => {
-        const e = new Error('timed out');
-        e.name = 'TimeoutError';
-        throw e;
-      }
+      mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+      storageDir: join(breezDir, 'to'),
+      nowMs: () => 1_785_300_000 * 1000,
+      sendTimeoutMs: 30,
+      sdkLoader: async () => ({
+        defaultConfig: (network) => ({ network, apiKey: undefined, preferSparkOverLightning: true }),
+        connect: async () => ({
+          prepareSendPayment: async () => ({ paymentMethod: { type: 'bolt11Invoice', lightningFeeSats: 1n }, amount: 1n }),
+          sendPayment: () => new Promise((resolve) => {
+            slowTimer = setTimeout(() => resolve({ payment: { status: 'pending' } }), 5_000);
+          }),
+          getInfo: async () => ({ balanceSats: 0n }),
+          receivePayment: async () => ({ paymentRequest: '', fee: 0n }),
+          disconnect: async () => {}
+        })
+      })
     });
-    await assert.rejects(
-      () => golemTimeout.payInvoice(invoice, { maxSats: 10_000 }),
-      (err) => err instanceof SettlementError && err.code === 'SETTLEMENT_UNCERTAIN'
-    );
+    try {
+      await assert.rejects(
+        () => breezTimeout.payInvoice(invoice, { maxSats: 10_000 }),
+        (err) => err instanceof SettlementError && err.code === 'SETTLEMENT_UNCERTAIN'
+      );
+    } finally {
+      clearTimeout(slowTimer);
+    }
 
-    const golem504 = createGolemHttpSettlement({
-      baseUrl: 'https://golem.example',
+    const breezPreDispatchFail = createBreezSparkSettlement({
       apiKey: 'test-key',
-      fetchImpl: async () => new Response('<html>504 Gateway Timeout</html>', { status: 504 })
+      mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+      storageDir: join(breezDir, 'pre'),
+      nowMs: () => 1_785_300_000 * 1000,
+      sdkLoader: async () => ({
+        defaultConfig: (network) => ({ network, apiKey: undefined, preferSparkOverLightning: true }),
+        connect: async () => {
+          throw new Error('connect ECONNREFUSED');
+        }
+      })
     });
     await assert.rejects(
-      () => golem504.payInvoice(invoice, { maxSats: 10_000 }),
-      (err) => err instanceof SettlementError && err.code === 'SETTLEMENT_UNCERTAIN'
-    );
-
-    const golemRefused = createGolemHttpSettlement({
-      baseUrl: 'https://golem.example',
-      apiKey: 'test-key',
-      fetchImpl: async () => {
-        const cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
-        const err = new TypeError('fetch failed');
-        err.cause = cause;
-        throw err;
-      }
-    });
-    await assert.rejects(
-      () => golemRefused.payInvoice(invoice, { maxSats: 10_000 }),
+      () => breezPreDispatchFail.payInvoice(invoice, { maxSats: 10_000 }),
       (err) => err instanceof SettlementError && err.code === 'PAY_FAILED'
-    );
-
-    // 3. golem.ts CLI_TIMEOUT_MS -> SETTLEMENT_UNCERTAIN
-    const fakeCliDir = mkdtempSync(join(tmpdir(), 'track2b-golem-cli-'));
-    mkdirSync(join(fakeCliDir, 'dist', 'cli'), { recursive: true });
-    writeFileSync(join(fakeCliDir, 'dist', 'cli', 'index.js'), 'setTimeout(() => {}, 10000);\n');
-    const golemCli = createGolemSettlement({ golemCliDir: fakeCliDir, timeoutMs: 50 });
-    await assert.rejects(
-      () => golemCli.payInvoice(invoice, { maxSats: 10_000 }),
-      (err) => err instanceof SettlementError && err.code === 'SETTLEMENT_UNCERTAIN'
     );
   });
 
@@ -1919,9 +1916,9 @@ describe('Track 2B.7: Bounded in_flight idempotency lease, 24h completion TTL, a
 // 8. Open-Meteo commercial-ToS gate & secret redaction
 // =========================================================================
 describe('Track 2B.8: Open-Meteo commercial API key gate, prepareFetch injection & redaction', () => {
-  test('omits all 3 Open-Meteo wrappers when OPEN_METEO_COMMERCIAL_API_KEY is unset (76 total); registers on customer-*.open-meteo.com with prepareFetch-only apikey & redaction when set', async () => {
+  test('omits all 3 Open-Meteo wrappers when OPEN_METEO_COMMERCIAL_API_KEY is unset (77 total); registers on customer-*.open-meteo.com with prepareFetch-only apikey & redaction when set', async () => {
     const defaultReg = createDefaultZeroCogsRegistry();
-    assert.equal(defaultReg.list().length, 76);
+    assert.equal(defaultReg.list().length, 77);
     assert.equal(defaultReg.get('open-meteo-forecast'), undefined);
     assert.equal(defaultReg.get('open-meteo-geocode'), undefined);
     assert.equal(defaultReg.get('open-meteo-archive'), undefined);
@@ -1939,7 +1936,7 @@ describe('Track 2B.8: Open-Meteo commercial API key gate, prepareFetch injection
     assert.ok(redacted.includes('[REDACTED]'));
 
     const commercialReg = createDefaultZeroCogsRegistry({ openMeteoCommercialApiKey: commercialKey });
-    assert.equal(commercialReg.list().length, 79);
+    assert.equal(commercialReg.list().length, 80);
     const forecast = commercialReg.get('open-meteo-forecast');
     const geocode = commercialReg.get('open-meteo-geocode');
     const archive = commercialReg.get('open-meteo-archive');
