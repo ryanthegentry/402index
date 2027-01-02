@@ -106,6 +106,7 @@ describe('GET /internal/outcomes', () => {
       });
       assert.equal(resWithAuth.status, 503);
       assert.equal(resWithAuth.headers.get('cache-control'), 'no-store');
+      await resWithAuth.body?.cancel();
     }
   });
 
@@ -117,18 +118,21 @@ describe('GET /internal/outcomes', () => {
     const noAuth = await fetch(`${r.baseUrl}/internal/outcomes`);
     assert.equal(noAuth.status, 401);
     assert.equal(noAuth.headers.get('cache-control'), 'no-store');
+    await noAuth.body?.cancel();
 
     const wrongScheme = await fetch(`${r.baseUrl}/internal/outcomes`, {
       headers: { Authorization: `Basic ${secret}` }
     });
     assert.equal(wrongScheme.status, 401);
     assert.equal(wrongScheme.headers.get('cache-control'), 'no-store');
+    await wrongScheme.body?.cancel();
 
     const wrongToken = await fetch(`${r.baseUrl}/internal/outcomes`, {
       headers: { Authorization: 'Bearer wrong-secret-value' }
     });
     assert.equal(wrongToken.status, 401);
     assert.equal(wrongToken.headers.get('cache-control'), 'no-store');
+    await wrongToken.body?.cancel();
 
     const ok = await fetch(`${r.baseUrl}/internal/outcomes`, {
       headers: { Authorization: `Bearer ${secret}` }
@@ -153,6 +157,7 @@ describe('GET /internal/outcomes', () => {
       headers: { Authorization: `Bearer ${secret}` }
     });
     assert.equal(resLocal.status, 200);
+    await resLocal.body?.cancel();
 
     // Railway private-network Host header succeeds on /internal/outcomes
     const resInternal = await rawHttpGet({
@@ -168,6 +173,7 @@ describe('GET /internal/outcomes', () => {
     // /health and /mcp remain protected by ROUTER_ALLOWED_HOSTS (403)
     const health = await fetch(`${r.baseUrl}/health`);
     assert.equal(health.status, 403);
+    await health.body?.cancel();
 
     const mcp = await fetch(`${r.baseUrl}/mcp`, {
       method: 'POST',
@@ -175,6 +181,7 @@ describe('GET /internal/outcomes', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
     });
     assert.equal(mcp.status, 403);
+    await mcp.body?.cancel();
   });
 
   test('strictly validates since_seq and limit query parameters and clamps limit to 500', async (t) => {
@@ -209,15 +216,20 @@ describe('GET /internal/outcomes', () => {
       const res = await fetch(`${r.baseUrl}/internal/outcomes${qs}`, { headers: authHeaders });
       assert.equal(res.status, 400, `expected 400 for ${qs}, got ${res.status}`);
       assert.equal(res.headers.get('cache-control'), 'no-store');
+      await res.body?.cancel();
     }
 
-    // Seed 505 resolved rows and verify ?limit=999 clamps to 500
+    // Seed 505 resolved rows in a single transaction (avoids 1,010 unbatched DELETE-mode
+    // fsyncs blocking the event loop past Node's 5s keepAliveTimeout before the next fetch)
     const { createLedger } = await import('../dist/ledger.js');
     const ledger = createLedger(r.routerDb);
-    for (let i = 0; i < 505; i++) {
-      const id = ledger.recordSettlement(makeSettlement({ serviceId: `svc-${i}` }));
-      ledger.recordDelivery(id, { delivered: true, latencyMs: 42 });
-    }
+    const seedRows = r.routerDb.transaction(() => {
+      for (let i = 0; i < 505; i++) {
+        const id = ledger.recordSettlement(makeSettlement({ serviceId: `svc-${i}` }));
+        ledger.recordDelivery(id, { delivered: true, latencyMs: 42 });
+      }
+    });
+    seedRows();
 
     const clamped = await fetch(`${r.baseUrl}/internal/outcomes?limit=999`, { headers: authHeaders });
     assert.equal(clamped.status, 200);
