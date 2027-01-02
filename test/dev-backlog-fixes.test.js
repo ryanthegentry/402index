@@ -302,18 +302,19 @@ describe('MPP extractBonusPricing atomic unit conversion', () => {
 })
 
 describe('probeEndpoint V1 body fallback when non-standard PAYMENT-REQUIRED header is present', () => {
-  let originalFetch
+  let transport
   let dnsMock
-  beforeEach(() => {
-    originalFetch = globalThis.fetch
-    dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
+  beforeEach(async () => {
+    dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
   })
   afterEach(() => {
-    globalThis.fetch = originalFetch
+    transport?.restore()
+    transport = null
     dnsMock.mock.restore()
   })
 
   it('reads 402 response body and detects x402 V1 even if PAYMENT-REQUIRED header lacks accepts', async () => {
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
     const nonStandardHeader = Buffer.from(JSON.stringify({
       asset: 'USDC', network: 'eip155:8453', amount: '0.99',
     })).toString('base64')
@@ -328,12 +329,11 @@ describe('probeEndpoint V1 body fallback when non-standard PAYMENT-REQUIRED head
       }],
     })
 
-    globalThis.fetch = async () => ({
+    transport = mockPinnedTransport(() => ({
       status: 402,
-      ok: false,
-      headers: { get: (k) => k.toLowerCase() === 'payment-required' ? nonStandardHeader : null },
-      text: async () => v1Body,
-    })
+      headers: { 'payment-required': nonStandardHeader },
+      body: v1Body,
+    }))
 
     const res = await probeEndpoint('https://strumly.example.com/api/v1/ask', {
       protocol: 'x402',

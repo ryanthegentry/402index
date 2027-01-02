@@ -9,7 +9,7 @@ import { probeEndpoint } from '../services/probe-endpoint.js'
 import { LISTED } from '../services/visibility.js'
 import { resolveProbeUrl, resolveProbeBody } from './probe-resolve.js'
 import { recordSchedulerEvent } from '../services/scheduler-events.js'
-import { isPrivateIp, isBlockedScheme, isBlockedHostname, resolveAndCheck, pinnedRequest } from '../util/ssrf.js'
+import { isPrivateIp, isBlockedScheme, isBlockedHostname, resolveAndCheck, pinnedRequest, getHeader } from '../util/ssrf.js'
 
 export { resolveProbeUrl, resolveProbeBody, isPrivateIp, isBlockedScheme, isBlockedHostname, resolveAndCheck }
 
@@ -169,9 +169,14 @@ function calculateP50(serviceId) {
  * check, not as an active paywall. Returns an error message or null.
  */
 export function hostingErrorFor(res) {
-  const vercelError = res?.headers?.get?.('x-vercel-error')
+  const vercelError = getHeader(res?.headers, 'x-vercel-error')
   if (res?.status === 402 && vercelError) return `hosting disabled (x-vercel-error: ${vercelError})`
   return null
+}
+
+const DEFAULT_PROBE_HEADERS = {
+  Accept: '*/*',
+  'User-Agent': '402index-probe/1.0',
 }
 
 /**
@@ -190,85 +195,87 @@ export async function performHttpCheck(url, httpMethod = 'GET', probeBody = '{}'
     return { ...empty, errorMessage: 'blocked: non-http(s) scheme' }
   }
 
-  // SSRF protection: resolve hostname and check against private IP ranges
-  const blockReason = await resolveAndCheck(url, { timeoutMs: TIMEOUT_MS })
-  if (blockReason) {
-    return { ...empty, errorMessage: blockReason }
-  }
-
   try {
     if (httpMethod === 'POST') {
       const startPost = Date.now()
-      const postRes = await fetch(url, {
+      const postRes = await pinnedRequest(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          ...DEFAULT_PROBE_HEADERS,
+          'Content-Type': 'application/json',
+        },
         body: probeBody,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        redirect: 'manual',
+        timeoutMs: TIMEOUT_MS,
+        maxRedirects: 0,
+        maxBodyBytes: 0,
       })
       const postHostingError = hostingErrorFor(postRes)
-      postRes.body?.cancel?.().catch?.(() => {})
       if (postHostingError) return { ...empty, httpStatus: postRes.status, responseTimeMs: Date.now() - startPost, errorMessage: postHostingError }
       return {
         httpStatus: postRes.status,
         responseTimeMs: Date.now() - startPost,
         errorMessage: null,
-        wwwAuthenticate: postRes.headers.get('www-authenticate'),
-        paymentRequired: postRes.headers.get('payment-required'),
+        wwwAuthenticate: getHeader(postRes.headers, 'www-authenticate'),
+        paymentRequired: getHeader(postRes.headers, 'payment-required'),
         responseBody: null,
       }
     }
 
     // Default: HEAD → fallback GET
     const startHead = Date.now()
-    const headRes = await fetch(url, {
+    const headRes = await pinnedRequest(url, {
       method: 'HEAD',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-      redirect: 'manual',
+      headers: { ...DEFAULT_PROBE_HEADERS },
+      timeoutMs: TIMEOUT_MS,
+      maxRedirects: 0,
+      maxBodyBytes: 0,
     })
     let httpStatus = headRes.status
     let responseTimeMs = Date.now() - startHead
     const headHostingError = hostingErrorFor(headRes)
-    headRes.body?.cancel?.().catch?.(() => {})
     if (headHostingError) return { ...empty, httpStatus, responseTimeMs, errorMessage: headHostingError }
-    let wwwAuthenticate = headRes.headers.get('www-authenticate')
-    let paymentRequired = headRes.headers.get('payment-required')
+    let wwwAuthenticate = getHeader(headRes.headers, 'www-authenticate')
+    let paymentRequired = getHeader(headRes.headers, 'payment-required')
 
     // If not 402, retry with GET (some endpoints only return 402 on GET)
     let responseBody = null
     if (httpStatus !== 402) {
       const startGet = Date.now()
-      const getRes = await fetch(url, {
-        method: 'GET',
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        redirect: 'manual',
-      })
+      let getRes
+      try {
+        getRes = await pinnedRequest(url, {
+          method: 'GET',
+          headers: { ...DEFAULT_PROBE_HEADERS },
+          timeoutMs: TIMEOUT_MS,
+          maxRedirects: 0,
+          maxBodyBytes: 65536,
+          readBodyWhen: (status, headers) => status === 402 && !getHeader(headers, 'payment-required') && !hostingErrorFor({ status, headers }),
+        })
+      } catch (err) {
+        if (err?.code === 'BODY_READ_ERROR' && err.response?.status === 402) {
+          getRes = { status: 402, headers: err.response.headers, bodyText: null, bodyTooLarge: false }
+        } else {
+          throw err
+        }
+      }
       httpStatus = getRes.status
       responseTimeMs = Date.now() - startGet
-      wwwAuthenticate = getRes.headers.get('www-authenticate')
-      paymentRequired = getRes.headers.get('payment-required')
+      wwwAuthenticate = getHeader(getRes.headers, 'www-authenticate')
+      paymentRequired = getHeader(getRes.headers, 'payment-required')
       const getHostingError = hostingErrorFor(getRes)
       if (getHostingError) {
-        getRes.body?.cancel?.().catch?.(() => {})
         return { ...empty, httpStatus, responseTimeMs, errorMessage: getHostingError }
       }
 
       // Capture response body for V1 x402 parsing (limit 64KB)
-      if (httpStatus === 402 && !paymentRequired) {
-        try {
-          responseBody = await getRes.text()
-          if (responseBody.length > 65536) responseBody = null
-        } catch {
-          responseBody = null
-        }
-      } else {
-        getRes.body?.cancel?.().catch?.(() => {})
+      if (httpStatus === 402 && !paymentRequired && !getRes.bodyTooLarge && typeof getRes.bodyText === 'string') {
+        responseBody = getRes.bodyText
       }
     }
 
     return { httpStatus, responseTimeMs, errorMessage: null, wwwAuthenticate, paymentRequired, responseBody }
   } catch (err) {
-    const errorMessage = (err.name === 'TimeoutError' || err.code === 'ABORT_ERR') ? 'timeout' : err.message
+    const errorMessage = (err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR') ? 'timeout' : err.message
     return { ...empty, errorMessage }
   }
 }
@@ -431,20 +438,49 @@ export async function waitForHost(hostname, { signal = null, hostLastProbeMap = 
   }
 }
 
-// Facilitator reachability cache (15-minute TTL)
+// Facilitator reachability cache (15-minute TTL, bounded LRU)
+export const MAX_FACILITATOR_URLS_PER_CHECK = 5
+export const MAX_FACILITATOR_URL_LENGTH = 2048
+export const MAX_FACILITATOR_CACHE_SIZE = 1000
+
 const facilitatorCache = new Map()
 const FACILITATOR_CACHE_TTL_MS = 15 * 60 * 1000
 
+export function clearFacilitatorCache() {
+  facilitatorCache.clear()
+}
+
+export function getFacilitatorCacheSize() {
+  return facilitatorCache.size
+}
+
 /**
- * Check if a facilitator URL is reachable (cached).
+ * Check if a facilitator URL is reachable (cached, bounded LRU).
  * @param {string} url
  * @param {{ signal?: AbortSignal|null }} [opts]
  * @returns {Promise<boolean>}
  */
 export async function checkFacilitatorReachable(url, { signal = null } = {}) {
   if (signal?.aborted) return false
+  if (typeof url !== 'string' || url.length === 0 || url.length > MAX_FACILITATOR_URL_LENGTH) {
+    return false
+  }
+  let parsed
+  try {
+    parsed = new URL(url)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false
+  }
+
+  const now = Date.now()
   const cached = facilitatorCache.get(url)
-  if (cached && Date.now() - cached.ts < FACILITATOR_CACHE_TTL_MS) {
+  if (cached && now - cached.ts < FACILITATOR_CACHE_TTL_MS) {
+    // Refresh LRU recency
+    facilitatorCache.delete(url)
+    facilitatorCache.set(url, cached)
     return cached.reachable
   }
 
@@ -456,17 +492,36 @@ export async function checkFacilitatorReachable(url, { signal = null } = {}) {
       timeoutMs: TIMEOUT_MS,
       signal,
       allowedSchemes: ['http:', 'https:'],
+      headers: { ...DEFAULT_PROBE_HEADERS },
     })
     if (signal?.aborted) return false
     // Any non-error final response means the facilitator is up
     reachable = res.status < 500
-  } catch {
-    if (signal?.aborted) return false
+  } catch (err) {
+    if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.code === 'SSRF_BLOCKED') {
+      return false
+    }
     reachable = false
   }
 
   if (signal?.aborted) return false
-  facilitatorCache.set(url, { reachable, ts: Date.now() })
+
+  const insertNow = Date.now()
+  // Delete existing (possibly expired) entry first so refreshing doesn't evict an unrelated live key
+  facilitatorCache.delete(url)
+  if (facilitatorCache.size >= MAX_FACILITATOR_CACHE_SIZE) {
+    for (const [k, entry] of facilitatorCache) {
+      if (insertNow - entry.ts >= FACILITATOR_CACHE_TTL_MS) {
+        facilitatorCache.delete(k)
+      }
+    }
+    while (facilitatorCache.size >= MAX_FACILITATOR_CACHE_SIZE) {
+      const oldestKey = facilitatorCache.keys().next().value
+      if (oldestKey === undefined) break
+      facilitatorCache.delete(oldestKey)
+    }
+  }
+  facilitatorCache.set(url, { reachable, ts: insertNow })
   return reachable
 }
 
@@ -711,27 +766,20 @@ export async function buildProtocolFields(protocol, detection, result, service, 
       if (!paymentRequiredHeader && !v1BodyText && String(result.methodUsed || service.http_method || 'GET').trim().toUpperCase() === 'GET') {
         if (!signal?.aborted) {
           try {
-            const timeoutSignal = AbortSignal.timeout(TIMEOUT_MS)
-            const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
-            const getRes = await fetch(result.finalUrl || service.url, {
+            const getRes = await pinnedRequest(result.finalUrl || service.url, {
               method: 'GET',
-              signal: fetchSignal,
-              redirect: 'manual',
+              maxRedirects: 0,
+              timeoutMs: TIMEOUT_MS,
+              signal,
+              headers: { ...DEFAULT_PROBE_HEADERS },
+              maxBodyBytes: 65536,
+              readBodyWhen: (status, headers) => status === 402 && !getHeader(headers, 'payment-required') && !hostingErrorFor({ status, headers }),
             })
-            if (!signal?.aborted && getRes.status === 402) {
-              paymentRequiredHeader = getRes.headers.get('payment-required')
-              if (!paymentRequiredHeader) {
-                try {
-                  v1BodyText = await getRes.text()
-                  if (v1BodyText.length > 65536) v1BodyText = null
-                } catch {
-                  v1BodyText = null
-                }
-              } else {
-                getRes.body?.cancel?.().catch?.(() => {})
+            if (!signal?.aborted && getRes.status === 402 && !hostingErrorFor(getRes)) {
+              paymentRequiredHeader = getHeader(getRes.headers, 'payment-required')
+              if (!paymentRequiredHeader && !getRes.bodyTooLarge && typeof getRes.bodyText === 'string') {
+                v1BodyText = getRes.bodyText
               }
-            } else {
-              getRes.body?.cancel?.().catch?.(() => {})
             }
           } catch {
             // GET retry failed
@@ -770,8 +818,9 @@ export async function buildProtocolFields(protocol, detection, result, service, 
         x402AssetKnown = validation.assetKnown ? 1 : 0
 
         if (validation.facilitatorUrls.length > 0) {
+          const urlsToCheck = validation.facilitatorUrls.slice(0, MAX_FACILITATOR_URLS_PER_CHECK)
           const reachResults = await Promise.all(
-            validation.facilitatorUrls.map(u => checkFacilitatorReachable(u, { signal }))
+            urlsToCheck.map(u => checkFacilitatorReachable(u, { signal }))
           )
           if (signal?.aborted) {
             return {

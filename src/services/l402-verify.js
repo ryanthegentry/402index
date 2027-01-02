@@ -1,4 +1,5 @@
-import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
+import { isBlockedScheme } from '../health/checker.js'
+import { pinnedRequest, getHeader } from '../util/ssrf.js'
 import { parseWwwAuthenticate, isValidMacaroon, isValidInvoice } from './l402-utils.js'
 
 // Re-export for backward compatibility
@@ -42,33 +43,36 @@ export async function verifyL402(url, httpMethod = 'GET', probeBody = '{}') {
   let currentUrl = url
 
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    // SSRF protection on every hop
+    // SSRF scheme check on every hop (IP/hostname/DNS pinning runs inside pinnedRequest)
     if (isBlockedScheme(currentUrl)) {
       return fail('URL must use http or https scheme')
-    }
-    const blockReason = await resolveAndCheck(currentUrl)
-    if (blockReason) {
-      return fail(blockReason)
     }
 
     let res
     try {
-      const fetchOptions = {
+      const headers = {
+        // Bypass ngrok free-tier interstitial page (harmless for non-ngrok endpoints)
+        'ngrok-skip-browser-warning': 'true',
+        Accept: '*/*',
+        'User-Agent': '402index-probe/1.0',
+      }
+      const reqOpts = {
         method: httpMethod,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        redirect: 'manual',
-        headers: {
-          // Bypass ngrok free-tier interstitial page (harmless for non-ngrok endpoints)
-          'ngrok-skip-browser-warning': 'true',
-        },
+        timeoutMs: TIMEOUT_MS,
+        maxRedirects: 0,
+        maxBodyBytes: 0,
+        headers,
       }
       if (httpMethod === 'POST') {
-        fetchOptions.headers['Content-Type'] = 'application/json'
-        fetchOptions.body = probeBody
+        headers['Content-Type'] = 'application/json'
+        reqOpts.body = probeBody
       }
-      res = await fetch(currentUrl, fetchOptions)
+      res = await pinnedRequest(currentUrl, reqOpts)
     } catch (err) {
-      const msg = (err.name === 'TimeoutError' || err.code === 'ABORT_ERR')
+      if (err?.code === 'SSRF_BLOCKED') {
+        return fail(err.message)
+      }
+      const msg = (err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR')
         ? 'Connection timed out after 10 seconds'
         : `Connection failed: ${err.message}`
       return fail(msg)
@@ -78,7 +82,7 @@ export async function verifyL402(url, httpMethod = 'GET', probeBody = '{}') {
 
     // Follow redirects (301, 302, 307, 308)
     if ([301, 302, 307, 308].includes(httpStatus)) {
-      const location = res.headers.get('location')
+      const location = getHeader(res.headers, 'location')
       if (!location) {
         return fail(`Redirect ${httpStatus} with no Location header`, { httpStatus })
       }
@@ -101,7 +105,7 @@ export async function verifyL402(url, httpMethod = 'GET', probeBody = '{}') {
     }
 
     // Got 402 — check WWW-Authenticate header
-    const wwwAuth = res.headers.get('www-authenticate')
+    const wwwAuth = getHeader(res.headers, 'www-authenticate')
     if (!wwwAuth) {
       return fail(
         'Your endpoint returned 402 but is missing the WWW-Authenticate header. L402 requires a WWW-Authenticate header with scheme L402 or LSAT.',

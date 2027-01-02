@@ -8,6 +8,7 @@ import { formatProbeSteps } from '../src/services/probe-live.js'
 import { parseMppCurrency, normalizeMppEndpoint } from '../src/aggregators/mpp-utils.js'
 import registerRouter, { extractBonusPricing } from '../src/routes/api/register.js'
 import { checkService } from '../src/health/checker.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 // Credential-free fixture modeled on live KasGate HTTP 402 MPP response (issue #426)
 const KASGATE_MAINNET_REQUEST = {
@@ -197,13 +198,15 @@ describe('MPP aggregator normalization for method="kaspa"', () => {
 describe('Health checker & primary registration backfill for MPP method="kaspa"', () => {
   const originalFetch = globalThis.fetch
   let dnsMock
+  let transport
 
   beforeEach(() => {
-    dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
+    dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
   })
 
   afterEach(() => {
-    globalThis.fetch = originalFetch
+    transport?.restore()
+    transport = null
     dnsMock.mock.restore()
   })
 
@@ -215,16 +218,11 @@ describe('Health checker & primary registration backfill for MPP method="kaspa"'
       VALUES (?, 'KasGate GateKeeper', ?, 'MPP', 'self-registered', 'active', 0, 'GET', NULL, NULL, NULL)
     `).run(id, url)
 
-    globalThis.fetch = async () => ({
+    transport = mockPinnedTransport(() => ({
       status: 402,
-      ok: false,
-      headers: {
-        get(name) {
-          return name.toLowerCase() === 'www-authenticate' ? KASGATE_COMBINED_HEADER : null
-        },
-      },
-      text: async () => '',
-    })
+      headers: { 'www-authenticate': KASGATE_COMBINED_HEADER },
+      body: '',
+    }))
 
     const svc = db.prepare('SELECT * FROM services WHERE id = ?').get(id)
     const outcome = await checkService(svc)
@@ -245,16 +243,11 @@ describe('Health checker & primary registration backfill for MPP method="kaspa"'
       VALUES (?, 'KasGate Custom', ?, 'MPP', 'self-registered', 'active', 0, 'GET', 'KAS', 'kaspa:testnet-10')
     `).run(id, url)
 
-    globalThis.fetch = async () => ({
+    transport = mockPinnedTransport(() => ({
       status: 402,
-      ok: false,
-      headers: {
-        get(name) {
-          return name.toLowerCase() === 'www-authenticate' ? KASGATE_COMBINED_HEADER : null
-        },
-      },
-      text: async () => '',
-    })
+      headers: { 'www-authenticate': KASGATE_COMBINED_HEADER },
+      body: '',
+    }))
 
     const svc = db.prepare('SELECT * FROM services WHERE id = ?').get(id)
     await checkService(svc)
@@ -274,21 +267,11 @@ describe('Health checker & primary registration backfill for MPP method="kaspa"'
     const port = server.address().port
 
     try {
-      globalThis.fetch = async (targetUrl, opts) => {
-        if (String(targetUrl).startsWith(`http://127.0.0.1:${port}`)) {
-          return originalFetch(targetUrl, opts)
-        }
-        return {
-          status: 402,
-          ok: false,
-          headers: {
-            get(name) {
-              return name.toLowerCase() === 'www-authenticate' ? KASGATE_COMBINED_HEADER : null
-            },
-          },
-          text: async () => '',
-        }
-      }
+      transport = mockPinnedTransport(() => ({
+        status: 402,
+        headers: { 'www-authenticate': KASGATE_COMBINED_HEADER },
+        body: '',
+      }))
 
       const uniqueUrl = `https://gw.kasgate.example/p/gatekeeper/reg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       const res = await originalFetch(`http://127.0.0.1:${port}/api/v1/register`, {

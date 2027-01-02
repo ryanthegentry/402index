@@ -7,6 +7,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildMinimalProbeBody, discoverProbeConfig } from '../src/services/wellknown-discovery.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 // ─── buildMinimalProbeBody ──────────────────────────────────────────────────
 
@@ -120,38 +121,40 @@ describe('buildMinimalProbeBody', () => {
 
 describe('discoverProbeConfig', () => {
   let originalFetch
+  let transport
+  let transportHandler
 
   beforeEach(() => {
     originalFetch = global.fetch
+    transportHandler = () => ({ status: 404 })
+    transport = mockPinnedTransport((url, opts) => transportHandler(url, opts), { mockDns: true })
   })
 
   afterEach(() => {
     global.fetch = originalFetch
+    transport?.restore()
   })
 
   function mockFetchResponse(status, body) {
     return {
-      ok: status >= 200 && status < 300,
       status,
-      json: async () => body,
+      body: body !== null && body !== undefined ? JSON.stringify(body) : '',
     }
   }
 
   it('returns { method, probeBody } for matching endpoint', async () => {
-    global.fetch = async (url) => {
-      return mockFetchResponse(200, {
-        services: [
-          {
-            endpoint: '/v1/chat',
-            method: 'POST',
-            request_schema: {
-              model: { type: 'string', required: true },
-              messages: { type: 'array', required: true },
-            },
+    transportHandler = () => mockFetchResponse(200, {
+      services: [
+        {
+          endpoint: '/v1/chat',
+          method: 'POST',
+          request_schema: {
+            model: { type: 'string', required: true },
+            messages: { type: 'array', required: true },
           },
-        ],
-      })
-    }
+        },
+      ],
+    })
     const result = await discoverProbeConfig('https://example.com/v1/chat')
     assert.ok(result)
     assert.equal(result.method, 'POST')
@@ -161,7 +164,7 @@ describe('discoverProbeConfig', () => {
   })
 
   it('returns null when endpoint not in discovery document', async () => {
-    global.fetch = async () => mockFetchResponse(200, {
+    transportHandler = () => mockFetchResponse(200, {
       services: [
         { endpoint: '/v1/other', method: 'GET' },
       ],
@@ -171,23 +174,22 @@ describe('discoverProbeConfig', () => {
   })
 
   it('returns null when .well-known returns 404', async () => {
-    global.fetch = async () => mockFetchResponse(404, null)
+    transportHandler = () => mockFetchResponse(404, null)
     const result = await discoverProbeConfig('https://example.com/v1/chat')
     assert.equal(result, null)
   })
 
   it('returns null when .well-known returns malformed JSON', async () => {
-    global.fetch = async () => ({
-      ok: true,
+    transportHandler = () => ({
       status: 200,
-      json: async () => { throw new SyntaxError('Unexpected token') },
+      body: '{not-valid-json',
     })
     const result = await discoverProbeConfig('https://example.com/v1/chat')
     assert.equal(result, null)
   })
 
   it('returns null on fetch timeout', async () => {
-    global.fetch = async () => {
+    transportHandler = () => {
       const err = new Error('timeout')
       err.name = 'TimeoutError'
       throw err
@@ -207,7 +209,7 @@ describe('discoverProbeConfig', () => {
   })
 
   it('defaults method to GET when not specified in document', async () => {
-    global.fetch = async () => mockFetchResponse(200, {
+    transportHandler = () => mockFetchResponse(200, {
       services: [
         { endpoint: '/v1/data', request_schema: { q: { type: 'string', required: true } } },
       ],
@@ -218,7 +220,7 @@ describe('discoverProbeConfig', () => {
   })
 
   it('returns {} probeBody when entry has no request_schema', async () => {
-    global.fetch = async () => mockFetchResponse(200, {
+    transportHandler = () => mockFetchResponse(200, {
       services: [
         { endpoint: '/v1/simple', method: 'POST' },
       ],
@@ -230,7 +232,7 @@ describe('discoverProbeConfig', () => {
   })
 
   it('matches endpoint with trailing slash normalization', async () => {
-    global.fetch = async () => mockFetchResponse(200, {
+    transportHandler = () => mockFetchResponse(200, {
       services: [
         { endpoint: '/v1/chat/', method: 'POST', request_schema: { q: { type: 'string', required: true } } },
       ],
@@ -241,7 +243,7 @@ describe('discoverProbeConfig', () => {
   })
 
   it('matches endpoint without leading slash in document', async () => {
-    global.fetch = async () => mockFetchResponse(200, {
+    transportHandler = () => mockFetchResponse(200, {
       services: [
         { endpoint: 'v1/chat', method: 'POST' },
       ],
@@ -252,14 +254,80 @@ describe('discoverProbeConfig', () => {
   })
 
   it('returns null when doc.services is not an array', async () => {
-    global.fetch = async () => mockFetchResponse(200, { services: 'not-array' })
+    transportHandler = () => mockFetchResponse(200, { services: 'not-array' })
     const result = await discoverProbeConfig('https://example.com/v1/chat')
     assert.equal(result, null)
   })
 
   it('returns null when doc has no services key', async () => {
-    global.fetch = async () => mockFetchResponse(200, { endpoints: [] })
+    transportHandler = () => mockFetchResponse(200, { endpoints: [] })
     const result = await discoverProbeConfig('https://example.com/v1/chat')
     assert.equal(result, null)
+  })
+
+  it('blocks TTL=0 DNS rebinding to 127.0.0.1 and rejects >64KB documents (#679)', async () => {
+    transport.restore()
+    const http = await import('node:http')
+    const dns = await import('node:dns')
+    const { mock } = await import('node:test')
+    const { wrapHttpRequestRemap } = await import('./helpers/pinned-transport.js')
+
+    let victimHits = 0
+    const victimServer = http.default.createServer((_req, res) => {
+      victimHits++
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ services: [{ endpoint: '/v1/chat', method: 'POST' }] }))
+    })
+    let publicHits = 0
+    let publicMode = 'ok'
+    const publicServer = http.default.createServer((_req, res) => {
+      publicHits++
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (publicMode === 'oversized') {
+        res.end(JSON.stringify({ services: [{ endpoint: '/v1/chat', method: 'POST', pad: 'A'.repeat(70_000) }] }))
+      } else {
+        res.end(JSON.stringify({ services: [{ endpoint: '/v1/chat', method: 'POST' }] }))
+      }
+    })
+
+    await new Promise((resolve) => victimServer.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => publicServer.listen(0, '127.0.0.1', resolve))
+    const victimPort = victimServer.address().port
+    const publicPort = publicServer.address().port
+
+    let dnsCalls = 0
+    const dnsMock = mock.method(dns.default.promises, 'lookup', async () => {
+      dnsCalls++
+      if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+      return [{ address: '127.0.0.1', family: 4 }]
+    })
+
+    global.fetch = async (url, init) => {
+      const records = await dns.default.promises.lookup(new URL(url).hostname, { all: true })
+      const parsed = new URL(url)
+      return originalFetch(`http://${records[0].address}:${parsed.port}${parsed.pathname}`, init)
+    }
+
+    const wrapped = wrapHttpRequestRemap(
+      new Map([['203.0.113.10', '127.0.0.1']]),
+      { portRemap: new Map([[victimPort, publicPort]]) }
+    )
+    try {
+      const res = await discoverProbeConfig(`http://wk-rebind.example.test:${victimPort}/v1/chat`)
+      assert.equal(victimHits, 0, 'discoverProbeConfig must never contact loopback victim server on TTL=0 rebind')
+      assert.equal(dnsCalls, 1)
+      assert.equal(publicHits, 1)
+      assert.deepEqual(res, { method: 'POST', probeBody: '{}' })
+
+      dnsCalls = 0
+      publicMode = 'oversized'
+      const big = await discoverProbeConfig(`http://wk-rebind.example.test:${victimPort}/v1/chat`)
+      assert.equal(big, null, 'discoverProbeConfig must reject >64KB documents')
+    } finally {
+      wrapped.restore()
+      dnsMock.mock.restore()
+      await new Promise((resolve) => victimServer.close(resolve))
+      await new Promise((resolve) => publicServer.close(resolve))
+    }
   })
 })

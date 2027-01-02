@@ -11,20 +11,24 @@ import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
 import { classifyHealthStatus } from '../src/health/checker.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
-const originalFetch = globalThis.fetch
-let dnsMock, probeEndpoint, calls
+let dnsMock, transport, probeEndpoint, calls
 
 beforeEach(async () => {
-  dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
+  dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
   probeEndpoint = (await import('../src/services/probe-endpoint.js')).probeEndpoint
   calls = []
-  globalThis.fetch = async (url, opts) => {
+  transport = mockPinnedTransport((_url, opts) => {
     calls.push(opts?.method || 'GET')
-    return new Response(opts?.method === 'HEAD' ? null : 'error code: 1033', { status: 530, headers: { 'content-type': 'text/plain', server: 'cloudflare' } })
-  }
+    return {
+      status: 530,
+      headers: { 'content-type': 'text/plain', server: 'cloudflare' },
+      body: opts?.method === 'HEAD' ? '' : 'error code: 1033',
+    }
+  })
 })
-afterEach(() => { globalThis.fetch = originalFetch; dnsMock.mock.restore() })
+afterEach(() => { transport?.restore(); dnsMock.mock.restore() })
 
 describe('Cloudflare 530 / 1033 is down, on every method', () => {
   it('GET listing: HEAD then GET both 530, no POST promotion, classified down', async () => {

@@ -26,6 +26,7 @@ import {
   createHealthWriteBuffer,
 } from '../src/health/checker.js'
 import { probeEndpoint } from '../src/services/probe-endpoint.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -77,11 +78,8 @@ function mockResponse(status, headers = {}, body = '') {
   return {
     status,
     ok: status >= 200 && status < 300,
-    headers: {
-      get(name) { return headers[name.toLowerCase()] || null },
-      entries() { return Object.entries(headers) },
-    },
-    text: async () => body,
+    headers,
+    body,
   }
 }
 
@@ -111,14 +109,23 @@ function getService(id) {
 
 const originalFetch = globalThis.fetch
 let dnsLookupMock
+let transport
+let transportHandler
+
+function setTransport(fn) {
+  transportHandler = fn
+}
 
 beforeEach(() => {
   // Mock DNS to return a public IP (bypass SSRF check)
-  dnsLookupMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34' }))
+  dnsLookupMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
+  transportHandler = () => mockResponse(200)
+  transport = mockPinnedTransport((url, opts) => transportHandler(url, opts))
 })
 
 afterEach(() => {
   globalThis.fetch = originalFetch
+  transport?.restore()
   dnsLookupMock.mock.restore()
   // Clean up test rows
   db.prepare(`DELETE FROM health_checks WHERE service_id LIKE '${TEST_PREFIX}%'`).run()
@@ -133,11 +140,11 @@ describe('x402 POST auto-detection in health checker', () => {
     const svc = insertTestService({ protocol: 'x402' })
     const validHeader = makePaymentHeader()
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       if (method === 'POST') return mockResponse(402, { 'payment-required': validHeader })
       return mockResponse(405, {}) // HEAD and GET both return 405
-    }
+    })
 
     const result = await checkService({
       ...svc,
@@ -154,11 +161,11 @@ describe('x402 POST auto-detection in health checker', () => {
   it('x402 + 405 on GET → POST retry → still not 402 → stays degraded', async () => {
     const svc = insertTestService({ protocol: 'x402' })
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       if (method === 'POST') return mockResponse(500, {})
       return mockResponse(405, {})
-    }
+    })
 
     const result = await checkService({
       ...svc,
@@ -177,11 +184,11 @@ describe('x402 POST auto-detection in health checker', () => {
     const validHeader = makePaymentHeader()
     const methods = []
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       methods.push(opts?.method || 'GET')
       if (opts?.method === 'POST') return mockResponse(402, { 'payment-required': validHeader })
       return mockResponse(500, {})
-    }
+    })
 
     const result = await checkService({
       ...svc,
@@ -202,11 +209,11 @@ describe('x402 POST auto-detection in health checker', () => {
     const svc = insertTestService({ protocol: 'x402' })
     const validHeader = makePaymentHeader()
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       if (method === 'POST') return mockResponse(402, { 'payment-required': validHeader })
       return mockResponse(405, {})
-    }
+    })
 
     await checkService({
       ...svc,
@@ -227,7 +234,7 @@ describe('L402/MPP POST auto-detection regression guards', () => {
   it('L402 + 405 on GET → POST retry → 402 with valid L402 headers → healthy', async () => {
     const svc = insertTestService({ protocol: 'L402' })
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       if (method === 'POST') {
         return mockResponse(402, {
@@ -235,7 +242,7 @@ describe('L402/MPP POST auto-detection regression guards', () => {
         })
       }
       return mockResponse(405, {})
-    }
+    })
 
     const result = await checkService({
       ...svc,
@@ -253,7 +260,7 @@ describe('L402/MPP POST auto-detection regression guards', () => {
     const svc = insertTestService({ protocol: 'MPP' })
     const requestB64 = Buffer.from('{}').toString('base64url')
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       if (method === 'POST') {
         return mockResponse(402, {
@@ -261,7 +268,7 @@ describe('L402/MPP POST auto-detection regression guards', () => {
         })
       }
       return mockResponse(405, {})
-    }
+    })
 
     const result = await checkService({
       ...svc,
@@ -281,7 +288,7 @@ describe('L402/MPP POST auto-detection regression guards', () => {
 describe('HTTP 406 persistence and failed health_checks write diagnostics', () => {
   it('406 → not_acceptable persists cleanly in health_checks without a CHECK error', async () => {
     const svc = insertTestService({ protocol: 'L402' })
-    globalThis.fetch = async () => mockResponse(406, {})
+    setTransport(async () => mockResponse(406, {}))
     const logged = []
     const errorLog = mock.method(console, 'error', (...a) => { logged.push(a.join(' ')) })
     try {
@@ -398,14 +405,14 @@ describe('health checker probe_body resolution and mid-sweep refresh', () => {
     let seenBody = null
     let seenContentType = null
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       seenBody = opts?.body
       seenContentType = opts?.headers?.['Content-Type']
       if (opts?.body === JSON.stringify({ input: { domains: ['example.com'] } })) {
         return mockResponse(402, { 'payment-required': validHeader })
       }
       return mockResponse(400, {})
-    }
+    })
 
     const result = await checkService({
       ...svc,
@@ -466,7 +473,7 @@ describe('Vercel DEPLOYMENT_DISABLED 402 handling (#425 / #428)', () => {
     const svc = insertTestService({ protocol: 'x402' })
     db.prepare('UPDATE services SET x402_payment_valid = 1, health_status = ? WHERE id = ?').run('healthy', svc.id)
 
-    globalThis.fetch = async () => mockResponse(402, { 'x-vercel-error': 'DEPLOYMENT_DISABLED' })
+    setTransport(async () => mockResponse(402, { 'x-vercel-error': 'DEPLOYMENT_DISABLED' }))
 
     const first = await checkService({
       ...svc,
@@ -562,9 +569,9 @@ describe('L402 l402_compliant derivation in health checker (#335)', () => {
   ]) {
     it(`persists l402_compliant=${expectedCompliant} for ${format} without degrading health_status`, async () => {
       const svc = insertTestService({ protocol: 'L402' })
-      globalThis.fetch = async () => mockResponse(402, {
+      setTransport(async () => mockResponse(402, {
         'www-authenticate': `L402 macaroon="${macaroon}", invoice="${VALID_BOLT11}"`,
-      })
+      }))
 
       const res = await checkService({
         ...svc,
@@ -584,35 +591,35 @@ describe('L402 l402_compliant derivation in health checker (#335)', () => {
 
   it('persists l402_compliant=null for non-402 L402 responses and for x402/MPP services', async () => {
     const l402Down = insertTestService({ protocol: 'L402' })
-    globalThis.fetch = async () => mockResponse(500, {})
+    setTransport(async () => mockResponse(500, {}))
     await checkService({ ...l402Down, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }, { cycleState: freshCycle() })
     assert.equal(getService(l402Down.id).l402_compliant, null)
     assert.equal(getService(l402Down.id).l402_format, null)
 
     const x402Svc = insertTestService({ protocol: 'x402' })
-    globalThis.fetch = async () => mockResponse(402, { 'payment-required': makePaymentHeader() })
+    setTransport(async () => mockResponse(402, { 'payment-required': makePaymentHeader() }))
     await checkService({ ...x402Svc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }, { cycleState: freshCycle() })
     assert.equal(getService(x402Svc.id).l402_compliant, null)
 
     const mppSvc = insertTestService({ protocol: 'MPP' })
     const requestB64 = Buffer.from('{}').toString('base64url')
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'www-authenticate': `Payment id="test-1" realm="mpp-test" method="tempo" intent="charge" request="${requestB64}"`,
-    })
+    }))
     await checkService({ ...mppSvc, latency_p50_ms: null, consecutive_failures: 0, x402_payment_valid: null }, { cycleState: freshCycle() })
     assert.equal(getService(mppSvc.id).l402_compliant, null)
   })
 
   it('populates l402_compliant via POST fallback for L402 endpoints', async () => {
     const svc = insertTestService({ protocol: 'L402' })
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       if (opts?.method === 'POST') {
         return mockResponse(402, {
           'www-authenticate': `L402 macaroon="${JSON_MAC}", invoice="${VALID_BOLT11}"`,
         })
       }
       return mockResponse(405, {})
-    }
+    })
 
     const res = await checkService({
       ...svc,
@@ -630,9 +637,9 @@ describe('L402 l402_compliant derivation in health checker (#335)', () => {
 
   it('payment-hash mismatch on v2_tlv persists l402_compliant=1, health_status=degraded, and l402_degrade_reason', async () => {
     const svc = insertTestService({ protocol: 'L402' })
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'www-authenticate': `L402 macaroon="${V2_MISMATCH_MAC}", invoice="${VALID_BOLT11}"`,
-    })
+    }))
 
     const res = await checkService({
       ...svc,
@@ -679,70 +686,51 @@ describe('x402 repeat-check preservation of facilitator reachability and asset k
     const facHost = new URL(facUrl).hostname
     const v1Body = JSON.stringify(makePayloadWithFacilitator(facUrl))
 
-    const httpsReqMock = mock.method(https, 'request', (opts, cb) => {
-      assert.equal(opts.hostname, facHost)
-      assert.equal(opts.method, 'HEAD')
-      const req = new EventEmitter()
-      req.write = () => true
-      req.destroy = () => {}
-      req.end = () => {
-        const res = new EventEmitter()
-        res.statusCode = 200
-        res.headers = {}
-        res.destroy = () => {}
-        process.nextTick(() => {
-          if (typeof cb === 'function') cb(res)
-          else req.emit('response', res)
-        })
+    setTransport(async (url, opts) => {
+      if (new URL(url).hostname === facHost) {
+        assert.equal(opts.method, 'HEAD')
+        return mockResponse(200, {})
       }
-      return req
-    })
-
-    globalThis.fetch = async (url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(405, {})
       return mockResponse(402, { 'content-type': 'application/json' }, v1Body)
-    }
+    })
 
-    try {
-      // First sweep: populates all x402 columns
-      await checkService({
-        ...svc,
-        latency_p50_ms: null,
-        consecutive_failures: 0,
-        x402_payment_valid: null,
-        x402_facilitator_reachable: null,
-        x402_asset_known: null,
-      }, { cycleState: freshCycle() })
+    // First sweep: populates all x402 columns
+    await checkService({
+      ...svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+    }, { cycleState: freshCycle() })
 
-      const afterFirst = getService(svc.id)
-      assert.equal(afterFirst.x402_payment_valid, 1)
-      assert.equal(afterFirst.x402_facilitator_reachable, 1)
-      assert.equal(afterFirst.x402_asset_known, 1)
+    const afterFirst = getService(svc.id)
+    assert.equal(afterFirst.x402_payment_valid, 1)
+    assert.equal(afterFirst.x402_facilitator_reachable, 1)
+    assert.equal(afterFirst.x402_asset_known, 1)
 
-      // Repeat sweep loaded through sweepCandidates() (exact production SWEEP_SQL projection)
-      const candidate = sweepCandidates().find(r => r.id === svc.id)
-      assert.ok(candidate, 'service should appear in sweepCandidates()')
-      await checkService(candidate, { cycleState: freshCycle() })
+    // Repeat sweep loaded through sweepCandidates() (exact production SWEEP_SQL projection)
+    const candidate = sweepCandidates().find(r => r.id === svc.id)
+    assert.ok(candidate, 'service should appear in sweepCandidates()')
+    await checkService(candidate, { cycleState: freshCycle() })
 
-      const afterSecond = getService(svc.id)
-      assert.equal(afterSecond.x402_payment_valid, 1)
-      assert.equal(afterSecond.x402_facilitator_reachable, 1, 'repeat V1 check must NOT wipe x402_facilitator_reachable')
-      assert.equal(afterSecond.x402_asset_known, 1, 'repeat V1 check must NOT wipe x402_asset_known')
+    const afterSecond = getService(svc.id)
+    assert.equal(afterSecond.x402_payment_valid, 1)
+    assert.equal(afterSecond.x402_facilitator_reachable, 1, 'repeat V1 check must NOT wipe x402_facilitator_reachable')
+    assert.equal(afterSecond.x402_asset_known, 1, 'repeat V1 check must NOT wipe x402_asset_known')
 
-      // Even if DB previously had wiped NULLs alongside x402_payment_valid=1, V1 body in memory re-validates
-      await checkService({
-        ...candidate,
-        x402_payment_valid: 1,
-        x402_facilitator_reachable: null,
-        x402_asset_known: null,
-      }, { cycleState: freshCycle() })
+    // Even if DB previously had wiped NULLs alongside x402_payment_valid=1, V1 body in memory re-validates
+    await checkService({
+      ...candidate,
+      x402_payment_valid: 1,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+    }, { cycleState: freshCycle() })
 
-      const afterRecovery = getService(svc.id)
-      assert.equal(afterRecovery.x402_facilitator_reachable, 1, 'V1 body in memory must re-validate instead of taking fast-path')
-      assert.equal(afterRecovery.x402_asset_known, 1, 'V1 body in memory must re-validate assetKnown')
-    } finally {
-      httpsReqMock.mock.restore()
-    }
+    const afterRecovery = getService(svc.id)
+    assert.equal(afterRecovery.x402_facilitator_reachable, 1, 'V1 body in memory must re-validate instead of taking fast-path')
+    assert.equal(afterRecovery.x402_asset_known, 1, 'V1 body in memory must re-validate assetKnown')
   })
 
   it('HEAD-402 repeat probe takes fast-path and preserves x402_facilitator_reachable=1 and x402_asset_known=1', async () => {
@@ -752,61 +740,42 @@ describe('x402 repeat-check preservation of facilitator reachability and asset k
     const encodedHeader = Buffer.from(JSON.stringify(makePayloadWithFacilitator(facUrl))).toString('base64')
     let getCount = 0
 
-    const httpsReqMock = mock.method(https, 'request', (opts, cb) => {
-      assert.equal(opts.hostname, facHost)
-      assert.equal(opts.method, 'HEAD')
-      const req = new EventEmitter()
-      req.write = () => true
-      req.destroy = () => {}
-      req.end = () => {
-        const res = new EventEmitter()
-        res.statusCode = 200
-        res.headers = {}
-        res.destroy = () => {}
-        process.nextTick(() => {
-          if (typeof cb === 'function') cb(res)
-          else req.emit('response', res)
-        })
+    setTransport(async (url, opts) => {
+      if (new URL(url).hostname === facHost) {
+        assert.equal(opts.method, 'HEAD')
+        return mockResponse(200, {})
       }
-      return req
-    })
-
-    globalThis.fetch = async (url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(402, {}) // HEAD 402 without PAYMENT-REQUIRED header
       getCount++
       return mockResponse(402, { 'payment-required': encodedHeader })
-    }
+    })
 
-    try {
-      // First sweep: x402_payment_valid is null, so buildProtocolFields runs GET retry and measures facilitator + asset
-      await checkService({
-        ...svc,
-        latency_p50_ms: null,
-        consecutive_failures: 0,
-        x402_payment_valid: null,
-        x402_facilitator_reachable: null,
-        x402_asset_known: null,
-      }, { cycleState: freshCycle() })
+    // First sweep: x402_payment_valid is null, so buildProtocolFields runs GET retry and measures facilitator + asset
+    await checkService({
+      ...svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      x402_payment_valid: null,
+      x402_facilitator_reachable: null,
+      x402_asset_known: null,
+    }, { cycleState: freshCycle() })
 
-      const afterFirst = getService(svc.id)
-      assert.equal(afterFirst.x402_payment_valid, 1)
-      assert.equal(afterFirst.x402_facilitator_reachable, 1)
-      assert.equal(afterFirst.x402_asset_known, 1)
-      assert.equal(getCount, 1, 'first HEAD-402 check should do one GET retry to validate headers')
+    const afterFirst = getService(svc.id)
+    assert.equal(afterFirst.x402_payment_valid, 1)
+    assert.equal(afterFirst.x402_facilitator_reachable, 1)
+    assert.equal(afterFirst.x402_asset_known, 1)
+    assert.equal(getCount, 1, 'first HEAD-402 check should do one GET retry to validate headers')
 
-      // Second sweep via sweepCandidates(): HEAD-402 takes cached fast-path (no GET) and preserves measured flags
-      const candidate = sweepCandidates().find(r => r.id === svc.id)
-      assert.ok(candidate, 'service should appear in sweepCandidates()')
-      await checkService(candidate, { cycleState: freshCycle() })
+    // Second sweep via sweepCandidates(): HEAD-402 takes cached fast-path (no GET) and preserves measured flags
+    const candidate = sweepCandidates().find(r => r.id === svc.id)
+    assert.ok(candidate, 'service should appear in sweepCandidates()')
+    await checkService(candidate, { cycleState: freshCycle() })
 
-      assert.equal(getCount, 1, 'repeat HEAD-402 check should stay on fast-path without extra GET')
-      const afterSecond = getService(svc.id)
-      assert.equal(afterSecond.x402_payment_valid, 1)
-      assert.equal(afterSecond.x402_facilitator_reachable, 1, 'HEAD-402 fast-path must preserve x402_facilitator_reachable')
-      assert.equal(afterSecond.x402_asset_known, 1, 'HEAD-402 fast-path must preserve x402_asset_known')
-    } finally {
-      httpsReqMock.mock.restore()
-    }
+    assert.equal(getCount, 1, 'repeat HEAD-402 check should stay on fast-path without extra GET')
+    const afterSecond = getService(svc.id)
+    assert.equal(afterSecond.x402_payment_valid, 1)
+    assert.equal(afterSecond.x402_facilitator_reachable, 1, 'HEAD-402 fast-path must preserve x402_facilitator_reachable')
+    assert.equal(afterSecond.x402_asset_known, 1, 'HEAD-402 fast-path must preserve x402_asset_known')
   })
 })
 
@@ -860,48 +829,44 @@ describe('Issue #558 health checker hardening: waitForHost, DNS timeout, timeout
   })
 
   it('probeEndpoint cancels unread bodies on discarded HEAD, redirect, hosting-error, and non-402 responses', async () => {
-    let cancels = 0
-    const mkBody = () => ({ cancel: async () => { cancels++ } })
+    let destroys = 0
 
-    // 1. Discarded HEAD (200) -> GET (200 non-402) => both bodies cancelled
-    globalThis.fetch = async (_url, opts) => ({
+    // 1. Discarded HEAD (200) -> GET (200 non-402) => both bodies destroyed
+    setTransport(async () => ({
       status: 200,
-      ok: true,
-      headers: { get: () => null },
-      body: mkBody(),
-      text: async () => 'unused',
-    })
+      headers: {},
+      body: 'unused',
+      onDestroy: () => { destroys++ },
+    }))
     await probeEndpoint('https://cancel-test.example.test/api', { timeoutMs: 5000 })
-    assert.equal(cancels, 2, 'discarded HEAD and non-402 GET bodies must both be cancelled')
+    assert.equal(destroys, 2, 'discarded HEAD and non-402 GET bodies must both be destroyed')
 
-    // 2. Redirect + hosting-disabled 402 => both bodies cancelled
-    cancels = 0
+    // 2. Redirect + hosting-disabled 402 => both bodies destroyed
+    destroys = 0
     let hop = 0
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       if (opts?.method === 'HEAD') {
         if (hop === 0) {
           hop++
           return {
             status: 302,
-            ok: false,
-            headers: { get: (k) => (k.toLowerCase() === 'location' ? 'https://cancel-test.example.test/v2' : null) },
-            body: mkBody(),
-            text: async () => '',
+            headers: { location: 'https://cancel-test.example.test/v2' },
+            body: '',
+            onDestroy: () => { destroys++ },
           }
         }
         return {
           status: 402,
-          ok: false,
-          headers: { get: (k) => (k.toLowerCase() === 'x-vercel-error' ? 'DEPLOYMENT_DISABLED' : null) },
-          body: mkBody(),
-          text: async () => '',
+          headers: { 'x-vercel-error': 'DEPLOYMENT_DISABLED' },
+          body: '',
+          onDestroy: () => { destroys++ },
         }
       }
-      return { status: 200, ok: true, headers: { get: () => null }, body: mkBody(), text: async () => '' }
-    }
+      return { status: 200, headers: {}, body: '', onDestroy: () => { destroys++ } }
+    })
     const r = await probeEndpoint('https://cancel-test.example.test/v1', { timeoutMs: 5000 })
     assert.ok(r.errorMessage?.includes('hosting disabled'))
-    assert.equal(cancels, 2, 'redirect and hosting-error response bodies must be cancelled')
+    assert.equal(destroys, 2, 'redirect and hosting-error response bodies must be destroyed')
   })
 
   it('HealthWriteBuffer batches writes, isolates a deleted FK service without rolling back siblings, and stops cleanly', () => {
@@ -1033,10 +998,10 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
       accepts: [],
       error: 'Path not configured for x402 payment',
     })
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(405, {})
       return mockResponse(402, { 'content-type': 'application/json' }, emptyAcceptsBody)
-    }
+    })
 
     const invalidRes = await checkService({
       ...invalidSvc,
@@ -1061,7 +1026,7 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
     // 2. Valid x402 v2 Base USDC challenge in PAYMENT-REQUIRED header remains healthy
     const v2Svc = insertTestService({ protocol: 'x402' })
     const v2Header = makeV2PaymentHeader()
-    globalThis.fetch = async () => mockResponse(402, { 'payment-required': v2Header })
+    setTransport(async () => mockResponse(402, { 'payment-required': v2Header }))
 
     const v2Res = await checkService({
       ...v2Svc,
@@ -1084,10 +1049,10 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
     // 3. Valid x402 v1 Base USDC challenge in JSON response body remains healthy
     const v1Svc = insertTestService({ protocol: 'x402' })
     const v1Body = makeV1PaymentBody()
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(405, {})
       return mockResponse(402, { 'content-type': 'application/json' }, v1Body)
-    }
+    })
 
     const v1Res = await checkService({
       ...v1Svc,
@@ -1113,11 +1078,11 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
 
     const validHeader = makeV2PaymentHeader()
     let getCount = 0
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(402, {})
       getCount++
       return mockResponse(402, { 'payment-required': validHeader })
-    }
+    })
 
     // First check starts from x402_payment_valid = 0 -> must NOT take cached fast-path
     const recovered = await checkService({
@@ -1156,7 +1121,7 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
     const validHeader = makeV2PaymentHeader()
     const calls = []
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       calls.push({ method, url })
       if (url === origUrl) {
@@ -1169,7 +1134,7 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
         return mockResponse(402, { 'payment-required': validHeader })
       }
       return mockResponse(500, {})
-    }
+    })
 
     const redirectRes = await checkService({
       ...redirectSvc,
@@ -1192,10 +1157,10 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
     for (const nonGetMethod of ['PUT', 'DELETE']) {
       const svc = insertTestService({ protocol: 'x402', http_method: nonGetMethod })
       const seenMethods = []
-      globalThis.fetch = async (_url, opts) => {
+      setTransport(async (_url, opts) => {
         seenMethods.push(opts?.method || 'GET')
         return mockResponse(402, {}, '')
-      }
+      })
 
       const res = await checkService({
         ...svc,
@@ -1212,10 +1177,10 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
 
     // 3. POST-promoted probe result (methodUsed='POST' on a service with http_method='GET') must NOT execute a GET retry
     let fetchCalled = false
-    globalThis.fetch = async () => {
+    setTransport(async () => {
       fetchCalled = true
       return mockResponse(402, { 'payment-required': validHeader })
-    }
+    })
     const postPromotedFields = await buildProtocolFields(
       'x402',
       { protocol: null, valid: false, details: {} },
@@ -1237,6 +1202,7 @@ describe('x402 invalid-challenge degradation, HEAD 402 recovery, and GET retry g
 
 describe('checkFacilitatorReachable SSRF redirect protection (#677)', () => {
   it('blocks 302 redirects to 127.0.0.1, router.railway.internal, and file:///etc/passwd on real sockets while allowing public redirects', async () => {
+    transport.restore()
     const checkerMod = await import('../src/health/checker.js')
     assert.equal(typeof checkerMod.checkFacilitatorReachable, 'function', 'checkFacilitatorReachable must be exported')
     const { checkFacilitatorReachable } = checkerMod
@@ -1363,6 +1329,367 @@ describe('checkFacilitatorReachable SSRF redirect protection (#677)', () => {
       await new Promise((resolve) => victimServer.close(resolve))
       await new Promise((resolve) => publicTargetServer.close(resolve))
       await new Promise((resolve) => redirectorServer.close(resolve))
+    }
+  })
+})
+
+describe('Issue #679 — IP-pinned performHttpCheck/GET retry, hostingErrorFor plain headers, and facilitator caps', () => {
+  it('hostingErrorFor flags 402 + x-vercel-error on both plain Node header objects and Fetch Headers', () => {
+    assert.equal(
+      hostingErrorFor({ status: 402, headers: { 'x-vercel-error': 'DEPLOYMENT_DISABLED' } }),
+      'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)',
+    )
+    assert.equal(
+      hostingErrorFor({ status: 402, headers: { 'X-Vercel-Error': 'DEPLOYMENT_DISABLED' } }),
+      'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)',
+    )
+    assert.equal(
+      hostingErrorFor({ status: 402, headers: new Headers({ 'X-Vercel-Error': 'DEPLOYMENT_DISABLED' }) }),
+      'hosting disabled (x-vercel-error: DEPLOYMENT_DISABLED)',
+    )
+    assert.equal(hostingErrorFor({ status: 402, headers: {} }), null)
+  })
+
+  it('performHttpCheck blocks TTL=0 DNS rebinding to 127.0.0.1 without contacting loopback server', async () => {
+    transport.restore()
+    const { performHttpCheck } = await import('../src/health/checker.js')
+    const { wrapHttpRequestRemap } = await import('./helpers/pinned-transport.js')
+
+    let victimHits = 0
+    const victimServer = http.createServer((_req, res) => {
+      victimHits++
+      res.writeHead(200)
+      res.end('secret')
+    })
+    let publicHits = 0
+    const publicServer = http.createServer((_req, res) => {
+      publicHits++
+      res.writeHead(402, { 'PAYMENT-REQUIRED': makePaymentHeader() })
+      res.end()
+    })
+
+    await new Promise((resolve) => victimServer.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => publicServer.listen(0, '127.0.0.1', resolve))
+    const victimPort = victimServer.address().port
+    const publicPort = publicServer.address().port
+
+    let dnsCalls = 0
+    dnsLookupMock.mock.restore()
+    dnsLookupMock = mock.method(dns.promises, 'lookup', async () => {
+      dnsCalls++
+      if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+      return [{ address: '127.0.0.1', family: 4 }]
+    })
+
+    globalThis.fetch = async (url, init) => {
+      const records = await dns.promises.lookup(new URL(url).hostname, { all: true })
+      const ip = records[0].address
+      const parsed = new URL(url)
+      return originalFetch(`http://${ip}:${parsed.port}${parsed.pathname}`, init)
+    }
+
+    const wrapped = wrapHttpRequestRemap(
+      new Map([['203.0.113.10', '127.0.0.1']]),
+      { portRemap: new Map([[victimPort, publicPort]]) }
+    )
+    try {
+      const res = await performHttpCheck(`http://hc-rebind.example.test:${victimPort}/api`)
+      assert.equal(victimHits, 0, 'performHttpCheck must never contact loopback server on TTL=0 rebind')
+      assert.equal(dnsCalls, 1)
+      assert.ok(publicHits >= 1)
+      assert.equal(res.httpStatus, 402)
+      assert.ok(res.paymentRequired)
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => victimServer.close(resolve))
+      await new Promise((resolve) => publicServer.close(resolve))
+    }
+  })
+
+  it('buildProtocolFields x402 GET retry blocks 127.0.0.1, router.railway.internal, and TTL=0 DNS rebinding', async () => {
+    transport.restore()
+    const { wrapHttpRequestRemap } = await import('./helpers/pinned-transport.js')
+
+    let victimHits = 0
+    const victimServer = http.createServer((_req, res) => {
+      victimHits++
+      res.writeHead(402, { 'PAYMENT-REQUIRED': makePaymentHeader() })
+      res.end()
+    })
+    let publicHits = 0
+    const publicServer = http.createServer((_req, res) => {
+      publicHits++
+      res.writeHead(402, { 'PAYMENT-REQUIRED': makePaymentHeader() })
+      res.end()
+    })
+
+    await new Promise((resolve) => victimServer.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => publicServer.listen(0, '127.0.0.1', resolve))
+    const victimPort = victimServer.address().port
+    const publicPort = publicServer.address().port
+
+    try {
+      // 1. Direct loopback URL in finalUrl / service.url must be blocked
+      const loopbackFields = await buildProtocolFields(
+        'x402',
+        { protocol: null, valid: false, details: {} },
+        {
+          httpStatus: 402,
+          errorMessage: null,
+          methodUsed: 'GET',
+          finalUrl: `http://127.0.0.1:${victimPort}/internal`,
+          paymentRequired: null,
+          responseBody: null,
+          detection: [],
+        },
+        { url: `http://127.0.0.1:${victimPort}/internal`, http_method: 'GET', x402_payment_valid: null }
+      )
+      assert.equal(victimHits, 0, 'buildProtocolFields GET retry must block http://127.0.0.1/...')
+      assert.equal(loopbackFields.x402PaymentValid, 0)
+
+      // 2. Railway internal mesh hostname must be blocked without contacting anything
+      let fetchCalls = 0
+      globalThis.fetch = async () => {
+        fetchCalls++
+        return mockResponse(402, { 'payment-required': makePaymentHeader() })
+      }
+      const meshFields = await buildProtocolFields(
+        'x402',
+        { protocol: null, valid: false, details: {} },
+        {
+          httpStatus: 402,
+          errorMessage: null,
+          methodUsed: 'GET',
+          finalUrl: 'http://router.railway.internal/paid',
+          paymentRequired: null,
+          responseBody: null,
+          detection: [],
+        },
+        { url: 'http://router.railway.internal/paid', http_method: 'GET', x402_payment_valid: null }
+      )
+      assert.equal(fetchCalls, 0, 'buildProtocolFields GET retry must block http://router.railway.internal/...')
+      assert.equal(meshFields.x402PaymentValid, 0)
+
+      // 3. TTL=0 DNS rebind on GET retry must pin to public IP and never contact loopback victimServer
+      let dnsCalls = 0
+      dnsLookupMock.mock.restore()
+      dnsLookupMock = mock.method(dns.promises, 'lookup', async () => {
+        dnsCalls++
+        if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+        return [{ address: '127.0.0.1', family: 4 }]
+      })
+      globalThis.fetch = async (url, init) => {
+        const records = await dns.promises.lookup(new URL(url).hostname, { all: true })
+        const ip = records[0].address
+        const parsed = new URL(url)
+        return originalFetch(`http://${ip}:${parsed.port}${parsed.pathname}`, init)
+      }
+      const wrapped = wrapHttpRequestRemap(
+        new Map([['203.0.113.10', '127.0.0.1']]),
+        { portRemap: new Map([[victimPort, publicPort]]) }
+      )
+      try {
+        const rebindFields = await buildProtocolFields(
+          'x402',
+          { protocol: null, valid: false, details: {} },
+          {
+            httpStatus: 402,
+            errorMessage: null,
+            methodUsed: 'GET',
+            finalUrl: `http://retry-rebind.example.test:${victimPort}/api`,
+            paymentRequired: null,
+            responseBody: null,
+            detection: [],
+          },
+          { url: `http://retry-rebind.example.test:${victimPort}/api`, http_method: 'GET', x402_payment_valid: null }
+        )
+        assert.equal(victimHits, 0, 'GET retry must never contact loopback server on TTL=0 rebind')
+        assert.equal(dnsCalls, 1)
+        assert.equal(publicHits, 1)
+        assert.equal(rebindFields.x402PaymentValid, 1)
+      } finally {
+        wrapped.restore()
+      }
+    } finally {
+      await new Promise((resolve) => victimServer.close(resolve))
+      await new Promise((resolve) => publicServer.close(resolve))
+    }
+  })
+
+  it('caps probed facilitator URLs to <= 5 per check when given 50 unique URLs, and extractFacilitatorUrl rejects non-strings', async () => {
+    transport.restore()
+    const { extractFacilitatorUrl } = await import('../src/services/x402-utils.js')
+    const checkerMod = await import('../src/health/checker.js')
+    assert.equal(checkerMod.MAX_FACILITATOR_URLS_PER_CHECK, 5)
+    assert.equal(typeof checkerMod.clearFacilitatorCache, 'function')
+    checkerMod.clearFacilitatorCache()
+
+    // extractFacilitatorUrl rejects non-strings and trims valid strings
+    assert.equal(extractFacilitatorUrl({ extra: { facilitatorUrl: 12345 } }), null)
+    assert.equal(extractFacilitatorUrl({ extra: { facilitatorUrl: { nested: true } } }), null)
+    assert.equal(extractFacilitatorUrl({ extra: { facilitatorUrl: ['https://a.example'] } }), null)
+    assert.equal(extractFacilitatorUrl({ extra: { facilitatorUrl: '   ' } }), null)
+    assert.equal(extractFacilitatorUrl({ extra: { facilitatorUrl: '  https://fac.example.com/v1  ' } }), 'https://fac.example.com/v1')
+
+    const accepts = Array.from({ length: 50 }, (_, i) => ({
+      payTo: '0x1234567890abcdef1234567890abcdef12345678',
+      asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+      network: 'eip155:8453',
+      maxAmountRequired: '1000000',
+      extra: { facilitatorUrl: `https://fac-${i}.example.com/verify` },
+    }))
+    const encodedHeader = Buffer.from(JSON.stringify({ x402Version: 2, accepts })).toString('base64')
+
+    const probedHosts = []
+    const httpsMock = mock.method(https, 'request', (opts, cb) => {
+      probedHosts.push(opts.hostname)
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.headers = {}
+        res.destroy = () => {}
+        process.nextTick(() => {
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
+      }
+      return req
+    })
+
+    try {
+      const fields = await buildProtocolFields(
+        'x402',
+        { protocol: 'x402', valid: true, details: {} },
+        {
+          httpStatus: 402,
+          errorMessage: null,
+          methodUsed: 'GET',
+          finalUrl: 'https://service.example.com/paid',
+          paymentRequired: encodedHeader,
+          responseBody: null,
+          detection: [],
+        },
+        { url: 'https://service.example.com/paid', http_method: 'GET', x402_payment_valid: null }
+      )
+      assert.equal(fields.x402PaymentValid, 1)
+      assert.equal(fields.x402FacilitatorReachable, 1)
+      assert.equal(probedHosts.length, 5, `expected at most 5 facilitator probes, saw ${probedHosts.length}`)
+    } finally {
+      httpsMock.mock.restore()
+      checkerMod.clearFacilitatorCache()
+    }
+  })
+
+  it('facilitatorCache rejects invalid/oversized URLs, skips caching SSRF_BLOCKED, refreshes LRU on hit and expired re-insert, sweeps expired entries, and caps size at 1000', async () => {
+    transport.restore()
+    const checkerMod = await import('../src/health/checker.js')
+    const {
+      checkFacilitatorReachable,
+      clearFacilitatorCache,
+      getFacilitatorCacheSize,
+      MAX_FACILITATOR_CACHE_SIZE,
+      MAX_FACILITATOR_URL_LENGTH,
+    } = checkerMod
+
+    assert.equal(MAX_FACILITATOR_CACHE_SIZE, 1000)
+    assert.equal(MAX_FACILITATOR_URL_LENGTH, 2048)
+    assert.equal(typeof clearFacilitatorCache, 'function')
+    assert.equal(typeof getFacilitatorCacheSize, 'function')
+    clearFacilitatorCache()
+
+    let reqCount = 0
+    const httpsMock = mock.method(https, 'request', (_opts, cb) => {
+      reqCount++
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => {}
+      req.end = () => {
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.headers = {}
+        res.destroy = () => {}
+        process.nextTick(() => {
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+        })
+      }
+      return req
+    })
+
+    const origDateNow = Date.now
+    try {
+      // 1. Invalid inputs rejected immediately with zero probes and zero cache writes
+      for (const bad of [null, undefined, 123, {}, [], '', 'not-a-url', 'ftp://example.com/a', 'https://example.com/' + 'a'.repeat(2040)]) {
+        assert.equal(await checkFacilitatorReachable(bad), false)
+      }
+      assert.equal(reqCount, 0)
+      assert.equal(getFacilitatorCacheSize(), 0)
+
+      // 2. SSRF_BLOCKED URLs are NOT cached
+      assert.equal(await checkFacilitatorReachable('https://127.0.0.1/fac'), false)
+      assert.equal(await checkFacilitatorReachable('https://router.railway.internal/fac'), false)
+      assert.equal(getFacilitatorCacheSize(), 0, 'SSRF_BLOCKED URLs must not be cached')
+
+      // 3. Fill cache to 1000 entries at t=1_000_000
+      let fakeNow = 1_000_000
+      Date.now = () => fakeNow
+
+      for (let i = 0; i < 1000; i++) {
+        assert.equal(await checkFacilitatorReachable(`https://f${i}.example.com/v`), true)
+      }
+      assert.equal(getFacilitatorCacheSize(), 1000)
+      assert.equal(reqCount, 1000)
+
+      // 4. Hit f0 to refresh its LRU recency, then insert f1000 -> f1 should be evicted, NOT f0
+      fakeNow += 1000
+      assert.equal(await checkFacilitatorReachable('https://f0.example.com/v'), true)
+      assert.equal(reqCount, 1000, 'f0 must be a cache hit')
+
+      assert.equal(await checkFacilitatorReachable('https://f1000.example.com/v'), true)
+      assert.equal(getFacilitatorCacheSize(), 1000, 'cache size must never exceed 1000')
+      assert.equal(reqCount, 1001)
+
+      // f0 must still be cached (no new request), while f1 was evicted (new request)
+      assert.equal(await checkFacilitatorReachable('https://f0.example.com/v'), true)
+      assert.equal(reqCount, 1001, 'f0 should have been preserved by LRU refresh')
+
+      assert.equal(await checkFacilitatorReachable('https://f1.example.com/v'), true)
+      assert.equal(reqCount, 1002, 'f1 should have been evicted as oldest entry')
+      assert.equal(getFacilitatorCacheSize(), 1000)
+
+      // 5. Expired-key refresh updates LRU without evicting unrelated live key, and expired sweep clears stale entries
+      clearFacilitatorCache()
+      reqCount = 0
+      fakeNow = 10_000_000
+      assert.equal(await checkFacilitatorReachable('https://exp-old.example.com/v'), true)
+      fakeNow += 10 * 60 * 1000 // +10 min (still within 15m TTL)
+      for (let i = 0; i < 999; i++) {
+        assert.equal(await checkFacilitatorReachable(`https://live-${i}.example.com/v`), true)
+      }
+      assert.equal(getFacilitatorCacheSize(), 1000)
+
+      // Advance +6 min so exp-old is expired (16m old) while live-0..998 are still live (6m old)
+      fakeNow += 6 * 60 * 1000
+      const beforeRefreshReqs = reqCount
+      assert.equal(await checkFacilitatorReachable('https://exp-old.example.com/v'), true)
+      assert.equal(reqCount, beforeRefreshReqs + 1, 'expired entry must re-probe')
+      assert.equal(getFacilitatorCacheSize(), 1000)
+
+      // live-0 must NOT have been evicted when exp-old was refreshed!
+      assert.equal(await checkFacilitatorReachable('https://live-0.example.com/v'), true)
+      assert.equal(reqCount, beforeRefreshReqs + 1, 'refreshing an expired entry must not evict an unrelated live entry')
+
+      // Advance past TTL for all entries and insert one new entry -> sweep drops all 1000 expired entries
+      fakeNow += 20 * 60 * 1000
+      assert.equal(await checkFacilitatorReachable('https://after-sweep.example.com/v'), true)
+      assert.equal(getFacilitatorCacheSize(), 1, 'expired sweep must evict all expired entries before inserting')
+    } finally {
+      Date.now = origDateNow
+      httpsMock.mock.restore()
+      clearFacilitatorCache()
     }
   })
 })

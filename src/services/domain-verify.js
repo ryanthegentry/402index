@@ -4,6 +4,7 @@ import db, { suppressBazaarUrl, deleteVecEmbedding } from '../db.js'
 import { notifyVecWorkerDeleteBatch } from './vec-worker.js'
 import { generateEmbedding } from './embeddings.js'
 import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
+import { pinnedRequest } from '../util/ssrf.js'
 import { MAX_PRICE_USD } from './detect-protocol.js'
 import { PUBLIC_DETAIL_COLUMNS } from '../queries/service-params.js'
 
@@ -139,7 +140,7 @@ export function initiateClaim(domain, contactEmail) {
  * @param {object} [opts]
  * @param {Function} [opts.fetchFn] — override fetch for testing
  */
-export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
+export async function verifyClaim(domain, { fetchFn = null } = {}) {
   const error = validateDomain(domain)
   if (error) return { error, status: 400 }
 
@@ -183,57 +184,104 @@ export async function verifyClaim(domain, { fetchFn = fetch } = {}) {
     return { error: 'Blocked URL scheme', status: 422 }
   }
 
-  const blockReason = await resolveAndCheck(verifyUrl)
-  if (blockReason) {
-    return { error: `SSRF protection: ${blockReason}`, status: 422 }
-  }
-
-  // Update last check timestamp
-  stmt('updateLastCheck',
-    "UPDATE domain_claims SET last_check_at = datetime('now') WHERE id = ?"
-  ).run(claim.id)
-
-  // Fetch the verification file
-  let response
-  try {
-    response = await fetchFn(verifyUrl, {
-      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
-      redirect: 'manual',
-      headers: { 'User-Agent': '402index-verifier/1.0' },
-    })
-  } catch (err) {
-    const msg = (err.name === 'TimeoutError' || err.code === 'ABORT_ERR')
-      ? 'Connection timed out'
-      : `Connection failed: ${err.message}`
-    return { error: msg, status: 422 }
-  }
-
-  // Reject redirects — prevents cross-domain verification attacks
-  if (response.status >= 300 && response.status < 400) {
-    return { error: 'Verification URL returned a redirect. The file must be served directly from the domain, not via redirect.', status: 422 }
-  }
-
-  if (response.status !== 200) {
-    return { error: `Verification URL returned HTTP ${response.status}`, status: 422 }
-  }
-
-  // Pre-check Content-Length if available to avoid reading oversized responses into memory.
-  // Note: streaming responses without Content-Length still fall through to the post-read check.
-  const contentLength = response.headers?.get?.('content-length')
-  if (contentLength && parseInt(contentLength, 10) > MAX_RESPONSE_BYTES) {
-    return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
-  }
-
-  // Read response body with size limit
   let body
-  try {
-    body = await response.text()
-  } catch (err) {
-    return { error: `Failed to read verification file: ${err.message}`, status: 422 }
-  }
+  if (typeof fetchFn === 'function') {
+    const blockReason = await resolveAndCheck(verifyUrl)
+    if (blockReason) {
+      return { error: `SSRF protection: ${blockReason}`, status: 422 }
+    }
 
-  if (body.length > MAX_RESPONSE_BYTES) {
-    return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    // Update last check timestamp
+    stmt('updateLastCheck',
+      "UPDATE domain_claims SET last_check_at = datetime('now') WHERE id = ?"
+    ).run(claim.id)
+
+    // Fetch the verification file via injected test fetchFn
+    let response
+    try {
+      response = await fetchFn(verifyUrl, {
+        signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+        redirect: 'manual',
+        headers: { 'User-Agent': '402index-verifier/1.0', Accept: '*/*' },
+      })
+    } catch (err) {
+      const msg = (err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR')
+        ? 'Connection timed out'
+        : `Connection failed: ${err.message}`
+      return { error: msg, status: 422 }
+    }
+
+    // Reject redirects — prevents cross-domain verification attacks
+    if (response.status >= 300 && response.status < 400) {
+      return { error: 'Verification URL returned a redirect. The file must be served directly from the domain, not via redirect.', status: 422 }
+    }
+
+    if (response.status !== 200) {
+      return { error: `Verification URL returned HTTP ${response.status}`, status: 422 }
+    }
+
+    // Pre-check Content-Length if available to avoid reading oversized responses into memory.
+    const contentLength = response.headers?.get?.('content-length')
+    if (contentLength && parseInt(contentLength, 10) > MAX_RESPONSE_BYTES) {
+      return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    }
+
+    // Read response body with size limit
+    try {
+      body = await response.text()
+    } catch (err) {
+      return { error: `Failed to read verification file: ${err.message}`, status: 422 }
+    }
+
+    if (body.length > MAX_RESPONSE_BYTES) {
+      return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    }
+  } else {
+    let response
+    try {
+      response = await pinnedRequest(verifyUrl, {
+        method: 'GET',
+        timeoutMs: VERIFY_TIMEOUT_MS,
+        maxRedirects: 0,
+        allowedSchemes: ['https:'],
+        headers: { 'User-Agent': '402index-verifier/1.0', Accept: '*/*' },
+        maxBodyBytes: MAX_RESPONSE_BYTES,
+        readBodyWhen: (status) => status === 200,
+      })
+    } catch (err) {
+      if (err?.code === 'SSRF_BLOCKED') {
+        return { error: `SSRF protection: ${err.message}`, status: 422 }
+      }
+      stmt('updateLastCheck',
+        "UPDATE domain_claims SET last_check_at = datetime('now') WHERE id = ?"
+      ).run(claim.id)
+      if (err?.code === 'BODY_READ_ERROR') {
+        return { error: `Failed to read verification file: ${err.message}`, status: 422 }
+      }
+      const msg = (err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR')
+        ? 'Connection timed out'
+        : `Connection failed: ${err.message}`
+      return { error: msg, status: 422 }
+    }
+
+    stmt('updateLastCheck',
+      "UPDATE domain_claims SET last_check_at = datetime('now') WHERE id = ?"
+    ).run(claim.id)
+
+    // Reject redirects before checking non-200 and bodyTooLarge
+    if (response.status >= 300 && response.status < 400) {
+      return { error: 'Verification URL returned a redirect. The file must be served directly from the domain, not via redirect.', status: 422 }
+    }
+
+    if (response.status !== 200) {
+      return { error: `Verification URL returned HTTP ${response.status}`, status: 422 }
+    }
+
+    if (response.bodyTooLarge || typeof response.bodyText !== 'string' || response.bodyText.length > MAX_RESPONSE_BYTES) {
+      return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    }
+
+    body = response.bodyText
   }
 
   // Compare hash — provider posts SHA-256(token), we hash our stored token and compare
@@ -383,7 +431,7 @@ export function initiateRotation(domain) {
 /**
  * Complete a pending token rotation by verifying the new hash at /.well-known/402index-verify.txt.
  */
-export async function verifyRotation(domain, { fetchFn = fetch } = {}) {
+export async function verifyRotation(domain, { fetchFn = null } = {}) {
   const error = validateDomain(domain)
   if (error) return { error, status: 400 }
 
@@ -410,46 +458,86 @@ export async function verifyRotation(domain, { fetchFn = fetch } = {}) {
   if (isBlockedScheme(verifyUrl)) {
     return { error: 'Blocked URL scheme', status: 422 }
   }
-  const blockReason = await resolveAndCheck(verifyUrl)
-  if (blockReason) {
-    return { error: `SSRF protection: ${blockReason}`, status: 422 }
-  }
-
-  let response
-  try {
-    response = await fetchFn(verifyUrl, {
-      signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
-      redirect: 'manual',
-      headers: { 'User-Agent': '402index-verifier/1.0' },
-    })
-  } catch (err) {
-    const msg = (err.name === 'TimeoutError' || err.code === 'ABORT_ERR')
-      ? 'Connection timed out'
-      : `Connection failed: ${err.message}`
-    return { error: msg, status: 422 }
-  }
-
-  if (response.status >= 300 && response.status < 400) {
-    return { error: 'Verification URL returned a redirect. The file must be served directly from the domain, not via redirect.', status: 422 }
-  }
-  if (response.status !== 200) {
-    return { error: `Verification URL returned HTTP ${response.status}`, status: 422 }
-  }
-
-  const contentLength = response.headers?.get?.('content-length')
-  if (contentLength && parseInt(contentLength, 10) > MAX_RESPONSE_BYTES) {
-    return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
-  }
 
   let body
-  try {
-    body = await response.text()
-  } catch (err) {
-    return { error: `Failed to read verification file: ${err.message}`, status: 422 }
-  }
+  if (typeof fetchFn === 'function') {
+    const blockReason = await resolveAndCheck(verifyUrl)
+    if (blockReason) {
+      return { error: `SSRF protection: ${blockReason}`, status: 422 }
+    }
 
-  if (body.length > MAX_RESPONSE_BYTES) {
-    return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    let response
+    try {
+      response = await fetchFn(verifyUrl, {
+        signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+        redirect: 'manual',
+        headers: { 'User-Agent': '402index-verifier/1.0', Accept: '*/*' },
+      })
+    } catch (err) {
+      const msg = (err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR')
+        ? 'Connection timed out'
+        : `Connection failed: ${err.message}`
+      return { error: msg, status: 422 }
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      return { error: 'Verification URL returned a redirect. The file must be served directly from the domain, not via redirect.', status: 422 }
+    }
+    if (response.status !== 200) {
+      return { error: `Verification URL returned HTTP ${response.status}`, status: 422 }
+    }
+
+    const contentLength = response.headers?.get?.('content-length')
+    if (contentLength && parseInt(contentLength, 10) > MAX_RESPONSE_BYTES) {
+      return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    }
+
+    try {
+      body = await response.text()
+    } catch (err) {
+      return { error: `Failed to read verification file: ${err.message}`, status: 422 }
+    }
+
+    if (body.length > MAX_RESPONSE_BYTES) {
+      return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    }
+  } else {
+    let response
+    try {
+      response = await pinnedRequest(verifyUrl, {
+        method: 'GET',
+        timeoutMs: VERIFY_TIMEOUT_MS,
+        maxRedirects: 0,
+        allowedSchemes: ['https:'],
+        headers: { 'User-Agent': '402index-verifier/1.0', Accept: '*/*' },
+        maxBodyBytes: MAX_RESPONSE_BYTES,
+        readBodyWhen: (status) => status === 200,
+      })
+    } catch (err) {
+      if (err?.code === 'SSRF_BLOCKED') {
+        return { error: `SSRF protection: ${err.message}`, status: 422 }
+      }
+      if (err?.code === 'BODY_READ_ERROR') {
+        return { error: `Failed to read verification file: ${err.message}`, status: 422 }
+      }
+      const msg = (err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR')
+        ? 'Connection timed out'
+        : `Connection failed: ${err.message}`
+      return { error: msg, status: 422 }
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      return { error: 'Verification URL returned a redirect. The file must be served directly from the domain, not via redirect.', status: 422 }
+    }
+    if (response.status !== 200) {
+      return { error: `Verification URL returned HTTP ${response.status}`, status: 422 }
+    }
+
+    if (response.bodyTooLarge || typeof response.bodyText !== 'string' || response.bodyText.length > MAX_RESPONSE_BYTES) {
+      return { error: 'Verification file exceeds maximum size of 1KB', status: 422 }
+    }
+
+    body = response.bodyText
   }
 
   const receivedContent = body.trim()

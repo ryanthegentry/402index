@@ -16,6 +16,7 @@ import { parsePriceUsd } from '../src/aggregators/mppscan.js'
 import { buildServiceQuery, queryServices } from '../src/queries/services.js'
 import { DEFAULT_SORT_ORDER, SORT_COLUMNS } from '../src/queries/service-params.js'
 import { withQuarantineSchema } from './helpers/test-db.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 const TEMPO_USDC_CURRENCY = '0x20c000000000000000000000b9537d11c60e8b50'
 
@@ -72,6 +73,7 @@ const EXCLUDED_REGISTER_KEYS = [
 describe('POST /api/v1/register — PII sanitization, price_usd validation, and MPP atomic-unit scaling (#587)', () => {
   const originalFetch = globalThis.fetch
   let dnsMock
+  let transport
   let server
   let port
   const createdUrls = []
@@ -94,11 +96,12 @@ describe('POST /api/v1/register — PII sanitization, price_usd validation, and 
   })
 
   beforeEach(() => {
-    dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
+    dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
   })
 
   afterEach(() => {
-    globalThis.fetch = originalFetch
+    transport?.restore()
+    transport = null
     dnsMock.mock.restore()
   })
 
@@ -121,24 +124,14 @@ describe('POST /api/v1/register — PII sanitization, price_usd validation, and 
     })
     const x402Header = makeX402Header()
 
-    globalThis.fetch = async (targetUrl, opts) => {
-      if (String(targetUrl).startsWith(`http://127.0.0.1:${port}`)) {
-        return originalFetch(targetUrl, opts)
-      }
-      return {
-        status: 402,
-        ok: false,
-        headers: {
-          get(name) {
-            const lower = name.toLowerCase()
-            if (lower === 'www-authenticate') return mppHeader
-            if (lower === 'payment-required') return x402Header
-            return null
-          },
-        },
-        text: async () => '',
-      }
-    }
+    transport = mockPinnedTransport(() => ({
+      status: 402,
+      headers: {
+        'www-authenticate': mppHeader,
+        'payment-required': x402Header,
+      },
+      body: '',
+    }))
 
     // 1. Initial registration with contact_email + dual-protocol bonus x402 row
     const first = await postRegister({
@@ -181,24 +174,16 @@ describe('POST /api/v1/register — PII sanitization, price_usd validation, and 
 
   it('validates body.price_usd upfront before probing: rejects invalid types/values with 400 and treats empty/whitespace as omitted', async () => {
     let probeCalled = 0
-    globalThis.fetch = async (targetUrl, opts) => {
-      if (String(targetUrl).startsWith(`http://127.0.0.1:${port}`)) {
-        return originalFetch(targetUrl, opts)
-      }
+    transport = mockPinnedTransport(() => {
       probeCalled++
       return {
         status: 402,
-        ok: false,
         headers: {
-          get(name) {
-            return name.toLowerCase() === 'www-authenticate'
-              ? makeMppHeader({ method: 'tempo', requestObj: { amount: '1000', currency: TEMPO_USDC_CURRENCY } })
-              : null
-          },
+          'www-authenticate': makeMppHeader({ method: 'tempo', requestObj: { amount: '1000', currency: TEMPO_USDC_CURRENCY } }),
         },
-        text: async () => '',
+        body: '',
       }
-    }
+    })
 
     const baseUrl = `https://reg-val-587.example.com/v-${Date.now()}`
     const badValues = ['abc', '-1', -1, -0.01, 'Infinity', '-Infinity', 'NaN', true, false, [], [1], { amount: 1 }]
@@ -230,21 +215,11 @@ describe('POST /api/v1/register — PII sanitization, price_usd validation, and 
 
   it('normalizes raw atomic units on MPP registration (Tempo 6-dec, Stripe 2-dec, >=100x) while preserving legitimate 2x override', async () => {
     let activeHeader = ''
-    globalThis.fetch = async (targetUrl, opts) => {
-      if (String(targetUrl).startsWith(`http://127.0.0.1:${port}`)) {
-        return originalFetch(targetUrl, opts)
-      }
-      return {
-        status: 402,
-        ok: false,
-        headers: {
-          get(name) {
-            return name.toLowerCase() === 'www-authenticate' ? activeHeader : null
-          },
-        },
-        text: async () => '',
-      }
-    }
+    transport = mockPinnedTransport(() => ({
+      status: 402,
+      headers: { 'www-authenticate': activeHeader },
+      body: '',
+    }))
 
     // 1. Tempo 6-decimal $0.001 with submitted 1000 -> stored as 0.001
     activeHeader = makeMppHeader({

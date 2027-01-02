@@ -7,22 +7,26 @@
 import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import dns from 'dns'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 const originalFetch = globalThis.fetch
 let dnsLookupMock
+let transport
+let transportHandler
 
 function mockResponse(status, headers = {}, bodyText = '') {
   return {
     status,
     ok: status >= 200 && status < 300,
-    headers: {
-      get(name) { return headers[name.toLowerCase()] || null },
-      entries() { return Object.entries(headers) },
-    },
-    text: async () => bodyText,
+    headers,
+    body: bodyText,
   }
+}
+
+function setTransport(fn) {
+  transportHandler = fn
 }
 
 function makeX402Header() {
@@ -51,8 +55,10 @@ let probeEndpoint
 beforeEach(async () => {
   // Mock DNS to bypass SSRF checks (resolve to public IP)
   dnsLookupMock = mock.method(dns.promises, 'lookup',
-    async () => ({ address: '93.184.216.34', family: 4 })
+    async () => [{ address: '93.184.216.34', family: 4 }]
   )
+  transportHandler = () => mockResponse(200)
+  transport = mockPinnedTransport((url, opts) => transportHandler(url, opts))
   // Dynamic import to pick up fresh module state
   const mod = await import('../src/services/probe-endpoint.js')
   probeEndpoint = mod.probeEndpoint
@@ -60,6 +66,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch
+  transport?.restore()
   dnsLookupMock.mock.restore()
 })
 
@@ -69,13 +76,13 @@ afterEach(() => {
 
 describe('probeEndpoint — core fetch', () => {
   it('returns httpStatus, responseTimeMs, headers for simple 402 GET', async () => {
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       // HEAD returns 200, GET should return 402
       if (opts?.method === 'HEAD') return mockResponse(200)
       return mockResponse(402, {
         'www-authenticate': VALID_L402_WWW_AUTH,
       })
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, 402)
@@ -86,7 +93,7 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('returns httpStatus for simple 200 GET', async () => {
-    globalThis.fetch = async () => mockResponse(200)
+    setTransport(async () => mockResponse(200))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, 200)
@@ -94,11 +101,11 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('returns errorMessage timeout on AbortSignal timeout', async () => {
-    globalThis.fetch = async () => {
+    setTransport(async () => {
       const err = new Error('The operation was aborted')
       err.name = 'TimeoutError'
       throw err
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, null)
@@ -106,9 +113,9 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('returns errorMessage on connection error', async () => {
-    globalThis.fetch = async () => {
+    setTransport(async () => {
       throw new Error('ECONNREFUSED')
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, null)
@@ -125,7 +132,7 @@ describe('probeEndpoint — core fetch', () => {
   it('blocks private IP (SSRF)', async () => {
     dnsLookupMock.mock.restore()
     dnsLookupMock = mock.method(dns.promises, 'lookup',
-      async () => ({ address: '192.168.1.1', family: 4 })
+      async () => [{ address: '192.168.1.1', family: 4 }]
     )
 
     const result = await probeEndpoint('https://internal.local/api')
@@ -135,11 +142,11 @@ describe('probeEndpoint — core fetch', () => {
 
   it('uses HEAD-then-GET fallback for GET method', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       calls.push(opts?.method || 'GET')
       if (opts?.method === 'HEAD') return mockResponse(200)
       return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, 402)
@@ -148,10 +155,10 @@ describe('probeEndpoint — core fetch', () => {
 
   it('returns 402 from HEAD without falling back to GET', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       calls.push(opts?.method || 'GET')
       return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, 402)
@@ -160,10 +167,10 @@ describe('probeEndpoint — core fetch', () => {
 
   it('sends POST with Content-Type and body', async () => {
     let capturedOpts
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       capturedOpts = opts
       return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
-    }
+    })
 
     await probeEndpoint('https://example.com/api', { method: 'POST', body: '{"test":1}' })
     assert.equal(capturedOpts.method, 'POST')
@@ -173,10 +180,10 @@ describe('probeEndpoint — core fetch', () => {
 
   it('sends PUT with Content-Type and body directly without HEAD/GET fallback', async () => {
     const calls = []
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       calls.push({ method: opts?.method, headers: opts?.headers, body: opts?.body })
       return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH }, '{"put":true}')
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { method: 'PUT', body: '{"a":1}' })
     assert.equal(calls.length, 1, 'PUT must not attempt HEAD or GET fallback')
@@ -193,10 +200,10 @@ describe('probeEndpoint — core fetch', () => {
 
   it('sends DELETE directly without HEAD/GET fallback and normalizes lowercase methods', async () => {
     const calls = []
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       calls.push({ method: opts?.method, headers: opts?.headers, body: opts?.body })
       return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
-    }
+    })
 
     const delRes = await probeEndpoint('https://example.com/api/item', { method: 'DELETE' })
     assert.equal(calls.length, 1, 'DELETE must not attempt HEAD or GET fallback')
@@ -217,10 +224,10 @@ describe('probeEndpoint — core fetch', () => {
 
   it('sends a fresh Idempotency-Key on every POST probe and omits it on GET/HEAD', async () => {
     const seen = []
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       seen.push({ method: opts?.method, key: opts?.headers?.['Idempotency-Key'] })
       return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
-    }
+    })
 
     await probeEndpoint('https://example.com/api', { method: 'GET' })
     await probeEndpoint('https://example.com/api', { method: 'POST', body: '{}' })
@@ -238,16 +245,15 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('uses 8s timeout by default', async () => {
-    let capturedSignal
-    globalThis.fetch = async (url, opts) => {
-      capturedSignal = opts?.signal
+    let capturedOpts
+    setTransport(async (_url, opts) => {
+      capturedOpts = opts?.opts
       return mockResponse(402)
-    }
+    })
 
     await probeEndpoint('https://example.com/api')
-    // AbortSignal.timeout() doesn't expose the timeout value directly,
-    // but we can verify it's present
-    assert.ok(capturedSignal, 'should have an AbortSignal')
+    assert.equal(capturedOpts?.agent, false, 'should use pinned transport with agent: false')
+    assert.equal(typeof capturedOpts?.lookup, 'function', 'should supply IP-pinned lookup')
   })
 
   it('captures responseBody for x402 V1 (402 + no payment-required header)', async () => {
@@ -258,10 +264,10 @@ describe('probeEndpoint — core fetch', () => {
         amount: '1000000',
       }],
     })
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(200)
       return mockResponse(402, {}, x402Body)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, 402)
@@ -269,18 +275,16 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('respects custom timeoutMs', async () => {
-    let capturedSignal
-    globalThis.fetch = async (url, opts) => {
-      capturedSignal = opts?.signal
-      return mockResponse(402)
-    }
+    setTransport(async () => ({ hang: true }))
 
-    await probeEndpoint('https://example.com/api', { timeoutMs: 3000 })
-    assert.ok(capturedSignal, 'should have an AbortSignal')
+    const start = Date.now()
+    const result = await probeEndpoint('https://example.com/api', { timeoutMs: 40 })
+    assert.equal(result.errorMessage, 'timeout')
+    assert.ok(Date.now() - start < 1000, 'should time out promptly according to custom timeoutMs')
   })
 
   it('sets finalUrl to input url when no redirects', async () => {
-    globalThis.fetch = async () => mockResponse(402)
+    setTransport(async () => mockResponse(402))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.finalUrl, 'https://example.com/api')
@@ -288,14 +292,14 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('sets methodUsed to GET for default GET probe', async () => {
-    globalThis.fetch = async () => mockResponse(402)
+    setTransport(async () => mockResponse(402))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.methodUsed, 'GET')
   })
 
   it('sets methodUsed to POST for POST probe', async () => {
-    globalThis.fetch = async () => mockResponse(402)
+    setTransport(async () => mockResponse(402))
 
     const result = await probeEndpoint('https://example.com/api', { method: 'POST' })
     assert.equal(result.methodUsed, 'POST')
@@ -303,19 +307,19 @@ describe('probeEndpoint — core fetch', () => {
 
   it('sends ngrok-skip-browser-warning header', async () => {
     let capturedHeaders
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       capturedHeaders = opts?.headers
       return mockResponse(402)
-    }
+    })
 
     await probeEndpoint('https://example.com/api')
     assert.equal(capturedHeaders['ngrok-skip-browser-warning'], 'true')
   })
 
   it('treats HTTP 402 with x-vercel-error as a hosting error instead of a live paywall', async () => {
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'x-vercel-error': 'DEPLOYMENT_DISABLED',
-    })
+    }))
 
     const result = await probeEndpoint('https://disabled.vercel.app/api')
     assert.equal(result.httpStatus, 402)
@@ -324,9 +328,9 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('treats POST HTTP 402 with x-vercel-error as a hosting error', async () => {
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'x-vercel-error': 'DEPLOYMENT_DISABLED',
-    })
+    }))
 
     const result = await probeEndpoint('https://disabled.vercel.app/api', { method: 'POST' })
     assert.equal(result.httpStatus, 402)
@@ -335,9 +339,9 @@ describe('probeEndpoint — core fetch', () => {
   })
 
   it('does not flag a normal 402 x402 response without x-vercel-error', async () => {
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'payment-required': VALID_X402_HEADER,
-    })
+    }))
 
     const result = await probeEndpoint('https://live.vercel.app/api')
     assert.equal(result.httpStatus, 402)
@@ -354,13 +358,13 @@ describe('probeEndpoint — core fetch', () => {
 describe('probeEndpoint — redirects', () => {
   it('follows 307 redirect to 402 endpoint', async () => {
     let callCount = 0
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url) => {
       callCount++
       if (url === 'https://example.com/api') {
         return mockResponse(307, { location: 'https://example.com/v2/api' })
       }
       return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.httpStatus, 402)
@@ -369,12 +373,12 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('follows 301 redirect', async () => {
-    globalThis.fetch = async (url) => {
+    setTransport(async (url) => {
       if (url === 'https://old.example.com/api') {
         return mockResponse(301, { location: 'https://new.example.com/api' })
       }
       return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
-    }
+    })
 
     const result = await probeEndpoint('https://old.example.com/api')
     assert.equal(result.httpStatus, 402)
@@ -382,12 +386,12 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('follows 302 redirect', async () => {
-    globalThis.fetch = async (url) => {
+    setTransport(async (url) => {
       if (url === 'https://example.com/old') {
         return mockResponse(302, { location: 'https://example.com/new' })
       }
       return mockResponse(402)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/old')
     assert.equal(result.httpStatus, 402)
@@ -395,12 +399,12 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('follows 308 redirect', async () => {
-    globalThis.fetch = async (url) => {
+    setTransport(async (url) => {
       if (url === 'https://example.com/old') {
         return mockResponse(308, { location: 'https://example.com/new' })
       }
       return mockResponse(402)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/old')
     assert.equal(result.httpStatus, 402)
@@ -408,19 +412,18 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('runs SSRF check on each redirect hop', async () => {
-    globalThis.fetch = async (url) => {
+    setTransport(async (url) => {
       if (url === 'https://example.com/api') {
         return mockResponse(307, { location: 'https://evil.local/steal' })
       }
       return mockResponse(402)
-    }
+    })
 
     // Make the redirect target resolve to private IP
-    const originalMockFn = dnsLookupMock.mock.implementation
     dnsLookupMock.mock.restore()
     dnsLookupMock = mock.method(dns.promises, 'lookup', async (hostname) => {
-      if (hostname === 'evil.local') return { address: '10.0.0.1', family: 4 }
-      return { address: '93.184.216.34', family: 4 }
+      if (hostname === 'evil.local') return [{ address: '10.0.0.1', family: 4 }]
+      return [{ address: '93.184.216.34', family: 4 }]
     })
 
     const result = await probeEndpoint('https://example.com/api')
@@ -429,9 +432,9 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('fails after max redirects exceeded', async () => {
-    globalThis.fetch = async (url) => {
+    setTransport(async (url) => {
       return mockResponse(307, { location: `${url}/next` })
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { maxRedirects: 3 })
     assert.ok(result.errorMessage)
@@ -439,7 +442,7 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('fails on redirect with no Location header', async () => {
-    globalThis.fetch = async () => mockResponse(307, {})
+    setTransport(async () => mockResponse(307, {}))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.ok(result.errorMessage)
@@ -447,9 +450,9 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('does not follow redirects when followRedirects=false', async () => {
-    globalThis.fetch = async () => {
+    setTransport(async () => {
       return mockResponse(307, { location: 'https://example.com/v2' })
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { followRedirects: false })
     assert.equal(result.httpStatus, 307)
@@ -458,12 +461,12 @@ describe('probeEndpoint — redirects', () => {
   })
 
   it('resolves relative Location URLs', async () => {
-    globalThis.fetch = async (url) => {
+    setTransport(async (url) => {
       if (url === 'https://example.com/api/v1') {
         return mockResponse(307, { location: '/api/v2' })
       }
       return mockResponse(402)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api/v1')
     assert.equal(result.httpStatus, 402)
@@ -472,7 +475,7 @@ describe('probeEndpoint — redirects', () => {
 
   it('uses HEAD-then-GET on the final URL after redirects', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (url === 'https://example.com/old' && !calls.includes('redirect')) {
         calls.push('redirect')
         return mockResponse(307, { location: 'https://example.com/new' })
@@ -480,7 +483,7 @@ describe('probeEndpoint — redirects', () => {
       calls.push(`${opts?.method}@${new URL(url).pathname}`)
       if (opts?.method === 'HEAD') return mockResponse(200)
       return mockResponse(402)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/old')
     assert.equal(result.httpStatus, 402)
@@ -496,9 +499,9 @@ describe('probeEndpoint — redirects', () => {
 
 describe('probeEndpoint — protocol detection', () => {
   it('detects L402 protocol from WWW-Authenticate header', async () => {
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'www-authenticate': VALID_L402_WWW_AUTH,
-    })
+    }))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.detection[0].protocol, 'L402')
@@ -507,9 +510,9 @@ describe('probeEndpoint — protocol detection', () => {
   })
 
   it('detects x402 protocol from PAYMENT-REQUIRED header', async () => {
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'payment-required': VALID_X402_HEADER,
-    })
+    }))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.detection[0].protocol, 'x402')
@@ -517,9 +520,9 @@ describe('probeEndpoint — protocol detection', () => {
   })
 
   it('detects MPP protocol from WWW-Authenticate Payment header', async () => {
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'www-authenticate': VALID_MPP_WWW_AUTH,
-    })
+    }))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.detection[0].protocol, 'MPP')
@@ -527,14 +530,14 @@ describe('probeEndpoint — protocol detection', () => {
   })
 
   it('returns empty detection array for plain 402', async () => {
-    globalThis.fetch = async () => mockResponse(402)
+    setTransport(async () => mockResponse(402))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.detection.length, 0)
   })
 
   it('returns empty detection array for non-402 response', async () => {
-    globalThis.fetch = async () => mockResponse(200)
+    setTransport(async () => mockResponse(200))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.detection.length, 0)
@@ -548,10 +551,10 @@ describe('probeEndpoint — protocol detection', () => {
         amount: '1000000',
       }],
     })
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(200)
       return mockResponse(402, {}, x402Body)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.detection[0].protocol, 'x402')
@@ -559,10 +562,10 @@ describe('probeEndpoint — protocol detection', () => {
   })
 
   it('detection: both L402 and x402 detected when both present', async () => {
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'www-authenticate': VALID_L402_WWW_AUTH,
       'payment-required': VALID_X402_HEADER,
-    })
+    }))
 
     const result = await probeEndpoint('https://example.com/api')
     assert.equal(result.detection[0].protocol, 'L402')
@@ -577,14 +580,14 @@ describe('probeEndpoint — protocol detection', () => {
 describe('probeEndpoint — POST fallback', () => {
   it('tries POST on 405 when postFallback=true', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       calls.push(method)
       if (method === 'POST') {
         return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
       }
       return mockResponse(405)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: true })
     assert.ok(calls.includes('POST'))
@@ -595,13 +598,13 @@ describe('probeEndpoint — POST fallback', () => {
   })
 
   it('tries POST on 400 when postFallback=true', async () => {
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (opts?.method === 'POST') {
         return mockResponse(402, { 'payment-required': VALID_X402_HEADER })
       }
       if (opts?.method === 'HEAD') return mockResponse(400)
       return mockResponse(400)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: true })
     assert.equal(result.postFallback.attempted, true)
@@ -610,12 +613,12 @@ describe('probeEndpoint — POST fallback', () => {
   })
 
   it('tries POST on 200 when postFallback=true', async () => {
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (opts?.method === 'POST') {
         return mockResponse(402, { 'www-authenticate': VALID_MPP_WWW_AUTH })
       }
       return mockResponse(200)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: true })
     assert.equal(result.postFallback.attempted, true)
@@ -625,10 +628,10 @@ describe('probeEndpoint — POST fallback', () => {
 
   it('does NOT try POST when postFallback=false', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       calls.push(opts?.method || 'GET')
       return mockResponse(405)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: false })
     assert.ok(!calls.includes('POST'))
@@ -637,10 +640,10 @@ describe('probeEndpoint — POST fallback', () => {
 
   it('does NOT try POST when method is already POST', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       calls.push(opts?.method || 'GET')
       return mockResponse(405)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', {
       method: 'POST',
@@ -652,12 +655,12 @@ describe('probeEndpoint — POST fallback', () => {
   })
 
   it('sets methodUsed=POST when POST fallback succeeds with valid detection', async () => {
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (opts?.method === 'POST') {
         return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
       }
       return mockResponse(405)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: true })
     assert.equal(result.methodUsed, 'POST')
@@ -665,10 +668,10 @@ describe('probeEndpoint — POST fallback', () => {
   })
 
   it('keeps methodUsed=GET when POST fallback fails', async () => {
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (opts?.method === 'POST') return mockResponse(500)
       return mockResponse(405)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: true })
     assert.equal(result.methodUsed, 'GET')
@@ -678,10 +681,10 @@ describe('probeEndpoint — POST fallback', () => {
 
   it('does not try POST on 402 (already successful)', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       calls.push(opts?.method || 'GET')
       return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: true })
     assert.ok(!calls.includes('POST'))
@@ -690,10 +693,10 @@ describe('probeEndpoint — POST fallback', () => {
 
   it('does not try POST on 500 error', async () => {
     const calls = []
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       calls.push(opts?.method || 'GET')
       return mockResponse(500)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', { postFallback: true })
     assert.ok(!calls.includes('POST'))
@@ -702,13 +705,13 @@ describe('probeEndpoint — POST fallback', () => {
 
   it('POST fallback sends body and Content-Type', async () => {
     let capturedOpts
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       if (opts?.method === 'POST') {
         capturedOpts = opts
         return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
       }
       return mockResponse(405)
-    }
+    })
 
     await probeEndpoint('https://example.com/api', {
       postFallback: true,
@@ -719,7 +722,7 @@ describe('probeEndpoint — POST fallback', () => {
   })
 
   it('POST fallback follows redirects when followRedirects=true', async () => {
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       // GET path: return 405
       if (opts?.method === 'HEAD' || opts?.method === 'GET') return mockResponse(405)
       // POST path: redirect then 402
@@ -730,7 +733,7 @@ describe('probeEndpoint — POST fallback', () => {
         return mockResponse(402, { 'www-authenticate': VALID_L402_WWW_AUTH })
       }
       return mockResponse(500)
-    }
+    })
 
     const result = await probeEndpoint('https://example.com/api', {
       postFallback: true,
@@ -766,6 +769,104 @@ describe('configureAutoSelectFamilyTimeout', () => {
       assert.equal(mod.configureAutoSelectFamilyTimeout(-100), null)
     } finally {
       mod.configureAutoSelectFamilyTimeout(mod.DEFAULT_AUTO_SELECT_FAMILY_TIMEOUT_MS)
+    }
+  })
+})
+
+describe('probeEndpoint — SSRF DNS-rebinding protection and 402 body-read recovery (#679)', () => {
+  it('blocks TTL=0 DNS rebinding to 127.0.0.1 without contacting the loopback server', async () => {
+    transport.restore()
+    const http = await import('node:http')
+    const { wrapHttpRequestRemap } = await import('./helpers/pinned-transport.js')
+
+    let victimHits = 0
+    const victimServer = http.default.createServer((_req, res) => {
+      victimHits++
+      res.writeHead(200)
+      res.end('internal-secret')
+    })
+
+    let publicHits = 0
+    const publicServer = http.default.createServer((_req, res) => {
+      publicHits++
+      res.writeHead(402, { 'WWW-Authenticate': VALID_L402_WWW_AUTH })
+      res.end()
+    })
+
+    await new Promise((resolve) => victimServer.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => publicServer.listen(0, '127.0.0.1', resolve))
+    const victimPort = victimServer.address().port
+    const publicPort = publicServer.address().port
+
+    let dnsCalls = 0
+    dnsLookupMock.mock.restore()
+    dnsLookupMock = mock.method(dns.promises, 'lookup', async () => {
+      dnsCalls++
+      if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+      return [{ address: '127.0.0.1', family: 4 }]
+    })
+
+    // Simulate unpinned fetch re-resolving DNS after TTL=0 and hitting loopback victimServer
+    globalThis.fetch = async (url, init) => {
+      const records = await dns.promises.lookup(new URL(url).hostname, { all: true })
+      const ip = records[0].address
+      const parsed = new URL(url)
+      return originalFetch(`http://${ip}:${parsed.port}${parsed.pathname}`, init)
+    }
+
+    const wrapped = wrapHttpRequestRemap(
+      new Map([['203.0.113.10', '127.0.0.1']]),
+      { portRemap: new Map([[victimPort, publicPort]]) }
+    )
+    try {
+      const res = await probeEndpoint(`http://rebind.example.test:${victimPort}/api`)
+      assert.equal(victimHits, 0, 'TTL=0 DNS rebinding must NEVER contact loopback victim server')
+      assert.equal(dnsCalls, 1, 'must perform exactly one DNS lookup')
+      assert.ok(publicHits >= 1, 'must contact pinned public server via real socket')
+      assert.equal(res.httpStatus, 402)
+      assert.equal(res.detection[0]?.protocol, 'L402')
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => victimServer.close(resolve))
+      await new Promise((resolve) => publicServer.close(resolve))
+    }
+  })
+
+  it('preserves valid 402 WWW-Authenticate headers with responseBody: null when body has unsupported Content-Encoding: zstd', async () => {
+    transport.restore()
+    const http = await import('node:http')
+    const { wrapHttpRequestRemap } = await import('./helpers/pinned-transport.js')
+
+    const server = http.default.createServer((req, res) => {
+      if (req.method === 'HEAD') {
+        res.writeHead(405)
+        res.end()
+        return
+      }
+      res.writeHead(402, {
+        'WWW-Authenticate': VALID_L402_WWW_AUTH,
+        'Content-Encoding': 'zstd',
+      })
+      res.end(Buffer.from('compressed-zstd-bytes'))
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    dnsLookupMock.mock.restore()
+    dnsLookupMock = mock.method(dns.promises, 'lookup', async () => [{ address: '203.0.113.10', family: 4 }])
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    try {
+      const res = await probeEndpoint(`http://zstd402.example.test:${port}/api`)
+      assert.equal(res.httpStatus, 402)
+      assert.equal(res.errorMessage, null)
+      assert.equal(res.wwwAuthenticate, VALID_L402_WWW_AUTH)
+      assert.equal(res.responseBody, null)
+      assert.equal(res.detection[0]?.protocol, 'L402')
+      assert.equal(res.detection[0]?.valid, true)
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
     }
   })
 })

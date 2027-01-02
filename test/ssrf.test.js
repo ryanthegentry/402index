@@ -1017,3 +1017,371 @@ describe('pinnedRequest (#677)', () => {
     }
   })
 })
+
+// ─── Issue #679: getHeader & bounded decompression-safe pinnedRequest ────────
+
+describe('getHeader (#679)', () => {
+  it('supports Fetch Headers, plain Node header objects (case-insensitive), string[] joining, and missing keys', async () => {
+    const { getHeader } = await import('../src/util/ssrf.js')
+    assert.equal(typeof getHeader, 'function', 'getHeader must be exported from src/util/ssrf.js')
+
+    const fetchHeaders = new Headers({
+      'WWW-Authenticate': 'L402 macaroon="abc"',
+      'X-Vercel-Error': 'DEPLOYMENT_DISABLED',
+    })
+    assert.equal(getHeader(fetchHeaders, 'www-authenticate'), 'L402 macaroon="abc"')
+    assert.equal(getHeader(fetchHeaders, 'X-VERCEL-ERROR'), 'DEPLOYMENT_DISABLED')
+    assert.equal(getHeader(fetchHeaders, 'missing'), null)
+
+    const plain = {
+      'Content-Encoding': 'gzip',
+      'set-cookie': ['a=1', 'b=2'],
+      'X-Custom-Header': 'val',
+    }
+    assert.equal(getHeader(plain, 'content-encoding'), 'gzip')
+    assert.equal(getHeader(plain, 'CONTENT-ENCODING'), 'gzip')
+    assert.equal(getHeader(plain, 'Set-Cookie'), 'a=1, b=2')
+    assert.equal(getHeader(plain, 'x-custom-header'), 'val')
+    assert.equal(getHeader(plain, 'nonexistent'), null)
+    assert.equal(getHeader(null, 'x-test'), null)
+    assert.equal(getHeader(undefined, 'x-test'), null)
+  })
+})
+
+describe('pinnedRequest bounded body reading & decompression (#679)', () => {
+  it('reads bodyText within maxBodyBytes, enforces Content-Length pre-check and chunked overflow without buffering full stream, and sends Accept-Encoding: identity by default', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const seenAcceptEncoding = []
+    let chunkedChunksSent = 0
+
+    const server = http.createServer((req, res) => {
+      seenAcceptEncoding.push({ url: req.url, ae: req.headers['accept-encoding'] })
+      if (req.url === '/ok') {
+        const payload = JSON.stringify({ ok: true, utf8: 'café 🚀' })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(payload)
+        return
+      }
+      if (req.url === '/cl-too-large') {
+        res.writeHead(200, { 'Content-Length': '5000', 'Content-Type': 'text/plain' })
+        res.write('A'.repeat(100))
+        const t = setTimeout(() => { if (!res.destroyed) res.end('A'.repeat(4900)) }, 20)
+        t.unref?.()
+        return
+      }
+      if (req.url === '/chunked-overflow') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        let i = 0
+        const sendNext = () => {
+          if (res.destroyed || i >= 50) {
+            if (!res.destroyed) res.end()
+            return
+          }
+          i++
+          chunkedChunksSent++
+          res.write('X'.repeat(512))
+          const t = setTimeout(sendNext, 5)
+          t.unref?.()
+        }
+        sendNext()
+        return
+      }
+      res.writeHead(200)
+      res.end('ok')
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    const lookup = async () => [{ address: '203.0.113.10', family: 4 }]
+    try {
+      // 1. Returns bodyText within maxBodyBytes and sends Accept-Encoding: identity
+      const ok = await pinnedRequest(`http://body.example.test:${port}/ok`, {
+        maxBodyBytes: 1024,
+        lookup,
+      })
+      assert.equal(ok.status, 200)
+      assert.equal(ok.bodyTooLarge, false)
+      assert.equal(ok.bodyText, JSON.stringify({ ok: true, utf8: 'café 🚀' }))
+      assert.equal(seenAcceptEncoding[0].ae, 'identity', 'must inject Accept-Encoding: identity when maxBodyBytes > 0')
+
+      // 2. Preserves caller-supplied Accept-Encoding header (case-insensitive)
+      await pinnedRequest(`http://body.example.test:${port}/ok`, {
+        maxBodyBytes: 1024,
+        headers: { 'accept-encoding': 'gzip' },
+        lookup,
+      })
+      assert.equal(seenAcceptEncoding[1].ae, 'gzip')
+
+      // 3. Content-Length pre-check returns bodyTooLarge: true without reading full body
+      const clOver = await pinnedRequest(`http://body.example.test:${port}/cl-too-large`, {
+        maxBodyBytes: 1024,
+        lookup,
+      })
+      assert.equal(clOver.status, 200)
+      assert.equal(clOver.bodyTooLarge, true)
+      assert.equal(clOver.bodyText, null)
+
+      // 4. Chunked streaming overflow aborts stream early with bodyTooLarge: true
+      chunkedChunksSent = 0
+      const chunkOver = await pinnedRequest(`http://body.example.test:${port}/chunked-overflow`, {
+        maxBodyBytes: 1024,
+        lookup,
+      })
+      assert.equal(chunkOver.status, 200)
+      assert.equal(chunkOver.bodyTooLarge, true)
+      assert.equal(chunkOver.bodyText, null)
+      await new Promise((r) => setTimeout(r, 40))
+      assert.ok(chunkedChunksSent < 25, `expected early teardown on chunked overflow, sent ${chunkedChunksSent} chunks`)
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('skips body reading and Content-Length check on HEAD, 204, 304, followed redirect hops, and falsy readBodyWhen', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const server = http.createServer((req, res) => {
+      if (req.url === '/head') {
+        res.writeHead(200, { 'Content-Length': '999999' })
+        res.end()
+        return
+      }
+      if (req.url === '/204') {
+        res.writeHead(204, { 'Content-Length': '999999' })
+        res.end()
+        return
+      }
+      if (req.url === '/304') {
+        res.writeHead(304, { 'Content-Length': '999999' })
+        res.end()
+        return
+      }
+      if (req.url === '/redir') {
+        res.writeHead(302, { Location: '/final', 'Content-Length': '999999' })
+        res.end('redirect-body')
+        return
+      }
+      if (req.url === '/final') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('final-ok')
+        return
+      }
+      if (req.url === '/skip-predicate') {
+        res.writeHead(200, { 'Content-Length': '999999', 'Content-Type': 'text/plain' })
+        res.end('big')
+        return
+      }
+      res.writeHead(200)
+      res.end('ok')
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    const lookup = async () => [{ address: '203.0.113.10', family: 4 }]
+    try {
+      const headRes = await pinnedRequest(`http://skip.example.test:${port}/head`, { method: 'HEAD', maxBodyBytes: 64, lookup })
+      assert.equal(headRes.bodyText, null)
+      assert.equal(headRes.bodyTooLarge, false)
+
+      const res204 = await pinnedRequest(`http://skip.example.test:${port}/204`, { maxBodyBytes: 64, lookup })
+      assert.equal(res204.status, 204)
+      assert.equal(res204.bodyText, null)
+      assert.equal(res204.bodyTooLarge, false)
+
+      const res304 = await pinnedRequest(`http://skip.example.test:${port}/304`, { maxBodyBytes: 64, lookup })
+      assert.equal(res304.status, 304)
+      assert.equal(res304.bodyText, null)
+      assert.equal(res304.bodyTooLarge, false)
+
+      const redirRes = await pinnedRequest(`http://skip.example.test:${port}/redir`, { maxRedirects: 2, maxBodyBytes: 64, lookup })
+      assert.equal(redirRes.status, 200)
+      assert.equal(redirRes.redirectCount, 1)
+      assert.equal(redirRes.bodyText, 'final-ok')
+      assert.equal(redirRes.bodyTooLarge, false)
+
+      const predRes = await pinnedRequest(`http://skip.example.test:${port}/skip-predicate`, {
+        maxBodyBytes: 64,
+        readBodyWhen: (status) => status === 402,
+        lookup,
+      })
+      assert.equal(predRes.status, 200)
+      assert.equal(predRes.bodyText, null)
+      assert.equal(predRes.bodyTooLarge, false)
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('decompresses valid gzip/deflate/br, stops gzip bombs with bodyTooLarge: true, and rejects stacked/unsupported/corrupt encodings and mid-body TCP resets with BODY_READ_ERROR + err.response', async () => {
+    const zlib = await import('node:zlib')
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const sampleJson = JSON.stringify({ protocol: 'x402', note: 'hello '.repeat(50) })
+    const gzipped = zlib.gzipSync(Buffer.from(sampleJson))
+    const deflated = zlib.deflateSync(Buffer.from(sampleJson))
+    const brotlied = zlib.brotliCompressSync(Buffer.from(sampleJson))
+    // Gzip bomb: 256 KB of zeros compresses to ~300 bytes (< maxBodyBytes=1024)
+    const gzipBomb = zlib.gzipSync(Buffer.alloc(256 * 1024, 0x41))
+    assert.ok(gzipBomb.byteLength < 1024, 'gzip bomb wire size must be < 1024 bytes to test decompressed cap')
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/gzip') {
+        res.writeHead(200, { 'Content-Encoding': 'gzip', 'Content-Type': 'application/json' })
+        res.end(gzipped)
+        return
+      }
+      if (req.url === '/deflate') {
+        res.writeHead(200, { 'Content-Encoding': 'deflate', 'Content-Type': 'application/json' })
+        res.end(deflated)
+        return
+      }
+      if (req.url === '/br') {
+        res.writeHead(200, { 'Content-Encoding': 'br', 'Content-Type': 'application/json' })
+        res.end(brotlied)
+        return
+      }
+      if (req.url === '/bomb') {
+        res.writeHead(200, { 'Content-Encoding': 'gzip' })
+        res.end(gzipBomb)
+        return
+      }
+      if (req.url === '/stacked') {
+        res.writeHead(402, { 'Content-Encoding': 'gzip, br', 'WWW-Authenticate': 'L402 test' })
+        res.end(gzipped)
+        return
+      }
+      if (req.url === '/unsupported') {
+        res.writeHead(402, { 'Content-Encoding': 'zstd', 'WWW-Authenticate': 'L402 test' })
+        res.end(Buffer.from('not-utf8-zstd'))
+        return
+      }
+      if (req.url === '/corrupt-gzip') {
+        res.writeHead(402, { 'Content-Encoding': 'gzip' })
+        res.end(Buffer.from('not-valid-gzip-bytes'))
+        return
+      }
+      if (req.url === '/mid-reset') {
+        res.writeHead(402, { 'Content-Length': '500', 'WWW-Authenticate': 'L402 test' })
+        res.write('partial')
+        const t = setTimeout(() => { res.socket?.destroy() }, 10)
+        t.unref?.()
+        return
+      }
+      res.writeHead(200)
+      res.end('ok')
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    const lookup = async () => [{ address: '203.0.113.10', family: 4 }]
+    try {
+      for (const path of ['/gzip', '/deflate', '/br']) {
+        const res = await pinnedRequest(`http://enc.example.test:${port}${path}`, {
+          maxBodyBytes: 4096,
+          lookup,
+        })
+        assert.equal(res.status, 200, `${path} status`)
+        assert.equal(res.bodyTooLarge, false, `${path} bodyTooLarge`)
+        assert.equal(res.bodyText, sampleJson, `${path} decompressed text`)
+      }
+
+      const bombRes = await pinnedRequest(`http://enc.example.test:${port}/bomb`, {
+        maxBodyBytes: 1024,
+        lookup,
+      })
+      assert.equal(bombRes.status, 200)
+      assert.equal(bombRes.bodyTooLarge, true)
+      assert.equal(bombRes.bodyText, null)
+
+      for (const path of ['/stacked', '/unsupported', '/corrupt-gzip', '/mid-reset']) {
+        await assert.rejects(
+          () => pinnedRequest(`http://enc.example.test:${port}${path}`, {
+            maxBodyBytes: 4096,
+            lookup,
+          }),
+          (err) => {
+            assert.equal(err?.code, 'BODY_READ_ERROR', `${path} must reject with BODY_READ_ERROR`)
+            assert.equal(err?.response?.status, 402, `${path} must attach err.response.status`)
+            assert.equal(err?.response?.ok, false)
+            assert.equal(typeof err?.response?.url, 'string')
+            return true
+          }
+        )
+      }
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  it('destroys req/res on abort/timeout during slow body stream and survives req EPIPE on POST 402 early-close', async () => {
+    const { pinnedRequest } = await import('../src/util/ssrf.js')
+    const server = http.createServer((req, res) => {
+      if (req.url === '/slow-body') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.write('start')
+        // Never finish body
+        return
+      }
+      if (req.url === '/early-402') {
+        // Immediately reply 402 and close without reading the full POST body
+        res.writeHead(402, {
+          'WWW-Authenticate': 'L402 macaroon="test", invoice="lnbc"',
+          Connection: 'close',
+        })
+        res.end('{"x402Version":1,"accepts":[]}')
+        return
+      }
+      res.writeHead(200)
+      res.end('ok')
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const wrapped = wrapHttpRequestRemap(new Map([['203.0.113.10', '127.0.0.1']]))
+    const lookup = async () => [{ address: '203.0.113.10', family: 4 }]
+    try {
+      // 1. Timeout during slow body stream rejects cleanly with ETIMEDOUT
+      await assert.rejects(
+        () => pinnedRequest(`http://life.example.test:${port}/slow-body`, {
+          maxBodyBytes: 4096,
+          timeoutMs: 60,
+          lookup,
+        }),
+        (err) => err?.code === 'ETIMEDOUT'
+      )
+
+      // 2. Abort during slow body stream rejects cleanly with ABORT_ERR
+      const ac = new AbortController()
+      const t = setTimeout(() => ac.abort(), 40)
+      t.unref?.()
+      await assert.rejects(
+        () => pinnedRequest(`http://life.example.test:${port}/slow-body`, {
+          maxBodyBytes: 4096,
+          signal: ac.signal,
+          timeoutMs: 2000,
+          lookup,
+        }),
+        (err) => err?.code === 'ABORT_ERR'
+      )
+
+      // 3. POST 402 early-close survives req EPIPE while res delivers 402 body
+      const bigPostBody = JSON.stringify({ data: 'Z'.repeat(256 * 1024) })
+      const postRes = await pinnedRequest(`http://life.example.test:${port}/early-402`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: bigPostBody,
+        maxBodyBytes: 4096,
+        lookup,
+      })
+      assert.equal(postRes.status, 402)
+      assert.equal(postRes.bodyText, '{"x402Version":1,"accepts":[]}')
+    } finally {
+      wrapped.restore()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+})

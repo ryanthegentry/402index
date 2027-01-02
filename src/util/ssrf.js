@@ -1,6 +1,7 @@
 import dns from 'dns'
 import http from 'node:http'
 import https from 'node:https'
+import zlib from 'node:zlib'
 import { isIPv4, isIPv6 } from 'net'
 
 const TIMEOUT_MS = 5000
@@ -256,6 +257,31 @@ function getHeaderCaseInsensitive(headers, name) {
   return undefined
 }
 
+/**
+ * Look up an HTTP header value case-insensitively on either a Fetch Headers-like
+ * object (`.get()`) or a plain Node header object (`Record<string, string|string[]>`).
+ * Joins `string[]` values with `', '` and returns `null` when absent.
+ *
+ * @param {Headers|Record<string, string|string[]|undefined>|null|undefined} headers
+ * @param {string} name
+ * @returns {string|null}
+ */
+export function getHeader(headers, name) {
+  if (!headers || typeof headers !== 'object' || typeof name !== 'string' || !name) return null
+  if (typeof headers.get === 'function') {
+    let val = headers.get(name)
+    if (val === undefined || val === null) {
+      val = headers.get(name.toLowerCase())
+    }
+    if (val === undefined || val === null) return null
+    return Array.isArray(val) ? val.join(', ') : String(val)
+  }
+  const raw = getHeaderCaseInsensitive(headers, name)
+  if (raw === undefined || raw === null) return null
+  if (Array.isArray(raw)) return raw.join(', ')
+  return String(raw)
+}
+
 function createPinnedLookup(addresses) {
   return function pinnedLookup(hostname, options, callback) {
     let opts = options
@@ -301,7 +327,22 @@ function encodeBody(body) {
   return Buffer.from(String(body), 'utf8')
 }
 
-function executeHop(transport, reqOptions, bodyBuf, effectiveSignal, getAbortError) {
+function createDecompressStream(encoding) {
+  const opts = { chunkSize: 16 * 1024 }
+  if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.createGunzip(opts)
+  if (encoding === 'deflate') return zlib.createInflate(opts)
+  if (encoding === 'br') return zlib.createBrotliDecompress(opts)
+  return null
+}
+
+function executeHop(
+  transport,
+  reqOptions,
+  bodyBuf,
+  effectiveSignal,
+  getAbortError,
+  { maxBodyBytes = 0, readBodyWhen = null, maxHops = 0, parsedUrl = null, redirectCount = 0 } = {}
+) {
   return new Promise((resolve, reject) => {
     if (effectiveSignal?.aborted) {
       reject(getAbortError())
@@ -310,8 +351,17 @@ function executeHop(transport, reqOptions, bodyBuf, effectiveSignal, getAbortErr
 
     let settled = false
     let responseHandled = false
+    let intentionalTeardown = false
     let req = null
+    let activeRes = null
+    let activeDecompress = null
     let onAbort = null
+
+    const destroyActive = () => {
+      activeDecompress?.destroy?.()
+      activeRes?.destroy?.()
+      req?.destroy?.()
+    }
 
     const cleanup = () => {
       if (effectiveSignal && onAbort) {
@@ -337,22 +387,293 @@ function executeHop(transport, reqOptions, bodyBuf, effectiveSignal, getAbortErr
     const handleResponse = (res) => {
       if (responseHandled) return
       responseHandled = true
+      activeRes = res
 
-      // Persistent error listener on res for its full lifecycle (never removed)
+      // Persistent no-op error listener on res for its full lifecycle (never removed)
       res?.on?.('error', () => {})
 
       const status = res?.statusCode ?? 0
       const headers = res?.headers || {}
 
-      // Immediately destroy unread response stream (never resume-to-end)
-      res?.destroy?.()
-
       if (effectiveSignal?.aborted) {
+        intentionalTeardown = true
+        destroyActive()
         settleReject(getAbortError())
         return
       }
 
-      settleResolve({ status, headers })
+      const isFollowedRedirect = maxHops > 0 && REDIRECT_STATUSES.has(status)
+      let shouldRead = (
+        maxBodyBytes > 0 &&
+        reqOptions.method !== 'HEAD' &&
+        status !== 204 &&
+        status !== 304 &&
+        !isFollowedRedirect
+      )
+
+      if (shouldRead && typeof readBodyWhen === 'function') {
+        try {
+          shouldRead = Boolean(readBodyWhen(status, headers))
+        } catch (err) {
+          intentionalTeardown = true
+          destroyActive()
+          settleReject(err)
+          return
+        }
+      }
+
+      if (!shouldRead) {
+        // Immediately destroy unread response stream (never resume-to-end)
+        intentionalTeardown = true
+        res?.destroy?.()
+        settleResolve({ status, headers, bodyText: null, bodyTooLarge: false })
+        return
+      }
+
+      const makeBodyReadError = (message, cause = null) => {
+        const err = new Error(message)
+        err.code = 'BODY_READ_ERROR'
+        if (cause) err.cause = cause
+        err.response = {
+          status,
+          ok: status >= 200 && status < 300,
+          headers,
+          url: parsedUrl?.href || '',
+          redirectCount,
+        }
+        return err
+      }
+
+      const failBodyRead = (err) => {
+        if (settled || intentionalTeardown) return
+        intentionalTeardown = true
+        destroyActive()
+        settleReject(err)
+      }
+
+      // Pre-check Content-Length strictly against /^\d+$/
+      const rawCl = getHeader(headers, 'content-length')
+      const trimmedCl = rawCl !== null ? rawCl.trim() : null
+      if (trimmedCl !== null && /^\d+$/.test(trimmedCl) && Number(trimmedCl) > maxBodyBytes) {
+        intentionalTeardown = true
+        destroyActive()
+        settleResolve({ status, headers, bodyText: null, bodyTooLarge: true })
+        return
+      }
+
+      // Parse Content-Encoding
+      const ceRaw = getHeader(headers, 'content-encoding')
+      const encodings = ceRaw
+        ? ceRaw.split(',').map((s) => s.trim().toLowerCase()).filter((s) => s && s !== 'identity')
+        : []
+
+      if (encodings.length > 1) {
+        failBodyRead(makeBodyReadError(`Unsupported stacked Content-Encoding: ${ceRaw}`))
+        return
+      }
+
+      if (encodings.length === 0) {
+        // Raw identity stream
+        let totalBytes = 0
+        const chunks = []
+        let resEnded = false
+
+        res?.on?.('error', (err) => {
+          if (settled || intentionalTeardown) return
+          if (effectiveSignal?.aborted) {
+            intentionalTeardown = true
+            destroyActive()
+            settleReject(getAbortError())
+            return
+          }
+          failBodyRead(makeBodyReadError(`Response stream error: ${err?.message || err}`, err))
+        })
+
+        res?.on?.('data', (chunk) => {
+          if (settled || intentionalTeardown) return
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          if (totalBytes + buf.byteLength > maxBodyBytes) {
+            intentionalTeardown = true
+            destroyActive()
+            settleResolve({ status, headers, bodyText: null, bodyTooLarge: true })
+            return
+          }
+          totalBytes += buf.byteLength
+          chunks.push(buf)
+        })
+
+        res?.on?.('end', () => {
+          resEnded = true
+          if (settled || intentionalTeardown) return
+          if (effectiveSignal?.aborted) {
+            intentionalTeardown = true
+            destroyActive()
+            settleReject(getAbortError())
+            return
+          }
+          if (res.complete === false) {
+            failBodyRead(makeBodyReadError('Incomplete HTTP response body'))
+            return
+          }
+          settleResolve({
+            status,
+            headers,
+            bodyText: Buffer.concat(chunks).toString('utf8'),
+            bodyTooLarge: false,
+          })
+        })
+
+        res?.on?.('close', () => {
+          if (settled || intentionalTeardown) return
+          if (effectiveSignal?.aborted) {
+            intentionalTeardown = true
+            destroyActive()
+            settleReject(getAbortError())
+            return
+          }
+          if (!resEnded) {
+            failBodyRead(makeBodyReadError('Response stream closed prematurely'))
+          }
+        })
+        return
+      }
+
+      // Single Content-Encoding layer
+      const encoding = encodings[0]
+      const decompressStream = createDecompressStream(encoding)
+      if (!decompressStream) {
+        failBodyRead(makeBodyReadError(`Unsupported Content-Encoding: ${ceRaw}`))
+        return
+      }
+
+      activeDecompress = decompressStream
+      // Persistent no-op error listener on decompressStream for its full lifecycle
+      decompressStream.on('error', () => {})
+
+      let compressedBytes = 0
+      let decompressedBytes = 0
+      const chunks = []
+      let resEnded = false
+      let decompressEnded = false
+
+      res?.on?.('error', (err) => {
+        if (settled || intentionalTeardown) return
+        if (effectiveSignal?.aborted) {
+          intentionalTeardown = true
+          destroyActive()
+          settleReject(getAbortError())
+          return
+        }
+        failBodyRead(makeBodyReadError(`Response stream error: ${err?.message || err}`, err))
+      })
+
+      decompressStream.on('error', (err) => {
+        if (settled || intentionalTeardown) return
+        if (effectiveSignal?.aborted) {
+          intentionalTeardown = true
+          destroyActive()
+          settleReject(getAbortError())
+          return
+        }
+        failBodyRead(makeBodyReadError(`Decompression error (${encoding}): ${err?.message || err}`, err))
+      })
+
+      res?.on?.('data', (chunk) => {
+        if (settled || intentionalTeardown) return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        if (compressedBytes + buf.byteLength > maxBodyBytes) {
+          intentionalTeardown = true
+          destroyActive()
+          settleResolve({ status, headers, bodyText: null, bodyTooLarge: true })
+          return
+        }
+        compressedBytes += buf.byteLength
+        if (!decompressStream.write(buf)) {
+          res?.pause?.()
+        }
+      })
+
+      decompressStream.on('drain', () => {
+        if (!settled && !intentionalTeardown && !resEnded) {
+          res?.resume?.()
+        }
+      })
+
+      decompressStream.on('data', (chunk) => {
+        if (settled || intentionalTeardown) return
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        if (decompressedBytes + buf.byteLength > maxBodyBytes) {
+          intentionalTeardown = true
+          destroyActive()
+          settleResolve({ status, headers, bodyText: null, bodyTooLarge: true })
+          return
+        }
+        decompressedBytes += buf.byteLength
+        chunks.push(buf)
+      })
+
+      res?.on?.('end', () => {
+        resEnded = true
+        if (settled || intentionalTeardown) return
+        if (effectiveSignal?.aborted) {
+          intentionalTeardown = true
+          destroyActive()
+          settleReject(getAbortError())
+          return
+        }
+        if (res.complete === false) {
+          failBodyRead(makeBodyReadError('Incomplete HTTP response body'))
+          return
+        }
+        decompressStream.end()
+      })
+
+      res?.on?.('close', () => {
+        if (settled || intentionalTeardown) return
+        if (effectiveSignal?.aborted) {
+          intentionalTeardown = true
+          destroyActive()
+          settleReject(getAbortError())
+          return
+        }
+        if (!resEnded) {
+          failBodyRead(makeBodyReadError('Response stream closed prematurely'))
+        }
+      })
+
+      decompressStream.on('end', () => {
+        decompressEnded = true
+        if (settled || intentionalTeardown) return
+        if (effectiveSignal?.aborted) {
+          intentionalTeardown = true
+          destroyActive()
+          settleReject(getAbortError())
+          return
+        }
+        if (res.complete === false) {
+          failBodyRead(makeBodyReadError('Incomplete HTTP response body'))
+          return
+        }
+        settleResolve({
+          status,
+          headers,
+          bodyText: Buffer.concat(chunks).toString('utf8'),
+          bodyTooLarge: false,
+        })
+      })
+
+      decompressStream.on('close', () => {
+        if (settled || intentionalTeardown) return
+        if (effectiveSignal?.aborted) {
+          intentionalTeardown = true
+          destroyActive()
+          settleReject(getAbortError())
+          return
+        }
+        if (!decompressEnded) {
+          failBodyRead(makeBodyReadError('Decompression stream closed prematurely'))
+        }
+      })
     }
 
     try {
@@ -364,6 +685,7 @@ function executeHop(transport, reqOptions, bodyBuf, effectiveSignal, getAbortErr
 
     // Persistent error listener on req for its full lifecycle (never removed)
     req?.on?.('error', (err) => {
+      if (responseHandled || settled || intentionalTeardown) return
       if (effectiveSignal?.aborted) {
         settleReject(getAbortError())
       } else {
@@ -375,8 +697,9 @@ function executeHop(transport, reqOptions, bodyBuf, effectiveSignal, getAbortErr
 
     if (effectiveSignal && !settled) {
       onAbort = () => {
+        intentionalTeardown = true
         const abortErr = getAbortError()
-        req?.destroy?.()
+        destroyActive()
         settleReject(abortErr)
       }
       effectiveSignal.addEventListener('abort', onAbort, { once: true })
@@ -558,8 +881,10 @@ export async function resolveAndCheck(urlStr, { timeoutMs = TIMEOUT_MS, signal =
  *   maxRedirects?: number,
  *   allowedSchemes?: string[],
  *   lookup?: Function|null,
+ *   maxBodyBytes?: number,
+ *   readBodyWhen?: ((status: number, headers: Record<string, string|string[]|undefined>) => boolean)|null,
  * }} [opts]
- * @returns {Promise<{ status: number, ok: boolean, headers: Record<string, string|string[]|undefined>, url: string, redirectCount: number }>}
+ * @returns {Promise<{ status: number, ok: boolean, headers: Record<string, string|string[]|undefined>, url: string, redirectCount: number, bodyText: string|null, bodyTooLarge: boolean }>}
  */
 export async function pinnedRequest(
   urlStr,
@@ -572,8 +897,11 @@ export async function pinnedRequest(
     maxRedirects = 0,
     allowedSchemes = ['http:', 'https:'],
     lookup = null,
+    maxBodyBytes = 0,
+    readBodyWhen = null,
   } = {}
 ) {
+  const effectiveMaxBodyBytes = Number.isFinite(maxBodyBytes) && maxBodyBytes > 0 ? Math.floor(maxBodyBytes) : 0
   const useInternalTimer = !(timeoutMs === null && signal != null)
   const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS
 
@@ -667,10 +995,16 @@ export async function pinnedRequest(
       const transport = isHttps ? https : http
 
       const hopHeaders = {}
+      let hasAcceptEncoding = false
       for (const [k, v] of Object.entries(currentHeaders)) {
         if (v === undefined) continue
-        if (currentBody !== null && k.toLowerCase() === 'content-length') continue
+        const lower = k.toLowerCase()
+        if (currentBody !== null && lower === 'content-length') continue
+        if (lower === 'accept-encoding') hasAcceptEncoding = true
         hopHeaders[k] = v
+      }
+      if (effectiveMaxBodyBytes > 0 && !hasAcceptEncoding) {
+        hopHeaders['Accept-Encoding'] = 'identity'
       }
       if (currentBody !== null) {
         hopHeaders['Content-Length'] = String(currentBody.byteLength)
@@ -690,12 +1024,19 @@ export async function pinnedRequest(
         reqOptions.servername = hostname
       }
 
-      const { status, headers: resHeaders } = await executeHop(
+      const { status, headers: resHeaders, bodyText, bodyTooLarge } = await executeHop(
         transport,
         reqOptions,
         currentBody,
         effectiveSignal,
-        getAbortError
+        getAbortError,
+        {
+          maxBodyBytes: effectiveMaxBodyBytes,
+          readBodyWhen,
+          maxHops,
+          parsedUrl,
+          redirectCount,
+        }
       )
 
       if (maxHops === 0 || !REDIRECT_STATUSES.has(status)) {
@@ -705,6 +1046,8 @@ export async function pinnedRequest(
           headers: resHeaders,
           url: parsedUrl.href,
           redirectCount,
+          bodyText,
+          bodyTooLarge,
         }
       }
 

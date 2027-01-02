@@ -25,6 +25,7 @@ import {
   resetShutdownState,
 } from '../src/scheduler.js'
 import { probeEndpoint } from '../src/services/probe-endpoint.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 describe('orderForSweep', () => {
   it('self-registered and domain-verified rows first, then oldest last_checked (never-checked first)', () => {
@@ -120,6 +121,7 @@ describe('runHealthChecks hard wall-clock watchdog (#374)', () => {
   const PREFIX = 'wd374-'
   const originalFetch = globalThis.fetch
   let dnsMock = null
+  let transport = null
 
   // Real hung sockets hold a libuv ref so the event loop stays alive until the unref'd
   // watchdog fires; bare `new Promise(() => {})` mocks do not. Keep a ref'd handle only
@@ -141,6 +143,10 @@ describe('runHealthChecks hard wall-clock watchdog (#374)', () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch
+    if (transport) {
+      transport.restore()
+      transport = null
+    }
     if (dnsMock) {
       dnsMock.mock.restore()
       dnsMock = null
@@ -326,15 +332,15 @@ describe('runHealthChecks hard wall-clock watchdog (#374)', () => {
 
     // 1. Direct checkService abort mid-probe
     const ac = new AbortController()
-    globalThis.fetch = (_url, opts) => new Promise((_resolve, reject) => {
-      opts?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true })
-    })
+    transport = mockPinnedTransport(() => ({ hang: true }))
 
     const svcRow = db.prepare('SELECT * FROM services WHERE id = ?').get(isoId)
     const p = checkService(svcRow, { signal: ac.signal, cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
     await new Promise(r => setTimeout(r, 15))
     ac.abort('hard-timeout')
     await p
+    transport.restore()
+    transport = null
 
     assert.equal(db.prepare('SELECT COUNT(*) AS c FROM health_checks WHERE service_id = ?').get(isoId).c, 0)
     assert.equal(db.prepare('SELECT consecutive_failures FROM services WHERE id = ?').get(isoId).consecutive_failures, 0)
@@ -352,17 +358,16 @@ describe('runHealthChecks hard wall-clock watchdog (#374)', () => {
       }],
     })).toString('base64')
 
-    globalThis.fetch = async (url) => {
+    transport = mockPinnedTransport(async () => {
       if (runNumber === 1) {
         return run1FetchDeferred
       }
       return {
         status: 402,
-        ok: false,
-        headers: { get: (k) => (k.toLowerCase() === 'payment-required' ? validPayment : null) },
-        text: async () => '',
+        headers: { 'payment-required': validPayment },
+        body: '',
       }
-    }
+    })
 
     const errMock = mock.method(console, 'error', () => {})
     const logMock = mock.method(console, 'log', () => {})
@@ -380,9 +385,8 @@ describe('runHealthChecks hard wall-clock watchdog (#374)', () => {
       // Release Run #1's hung fetch right as Run #2 starts
       releaseRun1Fetch({
         status: 500,
-        ok: false,
-        headers: { get: () => null },
-        text: async () => '',
+        headers: {},
+        body: '',
       })
 
       const r2 = await runHealthChecks({
@@ -542,17 +546,13 @@ describe('runHealthChecks hard wall-clock watchdog (#374)', () => {
   })
 
   it('probeEndpoint returns errorMessage=aborted (not timeout) when external signal aborts', async () => {
-    dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34' }))
+    dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
     const ac = new AbortController()
     let fetchCalls = 0
-    globalThis.fetch = (_url, opts) => {
+    transport = mockPinnedTransport(() => {
       fetchCalls++
-      return new Promise((_resolve, reject) => {
-        opts?.signal?.addEventListener('abort', () => {
-          reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }))
-        }, { once: true })
-      })
-    }
+      return { hang: true }
+    })
 
     const p = probeEndpoint(`https://${PREFIX}probe-abort.example.test/api`, {
       timeoutMs: 5000,

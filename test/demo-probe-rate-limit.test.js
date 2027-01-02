@@ -54,38 +54,38 @@ describe('/api/v1/demo/probe-live bounded rate limiter (#557)', () => {
   })
 
   it('enforces 5 requests per minute on HTTP /api/v1/demo/probe-live and resets cleanly via resetProbeLiveRateLimit()', async () => {
-    // Use an invalid/unreachable external host? No — stub fetch so live probe never hits external network
-    const origFetch = globalThis.fetch
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
     const targetUrl = 'https://probe-rate-limit.example.test/api'
-    globalThis.fetch = async (url, opts) => {
-      if (String(url) === targetUrl) {
-        return new Response('payment required', {
+    const transport = mockPinnedTransport((url) => {
+      if (url === targetUrl) {
+        return {
           status: 402,
           headers: { 'www-authenticate': 'L402 macaroon="abc", invoice="lnbc10n1..."' },
-        })
+          body: 'payment required',
+        }
       }
-      return origFetch(url, opts)
-    }
+      return { status: 404 }
+    }, { mockDns: true })
 
     try {
       for (let i = 0; i < 5; i++) {
-        const res = await origFetch(`${BASE}/api/v1/demo/probe-live?url=${encodeURIComponent(targetUrl)}`)
+        const res = await fetch(`${BASE}/api/v1/demo/probe-live?url=${encodeURIComponent(targetUrl)}`)
         assert.equal(res.status, 200, `request ${i + 1} should succeed`)
         await res.text()
       }
 
-      const blocked = await origFetch(`${BASE}/api/v1/demo/probe-live?url=${encodeURIComponent(targetUrl)}`)
+      const blocked = await fetch(`${BASE}/api/v1/demo/probe-live?url=${encodeURIComponent(targetUrl)}`)
       assert.equal(blocked.status, 429)
       const body = await blocked.json()
       assert.match(body.error, /Rate limit exceeded/i)
 
       // Reset allows immediate next request
       resetProbeLiveRateLimit()
-      const afterReset = await origFetch(`${BASE}/api/v1/demo/probe-live?url=${encodeURIComponent(targetUrl)}`)
+      const afterReset = await fetch(`${BASE}/api/v1/demo/probe-live?url=${encodeURIComponent(targetUrl)}`)
       assert.equal(afterReset.status, 200)
       await afterReset.text()
     } finally {
-      globalThis.fetch = origFetch
+      transport.restore()
     }
   })
 })

@@ -1,6 +1,8 @@
-import { isBlockedScheme, resolveAndCheck } from '../health/checker.js'
+import { isBlockedScheme } from '../health/checker.js'
+import { pinnedRequest } from '../util/ssrf.js'
 
 const WELLKNOWN_TIMEOUT_MS = 5000
+const MAX_WELLKNOWN_BYTES = 65536
 
 /**
  * Attempt to discover probe configuration for a URL from its host's
@@ -23,23 +25,25 @@ export async function discoverProbeConfig(url, { signal = null } = {}) {
 
   // SSRF protection
   if (isBlockedScheme(wellKnownUrl)) return null
-  const blockReason = await resolveAndCheck(wellKnownUrl, { timeoutMs: WELLKNOWN_TIMEOUT_MS, signal })
-  if (signal?.aborted || blockReason) return null
 
   let doc
   try {
-    const timeoutSignal = AbortSignal.timeout(WELLKNOWN_TIMEOUT_MS)
-    const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
-    const res = await fetch(wellKnownUrl, {
-      signal: fetchSignal,
-      headers: { 'Accept': 'application/json' },
-      redirect: 'manual',
+    const res = await pinnedRequest(wellKnownUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': '402index-probe/1.0',
+      },
+      timeoutMs: WELLKNOWN_TIMEOUT_MS,
+      signal,
+      maxRedirects: 0,
+      maxBodyBytes: MAX_WELLKNOWN_BYTES,
+      readBodyWhen: (status) => status >= 200 && status < 300,
     })
-    if (signal?.aborted || !res.ok) {
-      res.body?.cancel?.().catch?.(() => {})
+    if (signal?.aborted || !res.ok || res.bodyTooLarge || typeof res.bodyText !== 'string' || res.bodyText.length === 0) {
       return null
     }
-    doc = await res.json()
+    doc = JSON.parse(res.bodyText)
     if (signal?.aborted) return null
   } catch {
     return null

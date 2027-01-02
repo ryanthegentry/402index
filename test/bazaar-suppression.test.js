@@ -19,6 +19,7 @@ import { registerUpsert } from '../src/services/service-registration.js'
 import { deleteService } from '../src/services/domain-verify.js'
 import adminRouter from '../src/routes/api/admin.js'
 import registerRouter from '../src/routes/api/register.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 const PREFIX = `bazaar-supp-test-${process.pid}`
 
@@ -233,26 +234,26 @@ describe('Bazaar suppression list — admin delete -> Bazaar skip -> self-regist
         payTo: '0xb5a05466712fd5bcdf2883f43cC6B1799428032d',
       }],
     })
-    globalThis.fetch = async (target, opts) => {
-      if (String(target) === url) {
+    let transport = mockPinnedTransport((target, opts) => {
+      if (target === url) {
         if (opts?.method === 'HEAD') {
-          return { status: 405, ok: false, headers: { get: () => null }, text: async () => '' }
+          return { status: 405, headers: {}, body: '' }
         }
-        return {
-          status: 402,
-          ok: false,
-          headers: { get: () => null },
-          text: async () => v1Body,
-        }
+        return { status: 402, headers: {}, body: v1Body }
       }
-      return originalFetch(target, opts)
-    }
-
-    const regRes = await originalFetch(`${baseUrl}/api/v1/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, name: 'Revived Endpoint', protocol: 'x402' }),
+      return { status: 404, headers: {}, body: '' }
     })
+
+    let regRes
+    try {
+      regRes = await originalFetch(`${baseUrl}/api/v1/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, name: 'Revived Endpoint', protocol: 'x402' }),
+      })
+    } finally {
+      transport.restore()
+    }
     assert.equal(regRes.status, 201)
     assert.equal(isBazaarUrlSuppressed(url), false, 'explicit self-registration must clear Bazaar suppression')
     const revived = db.prepare('SELECT source, status FROM services WHERE url = ?').get(url)

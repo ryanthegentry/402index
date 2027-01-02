@@ -303,6 +303,7 @@ describe('embeddings module (#138)', () => {
     // by calling the real /register endpoint through test/helpers/server.js.
     // Deleting the setImmediate line in api.js should cause this test to FAIL.
     const { startServer, stopServer } = await import('./helpers/server.js')
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
 
     // Valid x402 payment header for probe to accept
     // Use realistic x402 payment requirements that pass validation (real USDC on Base)
@@ -310,9 +311,13 @@ describe('embeddings module (#138)', () => {
     const paymentHeaderB64 = Buffer.from(JSON.stringify({ accepts: x402Accepts })).toString('base64')
 
     const fetchCalls = []
+    const transport = mockPinnedTransport(() => ({
+      status: 402,
+      headers: { 'payment-required': paymentHeaderB64, 'content-type': 'application/json' },
+      body: '',
+    }), { mockDns: true })
 
-    // Routing fetch stub: intercepts server-internal calls (probe + OpenAI).
-    // Test's own HTTP calls to the local server go through http module (via fetch to 127.0.0.1).
+    // Routing fetch stub: intercepts OpenAI calls while local server calls pass through.
     globalThis.fetch = async (url, opts) => {
       const urlStr = String(url)
 
@@ -328,15 +333,7 @@ describe('embeddings module (#138)', () => {
         return makeEmbeddingResponse()
       }
 
-      // Probe call — return 402 with valid x402 PAYMENT-REQUIRED header
-      return {
-        ok: false,
-        status: 402,
-        headers: new Headers({ 'PAYMENT-REQUIRED': paymentHeaderB64, 'content-type': 'application/json' }),
-        text: async () => '',
-        json: async () => ({}),
-        arrayBuffer: async () => new ArrayBuffer(0),
-      }
+      return originalFetch(url, opts)
     }
 
     let BASE
@@ -385,6 +382,7 @@ describe('embeddings module (#138)', () => {
       cleanupService(serviceId)
     } finally {
       try { db.prepare("DELETE FROM domain_claims WHERE domain = 'example.com'").run() } catch {}
+      transport.restore()
       globalThis.fetch = originalFetch
       await stopServer()
     }
@@ -397,11 +395,17 @@ describe('embeddings module (#138)', () => {
     // first fires embedding (1 OpenAI call), second must NOT fire (still 1 total).
     // Deleting the setImmediate line in api.js should cause this test to FAIL (0 calls).
     const { startServer, stopServer } = await import('./helpers/server.js')
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
 
     const x402Accepts = [{ payTo: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', amount: '10000', network: 'eip155:8453' }]
     const paymentHeaderB64 = Buffer.from(JSON.stringify({ accepts: x402Accepts })).toString('base64')
 
     let openaiCallCount = 0
+    const transport = mockPinnedTransport(() => ({
+      status: 402,
+      headers: { 'payment-required': paymentHeaderB64, 'content-type': 'application/json' },
+      body: '',
+    }), { mockDns: true })
 
     globalThis.fetch = async (url, opts) => {
       const urlStr = String(url)
@@ -417,15 +421,7 @@ describe('embeddings module (#138)', () => {
         return makeEmbeddingResponse()
       }
 
-      // Probe call — return 402 with valid x402 headers
-      return {
-        ok: false,
-        status: 402,
-        headers: new Headers({ 'PAYMENT-REQUIRED': paymentHeaderB64, 'content-type': 'application/json' }),
-        text: async () => '',
-        json: async () => ({}),
-        arrayBuffer: async () => new ArrayBuffer(0),
-      }
+      return originalFetch(url, opts)
     }
 
     let BASE
@@ -496,6 +492,7 @@ describe('embeddings module (#138)', () => {
       cleanupService(serviceId)
     } finally {
       try { db.prepare("DELETE FROM domain_claims WHERE domain = 'example.com'").run() } catch {}
+      transport.restore()
       globalThis.fetch = originalFetch
       await stopServer()
     }
@@ -688,10 +685,17 @@ describe('embeddings module (#138)', () => {
 
   it('n. POST /api/v1/register skips embedding for unverified pending service, and embeds on promotion via re-registration (verified domain or partner-gateway)', async () => {
     const { startServer, stopServer } = await import('./helpers/server.js')
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
     const x402Accepts = [{ payTo: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', amount: '10000', network: 'eip155:8453' }]
     const paymentHeaderB64 = Buffer.from(JSON.stringify({ accepts: x402Accepts })).toString('base64')
 
     let openaiCalls = 0
+    const transport = mockPinnedTransport(() => ({
+      status: 402,
+      headers: { 'payment-required': paymentHeaderB64, 'content-type': 'application/json' },
+      body: '',
+    }), { mockDns: true })
+
     globalThis.fetch = async (url, opts) => {
       const urlStr = String(url)
       if (urlStr.includes('127.0.0.1')) return originalFetch(url, opts)
@@ -699,14 +703,7 @@ describe('embeddings module (#138)', () => {
         openaiCalls++
         return makeEmbeddingResponse()
       }
-      return {
-        ok: false,
-        status: 402,
-        headers: new Headers({ 'PAYMENT-REQUIRED': paymentHeaderB64, 'content-type': 'application/json' }),
-        text: async () => '',
-        json: async () => ({}),
-        arrayBuffer: async () => new ArrayBuffer(0),
-      }
+      return originalFetch(url, opts)
     }
 
     const savedPartnerSecret = process.env.PARTNER_GATEWAY_SECRET
@@ -809,6 +806,7 @@ describe('embeddings module (#138)', () => {
       else process.env.PARTNER_GATEWAY_SECRET = savedPartnerSecret
       try { db.prepare("DELETE FROM domain_claims WHERE domain = 'example.com'").run() } catch {}
       for (const id of createdIds) cleanupService(id)
+      transport.restore()
       globalThis.fetch = originalFetch
       await stopServer()
     }
