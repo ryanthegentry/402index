@@ -186,25 +186,24 @@ describe('http_method validation', () => {
 // ─── verifyL402 with POST ───────────────────────────────────────────────────
 
 describe('verifyL402 with POST method', () => {
-  let originalFetch
+  let transport
+  let transportHandler
 
-  beforeEach(() => { originalFetch = global.fetch })
-  afterEach(() => { global.fetch = originalFetch })
+  beforeEach(async () => {
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
+    transportHandler = () => ({ status: 402, headers: {} })
+    transport = mockPinnedTransport((url, opts) => transportHandler(url, opts), { mockDns: true })
+  })
+  afterEach(() => { transport?.restore() })
 
-  // Helper: mock Response
   function mockResponse(status, headers = {}) {
-    return {
-      status,
-      headers: {
-        get(name) { return headers[name.toLowerCase()] || null },
-      },
-    }
+    return { status, headers }
   }
 
   it('sends POST with JSON body when httpMethod is POST', async () => {
     const { verifyL402 } = await import('../src/services/l402-verify.js')
     let capturedOptions = null
-    global.fetch = async (url, opts) => {
+    transportHandler = async (_url, opts) => {
       capturedOptions = opts
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="AgELYmVuY2FybWFu", invoice="${longInvoice()}"`,
@@ -220,7 +219,7 @@ describe('verifyL402 with POST method', () => {
   it('sends GET (default) when no method specified', async () => {
     const { verifyL402 } = await import('../src/services/l402-verify.js')
     let capturedMethod = null
-    global.fetch = async (url, opts) => {
+    transportHandler = async (_url, opts) => {
       capturedMethod = opts.method
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="AgELYmVuY2FybWFu", invoice="${longInvoice()}"`,
@@ -233,7 +232,7 @@ describe('verifyL402 with POST method', () => {
 
   it('returns invoiceValid and invoiceLengthOk fields', async () => {
     const { verifyL402 } = await import('../src/services/l402-verify.js')
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': `L402 macaroon="AgELYmVuY2FybWFu", invoice="${longInvoice()}"`,
     })
     const result = await verifyL402('https://example.com/api')
@@ -243,7 +242,7 @@ describe('verifyL402 with POST method', () => {
 
   it('returns valid=false for short invoice (fail-fast)', async () => {
     const { verifyL402 } = await import('../src/services/l402-verify.js')
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 macaroon="AgELYmVuY2FybWFu", invoice="lnbc1000n1pshort"',
     })
     const result = await verifyL402('https://example.com/api')

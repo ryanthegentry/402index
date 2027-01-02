@@ -752,25 +752,26 @@ describe('Track 2F-A2 (#618): Minimal Mullvad token-paste /console & PII scrubbi
   })
 
   it('writes NULL for registration_attempts.ip_address and contact_email on failed registration probe', async () => {
-    dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34' }])
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
+    dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
     const targetUrl = 'https://pii618-fail.example.com/v1/paid'
 
-    globalThis.fetch = async (url, opts) => {
-      if (String(url).startsWith(baseUrl)) return originalFetch(url, opts)
-      return new Response('OK without 402', { status: 200 })
+    const transport = mockPinnedTransport(() => ({ status: 200, headers: {}, body: 'OK without 402' }))
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: targetUrl,
+          name: 'PII Test Endpoint',
+          protocol: 'L402',
+          contact_email: 'provider-pii@example.com',
+        }),
+      })
+      assert.equal(res.status, 422)
+    } finally {
+      transport.restore()
     }
-
-    const res = await fetch(`${baseUrl}/api/v1/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        url: targetUrl,
-        name: 'PII Test Endpoint',
-        protocol: 'L402',
-        contact_email: 'provider-pii@example.com',
-      }),
-    })
-    assert.equal(res.status, 422)
 
     const row = db.prepare('SELECT ip_address, contact_email FROM registration_attempts WHERE url = ?').get(targetUrl)
     assert.ok(row, 'failed registration should still record registration_attempts row')

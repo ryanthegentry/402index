@@ -1,6 +1,7 @@
 import { describe, it, mock, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { parseWwwAuthenticate, isValidMacaroon, isValidInvoice, verifyL402 } from '../src/services/l402-verify.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 describe('parseWwwAuthenticate', () => {
   it('parses standard L402 header with quoted values', () => {
@@ -154,30 +155,29 @@ describe('isValidInvoice', () => {
 
 // Helper: create a mock Response
 function mockResponse(status, headers = {}) {
-  return {
-    status,
-    headers: {
-      get(name) { return headers[name.toLowerCase()] || null },
-    },
-  }
+  return { status, headers }
 }
 
 describe('verifyL402', () => {
   let originalFetch
+  let transport
+  let transportHandler
 
   beforeEach(() => {
     originalFetch = global.fetch
+    transportHandler = () => mockResponse(402)
+    transport = mockPinnedTransport((url, opts) => transportHandler(url, opts), { mockDns: true })
   })
 
   afterEach(() => {
     global.fetch = originalFetch
+    transport?.restore()
   })
 
   it('returns valid for proper L402 response (402 + WWW-Authenticate)', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 macaroon="AgELYmVuY2FybWFu", invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     })
-    // verifyL402 calls resolveAndCheck which does DNS lookup — use a real public domain
     const result = await verifyL402('https://example.com/api')
     assert.equal(result.valid, true)
     assert.equal(result.httpStatus, 402)
@@ -188,7 +188,7 @@ describe('verifyL402', () => {
   })
 
   it('returns valid for LSAT scheme', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'LSAT macaroon="dGVzdF9tYWNhcm9vbg==", invoice="lntb500n1ptestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -197,7 +197,7 @@ describe('verifyL402', () => {
   })
 
   it('fails when endpoint returns 200 instead of 402', async () => {
-    global.fetch = async () => mockResponse(200)
+    transportHandler = async () => mockResponse(200)
     const result = await verifyL402('https://example.com/api')
     assert.equal(result.valid, false)
     assert.equal(result.httpStatus, 200)
@@ -206,7 +206,7 @@ describe('verifyL402', () => {
   })
 
   it('fails when endpoint returns 402 without WWW-Authenticate header', async () => {
-    global.fetch = async () => mockResponse(402)
+    transportHandler = async () => mockResponse(402)
     const result = await verifyL402('https://example.com/api')
     assert.equal(result.valid, false)
     assert.equal(result.httpStatus, 402)
@@ -214,7 +214,7 @@ describe('verifyL402', () => {
   })
 
   it('fails when WWW-Authenticate uses non-L402 scheme', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'Bearer realm="api"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -224,7 +224,7 @@ describe('verifyL402', () => {
   })
 
   it('fails for connection timeout', async () => {
-    global.fetch = async () => {
+    transportHandler = async () => {
       const err = new Error('timeout')
       err.name = 'TimeoutError'
       throw err
@@ -235,7 +235,7 @@ describe('verifyL402', () => {
   })
 
   it('fails for connection error', async () => {
-    global.fetch = async () => {
+    transportHandler = async () => {
       throw new Error('ECONNREFUSED')
     }
     const result = await verifyL402('https://example.com/api')
@@ -256,7 +256,7 @@ describe('verifyL402', () => {
   })
 
   it('returns valid=false when macaroon is missing', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -266,7 +266,7 @@ describe('verifyL402', () => {
   })
 
   it('returns valid=false when invoice is missing', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 macaroon="AgELYmVuY2FybWFu"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -277,7 +277,7 @@ describe('verifyL402', () => {
 
   it('follows a 307 redirect to a 402 endpoint', async () => {
     let callCount = 0
-    global.fetch = async (url) => {
+    transportHandler = async () => {
       callCount++
       if (callCount === 1) {
         return mockResponse(307, { 'location': 'https://www.example.com/api' })
@@ -294,7 +294,7 @@ describe('verifyL402', () => {
 
   it('follows 301 redirect to a 402 endpoint', async () => {
     let callCount = 0
-    global.fetch = async () => {
+    transportHandler = async () => {
       callCount++
       if (callCount === 1) {
         return mockResponse(301, { 'location': 'https://example.com/redirected' })
@@ -309,21 +309,21 @@ describe('verifyL402', () => {
   })
 
   it('fails with too many redirects (>3)', async () => {
-    global.fetch = async () => mockResponse(307, { 'location': 'https://example.com/loop' })
+    transportHandler = async () => mockResponse(307, { 'location': 'https://example.com/loop' })
     const result = await verifyL402('https://example.com/api')
     assert.equal(result.valid, false)
     assert.ok(result.error.includes('Too many redirects'))
   })
 
   it('blocks redirect to private IP (SSRF on hop)', async () => {
-    global.fetch = async () => mockResponse(307, { 'location': 'https://127.0.0.1/internal' })
+    transportHandler = async () => mockResponse(307, { 'location': 'https://127.0.0.1/internal' })
     const result = await verifyL402('https://example.com/api')
     assert.equal(result.valid, false)
     assert.ok(result.error.includes('private') || result.error.includes('blocked'))
   })
 
   it('fails when redirect has no Location header', async () => {
-    global.fetch = async () => mockResponse(307)
+    transportHandler = async () => mockResponse(307)
     const result = await verifyL402('https://example.com/api')
     assert.equal(result.valid, false)
     assert.ok(result.error.includes('Location'))
@@ -331,7 +331,7 @@ describe('verifyL402', () => {
 
   it('passes probeBody to POST request instead of empty JSON', async () => {
     let capturedBody = null
-    global.fetch = async (url, opts) => {
+    transportHandler = async (_url, opts) => {
       capturedBody = opts.body
       return mockResponse(402, {
         'www-authenticate': 'L402 macaroon="AgELYmVuY2FybWFu", invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
@@ -345,7 +345,7 @@ describe('verifyL402', () => {
 
   it('uses empty JSON body when no probeBody is provided for POST', async () => {
     let capturedBody = null
-    global.fetch = async (url, opts) => {
+    transportHandler = async (_url, opts) => {
       capturedBody = opts.body
       return mockResponse(402, {
         'www-authenticate': 'L402 macaroon="AgELYmVuY2FybWFu", invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
@@ -357,7 +357,7 @@ describe('verifyL402', () => {
   })
 
   it('returns valid=false when macaroon is invalid (too short, e.g. "probe")', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 token="probe", invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -368,7 +368,7 @@ describe('verifyL402', () => {
   })
 
   it('returns valid=false when invoice is too short', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 macaroon="AgELYmVuY2FybWFu", invoice="lnbc1234"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -379,7 +379,7 @@ describe('verifyL402', () => {
 
   it('returns valid=false when invoice has wrong prefix', async () => {
     const badInvoice = 'bc1' + 'a'.repeat(200)
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': `L402 macaroon="AgELYmVuY2FybWFu", invoice="${badInvoice}"`,
     })
     const result = await verifyL402('https://example.com/api')
@@ -389,7 +389,7 @@ describe('verifyL402', () => {
   })
 
   it('error includes actual macaroon value for provider debugging', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 token="probe", invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -398,7 +398,7 @@ describe('verifyL402', () => {
   })
 
   it('hasInvoice is true only when invoice is fully valid', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 macaroon="AgELYmVuY2FybWFu", invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     })
     const result = await verifyL402('https://example.com/api')
@@ -408,12 +408,70 @@ describe('verifyL402', () => {
   })
 
   it('returns valid=true with token= field when token is valid base64', async () => {
-    global.fetch = async () => mockResponse(402, {
+    transportHandler = async () => mockResponse(402, {
       'www-authenticate': 'L402 token="MDAxM2xvY2F0aW9uIDMwLzE3", invoice="lnbc1000n1pjtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
     })
     const result = await verifyL402('https://example.com/api')
     assert.equal(result.valid, true)
     assert.equal(result.hasMacaroon, true)
     assert.equal(result.hasInvoice, true)
+  })
+
+  it('blocks TTL=0 DNS rebinding to 127.0.0.1 without contacting loopback server (#679)', async () => {
+    transport.restore()
+    const http = await import('node:http')
+    const dns = await import('node:dns')
+    const { wrapHttpRequestRemap } = await import('./helpers/pinned-transport.js')
+
+    let victimHits = 0
+    const victimServer = http.default.createServer((_req, res) => {
+      victimHits++
+      res.writeHead(200)
+      res.end('secret')
+    })
+    let publicHits = 0
+    const publicServer = http.default.createServer((_req, res) => {
+      publicHits++
+      res.writeHead(402, {
+        'WWW-Authenticate': `L402 macaroon="AgELYmVuY2FybWFu", invoice="${longInvoice('lnbc1000n1pjtest')}"`,
+      })
+      res.end()
+    })
+
+    await new Promise((resolve) => victimServer.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => publicServer.listen(0, '127.0.0.1', resolve))
+    const victimPort = victimServer.address().port
+    const publicPort = publicServer.address().port
+
+    let dnsCalls = 0
+    const dnsMock = mock.method(dns.default.promises, 'lookup', async () => {
+      dnsCalls++
+      if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+      return [{ address: '127.0.0.1', family: 4 }]
+    })
+
+    global.fetch = async (url, init) => {
+      const records = await dns.default.promises.lookup(new URL(url).hostname, { all: true })
+      const parsed = new URL(url)
+      return originalFetch(`http://${records[0].address}:${parsed.port}${parsed.pathname}`, init)
+    }
+
+    const wrapped = wrapHttpRequestRemap(
+      new Map([['203.0.113.10', '127.0.0.1']]),
+      { portRemap: new Map([[victimPort, publicPort]]) }
+    )
+    try {
+      const result = await verifyL402(`http://l402-rebind.example.test:${victimPort}/api`)
+      assert.equal(victimHits, 0, 'verifyL402 must never contact loopback victim server on TTL=0 rebind')
+      assert.equal(dnsCalls, 1)
+      assert.equal(publicHits, 1)
+      assert.equal(result.valid, true)
+      assert.equal(result.httpStatus, 402)
+    } finally {
+      wrapped.restore()
+      dnsMock.mock.restore()
+      await new Promise((resolve) => victimServer.close(resolve))
+      await new Promise((resolve) => publicServer.close(resolve))
+    }
   })
 })

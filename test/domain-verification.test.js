@@ -2049,8 +2049,8 @@ describe('POST /api/v1/claim/verify discovery cache invalidation (#562)', () => 
       DISCOVERY_CACHE_TTL_MS: '30000',
     }
 
-    const origFetch = globalThis.fetch
-    let dnsMock
+    const { mockPinnedTransport } = await import('./helpers/pinned-transport.js')
+    let transport
 
     try {
       clearDiscoveryCache()
@@ -2079,17 +2079,12 @@ describe('POST /api/v1/claim/verify discovery cache invalidation (#562)', () => 
       const before = await discoverServicesV2({ db, q: uniqueName, env: discoverEnv })
       assert.equal(before.candidates.length, 0, 'template-flagged service should be hidden before verify')
 
-      dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
-      globalThis.fetch = async (url, init) => {
-        if (String(url) === verifyUrl) {
-          return {
-            status: 200,
-            headers: new Map(),
-            text: async () => `${expectedHash}\n`,
-          }
+      transport = mockPinnedTransport((url) => {
+        if (url === verifyUrl) {
+          return { status: 200, headers: {}, body: `${expectedHash}\n` }
         }
-        return origFetch(url, init)
-      }
+        return { status: 404 }
+      }, { mockDns: true })
 
       const verifyRes = await apiVerify({ domain })
       assert.equal(verifyRes.status, 200)
@@ -2103,8 +2098,7 @@ describe('POST /api/v1/claim/verify discovery cache invalidation (#562)', () => 
       const persisted = db.prepare('SELECT domain_verified, is_template, janitor_flagged_template FROM services WHERE id = ?').get(svcId)
       assert.deepEqual(persisted, { domain_verified: 1, is_template: 0, janitor_flagged_template: 0 })
     } finally {
-      globalThis.fetch = origFetch
-      dnsMock?.mock.restore()
+      transport?.restore()
       clearDiscoveryCache()
       try { db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain) } catch {}
       try { db.prepare('DELETE FROM services WHERE id = ?').run(svcId) } catch {}
@@ -2277,5 +2271,132 @@ describe('PATCH /api/v1/services/:id public service projection (#631)', () => {
     assert.equal(serviceParams.API_COLUMN_LIST.join(', '), serviceParams.API_COLUMNS)
     assert.equal(serviceParams.PUBLIC_DETAIL_EXTRA_COLUMN_LIST.join(', '), serviceParams.PUBLIC_DETAIL_EXTRA_COLUMNS)
     assert.equal(serviceParams.PUBLIC_DETAIL_COLUMN_LIST.join(', '), serviceParams.PUBLIC_DETAIL_COLUMNS)
+  })
+})
+
+describe('verifyClaim & verifyRotation — IP-pinned default transport and chunked 1KB cap (#679)', () => {
+  it('verifyClaim and verifyRotation default transport use pinnedRequest (no TTL=0 DNS-rebinding TOCTOU) and reject chunked > 1KB bodies without buffering', async (t) => {
+    if (!db) return t.skip('requires DB access')
+
+    const http = await import('node:http')
+    const https = await import('node:https')
+    const { EventEmitter } = await import('node:events')
+    const { verifyClaim, verifyRotation } = await import('../src/services/domain-verify.js')
+
+    const tag = randomUUID().slice(0, 8)
+    const domain = `pin-verify-${tag}.example.com`
+    const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    const expectedHash = hashToken(token)
+    const rotToken = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    const expectedRotHash = hashToken(rotToken)
+
+    let victimHits = 0
+    const victimServer = http.default.createServer((_req, res) => {
+      victimHits++
+      res.writeHead(200)
+      res.end(expectedHash)
+    })
+    await new Promise((resolve) => victimServer.listen(0, '127.0.0.1', resolve))
+    const victimPort = victimServer.address().port
+
+    const origFetch = globalThis.fetch
+    let dnsCalls = 0
+    const dnsMock = mock.method(dns.promises, 'lookup', async () => {
+      dnsCalls++
+      if (dnsCalls === 1) return [{ address: '203.0.113.10', family: 4 }]
+      return [{ address: '127.0.0.1', family: 4 }]
+    })
+
+    // If unpinned globalThis.fetch is called, simulate TTL=0 rebind to loopback victimServer
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes(domain)) {
+        const records = await dns.promises.lookup(domain, { all: true })
+        return origFetch(`http://${records[0].address}:${victimPort}/.well-known/402index-verify.txt`, init)
+      }
+      return origFetch(url, init)
+    }
+
+    let nextBodyChunks = [Buffer.from(`${expectedHash}\n`)]
+    const seenPinnedIps = []
+    let chunksEmitted = 0
+    const httpsMock = mock.method(https.default, 'request', (opts, cb) => {
+      assert.equal(typeof opts.lookup, 'function', 'domain-verify must use pinned lookup')
+      opts.lookup(opts.hostname, (err, addr) => {
+        if (!err && addr) seenPinnedIps.push(addr)
+      })
+      const req = new EventEmitter()
+      req.write = () => true
+      req.destroy = () => { req.destroyed = true }
+      req.end = () => {
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.headers = {}
+        res.complete = true
+        res.destroyed = false
+        res.destroy = () => { res.destroyed = true }
+        process.nextTick(() => {
+          if (typeof cb === 'function') cb(res)
+          else req.emit('response', res)
+          process.nextTick(() => {
+            for (const c of nextBodyChunks) {
+              if (res.destroyed) return
+              chunksEmitted++
+              res.emit('data', c)
+            }
+            if (!res.destroyed) {
+              res.emit('end')
+              res.emit('close')
+            }
+          })
+        })
+      }
+      return req
+    })
+
+    try {
+      db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain)
+      db.prepare(
+        "INSERT INTO domain_claims (id, domain, verification_token, token_hashed, status, expires_at) VALUES (?, ?, ?, 1, 'pending', datetime('now', '+3 days'))"
+      ).run(randomUUID(), domain, expectedHash)
+
+      // 1. Chunked > 1KB response is rejected early via bounded pinnedRequest
+      nextBodyChunks = Array.from({ length: 20 }, () => Buffer.alloc(256, 'x'))
+      chunksEmitted = 0
+      const oversized = await verifyClaim(domain)
+      assert.equal(victimHits, 0, 'verifyClaim must never contact loopback victim server on TTL=0 rebind')
+      assert.equal(dnsCalls, 1)
+      assert.equal(oversized.status, 422)
+      assert.equal(oversized.error, 'Verification file exceeds maximum size of 1KB')
+      assert.ok(chunksEmitted <= 6, `expected early teardown on >1KB stream, emitted ${chunksEmitted} chunks`)
+
+      // 2. Valid hash succeeds via pinned https.request with only validated public IP
+      dnsCalls = 0
+      nextBodyChunks = [Buffer.from(`${expectedHash}\n`)]
+      const verified = await verifyClaim(domain)
+      assert.equal(victimHits, 0)
+      assert.equal(dnsCalls, 1)
+      assert.equal(verified.status, 200)
+      assert.equal(verified.data.status, 'verified')
+
+      // 3. verifyRotation default transport also uses pinnedRequest without rebinding TOCTOU
+      db.prepare(
+        "UPDATE domain_claims SET rotation_token = ?, rotation_expires_at = datetime('now', '+3 days') WHERE domain = ?"
+      ).run(expectedRotHash, domain)
+      dnsCalls = 0
+      nextBodyChunks = [Buffer.from(`${expectedRotHash}\n`)]
+      const rotated = await verifyRotation(domain)
+      assert.equal(victimHits, 0, 'verifyRotation must never contact loopback victim server on TTL=0 rebind')
+      assert.equal(dnsCalls, 1)
+      assert.equal(rotated.status, 200)
+      assert.equal(rotated.data.rotated, true)
+      assert.ok(seenPinnedIps.length >= 3)
+      assert.ok(seenPinnedIps.every((ip) => ip === '203.0.113.10'))
+    } finally {
+      globalThis.fetch = origFetch
+      dnsMock.mock.restore()
+      httpsMock.mock.restore()
+      await new Promise((resolve) => victimServer.close(resolve))
+      try { db.prepare('DELETE FROM domain_claims WHERE domain = ?').run(domain) } catch {}
+    }
   })
 })

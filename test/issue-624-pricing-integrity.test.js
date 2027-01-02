@@ -15,6 +15,7 @@ import registerRouter, { extractBonusPricing } from '../src/routes/api/register.
 import { editService } from '../src/services/domain-verify.js'
 import { parsePriceUsd } from '../src/aggregators/mppscan.js'
 import { normalizeItem } from '../src/aggregators/bazaar-utils.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 const { extractMppPaymentDetails } = detectProtocolMod
 
@@ -422,6 +423,7 @@ describe('extractBonusPricing() — x402 fail-closed classification & normalizat
 describe('POST /api/v1/register — x402 micro-USDC normalization, non-USD guards, cap, and re-registration repair (#624)', () => {
   const originalFetch = globalThis.fetch
   let dnsMock
+  let transport
   let server
   let port
   const createdUrls = []
@@ -444,30 +446,22 @@ describe('POST /api/v1/register — x402 micro-USDC normalization, non-USD guard
   })
 
   beforeEach(() => {
-    dnsMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34', family: 4 }))
+    dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
   })
 
   afterEach(() => {
-    globalThis.fetch = originalFetch
+    transport?.restore()
+    transport = null
     dnsMock.mock.restore()
   })
 
   function mockProbeHeaders(headersObj) {
-    globalThis.fetch = async (targetUrl, opts) => {
-      if (String(targetUrl).startsWith(`http://127.0.0.1:${port}`)) {
-        return originalFetch(targetUrl, opts)
-      }
-      return {
-        status: 402,
-        ok: false,
-        headers: {
-          get(name) {
-            return headersObj[name.toLowerCase()] ?? null
-          },
-        },
-        text: async () => '',
-      }
-    }
+    transport?.restore()
+    transport = mockPinnedTransport(() => ({
+      status: 402,
+      headers: headersObj,
+      body: '',
+    }))
   }
 
   async function postRegister(payload) {

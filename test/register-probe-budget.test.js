@@ -15,6 +15,7 @@ import {
   MAX_PROBE_QUEUE_DEPTH_PER_HOST,
 } from '../src/routes/api/register.js'
 import { discoverProbeConfig } from '../src/services/wellknown-discovery.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 const VALID_X402_HEADER = Buffer.from(JSON.stringify({
   accepts: [{
@@ -28,6 +29,7 @@ const VALID_X402_HEADER = Buffer.from(JSON.stringify({
 const originalFetch = globalThis.fetch
 let BASE
 let dnsMock
+let transport
 
 before(async () => {
   BASE = await startServer()
@@ -39,6 +41,10 @@ after(async () => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch
+  if (transport) {
+    transport.restore()
+    transport = null
+  }
   if (dnsMock) {
     dnsMock.mock.restore()
     dnsMock = null
@@ -150,18 +156,17 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
     let firstHit = false
     const firstGate = new Promise((r) => { releaseFirst = r })
 
-    globalThis.fetch = async (url, opts) => {
-      const u = String(url)
-      if (u.startsWith(BASE)) return originalFetch(url, opts)
+    transport = mockPinnedTransport(async () => {
       if (!firstHit) {
         firstHit = true
         await firstGate
       }
-      return new Response('', {
+      return {
         status: 402,
         headers: { 'payment-required': VALID_X402_HEADER },
-      })
-    }
+        body: '',
+      }
+    })
 
     const sendReq = (i) => originalFetch(`${BASE}/api/v1/register`, {
       method: 'POST',
@@ -195,16 +200,7 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
     process.env.REGISTER_PROBE_BUDGET_MS = '120'
     dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34' }])
 
-    globalThis.fetch = async (url, opts) => {
-      const u = String(url)
-      if (u.startsWith(BASE)) return originalFetch(url, opts)
-      // Simulate slow target that honors AbortSignal
-      return new Promise((_resolve, reject) => {
-        opts?.signal?.addEventListener('abort', () => {
-          reject(Object.assign(new Error('Aborted'), { name: 'AbortError', code: 'ABORT_ERR' }))
-        }, { once: true })
-      })
-    }
+    transport = mockPinnedTransport(() => ({ hang: true }))
 
     const start = Date.now()
     const res = await originalFetch(`${BASE}/api/v1/register`, {
@@ -229,21 +225,24 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
     dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34' }])
     const targetUrl = 'https://reg558-disconnect.example.com/api'
 
-    let probeSignalAborted = false
+    let probeReqDestroyed = false
     let probeStartedResolve
     const probeStarted = new Promise((r) => { probeStartedResolve = r })
 
-    globalThis.fetch = async (url, opts) => {
-      const u = String(url)
-      if (u.startsWith(BASE)) return originalFetch(url, opts)
-      probeStartedResolve()
-      return new Promise((_resolve, reject) => {
-        opts?.signal?.addEventListener('abort', () => {
-          probeSignalAborted = true
-          reject(Object.assign(new Error('Aborted'), { name: 'AbortError', code: 'ABORT_ERR' }))
-        }, { once: true })
-      })
-    }
+    const origHttpsRequest = https.request
+    const httpsDisconnectMock = mock.method(https, 'request', (opts, cb) => {
+      const req = new EventEmitter()
+      req.destroyed = false
+      req.write = () => true
+      req.destroy = () => {
+        req.destroyed = true
+        probeReqDestroyed = true
+      }
+      req.end = () => {
+        probeStartedResolve()
+      }
+      return req
+    })
 
     const baseUrl = new URL(BASE)
     const payload = JSON.stringify({ url: targetUrl, name: 'Disconnect Svc', protocol: 'x402' })
@@ -261,48 +260,54 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
     req.write(payload)
     req.end()
 
-    await probeStarted
-    req.destroy()
+    try {
+      await probeStarted
+      req.destroy()
 
-    // Wait briefly for server close event -> probe abort -> cleanup
-    await new Promise(r => setTimeout(r, 80))
+      // Wait briefly for server close event -> probe abort -> cleanup
+      await new Promise(r => setTimeout(r, 80))
 
-    assert.equal(probeSignalAborted, true, 'client disconnect must abort in-flight probe signal')
-    assert.equal(
-      db.prepare('SELECT COUNT(*) AS c FROM registration_attempts WHERE url = ?').get(targetUrl).c,
-      0,
-      'client disconnect must not write registration_attempts'
-    )
-    assert.equal(
-      db.prepare('SELECT COUNT(*) AS c FROM services WHERE url = ?').get(targetUrl).c,
-      0,
-      'client disconnect must not write services'
-    )
-    assert.equal(domainProbeQueue.size, 0)
+      assert.equal(probeReqDestroyed, true, 'client disconnect must abort in-flight probe signal')
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS c FROM registration_attempts WHERE url = ?').get(targetUrl).c,
+        0,
+        'client disconnect must not write registration_attempts'
+      )
+      assert.equal(
+        db.prepare('SELECT COUNT(*) AS c FROM services WHERE url = ?').get(targetUrl).c,
+        0,
+        'client disconnect must not write services'
+      )
+      assert.equal(domainProbeQueue.size, 0)
+    } finally {
+      httpsDisconnectMock.mock.restore()
+    }
   })
 
   it('discoverProbeConfig threads AbortSignal and cancels non-ok response bodies', async () => {
     dnsMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34' }])
 
-    // 1. Non-ok response cancels body
-    let cancelled = false
-    globalThis.fetch = async () => ({
-      ok: false,
+    // 1. Non-ok response destroys unread body stream
+    let destroyed = false
+    transport = mockPinnedTransport(() => ({
       status: 404,
-      body: { cancel: async () => { cancelled = true } },
-    })
+      headers: {},
+      body: 'not found',
+      onDestroy: () => { destroyed = true },
+    }))
     const r1 = await discoverProbeConfig('https://reg558-wk.example.com/v1/ep')
     assert.equal(r1, null)
-    assert.equal(cancelled, true, 'discoverProbeConfig must cancel non-ok response body')
+    assert.equal(destroyed, true, 'discoverProbeConfig must destroy non-ok response body')
+    transport.restore()
 
-    // 2. Aborted signal short-circuits without fetch
+    // 2. Aborted signal short-circuits without outbound request
     let fetched = false
-    globalThis.fetch = async () => { fetched = true; return { ok: false, status: 404 } }
+    transport = mockPinnedTransport(() => { fetched = true; return { status: 404 } })
     const ac = new AbortController()
     ac.abort('budget')
     const r2 = await discoverProbeConfig('https://reg558-wk.example.com/v1/ep', { signal: ac.signal })
     assert.equal(r2, null)
-    assert.equal(fetched, false, 'pre-aborted signal must skip fetch in discoverProbeConfig')
+    assert.equal(fetched, false, 'pre-aborted signal must skip outbound request in discoverProbeConfig')
   })
 
   it('transactional rollback during registration writes does not fire emit("service.new")', async () => {
@@ -311,34 +316,17 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
 
     // Seed an active webhook that would receive any emitted service.new event
     const webhookHits = []
-    const httpsReqMock = mock.method(https, 'request', (opts, cb) => {
-      const target = `https://${opts.hostname}${opts.path}`
-      if (target.includes('webhook-sink.example.test')) {
-        webhookHits.push(target)
+    transport = mockPinnedTransport((url) => {
+      if (url.includes('webhook-sink.example.test')) {
+        webhookHits.push(url)
+        return { status: 200, headers: {} }
       }
-      const req = new EventEmitter()
-      req.write = () => true
-      req.destroy = () => {}
-      req.end = () => {
-        const res = new EventEmitter()
-        res.statusCode = 200
-        res.headers = {}
-        res.destroy = () => {}
-        process.nextTick(() => {
-          if (typeof cb === 'function') cb(res)
-          else req.emit('response', res)
-        })
-      }
-      return req
-    })
-    globalThis.fetch = async (url, opts) => {
-      const u = String(url)
-      if (u.startsWith(BASE)) return originalFetch(url, opts)
-      return new Response('', {
+      return {
         status: 402,
         headers: { 'payment-required': VALID_X402_HEADER },
-      })
-    }
+        body: '',
+      }
+    })
 
     // Create a temporary trigger that forces rollback AFTER registerUpsert inserts into services
     db.exec(`
@@ -365,7 +353,6 @@ describe('Issue #558 POST /api/v1/register probe budget, queue cap, disconnect, 
       assert.equal(webhookHits.length, 0, 'rolled-back registration transaction must not emit service.new')
       assert.equal(db.prepare('SELECT COUNT(*) AS c FROM services WHERE url = ?').get(targetUrl).c, 0)
     } finally {
-      httpsReqMock.mock.restore()
       db.exec('DROP TRIGGER IF EXISTS test_reg558_rollback')
       db.prepare("DELETE FROM webhooks WHERE id = 'wh-reg558-test'").run()
     }

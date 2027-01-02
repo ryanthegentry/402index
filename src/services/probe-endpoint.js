@@ -6,7 +6,8 @@
 
 import { randomUUID } from 'node:crypto'
 import net from 'node:net'
-import { isBlockedScheme, resolveAndCheck, hostingErrorFor } from '../health/checker.js'
+import { isBlockedScheme, hostingErrorFor } from '../health/checker.js'
+import { pinnedRequest, getHeader } from '../util/ssrf.js'
 import { detectProtocol } from './detect-protocol.js'
 
 const PROBE_TIMEOUT_MS = 8000
@@ -75,15 +76,6 @@ export async function probeEndpoint(url, {
   // SSRF: block non-http(s) schemes
   if (isBlockedScheme(url)) {
     return { ...empty, errorMessage: 'blocked: non-http(s) scheme' }
-  }
-
-  // SSRF: resolve hostname and check against private IP ranges
-  const blockReason = await resolveAndCheck(url, { timeoutMs, signal })
-  if (signal?.aborted) {
-    return { ...empty, errorMessage: 'aborted' }
-  }
-  if (blockReason) {
-    return { ...empty, errorMessage: blockReason }
   }
 
   // ─── Primary probe ────────────────────────────────────────────────────
@@ -169,11 +161,6 @@ export async function probeEndpoint(url, {
   return result
 }
 
-function makeFetchSignal(timeoutMs, signal) {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs)
-  return signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
-}
-
 /**
  * Fetch a URL with optional redirect following, SSRF checks on each hop,
  * and HEAD-then-GET fallback for GET method.
@@ -187,18 +174,9 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
       return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
     }
 
-    // SSRF check on redirect hops (first hop already checked by caller)
-    if (hop > 0) {
-      if (isBlockedScheme(currentUrl)) {
-        return { errorMessage: 'blocked: redirect to non-http(s) scheme' }
-      }
-      const blockReason = await resolveAndCheck(currentUrl, { timeoutMs, signal })
-      if (signal?.aborted) {
-        return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
-      }
-      if (blockReason) {
-        return { errorMessage: blockReason }
-      }
+    // SSRF scheme check on redirect hops (IP/hostname/DNS pinning runs inside pinnedRequest)
+    if (hop > 0 && isBlockedScheme(currentUrl)) {
+      return { errorMessage: 'blocked: redirect to non-http(s) scheme' }
     }
 
     let result
@@ -208,21 +186,19 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
       if (signal?.aborted) {
         return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
       }
-      const errorMessage = (err.name === 'TimeoutError' || err.code === 'ABORT_ERR')
+      const errorMessage = (err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || err.code === 'ABORT_ERR')
         ? 'timeout'
         : err.message
       return { errorMessage, httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
     }
 
     if (signal?.aborted) {
-      result.cancel?.()
       return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
     }
 
     // Handle redirects
     if (followRedirects && [301, 302, 307, 308].includes(result.httpStatus)) {
-      result.cancel?.()
-      const location = result.headers.get('location')
+      const location = getHeader(result.headers, 'location')
       if (!location) {
         return { errorMessage: `Redirect ${result.httpStatus} with no Location header`, httpStatus: result.httpStatus, responseTimeMs: result.responseTimeMs, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
       }
@@ -242,7 +218,6 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
     // Hosting-platform 402 error (e.g. Vercel DEPLOYMENT_DISABLED) is not an active paywall
     const hostingError = hostingErrorFor({ status: result.httpStatus, headers: result.headers })
     if (hostingError) {
-      result.cancel?.()
       return {
         httpStatus: result.httpStatus,
         responseTimeMs: result.responseTimeMs,
@@ -256,25 +231,13 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
     }
 
     // Non-redirect response — extract headers + optional body
-    const wwwAuthenticate = result.headers.get('www-authenticate')
-    const paymentRequired = result.headers.get('payment-required')
+    const wwwAuthenticate = getHeader(result.headers, 'www-authenticate')
+    const paymentRequired = getHeader(result.headers, 'payment-required')
 
     // Capture response body on HTTP 402 (for x402 V1 fallback when PAYMENT-REQUIRED is absent or non-standard, and for diagnostics)
-    let responseBody = null
-    if (result.httpStatus === 402 && result.hasBody) {
-      try {
-        responseBody = await result.text()
-        if (responseBody.length > MAX_BODY_SIZE) responseBody = null
-      } catch {
-        result.cancel?.()
-        responseBody = null
-      }
-      if (signal?.aborted) {
-        return { errorMessage: 'aborted', httpStatus: null, responseTimeMs: null, finalUrl: currentUrl, redirectCount, wwwAuthenticate: null, paymentRequired: null, responseBody: null }
-      }
-    } else {
-      result.cancel?.()
-    }
+    const responseBody = (result.httpStatus === 402 && !result.bodyTooLarge && typeof result.bodyText === 'string')
+      ? result.bodyText
+      : null
 
     return {
       httpStatus: result.httpStatus,
@@ -291,20 +254,50 @@ async function fetchWithRedirects(startUrl, method, body, timeoutMs, followRedir
   return { errorMessage: 'Unexpected state in redirect loop' }
 }
 
+const shouldRead402Body = (status, headers) => status === 402 && !hostingErrorFor({ status, headers })
+
+async function pinnedFetchWith402Recovery(url, opts, signal) {
+  const start = Date.now()
+  try {
+    const res = await pinnedRequest(url, opts)
+    return {
+      httpStatus: res.status,
+      responseTimeMs: Date.now() - start,
+      headers: res.headers,
+      bodyText: res.bodyTooLarge ? null : res.bodyText,
+      bodyTooLarge: res.bodyTooLarge,
+    }
+  } catch (err) {
+    if (err?.code === 'BODY_READ_ERROR' && err.response?.status === 402 && !signal?.aborted) {
+      return {
+        httpStatus: 402,
+        responseTimeMs: Date.now() - start,
+        headers: err.response.headers,
+        bodyText: null,
+        bodyTooLarge: false,
+      }
+    }
+    throw err
+  }
+}
+
 /**
- * Execute a single HTTP fetch. For GET method, tries HEAD first;
+ * Execute a single IP-pinned HTTP probe. For GET method, tries HEAD first;
  * falls back to GET if HEAD doesn't return 402.
  */
 async function doFetch(url, method, body, timeoutMs, signal = null) {
-  const baseHeaders = { 'ngrok-skip-browser-warning': 'true' }
+  const baseHeaders = {
+    'ngrok-skip-browser-warning': 'true',
+    Accept: '*/*',
+    'User-Agent': '402index-probe/1.0',
+  }
   const upperMethod = String(method || 'GET').trim().toUpperCase()
 
   if (signal?.aborted) {
-    throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+    throw Object.assign(new Error('aborted'), { name: 'AbortError', code: 'ABORT_ERR' })
   }
 
   if (upperMethod === 'POST' || upperMethod === 'PUT') {
-    const start = Date.now()
     const headers = {
       ...baseHeaders,
       'Content-Type': 'application/json',
@@ -314,48 +307,39 @@ async function doFetch(url, method, body, timeoutMs, signal = null) {
       // MPP endpoints that enforce Idempotency-Key before returning HTTP 402).
       headers['Idempotency-Key'] = `402index-probe-${randomUUID()}`
     }
-    const res = await fetch(url, {
+    return pinnedFetchWith402Recovery(url, {
       method: upperMethod,
       headers,
       body: body ?? '{}',
-      signal: makeFetchSignal(timeoutMs, signal),
-      redirect: 'manual',
-    })
-    return {
-      httpStatus: res.status,
-      responseTimeMs: Date.now() - start,
-      headers: res.headers,
-      text: () => res.text(),
-      cancel: () => res.body?.cancel?.().catch?.(() => {}),
-      hasBody: true,
-    }
+      timeoutMs,
+      signal,
+      maxRedirects: 0,
+      maxBodyBytes: MAX_BODY_SIZE,
+      readBodyWhen: shouldRead402Body,
+    }, signal)
   }
 
   if (upperMethod === 'DELETE') {
-    const start = Date.now()
-    const res = await fetch(url, {
+    return pinnedFetchWith402Recovery(url, {
       method: 'DELETE',
       headers: baseHeaders,
-      signal: makeFetchSignal(timeoutMs, signal),
-      redirect: 'manual',
-    })
-    return {
-      httpStatus: res.status,
-      responseTimeMs: Date.now() - start,
-      headers: res.headers,
-      text: () => res.text(),
-      cancel: () => res.body?.cancel?.().catch?.(() => {}),
-      hasBody: true,
-    }
+      timeoutMs,
+      signal,
+      maxRedirects: 0,
+      maxBodyBytes: MAX_BODY_SIZE,
+      readBodyWhen: shouldRead402Body,
+    }, signal)
   }
 
   // GET method: try HEAD first
   const startHead = Date.now()
-  const headRes = await fetch(url, {
+  const headRes = await pinnedRequest(url, {
     method: 'HEAD',
     headers: baseHeaders,
-    signal: makeFetchSignal(timeoutMs, signal),
-    redirect: 'manual',
+    timeoutMs,
+    signal,
+    maxRedirects: 0,
+    maxBodyBytes: 0,
   })
 
   // If HEAD returns 402 or a redirect, use it directly
@@ -364,34 +348,23 @@ async function doFetch(url, method, body, timeoutMs, signal = null) {
       httpStatus: headRes.status,
       responseTimeMs: Date.now() - startHead,
       headers: headRes.headers,
-      text: () => headRes.text(),
-      cancel: () => headRes.body?.cancel?.().catch?.(() => {}),
-      hasBody: false, // HEAD responses have no body
+      bodyText: null,
+      bodyTooLarge: false,
     }
   }
 
-  // Discard unread HEAD response body before GET fallback or abort
-  headRes.body?.cancel?.().catch?.(() => {})
-
   if (signal?.aborted) {
-    throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+    throw Object.assign(new Error('aborted'), { name: 'AbortError', code: 'ABORT_ERR' })
   }
 
   // HEAD didn't return 402 — fallback to GET
-  const startGet = Date.now()
-  const getRes = await fetch(url, {
+  return pinnedFetchWith402Recovery(url, {
     method: 'GET',
     headers: baseHeaders,
-    signal: makeFetchSignal(timeoutMs, signal),
-    redirect: 'manual',
-  })
-
-  return {
-    httpStatus: getRes.status,
-    responseTimeMs: Date.now() - startGet,
-    headers: getRes.headers,
-    text: () => getRes.text(),
-    cancel: () => getRes.body?.cancel?.().catch?.(() => {}),
-    hasBody: true,
-  }
+    timeoutMs,
+    signal,
+    maxRedirects: 0,
+    maxBodyBytes: MAX_BODY_SIZE,
+    readBodyWhen: shouldRead402Body,
+  }, signal)
 }

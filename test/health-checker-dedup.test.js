@@ -13,6 +13,7 @@ import https from 'node:https'
 import { EventEmitter } from 'node:events'
 import db from '../src/db.js'
 import * as checker from '../src/health/checker.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 const { checkService } = checker
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -64,11 +65,8 @@ function mockResponse(status, headers = {}, body = '') {
   return {
     status,
     ok: status >= 200 && status < 300,
-    headers: {
-      get(name) { return headers[name.toLowerCase()] || null },
-      entries() { return Object.entries(headers) },
-    },
-    text: async () => body,
+    headers,
+    body,
   }
 }
 
@@ -101,15 +99,22 @@ function getHealthChecks(serviceId) {
 
 // ─── Setup / Teardown ───────────────────────────────────────────────────────
 
-const originalFetch = globalThis.fetch
 let dnsLookupMock
+let transport
+let transportHandler
+
+function setTransport(fn) {
+  transportHandler = fn
+}
 
 beforeEach(() => {
-  dnsLookupMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34' }))
+  dnsLookupMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
+  transportHandler = () => mockResponse(200)
+  transport = mockPinnedTransport((url, opts) => transportHandler(url, opts))
 })
 
 afterEach(() => {
-  globalThis.fetch = originalFetch
+  transport?.restore()
   dnsLookupMock.mock.restore()
   db.prepare(`DELETE FROM health_checks WHERE service_id LIKE '${TEST_PREFIX}%'`).run()
   db.prepare(`DELETE FROM services WHERE id LIKE '${TEST_PREFIX}%'`).run()
@@ -127,14 +132,14 @@ describe('Health checker dedup: single-probe dual-update', () => {
     let probeCount = 0
     const validPayment = makePaymentHeader()
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       probeCount++
       // Return dual-signal: both L402 and x402 headers
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
         'payment-required': validPayment,
       })
-    }
+    })
 
     // Check the L402 service — should also update x402 sibling
     await checkService({
@@ -171,14 +176,14 @@ describe('Health checker dedup: single-probe dual-update', () => {
     let probeCount = 0
     const validPayment = makePaymentHeader()
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       // Only count probes to our test URL
       if (url.includes(TEST_PREFIX)) probeCount++
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
         'payment-required': validPayment,
       })
-    }
+    })
 
     // We need to isolate — delete all other active services for this test
     // Instead, just call checkService for svc1, then checkService for svc2
@@ -209,11 +214,11 @@ describe('Health checker dedup: single-probe dual-update', () => {
     const x402Svc = insertTestService({ protocol: 'x402', url: sharedUrl })
 
     // Return only L402 headers — no x402 payment-required header
-    globalThis.fetch = async () => {
+    setTransport(async () => {
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
       })
-    }
+    })
 
     await checkService({
       ...l402Svc,
@@ -235,12 +240,12 @@ describe('Health checker dedup: single-probe dual-update', () => {
     const validPayment = makePaymentHeader()
 
     // Return dual-signal headers
-    globalThis.fetch = async () => {
+    setTransport(async () => {
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
         'payment-required': validPayment,
       })
-    }
+    })
 
     await checkService({
       ...l402Svc,
@@ -267,12 +272,12 @@ describe('Health checker dedup: single-probe dual-update', () => {
 
     const validPayment = makePaymentHeader()
 
-    globalThis.fetch = async () => {
+    setTransport(async () => {
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
         'payment-required': validPayment,
       })
-    }
+    })
 
     await checkService({
       ...l402Svc,
@@ -299,7 +304,7 @@ describe('Health checker dedup: single-probe dual-update', () => {
     db.prepare('UPDATE services SET consecutive_failures = 3 WHERE id IN (?, ?)').run(l402Svc.id, x402Svc.id)
 
     // Return 500 error
-    globalThis.fetch = async () => mockResponse(500, {})
+    setTransport(async () => mockResponse(500, {}))
 
     await checkService({
       ...l402Svc,
@@ -326,7 +331,7 @@ describe('Health checker dedup: single-probe dual-update', () => {
 
     const validPayment = makePaymentHeader()
 
-    globalThis.fetch = async (url, opts) => {
+    setTransport(async (url, opts) => {
       const method = opts?.method || 'GET'
       if (method === 'POST') {
         // POST returns 402 with dual-signal headers
@@ -337,7 +342,7 @@ describe('Health checker dedup: single-probe dual-update', () => {
       }
       // HEAD and GET return 405
       return mockResponse(405, {})
-    }
+    })
 
     await checkService({
       ...l402Svc,
@@ -362,10 +367,10 @@ describe('Health checker dedup: single-probe dual-update', () => {
     const l402Svc = insertTestService({ protocol: 'L402', url: sharedUrl })
 
     const validPayment = makePaymentHeader()
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'payment-required': validPayment,
       'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
-    })
+    }))
 
     await checkService({
       ...x402Svc,
@@ -403,83 +408,64 @@ describe('Health checker dedup: single-probe dual-update', () => {
       }],
     })
 
-    const httpsReqMock = mock.method(https, 'request', (opts, cb) => {
-      assert.equal(opts.hostname, facHost)
-      assert.equal(opts.method, 'HEAD')
-      const req = new EventEmitter()
-      req.write = () => true
-      req.destroy = () => {}
-      req.end = () => {
-        const res = new EventEmitter()
-        res.statusCode = 200
-        res.headers = {}
-        res.destroy = () => {}
-        process.nextTick(() => {
-          if (typeof cb === 'function') cb(res)
-          else req.emit('response', res)
-        })
+    setTransport(async (url, opts) => {
+      if (new URL(url).hostname === facHost) {
+        assert.equal(opts.method, 'HEAD')
+        return mockResponse(200, {})
       }
-      return req
-    })
-
-    globalThis.fetch = async (url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(405, {})
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
         'content-type': 'application/json',
       }, v1Body)
-    }
+    })
 
-    try {
-      // First sweep: populates both L402 primary and x402 sibling (V1 body)
-      await checkService({
-        ...l402Svc,
-        latency_p50_ms: null,
-        consecutive_failures: 0,
-        consecutive_latency_spikes: 0,
-        x402_payment_valid: null,
-      }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
+    // First sweep: populates both L402 primary and x402 sibling (V1 body)
+    await checkService({
+      ...l402Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      consecutive_latency_spikes: 0,
+      x402_payment_valid: null,
+    }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
 
-      const x402First = getService(x402Svc.id)
-      assert.equal(x402First.x402_payment_valid, 1)
-      assert.equal(x402First.x402_facilitator_reachable, 1)
-      assert.equal(x402First.x402_asset_known, 1)
+    const x402First = getService(x402Svc.id)
+    assert.equal(x402First.x402_payment_valid, 1)
+    assert.equal(x402First.x402_facilitator_reachable, 1)
+    assert.equal(x402First.x402_asset_known, 1)
 
-      // Repeat sweep on L402 primary: x402 sibling loaded via getSiblings must preserve facilitator + asset flags
-      await checkService({
-        ...l402Svc,
-        latency_p50_ms: null,
-        consecutive_failures: 0,
-        consecutive_latency_spikes: 0,
-        x402_payment_valid: null,
-      }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
+    // Repeat sweep on L402 primary: x402 sibling loaded via getSiblings must preserve facilitator + asset flags
+    await checkService({
+      ...l402Svc,
+      latency_p50_ms: null,
+      consecutive_failures: 0,
+      consecutive_latency_spikes: 0,
+      x402_payment_valid: null,
+    }, { cycleState: { hostLastProbe: new Map(), checkedThisCycle: new Set() } })
 
-      const x402Second = getService(x402Svc.id)
-      assert.equal(x402Second.x402_payment_valid, 1)
-      assert.equal(x402Second.x402_facilitator_reachable, 1, 'repeat check must NOT wipe sibling x402_facilitator_reachable')
-      assert.equal(x402Second.x402_asset_known, 1, 'repeat check must NOT wipe sibling x402_asset_known')
+    const x402Second = getService(x402Svc.id)
+    assert.equal(x402Second.x402_payment_valid, 1)
+    assert.equal(x402Second.x402_facilitator_reachable, 1, 'repeat check must NOT wipe sibling x402_facilitator_reachable')
+    assert.equal(x402Second.x402_asset_known, 1, 'repeat check must NOT wipe sibling x402_asset_known')
 
-      // Also verify getSiblings SQL projection and HEAD-402 fast-path preservation for x402 siblings
-      assert.equal(typeof checker.SIBLINGS_SQL, 'string', 'SIBLINGS_SQL should be exported')
-      assert.ok(checker.SIBLINGS_SQL.includes('x402_facilitator_reachable'), 'getSiblings must select x402_facilitator_reachable')
-      assert.ok(checker.SIBLINGS_SQL.includes('x402_asset_known'), 'getSiblings must select x402_asset_known')
-      const [sibRow] = db.prepare(checker.SIBLINGS_SQL).all(sharedUrl, l402Svc.id)
-      assert.equal(sibRow.x402_facilitator_reachable, 1)
-      assert.equal(sibRow.x402_asset_known, 1)
+    // Also verify getSiblings SQL projection and HEAD-402 fast-path preservation for x402 siblings
+    assert.equal(typeof checker.SIBLINGS_SQL, 'string', 'SIBLINGS_SQL should be exported')
+    assert.ok(checker.SIBLINGS_SQL.includes('x402_facilitator_reachable'), 'getSiblings must select x402_facilitator_reachable')
+    assert.ok(checker.SIBLINGS_SQL.includes('x402_asset_known'), 'getSiblings must select x402_asset_known')
+    const [sibRow] = db.prepare(checker.SIBLINGS_SQL).all(sharedUrl, l402Svc.id)
+    assert.equal(sibRow.x402_facilitator_reachable, 1)
+    assert.equal(sibRow.x402_asset_known, 1)
 
-      assert.equal(typeof checker.buildProtocolFields, 'function', 'buildProtocolFields should be exported')
-      const head402FastPath = await checker.buildProtocolFields(
-        'x402',
-        { protocol: 'x402', valid: true, details: {} },
-        { httpStatus: 402, errorMessage: null, paymentRequired: null, responseBody: null, detection: [] },
-        sibRow,
-      )
-      assert.equal(head402FastPath.x402PaymentValid, 1)
-      assert.equal(head402FastPath.x402FacilitatorReachable, 1)
-      assert.equal(head402FastPath.x402AssetKnown, 1)
-    } finally {
-      httpsReqMock.mock.restore()
-    }
+    assert.equal(typeof checker.buildProtocolFields, 'function', 'buildProtocolFields should be exported')
+    const head402FastPath = await checker.buildProtocolFields(
+      'x402',
+      { protocol: 'x402', valid: true, details: {} },
+      { httpStatus: 402, errorMessage: null, paymentRequired: null, responseBody: null, detection: [] },
+      sibRow,
+    )
+    assert.equal(head402FastPath.x402PaymentValid, 1)
+    assert.equal(head402FastPath.x402FacilitatorReachable, 1)
+    assert.equal(head402FastPath.x402AssetKnown, 1)
   })
 
   it('x402 sibling receiving 402 with invalid accepts entries (hasSiblingProtocol=true) degrades with x402_payment_valid=0 and null l402_degrade_reason (#642)', async () => {
@@ -497,10 +483,10 @@ describe('Health checker dedup: single-probe dual-update', () => {
       }],
     })).toString('base64')
 
-    globalThis.fetch = async () => mockResponse(402, {
+    setTransport(async () => mockResponse(402, {
       'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
       'payment-required': invalidAcceptsHeader,
-    })
+    }))
 
     await checkService({
       ...l402Svc,
@@ -536,13 +522,13 @@ describe('Health checker dedup: single-probe dual-update', () => {
       error: 'Path not configured for x402 payment',
     })
 
-    globalThis.fetch = async (_url, opts) => {
+    setTransport(async (_url, opts) => {
       if (opts?.method === 'HEAD') return mockResponse(405, {})
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
         'content-type': 'application/json',
       }, emptyAcceptsBody)
-    }
+    })
 
     await checkService({
       ...l402Svc,

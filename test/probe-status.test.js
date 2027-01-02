@@ -13,6 +13,7 @@ import db from '../src/db.js'
 import { checkService } from '../src/health/checker.js'
 import { buildServiceQuery } from '../src/queries/services.js'
 import { startServer, stopServer } from './helpers/server.js'
+import { mockPinnedTransport } from './helpers/pinned-transport.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -24,15 +25,7 @@ function testId() {
 }
 
 function mockResponse(status, headers = {}) {
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    headers: {
-      get(name) { return headers[name.toLowerCase()] || null },
-      entries() { return Object.entries(headers) },
-    },
-    text: async () => '',
-  }
+  return { status, headers, body: '' }
 }
 
 // Spec-compliant V2 TLV macaroon fixture
@@ -88,16 +81,19 @@ function getHealthChecks(serviceId) {
 
 // ─── Unit Tests (direct DB + checker) ────────────────────────────────────────
 
-const originalFetch = globalThis.fetch
 let dnsLookupMock
+let transport
+let transportHandler
 
 describe('probe_status: health checker skips unprobeable services', () => {
   beforeEach(() => {
-    dnsLookupMock = mock.method(dns.promises, 'lookup', async () => ({ address: '93.184.216.34' }))
+    dnsLookupMock = mock.method(dns.promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }])
+    transportHandler = () => mockResponse(200)
+    transport = mockPinnedTransport((url, opts) => transportHandler(url, opts))
   })
 
   afterEach(() => {
-    globalThis.fetch = originalFetch
+    transport?.restore()
     dnsLookupMock.mock.restore()
     db.prepare(`DELETE FROM health_checks WHERE service_id LIKE '${TEST_PREFIX}%'`).run()
     db.prepare(`DELETE FROM services WHERE id LIKE '${TEST_PREFIX}%'`).run()
@@ -108,9 +104,9 @@ describe('probe_status: health checker skips unprobeable services', () => {
     const svc = insertTestService()
     db.prepare("UPDATE services SET probe_status = 'unprobeable' WHERE id = ?").run(svc.id)
 
-    // Mock fetch to return 402 (healthy) — but it should never be called
+    // Mock transport to return 402 (healthy) — but it should never be called
     let fetchCalled = false
-    globalThis.fetch = async () => {
+    transportHandler = async () => {
       fetchCalled = true
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
@@ -150,7 +146,7 @@ describe('probe_status: health checker skips unprobeable services', () => {
     db.prepare("UPDATE services SET probe_status = 'unprobeable' WHERE id = ?").run(unprobeable.id)
 
     // Mock: return 402 with L402 headers only
-    globalThis.fetch = async () => {
+    transportHandler = async () => {
       return mockResponse(402, {
         'www-authenticate': `L402 macaroon="${specCompliantMacaroon}", invoice="${longInvoice}"`,
       })

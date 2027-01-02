@@ -316,16 +316,24 @@ export function isKnownUSDC(address) {
   return { known: !!chain, chain }
 }
 
+function normalizeFacilitatorUrl(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
 /**
  * Extract the facilitator URL from an accepts entry.
+ * Returns only a trimmed non-empty string, or null.
  * @param {object} entry - An accepts array entry
  * @returns {string|null}
  */
 export function extractFacilitatorUrl(entry) {
-  if (!entry) return null
+  if (!entry || typeof entry !== 'object') return null
 
   // x402 spec: facilitatorData.facilitatorUrl or extra.facilitatorUrl
-  if (entry.extra?.facilitatorUrl) return entry.extra.facilitatorUrl
+  const fromExtra = normalizeFacilitatorUrl(entry.extra?.facilitatorUrl)
+  if (fromExtra) return fromExtra
 
   // Some implementations nest under facilitatorData
   if (entry.facilitatorData) {
@@ -333,13 +341,16 @@ export function extractFacilitatorUrl(entry) {
       // Some embed a URL directly
       try {
         const parsed = JSON.parse(entry.facilitatorData)
-        if (parsed?.facilitatorUrl) return parsed.facilitatorUrl
+        const fromParsed = normalizeFacilitatorUrl(parsed?.facilitatorUrl)
+        if (fromParsed) return fromParsed
       } catch {
         // Not JSON — might be the URL itself
-        if (entry.facilitatorData.startsWith('http')) return entry.facilitatorData
+        const trimmed = entry.facilitatorData.trim()
+        if (trimmed.startsWith('http')) return trimmed
       }
-    } else if (entry.facilitatorData.facilitatorUrl) {
-      return entry.facilitatorData.facilitatorUrl
+    } else if (typeof entry.facilitatorData === 'object') {
+      const fromData = normalizeFacilitatorUrl(entry.facilitatorData.facilitatorUrl)
+      if (fromData) return fromData
     }
   }
 
