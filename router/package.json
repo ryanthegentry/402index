@@ -22,7 +22,7 @@
     "express": "^5.2.1",
     "light-bolt11-decoder": "^3.2.0",
     "mppx": "^0.25.0",
-    "stripe": "^18",
+    "stripe": "^23",
     "viem": "^2.58.16",
     "zod": "^4"
   },
