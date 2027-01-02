@@ -873,7 +873,10 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.ok(!bobRes.body.result.isError, JSON.stringify(bobRes.body));
     const bobStruct = bobRes.body.result.structuredContent;
     const bobMeta = bobRes.body.result._meta['io.402index/receipt'];
-    assert.deepEqual(bobStruct, bobMeta, 'T11a parity: structuredContent === _meta receipt');
+    assert.equal(Object.hasOwn(bobStruct, 'data'), true, 'structuredContent retains data');
+    assert.equal(Object.hasOwn(bobMeta, 'data'), false, '_meta receipt omits data');
+    const { data: _bobData, ...bobStructWithoutData } = bobStruct;
+    assert.deepEqual(bobMeta, bobStructWithoutData, 'T11a parity: _meta receipt === structuredContent minus data');
     assert.ok(bobStruct.receipt, 'receipt summary present');
     assert.equal(bobStruct.receipt.receipt_seq, 1);
     assert.equal(bobStruct.receipt.buyer_vk_id, null, 'legacy 402r_ caller MUST have buyer_vk_id: null (never principal)');
@@ -884,7 +887,10 @@ describe('7. End-to-end invoke bilateral Merkle receipts', () => {
     assert.ok(!aliceSecond.body.result.isError, JSON.stringify(aliceSecond.body));
     const aliceStruct = aliceSecond.body.result.structuredContent;
     const aliceMeta = aliceSecond.body.result._meta['io.402index/receipt'];
-    assert.deepEqual(aliceStruct, aliceMeta);
+    assert.equal(Object.hasOwn(aliceStruct, 'data'), true, 'structuredContent retains data');
+    assert.equal(Object.hasOwn(aliceMeta, 'data'), false, '_meta receipt omits data');
+    const { data: _aliceData, ...aliceStructWithoutData } = aliceStruct;
+    assert.deepEqual(aliceMeta, aliceStructWithoutData);
     assert.equal(aliceStruct.receipt.receipt_seq, 2);
     assert.equal(aliceStruct.receipt.buyer_vk_id, vkId);
     assert.equal(

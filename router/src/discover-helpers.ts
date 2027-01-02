@@ -29,8 +29,26 @@ export function isHealthyEligibleCatalogRow(row: Record<string, unknown>): boole
   return !isExcludedCatalogRow(row) && row.health_status === 'healthy';
 }
 
+export function normalizeDiscoverWord(word: string): string {
+  if (word.length <= 3 || word === 'news') return word;
+  if (word.endsWith('ies')) {
+    return word.length > 4 ? `${word.slice(0, -3)}y` : word;
+  }
+  if (/(?:sses|xes|ches|shes)$/.test(word) && word.length > 4) {
+    return word.slice(0, -2);
+  }
+  if (word.endsWith('s') && !/(?:ss|us|is)$/.test(word)) {
+    return word.slice(0, -1);
+  }
+  return word;
+}
+
 export function tokenizeDiscoverWords(text: string): string[] {
-  return text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .map(normalizeDiscoverWord);
 }
 
 export function tokenizeDiscoverQuery(q: string): string[] {

@@ -514,7 +514,7 @@ export function registerDevSecOpsPackageWrappers(
     slug: 'epss-score',
     name: 'FIRST.org EPSS Exploit Prediction Score',
     provider: 'FIRST.org EPSS',
-    description: 'Look up Exploit Prediction Scoring System (EPSS) probability and percentile for CVEs from the cached daily gzip feed.',
+    description: 'Look up Exploit Prediction Scoring System (EPSS) vulnerability exploitation probability and percentile for CVEs from the cached daily gzip feed.',
     capability: 'ai-security',
     upstreamBaseUrl: 'https://epss.empiricalsecurity.com',
     httpMethod: 'GET',

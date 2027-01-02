@@ -129,12 +129,19 @@ export async function fetchBoundedJson(
   fetchImpl: typeof fetch,
   url: string,
   timeoutMs: number
-): Promise<{ ok: true; status: number; body: unknown } | { ok: false; status: number | null; reason: string }> {
+): Promise<
+  | { ok: true; status: number; body: unknown }
+  | { ok: false; status: number | null; reason: string; timedOut: boolean }
+> {
   if (timeoutMs <= 0) {
-    return { ok: false, status: null, reason: 'timeout' };
+    return { ok: false, status: null, reason: 'timeout', timedOut: true };
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   timer.unref?.();
   try {
     const res = await fetchImpl(url, {
@@ -148,12 +155,12 @@ export async function fetchBoundedJson(
     });
     if (res.status < 200 || res.status >= 300) {
       await res.body?.cancel().catch(() => {});
-      return { ok: false, status: res.status, reason: `http_${res.status}` };
+      return { ok: false, status: res.status, reason: `http_${res.status}`, timedOut: false };
     }
     const cl = res.headers.get('content-length');
     if (cl && Number.isFinite(Number(cl)) && Number(cl) > UPSTREAM_MAX_BYTES) {
       await res.body?.cancel().catch(() => {});
-      return { ok: false, status: res.status, reason: 'body_too_large' };
+      return { ok: false, status: res.status, reason: 'body_too_large', timedOut: false };
     }
 
     let text: string;
@@ -169,7 +176,7 @@ export async function fetchBoundedJson(
           total += chunk.byteLength;
           if (total > UPSTREAM_MAX_BYTES) {
             await reader.cancel().catch(() => {});
-            return { ok: false, status: res.status, reason: 'body_too_large' };
+            return { ok: false, status: res.status, reason: 'body_too_large', timedOut: false };
           }
           chunks.push(chunk);
         }
@@ -184,15 +191,29 @@ export async function fetchBoundedJson(
     } else {
       text = await res.text();
       if (Buffer.byteLength(text, 'utf8') > UPSTREAM_MAX_BYTES) {
-        return { ok: false, status: res.status, reason: 'body_too_large' };
+        return { ok: false, status: res.status, reason: 'body_too_large', timedOut: false };
       }
     }
 
-    const parsed: unknown = JSON.parse(text);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return { ok: false, status: res.status, reason: 'invalid_json', timedOut: false };
+    }
     return { ok: true, status: res.status, body: parsed };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, status: null, reason: msg };
+    const isTimeout =
+      timedOut ||
+      controller.signal.aborted ||
+      (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError'));
+    return {
+      ok: false,
+      status: null,
+      reason: isTimeout ? 'timeout' : msg,
+      timedOut: isTimeout
+    };
   } finally {
     clearTimeout(timer);
   }

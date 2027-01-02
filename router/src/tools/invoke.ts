@@ -2431,7 +2431,7 @@ async function executeJob(
       }
 
       const totalLatencyMs = Date.now() - overallStartedWall;
-      const receipt = {
+      const receiptMeta = {
         upstream: win.hop.upstream,
         rail: win.hop.rail,
         route: win.hop.route,
@@ -2443,7 +2443,10 @@ async function executeJob(
         mandated: opts.mandated,
         stage_timings: m.stageTimings,
         ...(receiptSummary ? { receipt: receiptSummary } : {}),
-        service_id: win.hop.serviceId,
+        service_id: win.hop.serviceId
+      };
+      const receipt = {
+        ...receiptMeta,
         ...(opts.includeReceiptData !== false ? { data: parseResponseData(win.text) } : {})
       };
       const receiptLine =
@@ -2457,7 +2460,7 @@ async function executeJob(
         ],
         structuredContent: receipt,
         _meta: {
-          'io.402index/receipt': receipt,
+          'io.402index/receipt': receiptMeta,
           'io.402index/serviceId': win.hop.serviceId,
           'io.402index/chargedMicros': win.hop.chargedMicros
         }

@@ -6,6 +6,7 @@ import { clearRequestTelemetryError, recordRequestTelemetry } from './access-log
 import { secretEnvFromConfig } from './backup.js';
 import { createBillingLedger, type BillingLedger } from './billing/ledger.js';
 import { DEFAULT_ZERO_COGS_FEE_MICROS, formatChargedUsd } from './billing/pricing.js';
+import { DEFAULT_MCP_DISCOVER_TIMEOUT_MS, MAX_MCP_DISCOVER_TIMEOUT_MS } from './config.js';
 import { loadActiveDegradedRoutes } from './db.js';
 import {
   isHealthyEligibleCatalogRow,
@@ -90,15 +91,19 @@ import {
 const ACCOUNT_ID_RE = /^acct_[0-9a-f]{32}$/;
 const URL_SHAPED_CAPABILITY_RE = /(?:^[a-z][a-z0-9+.-]*:\/\/)|:\/\//i;
 
-const DEFAULT_DISCOVER_TIMEOUT_MS = 1_400;
+const DEFAULT_DISCOVER_TIMEOUT_MS = DEFAULT_MCP_DISCOVER_TIMEOUT_MS;
 const DISCOVER_CACHE_TTL_MS = 30_000;
+const DISCOVER_CACHE_STALE_TTL_MS = 600_000;
 const DISCOVER_CACHE_MAX_ENTRIES = 256;
+
+type DiscoverDegradedReason = 'directory_timeout' | 'directory_error';
 
 const CURATED_VERIFIED_TIERS = new Set(['tier1_curated', 'curated', 'verified']);
 
 interface DiscoverCacheEntry {
   rows: Record<string, unknown>[];
-  expiresAt: number;
+  freshUntil: number;
+  staleUntil: number;
 }
 
 const discoverCachesByDb = new WeakMap<Database, Map<string, DiscoverCacheEntry>>();
@@ -112,11 +117,19 @@ function getDiscoverCache(db: Database): Map<string, DiscoverCacheEntry> {
   return cache;
 }
 
-function getCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Record<string, unknown>[] | null {
+function getFreshCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Record<string, unknown>[] | null {
   const cache = getDiscoverCache(db);
   const entry = cache.get(urlKey);
   if (!entry) return null;
-  if (nowMs >= entry.expiresAt) {
+  if (nowMs < entry.freshUntil) return entry.rows;
+  return null;
+}
+
+function getStaleCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Record<string, unknown>[] | null {
+  const cache = getDiscoverCache(db);
+  const entry = cache.get(urlKey);
+  if (!entry) return null;
+  if (nowMs >= entry.staleUntil) {
     cache.delete(urlKey);
     return null;
   }
@@ -125,16 +138,22 @@ function getCachedDiscoverRows(db: Database, urlKey: string, nowMs: number): Rec
 
 function setCachedDiscoverRows(db: Database, urlKey: string, rows: Record<string, unknown>[], nowMs: number): void {
   const cache = getDiscoverCache(db);
-  if (!cache.has(urlKey) && cache.size >= DISCOVER_CACHE_MAX_ENTRIES) {
+  if (cache.has(urlKey)) {
+    cache.delete(urlKey);
+  } else if (cache.size >= DISCOVER_CACHE_MAX_ENTRIES) {
     for (const [k, v] of cache) {
-      if (nowMs >= v.expiresAt) cache.delete(k);
+      if (nowMs >= v.staleUntil) cache.delete(k);
     }
     if (cache.size >= DISCOVER_CACHE_MAX_ENTRIES) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
   }
-  cache.set(urlKey, { rows, expiresAt: nowMs + DISCOVER_CACHE_TTL_MS });
+  cache.set(urlKey, {
+    rows,
+    freshUntil: nowMs + DISCOVER_CACHE_TTL_MS,
+    staleUntil: nowMs + DISCOVER_CACHE_STALE_TTL_MS
+  });
 }
 
 function isCuratedOrVerifiedRow(row: Record<string, unknown>): boolean {
@@ -302,11 +321,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
   const effectiveRouteNames = [
     ...new Set([...deps.routes.map((r) => r.name), saasResellerRoute.name])
   ];
+  const rawDiscoverTimeoutMs = deps.mcpDiscoverTimeoutMs ?? deps.config.mcpDiscoverTimeoutMs;
   const discoverTimeoutMs =
-    typeof deps.mcpDiscoverTimeoutMs === 'number' &&
-    Number.isFinite(deps.mcpDiscoverTimeoutMs) &&
-    deps.mcpDiscoverTimeoutMs > 0
-      ? Math.min(1_499, deps.mcpDiscoverTimeoutMs)
+    typeof rawDiscoverTimeoutMs === 'number' &&
+    Number.isFinite(rawDiscoverTimeoutMs) &&
+    rawDiscoverTimeoutMs > 0
+      ? Math.min(MAX_MCP_DISCOVER_TIMEOUT_MS, rawDiscoverTimeoutMs)
       : DEFAULT_DISCOVER_TIMEOUT_MS;
 
   const currentNowMs = () => (deps.nowMs ? deps.nowMs() : Date.now());
@@ -333,10 +353,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       sl.resolved_at,
       sl.created_at,
       mr.seq AS receipt_seq,
-      mr.leaf_hash,
-      mr.tree_root,
-      mr.signature,
-      mr.public_key_id
+      mr.leaf_hash
     FROM spend_ledger sl
     LEFT JOIN merkle_receipts mr ON mr.ledger_id = sl.id`;
   const stmtListRecentReceipts = deps.routerDb.prepare(
@@ -473,11 +490,13 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     privacyTier?: PrivacyTier | null;
     limit?: number;
     timeoutMs: number;
-  }): Promise<{ ok: true; rows: Record<string, unknown>[] } | { ok: false }> {
+  }): Promise<
+    | { ok: true; rows: Record<string, unknown>[]; stale: boolean }
+    | { ok: false; degradedReason: DiscoverDegradedReason; retryable: boolean }
+  > {
     const { v1Base, v2Base } = resolveApiBases(deps.config.indexApiBase);
     const startWall = Date.now();
     const deadlineWall = startWall + params.timeoutMs;
-    const nowMs = currentNowMs();
     const protoParam =
       params.protocol && params.protocol !== 'reseller' ? params.protocol : '';
     const maxPriceParam =
@@ -490,17 +509,39 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     const readCachedOrFetch = async (
       url: string,
       extract: (body: Record<string, unknown>) => Record<string, unknown>[] | null
-    ): Promise<{ ok: true; rows: Record<string, unknown>[] } | { ok: false; status: number | null }> => {
-      const cached = getCachedDiscoverRows(deps.routerDb, url, nowMs);
+    ): Promise<
+      | { ok: true; rows: Record<string, unknown>[] }
+      | {
+          ok: false;
+          status: number | null;
+          isTransient: boolean;
+          degradedReason: DiscoverDegradedReason;
+        }
+    > => {
+      const cached = getFreshCachedDiscoverRows(deps.routerDb, url, currentNowMs());
       if (cached) return { ok: true, rows: cached };
 
       const remaining = deadlineWall - Date.now();
       const fetched = await fetchBoundedJson(deps.fetchImpl, url, remaining);
-      if (!fetched.ok) return { ok: false, status: fetched.status };
-      if (!isPlainObject(fetched.body)) return { ok: false, status: fetched.status };
+      if (!fetched.ok) {
+        const isTransient =
+          fetched.timedOut === true ||
+          fetched.status === null ||
+          fetched.status === 429 ||
+          (fetched.status >= 500 && fetched.status <= 599);
+        const degradedReason: DiscoverDegradedReason = fetched.timedOut
+          ? 'directory_timeout'
+          : 'directory_error';
+        return { ok: false, status: fetched.status, isTransient, degradedReason };
+      }
+      if (!isPlainObject(fetched.body)) {
+        return { ok: false, status: fetched.status, isTransient: false, degradedReason: 'directory_error' };
+      }
       const rows = extract(fetched.body);
-      if (!rows) return { ok: false, status: fetched.status };
-      setCachedDiscoverRows(deps.routerDb, url, rows, nowMs);
+      if (!rows) {
+        return { ok: false, status: fetched.status, isTransient: false, degradedReason: 'directory_error' };
+      }
+      setCachedDiscoverRows(deps.routerDb, url, rows, currentNowMs());
       return { ok: true, rows };
     };
 
@@ -510,27 +551,61 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       if (protoParam) routesUrl.searchParams.set('protocol', protoParam);
       if (maxPriceParam) routesUrl.searchParams.set('max_price_usd', maxPriceParam);
       if (privacyParam) routesUrl.searchParams.set('privacy_tier', privacyParam);
-      const routesRes = await readCachedOrFetch(routesUrl.toString(), (body) =>
-        Array.isArray(body.routes) ? body.routes.filter(isPlainObject) : null
-      );
-      if (routesRes.ok && routesRes.rows.length > 0) {
-        return { ok: true, rows: routesRes.rows };
-      }
-      // Fall back to /v2/discover only on empty routes or 404; immediately degrade on timeout/402/429/5xx
-      const shouldFallback = (routesRes.ok && routesRes.rows.length === 0) || (!routesRes.ok && routesRes.status === 404);
-      if (!shouldFallback) {
-        return { ok: false };
-      }
+      const routesUrlStr = routesUrl.toString();
+
       const discoverUrl = new URL(`${v2Base}/discover`);
       discoverUrl.searchParams.set('capability', params.capabilitySlug);
       if (protoParam) discoverUrl.searchParams.set('protocol', protoParam);
       if (maxPriceParam) discoverUrl.searchParams.set('max_price_usd', maxPriceParam);
       if (privacyParam) discoverUrl.searchParams.set('privacy_tier', privacyParam);
       discoverUrl.searchParams.set('limit', limitParam);
-      const fallbackRes = await readCachedOrFetch(discoverUrl.toString(), (body) =>
+      const discoverUrlStr = discoverUrl.toString();
+
+      const routesRes = await readCachedOrFetch(routesUrlStr, (body) =>
+        Array.isArray(body.routes) ? body.routes.filter(isPlainObject) : null
+      );
+      if (routesRes.ok && routesRes.rows.length > 0) {
+        return { ok: true, rows: routesRes.rows, stale: false };
+      }
+      if (!routesRes.ok && routesRes.status !== 404) {
+        if (routesRes.isTransient) {
+          const staleNowMs = currentNowMs();
+          const staleRoutes = getStaleCachedDiscoverRows(deps.routerDb, routesUrlStr, staleNowMs);
+          if (staleRoutes && staleRoutes.length > 0) {
+            return { ok: true, rows: staleRoutes, stale: true };
+          }
+          const staleDiscover = getStaleCachedDiscoverRows(deps.routerDb, discoverUrlStr, staleNowMs);
+          if (staleDiscover) {
+            return { ok: true, rows: staleDiscover, stale: true };
+          }
+          if (staleRoutes) {
+            return { ok: true, rows: staleRoutes, stale: true };
+          }
+        }
+        return {
+          ok: false,
+          degradedReason: routesRes.degradedReason,
+          retryable: routesRes.isTransient
+        };
+      }
+
+      const fallbackRes = await readCachedOrFetch(discoverUrlStr, (body) =>
         Array.isArray(body.candidates) ? body.candidates.filter(isPlainObject) : null
       );
-      return fallbackRes.ok ? { ok: true, rows: fallbackRes.rows } : { ok: false };
+      if (fallbackRes.ok) {
+        return { ok: true, rows: fallbackRes.rows, stale: false };
+      }
+      if (fallbackRes.isTransient) {
+        const staleDiscover = getStaleCachedDiscoverRows(deps.routerDb, discoverUrlStr, currentNowMs());
+        if (staleDiscover) {
+          return { ok: true, rows: staleDiscover, stale: true };
+        }
+      }
+      return {
+        ok: false,
+        degradedReason: fallbackRes.degradedReason,
+        retryable: fallbackRes.isTransient
+      };
     }
 
     const discoverUrl = new URL(`${v2Base}/discover`);
@@ -539,10 +614,24 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
     if (maxPriceParam) discoverUrl.searchParams.set('max_price_usd', maxPriceParam);
     if (privacyParam) discoverUrl.searchParams.set('privacy_tier', privacyParam);
     discoverUrl.searchParams.set('limit', limitParam);
-    const discoverRes = await readCachedOrFetch(discoverUrl.toString(), (body) =>
+    const discoverUrlStr = discoverUrl.toString();
+    const discoverRes = await readCachedOrFetch(discoverUrlStr, (body) =>
       Array.isArray(body.candidates) ? body.candidates.filter(isPlainObject) : null
     );
-    return discoverRes.ok ? { ok: true, rows: discoverRes.rows } : { ok: false };
+    if (discoverRes.ok) {
+      return { ok: true, rows: discoverRes.rows, stale: false };
+    }
+    if (discoverRes.isTransient) {
+      const staleRows = getStaleCachedDiscoverRows(deps.routerDb, discoverUrlStr, currentNowMs());
+      if (staleRows) {
+        return { ok: true, rows: staleRows, stale: true };
+      }
+    }
+    return {
+      ok: false,
+      degradedReason: discoverRes.degradedReason,
+      retryable: discoverRes.isTransient
+    };
   }
 
   const lookupServiceWithFallbacks = (
@@ -711,10 +800,13 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       }
       scoredLocalServices.sort((a, b) => b.score - a.score || a.idx - b.idx);
 
-      // 2. Bounded upstream discovery (<1.5s, 512 KiB cap, 30s cache) BEFORE resolving dynamic canonical routes
+      // 2. Bounded upstream discovery (configurable timeout up to 5s, 512 KiB cap, 30s fresh / 10m stale cache) BEFORE resolving dynamic canonical routes
       const upstreamServices: DiscoveredServiceItem[] = [];
       let rawUpstreamRows: Record<string, unknown>[] = [];
       let degraded = false;
+      let stale = false;
+      let degradedReason: DiscoverDegradedReason | undefined;
+      let retryable: boolean | undefined;
       if (protocolFilter !== 'reseller') {
         try {
           const upstream = await fetchUpstreamDiscoverRows({
@@ -727,8 +819,11 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           });
           if (!upstream.ok) {
             degraded = true;
+            degradedReason = upstream.degradedReason;
+            retryable = upstream.retryable;
           } else {
             rawUpstreamRows = upstream.rows;
+            stale = upstream.stale;
             const seenUpstream = new Set<string>();
             for (const row of upstream.rows) {
               const id = asNullableString(row.id);
@@ -789,6 +884,9 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           }
         } catch {
           degraded = true;
+          stale = false;
+          degradedReason = 'directory_error';
+          retryable = true;
         }
       }
 
@@ -937,9 +1035,12 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           if (up.length === 0) return loc.slice(0, rem);
           if (loc.length === 0) return up.slice(0, rem);
           if (up.length + loc.length <= rem) return [...up, ...loc];
-          if (rem >= 5 && up.length >= rem) {
-            const reservedLocal = Math.min(loc.length, 3);
-            return [...up.slice(0, rem - reservedLocal), ...loc.slice(0, reservedLocal)];
+          if (rem >= 5) {
+            const localCap = qTokens.length >= 2 ? Math.min(5, Math.max(3, Math.floor(rem / 3))) : 3;
+            const reservedLocal = Math.min(loc.length, localCap);
+            const dirTake = Math.min(up.length, rem - reservedLocal);
+            const localTake = Math.min(loc.length, rem - dirTake);
+            return [...up.slice(0, dirTake), ...loc.slice(0, localTake)];
           }
           return [...up, ...loc].slice(0, rem);
         }
@@ -949,7 +1050,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         canonical_routes: canonicalRoutes,
         services: sliced,
         total,
-        degraded
+        degraded,
+        ...(stale ? { stale: true } : {}),
+        ...(degraded && degradedReason !== undefined ? { degraded_reason: degradedReason } : {}),
+        ...(degraded && retryable !== undefined ? { retryable } : {})
       };
 
       recordToolAttribution(auth, 'discover', false, 0);
@@ -1782,7 +1886,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         }
 
         const normalizedData = plan.normalizeResponse(execResult.text, execResult.serviceId);
-        const receipt = {
+        const receiptMeta = {
           upstream: execResult.upstream,
           rail: execResult.rail,
           route: execResult.route,
@@ -1795,7 +1899,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           stage_timings: execResult.stageTimings,
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
           service_id: execResult.serviceId,
-          canonical_route: canonicalSlug,
+          canonical_route: canonicalSlug
+        };
+        const receipt = {
+          ...receiptMeta,
           data: normalizedData
         };
         const host = new URL(execResult.upstream).host;
@@ -1810,7 +1917,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ],
           structuredContent: receipt,
           _meta: {
-            'io.402index/receipt': receipt,
+            'io.402index/receipt': receiptMeta,
             'io.402index/serviceId': execResult.serviceId,
             'io.402index/chargedMicros': execResult.chargedMicros
           }
@@ -1890,7 +1997,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           return execFailureToErrResult(execResult);
         }
 
-        const receipt = {
+        const receiptMeta = {
           upstream: execResult.upstream,
           rail: execResult.rail,
           route: execResult.route,
@@ -1902,7 +2009,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           mandated: false,
           stage_timings: execResult.stageTimings,
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
-          service_id: execResult.serviceId,
+          service_id: execResult.serviceId
+        };
+        const receipt = {
+          ...receiptMeta,
           data: parseResponseData(execResult.text)
         };
         const host = new URL(execResult.upstream).host;
@@ -1917,7 +2027,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ],
           structuredContent: receipt,
           _meta: {
-            'io.402index/receipt': receipt,
+            'io.402index/receipt': receiptMeta,
             'io.402index/serviceId': execResult.serviceId,
             'io.402index/chargedMicros': execResult.chargedMicros
           }
@@ -2013,7 +2123,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           return execFailureToErrResult(execResult);
         }
 
-        const receipt = {
+        const receiptMeta = {
           upstream: execResult.upstream,
           rail: execResult.rail,
           route: execResult.route,
@@ -2025,7 +2135,10 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           mandated: false,
           stage_timings: execResult.stageTimings,
           ...(execResult.receipt ? { receipt: execResult.receipt } : {}),
-          service_id: execResult.serviceId,
+          service_id: execResult.serviceId
+        };
+        const receipt = {
+          ...receiptMeta,
           data: parseResponseData(execResult.text)
         };
         const host = new URL(execResult.upstream).host;
@@ -2040,7 +2153,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
           ],
           structuredContent: receipt,
           _meta: {
-            'io.402index/receipt': receipt,
+            'io.402index/receipt': receiptMeta,
             'io.402index/serviceId': execResult.serviceId,
             'io.402index/chargedMicros': execResult.chargedMicros
           }
@@ -2081,8 +2194,8 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
       description:
         'Check your 402index account balances (paid, paid trial, zero-COGS trial), active API key caveats ' +
         '(including privacy_tier=green zero-PII enforcement), live 24h spend-cap state, recent tenant-scoped ' +
-        'Ed25519 delivery receipts (up to 100 per page via before_seq), and optional Ed25519 Merkle inclusion ' +
-        'proofs via receipt_seq.',
+        'delivery receipts (up to 100 per page via before_seq; list rows omit per-row signature/tree_root/public_key_id), ' +
+        'and full Ed25519/Merkle inclusion proofs via receipt_seq.',
       inputSchema: accountStatusInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -2161,9 +2274,6 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
               created_at: string;
               receipt_seq: number | null;
               leaf_hash: string | null;
-              tree_root: string | null;
-              signature: string | null;
-              public_key_id: string | null;
             }[])
           : [];
       const recentReceipts = recentReceiptRows.map((row) => ({
@@ -2181,10 +2291,7 @@ export function registerMetaRouterTools(server: McpServer, deps: InvokeDeps): vo
         failure_reason: row.failure_reason,
         resolved_at: row.resolved_at,
         created_at: row.created_at,
-        leaf_hash: row.leaf_hash,
-        tree_root: row.tree_root,
-        signature: row.signature,
-        public_key_id: row.public_key_id
+        leaf_hash: row.leaf_hash
       }));
 
       const payload = {

@@ -350,7 +350,7 @@ export function createRouterApp(
   deps.vendorRegistry = vendorRegistry;
   deps.saasResellerRoute = saasResellerRoute;
   deps.receiptStore = receiptStore;
-  deps.mcpDiscoverTimeoutMs = overrides.mcpDiscoverTimeoutMs;
+  deps.mcpDiscoverTimeoutMs = overrides.mcpDiscoverTimeoutMs ?? config.mcpDiscoverTimeoutMs;
   const recovery =
     config.retryIntervalMinutes > 0
       ? startRecoverySchedule({
